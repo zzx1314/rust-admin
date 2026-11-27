@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_type, t.execute_mode,
     t.end_task, t.light_night_only, t.light_fill, t.light_led,
     t.light_night_start, t.light_night_end,
+    t.locate_retries, t.locate_timeout_secs, t.locate_retry_count,
     t.level, t.device_id, d.device_id AS device_code, t.park_id, p.park_name, t.zone_id,
     z.zone_name, t.route_id, r.route_code, r.route_name, t.plan_start, t.plan_end,
     t.schedule_days, t.last_dispatched_on, t.publish_status, t.published_at,
@@ -64,6 +65,34 @@ fn normalize_light_night_window(
             "夜间时段要同时给开始和结束（HH:MM）；都用板端默认就别传这两个字段".to_string(),
         )),
     }
+}
+
+/// 计划级定位容错：重试次数（0~10）与单次定位超时（10~600 秒）。
+///
+/// 超范围直接 400，不静默夹到边界：现场把「重试 20 次」填进来却只跑 10 次，
+/// 排查时会怀疑重试根本没生效。
+fn normalize_locate_retries(value: Option<i64>) -> Result<Option<i64>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !(0..=10).contains(&value) {
+        return Err(AppError::BadRequest(format!(
+            "定位重试次数 {value} 超出范围：只能是 0~10 次（0 = 不自动重试）"
+        )));
+    }
+    Ok(Some(value))
+}
+
+fn normalize_locate_timeout(value: Option<i64>) -> Result<Option<i64>, AppError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if !(10..=600).contains(&value) {
+        return Err(AppError::BadRequest(format!(
+            "定位超时 {value}s 超出范围：只能是 10~600 秒（走廊 / 长直道建议 90~180 秒）"
+        )));
+    }
+    Ok(Some(value))
 }
 
 /// 发布状态入库前的归一化与校验。
@@ -269,6 +298,9 @@ pub async fn create_task_core(
     // 计划级「仅夜间」的自定义时段：空 = 用板端默认
     let (light_night_start, light_night_end) =
         normalize_light_night_window(payload.light_night_start, payload.light_night_end)?;
+    // 计划级定位容错：缺省 = 自动重试 1 次 / 单次等 60s（与迁移 040 的列默认值一致）
+    let locate_retries = normalize_locate_retries(payload.locate_retries)?.unwrap_or(1);
+    let locate_timeout_secs = normalize_locate_timeout(payload.locate_timeout_secs)?.unwrap_or(60);
     // 计划发布状态：只有「已发布」的计划才会被自动执行（`schedule::is_published`）
     let publish_status = normalize_publish_status(payload.publish_status.clone())?;
     // 执行状态：以前直接把请求里的字符串写库，写坏一个值之后所有
@@ -288,9 +320,10 @@ pub async fn create_task_core(
             park_id, zone_id, route_id, plan_start, plan_end, schedule_days, task_status, progress,
             dispatch_policy, description, created_at, updated_at, created_by,
             progress_updated_at, publish_status, published_at, light_night_only,
-            light_fill, light_led, light_night_start, light_night_end)
+            light_fill, light_led, light_night_start, light_night_end,
+            locate_retries, locate_timeout_secs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
-            ?17, ?18, ?19, ?20, ?18, ?21, ?22, ?23, ?24, ?25, ?26, ?27)",
+            ?17, ?18, ?19, ?20, ?18, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29)",
     )
     .bind(&task_code)
     .bind(payload.task_name.trim())
@@ -319,6 +352,8 @@ pub async fn create_task_core(
     .bind(light_led)
     .bind(&light_night_start)
     .bind(&light_night_end)
+    .bind(locate_retries)
+    .bind(locate_timeout_secs)
     .execute(&state.db)
     .await?;
     let id = result.last_insert_rowid();
@@ -604,7 +639,7 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
 /// 下发任务；设备不在线时返回可读错误，绝不把状态单独改成「执行中」。
 ///
 /// `note` 只影响事件流文案（例如「从 P4 继续」），不参与下发。
-async fn dispatch_task_or_error(
+pub(crate) async fn dispatch_task_or_error(
     state: &AppState,
     task: &Task,
     note: Option<&str>,
@@ -695,12 +730,16 @@ pub async fn dispatch_task(
     let start = resolve_resume_start(&state, &task, &request).await?;
     // 先落库再取一份新的：`build_dispatch_payload` 读的就是这一列
     let previous = task.resume_index;
-    sqlx::query("UPDATE tasks SET resume_index = ?1, updated_at = ?2 WHERE id = ?3")
-        .bind(start)
-        .bind(now())
-        .bind(id)
-        .execute(&state.db)
-        .await?;
+    // 定位自动重试的预算从**这一轮人工下发**重新算（否则前一天失败两次的计划
+    // 今天一上来就没有重试机会了）
+    sqlx::query(
+        "UPDATE tasks SET resume_index = ?1, locate_retry_count = 0, updated_at = ?2 WHERE id = ?3",
+    )
+    .bind(start)
+    .bind(now())
+    .bind(id)
+    .execute(&state.db)
+    .await?;
     let task = fetch_task(&state, id).await?;
     let note = start
         .filter(|index| *index > 0)
@@ -1038,6 +1077,15 @@ pub async fn update_task(
         } else {
             normalize_light_night_window(payload.light_night_start, payload.light_night_end)?
         };
+    // 计划级定位容错：缺省保持原值（编辑弹窗没传就不动它）
+    let locate_retries = match normalize_locate_retries(payload.locate_retries)? {
+        Some(value) => value,
+        None => existing.locate_retries,
+    };
+    let locate_timeout_secs = match normalize_locate_timeout(payload.locate_timeout_secs)? {
+        Some(value) => value,
+        None => existing.locate_timeout_secs,
+    };
     let schedule_days = match payload.schedule_days.as_deref() {
         // 显式传了就以请求为准（空字符串 = 取消周期日 = 每天）
         Some(raw) => crate::schedule::normalize_days(Some(raw)),
@@ -1069,7 +1117,8 @@ pub async fn update_task(
             progress = ?14, dispatch_policy = ?15, description = ?16, updated_at = ?17,
             publish_status = ?19, published_at = ?20, light_night_only = ?21,
             light_fill = ?22, light_led = ?23,
-            light_night_start = ?24, light_night_end = ?25
+            light_night_start = ?24, light_night_end = ?25,
+            locate_retries = ?26, locate_timeout_secs = ?27
          WHERE id = ?18",
     )
     .bind(&task_name)
@@ -1097,6 +1146,8 @@ pub async fn update_task(
     .bind(light_led)
     .bind(&light_night_start)
     .bind(&light_night_end)
+    .bind(locate_retries)
+    .bind(locate_timeout_secs)
     .execute(&state.db)
     .await?;
     record_event(
@@ -1140,7 +1191,7 @@ pub async fn update_task_status(
     if payload.task_status == crate::status::RUNNING && !resumable(&existing) {
         // 这条路径是「开始 / 恢复执行」，不是「从断点继续」：断点清掉，从起点重跑。
         // 要续跑走 `POST /tasks/{id}/dispatch` 带 `{ "resume": true }`。
-        sqlx::query("UPDATE tasks SET resume_index = NULL WHERE id = ?1")
+        sqlx::query("UPDATE tasks SET resume_index = NULL, locate_retry_count = 0 WHERE id = ?1")
             .bind(id)
             .execute(&state.db)
             .await?;
@@ -1160,7 +1211,8 @@ pub async fn update_task_status(
     // 从中间接着跑（现场点回待执行的意思是「从头再来一次」）。
     if payload.task_status == crate::status::PENDING {
         sqlx::query(
-            "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL, updated_at = ?3
+            "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL,
+                locate_retry_count = 0, updated_at = ?3
              WHERE id = ?4",
         )
         .bind(&payload.task_status)

@@ -214,6 +214,16 @@ pub struct Task {
     /// 都为空 = 用板端默认（`LIGHT_NIGHT_START`/`LIGHT_NIGHT_END`）。
     pub light_night_start: Option<String>,
     pub light_night_end: Option<String>,
+    /// 计划级定位容错：定位类失败后**自动从断点重新派单**的次数（迁移 040）。
+    ///
+    /// 一次重试 = 一条完整的 `task_dispatch`（客户端重新载图定位，有断点就从断点继续），
+    /// 同时覆盖「在该路段起步时定位不收敛」与「巡检途中定位失效」。
+    pub locate_retries: i64,
+    /// 计划级定位容错：客户端**单次**载图重定位等收敛的上限（秒，原来硬编码 60）。
+    pub locate_timeout_secs: i64,
+    /// 本轮已经自动重试过几次：与 [`Self::locate_retries`] 一起构成重试预算，
+    /// 人工下发 / 任务完成时清零。
+    pub locate_retry_count: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -280,6 +290,9 @@ pub struct TaskRow {
     pub light_led: bool,
     pub light_night_start: Option<String>,
     pub light_night_end: Option<String>,
+    pub locate_retries: i64,
+    pub locate_timeout_secs: i64,
+    pub locate_retry_count: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -324,6 +337,9 @@ impl From<TaskRow> for Task {
             light_led: row.light_led,
             light_night_start: row.light_night_start,
             light_night_end: row.light_night_end,
+            locate_retries: row.locate_retries,
+            locate_timeout_secs: row.locate_timeout_secs,
+            locate_retry_count: row.locate_retry_count,
             level: row.level,
             device_id: row.device_id,
             device_code: row.device_code,
@@ -538,6 +554,14 @@ pub struct TaskRequest {
     /// 更新时传空串 = 清回板端默认。
     pub light_night_start: Option<String>,
     pub light_night_end: Option<String>,
+    /// 计划级定位容错（迁移 040）：定位类失败后自动从断点重派的次数。
+    ///
+    /// 缺省 1（迁移时存量计划一并给 1，比历史行为多一层自愈）；编辑时不传 = 保持原值。
+    /// 取值 0~10，超范围 400（静默夹到上限会让现场以为配了 10 次其实只跑 1 次）。
+    pub locate_retries: Option<i64>,
+    /// 计划级定位容错：客户端单次载图重定位等收敛的上限（秒）。
+    /// 新建时缺省 = 60（与历史硬编码一致）；取值 10~600。
+    pub locate_timeout_secs: Option<i64>,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub park_id: Option<i64>,

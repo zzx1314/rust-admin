@@ -47,6 +47,10 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 /// 不收敛会再自动试一次（SLAM 有一定概率第一轮不收敛）；`203/210` 是 SLAM 明确失败，
 /// 不白等第二轮。
 ///
+/// `timeout` 是**单次**载图重定位等收敛的上限，来自计划级 `tasks.locate_timeout_secs`
+/// （载荷 `locateTimeoutSecs`，默认 60s）。走廊 / 长直道这类特征重复的路段，完整
+/// 重定位经常要 90~180s，固定 60s 会把「慢」当成「失败」（现场表现为定位连接超时）。
+///
 /// 返回 `(定位状态, 本次是否真的载图定位过)`。
 pub(crate) async fn ensure_localized(
     client: &ZhProClient,
@@ -54,6 +58,7 @@ pub(crate) async fn ensure_localized(
     map_id: &str,
     map_path: &str,
     initial_pose: Option<Pose>,
+    timeout: Duration,
 ) -> Result<(i64, bool), String> {
     // 4030 在 4000~5999 非白名单区间，必须先拿到 RoamerX 控制权，否则网关静默丢弃
     if let Err(e) = client.ensure_control().await {
@@ -88,7 +93,7 @@ pub(crate) async fn ensure_localized(
             info!("自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次（上次失败：{last_error}）");
             tokio::time::sleep(LOCATE_RETRY_BACKOFF).await;
         }
-        match zhpro::mapping::relocalize(client, map_path, initial_pose, LOCATE_TIMEOUT).await {
+        match zhpro::mapping::relocalize(client, map_path, initial_pose, timeout).await {
             Ok(status) => {
                 // 只有真的载进去了才更新 active_map（它同时被心跳的 map_id、
                 // 「召回充电」5014 的校验参数复用）
@@ -100,10 +105,13 @@ pub(crate) async fn ensure_localized(
                 state.lock().await.active_map = Some(loaded);
                 return Ok((status, true));
             }
-            // 203/210：SLAM 自己判了失败，再等一轮 60s 只是拖长异常
+            // 203/210：SLAM 自己判了失败，再等一轮只是拖长异常
             Err(e) if zhpro::mapping::is_fatal_locate_error(&e) => return Err(e),
             Err(e) => {
-                warn!("自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次失败: {e}");
+                warn!(
+                    "自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次失败（单次上限 {}s）: {e}",
+                    timeout.as_secs()
+                );
                 last_error = e;
             }
         }

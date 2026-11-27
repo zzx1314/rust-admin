@@ -329,6 +329,16 @@ pub(crate) async fn handle_task_progress(
         None
     };
 
+    // 定位自动重试只在「执行中 → 异常」这一跳触发：同一条失败会被 5009 pump 与
+    // 客户端收尾各上报一次，若按「异常再报异常」也重试，一次故障就会把预算吃光。
+    let previous_status: Option<String> =
+        sqlx::query_scalar("SELECT task_status FROM tasks WHERE task_code = ?1")
+            .bind(&payload.task_code)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+
     let result = sqlx::query(
         "UPDATE tasks SET task_status = ?1, progress = ?2, updated_at = ?3,
             progress_updated_at = CASE WHEN progress <> ?2 OR progress_updated_at IS NULL
@@ -342,7 +352,9 @@ pub(crate) async fn handle_task_progress(
             -- 异常 = 记下断点，等人工确认修复后「从断点继续」
             resume_index = CASE WHEN ?1 = '已完成' THEN NULL
                                 WHEN ?1 = '异常' THEN ?8
-                                ELSE resume_index END
+                                ELSE resume_index END,
+            -- 定位自动重试的预算按「一轮任务」算：跑完了就清零
+            locate_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE locate_retry_count END
          WHERE task_code = ?4
            AND (task_status NOT IN ('已完成', '异常') OR ?1 IN ('已完成', '异常'))",
     )
@@ -469,7 +481,200 @@ pub(crate) async fn handle_task_progress(
             .await
             .ok();
         }
+
+        // 定位类失败：按计划级预算自动从断点重新派单（见 [`maybe_auto_retry_localization`]）。
+        // 只认「执行中 → 异常」这一跳，而且只是**发起**：真正下发在延迟后重新确认状态。
+        if status == crate::status::ABNORMAL
+            && previous_status.as_deref() != Some(crate::status::ABNORMAL)
+            && is_localization_failure(payload)
+        {
+            maybe_auto_retry_localization(state, &payload.task_code).await;
+        }
     }
+}
+
+/// 定位类失败后，按计划级预算自动从断点重新派单。
+///
+/// 现场背景（2026-11/12）：长直道、广场、走廊这类**周边特征重复**的路段，SLAM 跑着
+/// 跑着就丢了；在那种路段起步也会定位不收敛。以前只能在现场等任务报「异常」，
+/// 再人工点「从断点继续」——无人值守的定时巡检就是直接停在半路。
+///
+/// 这里把重试做成**平台级重新派单**（不是客户端原地重发）：
+/// - 有断点 → 载荷带 `startIndex`，只跑剩下的航点（与人工「从断点继续」完全同一条路径）；
+/// - 没有断点（起步定位就没过）→ 从起点重跑；
+/// - 预算 = `tasks.locate_retries`，用 `locate_retry_count` 计数，跑完 / 人工下发清零。
+///
+/// 三条边界：
+/// 1. **只重试一次每条失败**：pump 与客户端收尾会各报一次「异常」，靠调用点的
+///    「执行中→异常」跳变判定 + 这里的 CAS 双重收口；
+/// 2. **返程失败不重派**（所有航点都走过、`resume_index` 为空）：再把整条巡检跑一遍
+///    没有任何意义，只会浪费电量；
+/// 3. **下发失败不影响任务本身**：设备离线 / 急停 / 被接管时只写一条事件，任务保持
+///    「异常」等人工处理（不消耗更多预算）。
+async fn maybe_auto_retry_localization(state: &AppState, task_code: &str) {
+    #[derive(sqlx::FromRow)]
+    struct RetryRow {
+        id: i64,
+        route_id: Option<i64>,
+        locate_retries: i64,
+        locate_retry_count: i64,
+        resume_index: Option<i64>,
+        last_waypoint_index: Option<i64>,
+    }
+
+    let row = sqlx::query_as::<_, RetryRow>(
+        "SELECT id, route_id, locate_retries, locate_retry_count, resume_index,
+                last_waypoint_index
+           FROM tasks WHERE task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return;
+    };
+    // 只对「有路线」的巡检计划做：建图 / 回充这类任务重派没有断点语义
+    if row.route_id.is_none() || row.locate_retries <= 0 {
+        return;
+    }
+    if row.locate_retry_count >= row.locate_retries {
+        debug!(
+            "任务 {task_code} 定位重试预算已用完（{}/{}），不再自动重派",
+            row.locate_retry_count, row.locate_retries
+        );
+        return;
+    }
+    // 所有航点都走过了（失败在返程）：没有可续跑的点
+    if row.last_waypoint_index.is_some() && row.resume_index.is_none() {
+        debug!("任务 {task_code} 定位失败发生在返程（所有航点已到过），不自动重派");
+        return;
+    }
+
+    let attempt = row.locate_retry_count + 1;
+    // CAS：同一轮失败的两条上报 / 人工操作同时到达时只有一条能真正发起
+    let claimed = sqlx::query(
+        "UPDATE tasks SET locate_retry_count = locate_retry_count + 1, updated_at = ?1
+          WHERE id = ?2 AND task_status = '异常' AND locate_retry_count = ?3",
+    )
+    .bind(now())
+    .bind(row.id)
+    .bind(row.locate_retry_count)
+    .execute(&state.db)
+    .await
+    .map(|result| result.rows_affected() > 0)
+    .unwrap_or(false);
+    if !claimed {
+        return;
+    }
+
+    let resume = row.resume_index.unwrap_or(0).max(0);
+    let note = if resume > 0 {
+        format!(
+            "定位失效，自动从 P{} 继续（第 {attempt}/{} 次重试）",
+            resume + 1,
+            row.locate_retries
+        )
+    } else {
+        format!(
+            "定位失效（无断点），自动从起点重试（第 {attempt}/{} 次）",
+            row.locate_retries
+        )
+    };
+    let delay = retry_delay();
+    info!("任务 {task_code} {note}：{}s 后重新下发", delay.as_secs());
+    sqlx::query(
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+    )
+    .bind(format!("任务 {task_code} 定位失效·自动重试"))
+    .bind(format!(
+        "{note}：{}s 后按计划级「定位重试」预算重新派单；可用任务详情「取消」中止",
+        delay.as_secs()
+    ))
+    .bind(row.id)
+    .bind(now())
+    .execute(&state.db)
+    .await
+    .ok();
+
+    let state = state.clone();
+    let task_code = task_code.to_string();
+    tokio::spawn(async move {
+        // 给本体一点时间把上一轮的导航能力放开（5002 之后的 idle 有几百毫秒到几秒），
+        // 也给现场一个「人工叫停」的窗口：延迟期间被取消 / 人工重派就不动了。
+        tokio::time::sleep(delay).await;
+        let still: Option<String> =
+            sqlx::query_scalar("SELECT task_status FROM tasks WHERE id = ?1")
+                .bind(row.id)
+                .fetch_optional(&state.db)
+                .await
+                .ok()
+                .flatten();
+        if still.as_deref() != Some(crate::status::ABNORMAL) {
+            debug!("任务 {task_code} 在自动重试延迟期间状态已变（{still:?}），不再下发");
+            return;
+        }
+        let Ok(task) = crate::handlers::tasks::fetch_task(&state, row.id).await else {
+            return;
+        };
+        match crate::handlers::tasks::dispatch_task_or_error(&state, &task, Some(&note)).await {
+            Ok(()) => info!("任务 {task_code} 定位失效后已自动重新下发"),
+            Err(error) => {
+                warn!("任务 {task_code} 自动重试下发失败: {error}");
+                sqlx::query(
+                    "INSERT INTO task_events (event_type, title, description, device_id, task_id,
+                        created_at)
+                     VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+                )
+                .bind(format!("任务 {task_code} 自动重试未下发"))
+                .bind(format!("定位失效自动重试下发失败：{error}；请检查设备状态后手动重新下发"))
+                .bind(row.id)
+                .bind(now())
+                .execute(&state.db)
+                .await
+                .ok();
+            }
+        }
+    });
+}
+
+/// 自动重试前的等待：让本体放开导航能力，也给现场留一个叫停窗口。
+const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 实际使用的等待：集成测试用 `ROBODOG_LOCATE_RETRY_DELAY_SECS` 压到 1s，
+/// 否则验一条「自动重派」链路要干等 20 秒。
+fn retry_delay() -> std::time::Duration {
+    std::env::var("ROBODOG_LOCATE_RETRY_DELAY_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(std::time::Duration::from_secs)
+        .unwrap_or(RETRY_DELAY)
+}
+
+/// 本次「异常」是否属于定位类失败。
+///
+/// 优先认客户端的新字段 `failureKind = "localization"`（老客户端没有）；
+/// 再退回消息关键字：客户端的定位守卫 / 航线引擎都会把原因写成中文（「定位未就绪」
+/// 「定位失效」），5009 的本体原文里也可能带 `localiz`。
+/// **低电不算**：`origin pose unavailable` 的文案里也提「定位未收敛」，但那是电量问题，
+/// 重试只会把电池再耗一遍。
+fn is_localization_failure(payload: &TaskProgressPayload) -> bool {
+    if payload
+        .failure_kind
+        .as_deref()
+        .is_some_and(|kind| kind.eq_ignore_ascii_case("localization"))
+    {
+        return true;
+    }
+    let Some(message) = payload.message.as_deref() else {
+        return false;
+    };
+    if message.contains("低电") || message.contains("电量") {
+        return false;
+    }
+    message.contains("定位") || message.to_ascii_lowercase().contains("localiz")
 }
 /// 下发待执行任务（设备注册 / 绑定园区 / 心跳确认本体就绪时调用）。
 ///

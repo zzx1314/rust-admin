@@ -200,6 +200,9 @@ pub async fn build_dispatch_payload(
         light_night_end: task.light_night_end.clone(),
         // 断点续跑起点：只有 > 0 才带（`0` 就是「从起点跑」，没必要下发）
         start_index,
+        // 计划级定位容错：单次等收敛的上限（客户端用）、自动重派预算（仅日志 / 排查）
+        locate_timeout_secs: task.locate_timeout_secs,
+        locate_retries: task.locate_retries,
     })
 }
 
@@ -438,6 +441,9 @@ mod tests {
             light_led: false,
             light_night_start: None,
             light_night_end: None,
+            locate_retries: 0,
+            locate_timeout_secs: 60,
+            locate_retry_count: 0,
             level: None,
             device_id: None,
             device_code: None,

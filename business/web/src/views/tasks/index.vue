@@ -92,6 +92,16 @@ const taskForm = reactive({
   lightNightStart: "" as string | null,
   lightNightEnd: "" as string | null,
   /**
+   * 计划级定位容错：定位类失败后自动从断点重新派单的次数（0~10）。
+   *
+   * 长直道 / 广场 / 走廊这类**周围特征重复**的路段，SLAM 跑着跑着就漂了；在这种
+   * 路段起步也常定位不收敛。一次重试 = 一条完整下发（重新载图定位，有断点就从断点
+   * 继续），所以它同时覆盖「起步失败」和「途中失效」。0 = 不自动重试。
+   */
+  locateRetries: 1,
+  /** 计划级定位容错：单次载图重定位等收敛的上限（秒，10~600） */
+  locateTimeoutSecs: 60,
+  /**
    * 优先级 / 下发策略：表单里不再让用户选（现场用不到），但仍随载荷固定送出默认值，
    * 编辑老任务时也保留原值 —— 后端这两个字段仍是必填。
    */
@@ -476,6 +486,8 @@ function openCreate() {
     lightNightOnly: false,
     lightNightStart: "",
     lightNightEnd: "",
+    locateRetries: 1,
+    locateTimeoutSecs: 60,
     level: "常规",
     parkId,
     zoneId: zones.value.find(zone => zone.parkId === parkId)?.id ?? null,
@@ -508,6 +520,8 @@ function openEdit(task: Task) {
     lightNightOnly: task.lightNightOnly === true,
     lightNightStart: task.lightNightStart ?? "",
     lightNightEnd: task.lightNightEnd ?? "",
+    locateRetries: task.locateRetries ?? 1,
+    locateTimeoutSecs: task.locateTimeoutSecs ?? 60,
     level: task.level ?? "常规",
     parkId: task.parkId ?? parks.value[0]?.id ?? 1,
     zoneId: task.zoneId ?? null,
@@ -530,6 +544,23 @@ async function saveTask() {
   }
   if (!taskForm.deviceId) {
     ElMessage.warning("请选择执行设备");
+    return;
+  }
+  // 定位容错：范围与后端一致，超范围直接拦（静默夹到边界会让现场以为配了没生效）
+  if (
+    !Number.isInteger(taskForm.locateRetries) ||
+    taskForm.locateRetries < 0 ||
+    taskForm.locateRetries > 10
+  ) {
+    ElMessage.warning("定位重试次数请填 0~10 的整数（0 = 不自动重试）");
+    return;
+  }
+  if (
+    !Number.isInteger(taskForm.locateTimeoutSecs) ||
+    taskForm.locateTimeoutSecs < 10 ||
+    taskForm.locateTimeoutSecs > 600
+  ) {
+    ElMessage.warning("单次定位超时请填 10~600 秒（走廊 / 长直道建议 90~180 秒）");
     return;
   }
   // 周期任务的时间窗就是调度依据：必须选完整时间段（后端同样会拒）
@@ -1637,6 +1668,38 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
+          <label>定位容错（长直道 / 特征重复路段）</label>
+          <div class="locate-card">
+            <div class="locate-row">
+              <span class="locate-label">重试次数</span>
+              <el-input-number
+                v-model="taskForm.locateRetries"
+                :min="0"
+                :max="10"
+                :step="1"
+                step-strictly
+                controls-position="right"
+              />
+              <span class="locate-unit">次</span>
+              <span class="locate-label" style="margin-left: 12px">单次定位超时</span>
+              <el-input-number
+                v-model="taskForm.locateTimeoutSecs"
+                :min="10"
+                :max="600"
+                :step="10"
+                step-strictly
+                controls-position="right"
+              />
+              <span class="locate-unit">秒</span>
+            </div>
+            <p class="locate-tip">
+              定位失效时平台自动从断点重新派单（没有断点就从起点重跑），最多重试
+              {{ taskForm.locateRetries }} 次；单次重定位最多等
+              {{ taskForm.locateTimeoutSecs }} 秒。走廊 / 长直道建议超时 90~180 秒。
+            </p>
+          </div>
+        </div>
+        <div class="field" style="grid-column: 1 / -1">
           <label>自动开灯（补光灯 / LED）</label>
           <div class="light-card">
             <div class="light-switches">
@@ -1858,6 +1921,15 @@ onBeforeUnmount(() => {
         <div class="kv">
           <span>自动开灯</span>
           <b>{{ planLightSummary(detailTask) }}</b>
+        </div>
+        <div class="kv">
+          <span>定位容错</span>
+          <b>
+            重试 {{ detailTask.locateRetries ?? 0 }} 次 / 单次 {{ detailTask.locateTimeoutSecs ?? 60 }} 秒
+            <template v-if="(detailTask.locateRetryCount ?? 0) > 0">
+              （本轮已自动重试 {{ detailTask.locateRetryCount }} 次）
+            </template>
+          </b>
         </div>
         <div class="kv"><span>执行设备</span><b class="mono">{{ detailTask.deviceCode }}</b></div>
         <div class="kv">
@@ -2407,6 +2479,39 @@ onBeforeUnmount(() => {
     width: 100%;
     flex: 1 1 0;
   }
+}
+
+/* 定位容错：长直道 / 特征重复路段的两个旋钮 */
+.locate-card {
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--bg-1, #fff);
+}
+.locate-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+.locate-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2, #475569);
+  white-space: nowrap;
+}
+.locate-unit {
+  font-size: 11.5px;
+  color: var(--text-3, #94a3b8);
+}
+.locate-row :deep(.el-input-number) {
+  width: 120px;
+}
+.locate-tip {
+  margin: 8px 0 0;
+  font-size: 10.5px;
+  line-height: 1.7;
+  color: var(--text-3, #64748b);
 }
 
 /* 计划时间段：两颗时间选择器 + 分隔符。用选择器而不是输入框，

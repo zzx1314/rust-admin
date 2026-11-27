@@ -418,6 +418,46 @@ pub const FINAL_POINT_STALL_FAULTS: usize = 3;
 /// 它们要给的是「修定位/修传感器」，报成「终点被占」会把现场带偏。
 pub const PLANNING_FAULT_CODES: [i64; 3] = [13377, 13446, 13440];
 
+/// 定位类故障码（长直道 / 特征重复路段实测）：
+/// - `13120` 定位超时 / 重定位失败；
+/// - `13136` 定位与地图不匹配；
+/// - `13381` 位姿跳变被丢弃。
+///
+/// 它们**不算**「终点被障碍占据」（见 [`PLANNING_FAULT_CODES`]），但属于「该重定位了」：
+/// 平台按计划级「定位重试」预算从断点重派。
+pub const LOCALIZATION_FAULT_CODES: [i64; 3] = [13120, 13136, 13381];
+
+/// 判断「定位类失败」的故障码回看窗口（4021 周期重推，窗口取宽一点）
+pub const LOCALIZATION_FAULT_WINDOW: Duration = Duration::from_secs(120);
+
+/// 巡检途中 5009 持续报「重定位中 / 定位丢失 / 定位失败」多久判本任务已经跑不下去。
+///
+/// 不能只靠本体自己报错：特征重复的路段上它会一直挂着「前往 Pn」反复规划，
+/// 直到 180 s/点 的总超时——现场看到的是「执行中」干等十几分钟，
+/// 而平台也不知道该重定位。30s 足够过滤掉偶发的 121 抖动。
+pub const LOCALIZATION_LOST_GRACE: Duration = Duration::from_secs(30);
+
+/// 5009 的定位状态是不是「已经丢了，需要重定位」：
+/// `121` 重定位中 / `122` 定位丢失 / `203` 定位异常 / `210` 定位失败。
+///
+/// `0 Idle` / `1 Standby` / `120 MapLoading` 不算：刚起步载图时本来就在这些状态。
+pub fn loc_status_lost(status: i64) -> bool {
+    matches!(status, 121 | 122) || super::mapping::loc_status_fatal(status)
+}
+
+/// 这条错误是不是「定位类失败」（决定平台要不要自动重定位后从断点重派）。
+pub fn is_localization_failure(message: &str) -> bool {
+    if message.contains("低电") || message.contains("电量") {
+        return false;
+    }
+    if message.contains("定位") || message.to_ascii_lowercase().contains("localiz") {
+        return true;
+    }
+    LOCALIZATION_FAULT_CODES.iter().any(|code| {
+        message.contains(&format!("code={code}")) || message.contains(&code.to_string())
+    })
+}
+
 /// 5000 `params.speed_limit` 缺省线速度（航线没配速度时用）
 const DEFAULT_SPEED_LIMIT: f64 = 1.2;
 
@@ -1098,6 +1138,8 @@ impl RouteRunner {
         let mut pending_since: Option<tokio::time::Instant> = None;
         // 「只剩最后一个点」的起点：用来判终点是不是根本进不去（见 [`final_point_stall_reason`]）
         let mut final_point_since: Option<tokio::time::Instant> = None;
+        // 5009 持续报「重定位中 / 定位丢失 / 定位失败」的起点（见 `LOCALIZATION_LOST_GRACE`）
+        let mut loc_lost_since: Option<tokio::time::Instant> = None;
         loop {
             if self.is_cancelled() {
                 return Err("任务已取消".to_string());
@@ -1185,6 +1227,26 @@ impl RouteRunner {
             } else {
                 final_point_since = None;
             }
+            // 定位丢失：本体在特征重复的长直道上经常不报错、只是挂着「前往 Pn」
+            // 反复规划（位姿已经漂了）。持续 [`LOCALIZATION_LOST_GRACE`] 就主动收尾，
+            // 让平台按计划级「定位重试」预算从断点重派——否则只能等满 180 s/点 的总超时，
+            // 现场看到的是「执行中」干等几十分钟。
+            let loc_lost = loc_status_lost(frame.loc_status);
+            if loc_lost {
+                let since = *loc_lost_since.get_or_insert_with(tokio::time::Instant::now);
+                if since.elapsed() > LOCALIZATION_LOST_GRACE {
+                    return Err(format!(
+                        "定位失效：5009 定位状态 {}（{}）已持续 {}s，巡检无法继续。\
+                         长直道 / 周围特征重复的路段常见；平台会按计划级「定位重试」\
+                         从断点重新派单",
+                        frame.loc_status,
+                        super::mapping::describe_loc_status(frame.loc_status),
+                        since.elapsed().as_secs()
+                    ));
+                }
+            } else {
+                loc_lost_since = None;
+            }
             if task.is_terminal() {
                 let threshold = *self.min_recharge_battery.lock().await;
                 let battery = *self.battery_percent.lock().await;
@@ -1194,6 +1256,38 @@ impl RouteRunner {
                 // 能用真实 id 发 5002。
                 let result =
                     terminal_result(task).map_err(|e| explain_patrol_error(&e, threshold, battery));
+                let result = match result {
+                    // 文案已经能认出定位类失败：直接打标，平台按计划级预算从断点重派
+                    Err(error) if is_localization_failure(&error) => {
+                        Err(format!("定位失效：{error}"))
+                    }
+                    // 本体原文可能是英文 / 只给故障码：回头看一眼 4021 的码值。
+                    // 长直道上先是反复报定位类故障，再以一句别的错误终止——只看
+                    // `error_message` 会把它当成普通失败，白白错过自愈机会。
+                    Err(error) => {
+                        let faults = self
+                            .client
+                            .recent_fault_codes(LOCALIZATION_FAULT_WINDOW)
+                            .await;
+                        let mut codes: Vec<i64> = faults
+                            .into_iter()
+                            .filter(|code| LOCALIZATION_FAULT_CODES.contains(code))
+                            .collect();
+                        if codes.is_empty() {
+                            Err(error)
+                        } else {
+                            codes.sort_unstable();
+                            codes.dedup();
+                            let codes: Vec<String> =
+                                codes.into_iter().map(|code| code.to_string()).collect();
+                            Err(format!(
+                                "定位失效：{error}（本体故障码 {}）",
+                                codes.join(" / ")
+                            ))
+                        }
+                    }
+                    ok => ok,
+                };
                 if result.is_ok() {
                     *self.nav_task_id.lock().await = None;
                 }
@@ -1744,6 +1838,45 @@ mod tests {
         assert!(!is_capability_busy(
             "5001 响应失败: code=13898 map not found or invalid"
         ));
+    }
+
+    /// 定位类失败的分类：中英关键词 / 故障码都认，低电不算
+    #[test]
+    fn classifies_localization_failures() {
+        // 起步定位守卫的中文文案
+        assert!(is_localization_failure(
+            "定位未就绪：等待定位收敛超时（90s）"
+        ));
+        // 巡检途中持续丢定位
+        assert!(is_localization_failure(
+            "定位失效：5009 定位状态 122（定位丢失）"
+        ));
+        // 本体原文可能是英文
+        assert!(is_localization_failure(
+            "localization lost while navigating"
+        ));
+        // 只给故障码
+        assert!(is_localization_failure(
+            "导航失败: pose jump dropped（code=13381）"
+        ));
+        // 低电 / 普通失败不能让平台去重定位重派
+        assert!(!is_localization_failure(
+            "origin pose 缺失：低电保护中断巡检（min_recharge_battery）"
+        ));
+        assert!(!is_localization_failure(
+            "终点进不去：无有效绕障轨迹（code=13377）"
+        ));
+    }
+
+    /// 5009 定位状态：121/122/203/210 算丢了，刚起步的 0/1/120 不算
+    #[test]
+    fn loc_status_loss_classification() {
+        for lost in [121, 122, 203, 210] {
+            assert!(loc_status_lost(lost), "status={lost} 应判定位丢失");
+        }
+        for ready in [0, 1, 100, 120] {
+            assert!(!loc_status_lost(ready), "status={ready} 不应判定位丢失");
+        }
     }
 
     /// 只剩最后一个点 + 反复规划失败 → 立刻给「终点进不去」的结论

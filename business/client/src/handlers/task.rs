@@ -12,6 +12,7 @@ use crate::maps::is_current_runner;
 use crate::photo::Photographer;
 use crate::photo::parse_photo_plan;
 use crate::record::{Recorder, parse_record_plan};
+use crate::report::report_abnormal;
 use crate::report::report_progress;
 use crate::speak::Speaker;
 use crate::speak::parse_speak_plan;
@@ -560,27 +561,46 @@ pub(crate) async fn dispatch(
             }
             let map_path = plan.resolve_map_path(&config.map_root);
             let initial_pose = parse_initial_pose(msg.payload.get("initialPose"));
-            match ensure_localized(&client, state, &plan.map_id, &map_path, initial_pose).await {
+            // 计划级定位超时：单次载图重定位等收敛的上限（缺省 / 老平台 = 60s，
+            // 与历史硬编码一致）。范围在服务端已校验，这里再夹一次防脏载荷。
+            let locate_timeout = Duration::from_secs(
+                msg.payload["locateTimeoutSecs"]
+                    .as_u64()
+                    .unwrap_or(60)
+                    .clamp(10, 600),
+            );
+            match ensure_localized(
+                &client,
+                state,
+                &plan.map_id,
+                &map_path,
+                initial_pose,
+                locate_timeout,
+            )
+            .await
+            {
                 Ok((status, loaded)) => info!(
-                    "定位已就绪（status={status}，本次{}载图重定位），开始下发巡检任务\
+                    "定位已就绪（status={status}，本次{}载图重定位，单次上限 {}s），开始下发巡检任务\
                              （5000 kind=4：航点与到点动作由本体 nav_paths 里的路径执行）",
-                    if loaded { "" } else { "未" }
+                    if loaded { "" } else { "未" },
+                    locate_timeout.as_secs()
                 ),
                 Err(e) => {
                     warn!("任务 {task_code} 定位未就绪，拒绝下发: {e}");
-                    report_progress(
+                    // 带 `localization` 标记：平台会按计划级「定位重试」预算自动
+                    // 从断点（没有断点则从起点）重新派单
+                    report_abnormal(
                         out_tx,
                         &task_code,
-                        "异常",
-                        0,
-                        Some(format!(
-                            "定位未就绪：{e}（已自动重定位 {LOCATE_ATTEMPTS} 次）。\
+                        format!(
+                            "定位未就绪：{e}（单次上限 {}s，已自动重定位 {LOCATE_ATTEMPTS} 次）。\
                                      请远程接管把设备移回地图覆盖范围，或下发「重新定位」\
-                                     并给出初始位姿后重试"
-                        )),
+                                     并给出初始位姿后重试",
+                            locate_timeout.as_secs()
+                        ),
+                        0,
                         None,
-                        None,
-                        None,
+                        Some("localization"),
                     )
                     .await;
                     clear_active_task(active, state).await;
@@ -668,17 +688,32 @@ pub(crate) async fn dispatch(
                     Ok(o) => ("异常", format!("{}（{}）", o.message, o.skipped)),
                     Err(e) => ("异常", format!("执行失败: {e}")),
                 };
-                report_progress(
-                    &out,
-                    &code,
-                    status,
-                    100,
-                    Some(message),
-                    None,
-                    None,
-                    Some(total_points),
-                )
-                .await;
+                // 定位类失败：只发一条带 `failureKind` 的异常上报，平台据此按计划级
+                // 「定位重试」预算自动从断点重派（见服务端
+                // `gateway::tasks::is_localization_failure`）。老平台忽略这个字段。
+                if status == "异常" && zhpro::route::is_localization_failure(&message) {
+                    report_abnormal(
+                        &out,
+                        &code,
+                        message,
+                        100,
+                        Some(total_points),
+                        Some("localization"),
+                    )
+                    .await;
+                } else {
+                    report_progress(
+                        &out,
+                        &code,
+                        status,
+                        100,
+                        Some(message),
+                        None,
+                        None,
+                        Some(total_points),
+                    )
+                    .await;
+                }
                 // 本地跑的路子同样要在任务收尾时清掉整个计划的板端存证
                 ai.finish_plan(&code, "本地任务结束").await;
                 // 本地跑不一定会走到 5009 的「离开航点」，这里直接收灯

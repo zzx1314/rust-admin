@@ -555,6 +555,7 @@ async fn on_task_progress(ctx: &ConnectionCtx<'_>, device: &str, payload: Value)
             robot_task_id: None,
             stage: None,
             total_points: None,
+            failure_kind: None,
         });
     handle_task_progress(ctx.state, device, &payload).await;
     send_msg(ctx.tx, "task_progress_ack", json!({"received": true})).await;

@@ -444,6 +444,23 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `client pump::tests::resumed_run_reports_the_original_waypoint_index`、
 `client dispatch::tests::start_index_is_parsed_for_breakpoint_resume`。
 
+**计划级定位容错（迁移 040：`tasks.locate_retries` / `locate_timeout_secs` / `locate_retry_count`）**：
+长直道、广场、走廊这类**周围特征重复**的路段上，SLAM 跑着跑着就漂了；在那种路段**起步**也常
+“定位连接超时”。两个旋钮都在计划上：
+- `locate_timeout_secs`（默认 60，10~600）随载荷 `locateTimeoutSecs` 下发，是客户端**单次**载图
+  重定位等收敛的上限（`locate::ensure_localized`，原来硬编码 `LOCATE_TIMEOUT=60s`）；走廊建议 90~180s。
+- `locate_retries`（默认 1，0~10；页面上可改成 0）是**平台级自动重试预算**：任务报「异常」且属于
+  定位类失败时，服务端等 20s 后按 `tasks.resume_index` 自动重新派单（有断点从断点续跑、没有断点
+  从起点重跑），最多 `locate_retries` 次。**只认「执行中 → 异常」这一跳**（pump 与客户端收尾会各报一次
+  「异常」，靠调用点跳变判定 + `locate_retry_count` CAS 双重收口），返程失败（所有航点都到过、
+  `resume_index = NULL`）不重派，非定位类失败（终点进不去 `13377`、低电）也不重派。人工下发 /
+  拖回待执行 / 报「已完成」清零预算。
+客户端把失败打标：`task_progress.failureKind = "localization"`（`report::report_abnormal`），
+巡检途中 5009 持续 30s 报 `121/122/203/210` 会主动收尾并写「定位失效：…」（不再干等 180 s/点 的
+总超时），终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
+「定位 / localiz」关键字兜底。回归 `tests/task_locate_retry.rs`、
+`client zhpro::route::tests::classifies_localization_failures` / `loc_status_loss_classification`。
+
 **巡检的「超时 / 断链 / 重复下发」三条红线**（2026-11-27 `TK-1127-22` 现场复盘；
 `client/src/zhpro/route.rs`）：
 

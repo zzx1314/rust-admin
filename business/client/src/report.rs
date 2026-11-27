@@ -125,8 +125,39 @@ pub(crate) async fn report_progress(
         stage,
         robot_task_id,
         total_points,
+        failure_kind: None,
     };
     // 一次性上报（定位未就绪 / 执行失败 / 航点跑完）：没有历史可比，直接发并打日志
+    ProgressReporter::default()
+        .report(out_tx, &payload, "事件")
+        .await;
+}
+
+/// 上报「异常」终态，并带上失败类型（`localization` = 定位类）。
+///
+/// 只能用在真正的收尾：平台根据 `failureKind` 决定要不要按计划级「定位重试」
+/// 自动从断点重新派单（见服务端 `gateway::tasks::is_localization_failure`）。
+/// 中途的周期性进度仍走 [`report_progress`]，不能带这个字段。
+pub(crate) async fn report_abnormal(
+    out_tx: &mpsc::Sender<WsMessage>,
+    task_code: &str,
+    message: String,
+    progress: i64,
+    total_points: Option<i64>,
+    failure_kind: Option<&str>,
+) {
+    let payload = TaskProgressPayload {
+        task_code: task_code.to_string(),
+        status: "异常".to_string(),
+        progress,
+        point_index: None,
+        waypoint_index: None,
+        message: Some(message),
+        stage: None,
+        robot_task_id: None,
+        total_points,
+        failure_kind: failure_kind.map(str::to_string),
+    };
     ProgressReporter::default()
         .report(out_tx, &payload, "事件")
         .await;
@@ -208,6 +239,7 @@ mod progress_reporter_tests {
             stage: Some(stage.to_string()),
             robot_task_id: Some("nav-1".to_string()),
             total_points: Some(5),
+            failure_kind: None,
         }
     }
 

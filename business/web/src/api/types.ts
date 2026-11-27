@@ -173,6 +173,19 @@ export interface Task {
    */
   lightNightStart: string | null;
   lightNightEnd: string | null;
+  /**
+   * 计划级定位容错：定位类失败后**自动从断点重新派单**的次数（0~10）。
+   *
+   * 一次重试 = 一条完整下发（客户端重新载图定位，有断点就从断点继续），覆盖两种现场：
+   * ① 长直道 / 特征重复路段**起步**时定位不收敛（无断点 → 从起点重跑）；
+   * ② 巡检**途中**定位失效（有断点 → 从最后一个到达的航点继续）。
+   * 0 = 不自动重试。
+   */
+  locateRetries: number;
+  /** 计划级定位容错：客户端**单次**载图重定位等收敛的上限（秒，10~600）。 */
+  locateTimeoutSecs: number;
+  /** 本轮已经自动重试过几次（人工下发 / 任务完成清零） */
+  locateRetryCount: number;
   level: string | null;
   deviceId: number | null;
   deviceCode: string | null;

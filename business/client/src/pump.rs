@@ -567,6 +567,16 @@ pub(crate) async fn handle_status_frame(
             .unwrap_or(0),
     };
 
+    // 定位类失败要打标：平台据此按计划级「定位重试」预算自动从断点重新派单。
+    // 两个信号任一命中就算定位问题：5009 的定位状态（122 丢失 / 203、210 失败）与
+    // 文案（本体原文可能带 localization / 定位）。
+    let failure_kind = if status == "异常" {
+        let loc_lost = zhpro::route::loc_status_lost(frame.loc_status);
+        (loc_lost || zhpro::route::is_localization_failure(&message))
+            .then(|| "localization".to_string())
+    } else {
+        None
+    };
     let payload = TaskProgressPayload {
         task_code: {
             let guard = active.lock().await;
@@ -583,6 +593,7 @@ pub(crate) async fn handle_status_frame(
         stage: Some(task.stage.clone()),
         robot_task_id: Some(task.task_id.clone()),
         total_points: None,
+        failure_kind,
     };
     // 每次真正发出去的 payload 都打到日志：现场排查「平台显示的状态与本体不一致」时，
     // 先看这里上报了什么，再去对上面那条 5009 快照行，比猜更直接

@@ -100,6 +100,12 @@ pub(crate) struct TaskProgressPayload {
     /// 航点总数，前端据此展示「已完成 / 总数」
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) total_points: Option<i64>,
+    /// 失败类型（`status = 异常` 时有意义）：`localization` = 定位类失败。
+    ///
+    /// 平台靠它决定要不要按计划级 `locateRetries` 自动从断点重派；
+    /// 不带时平台会退回消息关键字（「定位…」）判断，老客户端不受影响。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failure_kind: Option<String>,
 }
 
 /// 设备事件

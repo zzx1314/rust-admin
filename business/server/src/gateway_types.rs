@@ -131,6 +131,12 @@ pub struct TaskProgressPayload {
     /// 航点总数，便于前端展示 `已完成/总数`
     #[serde(default)]
     pub total_points: Option<i64>,
+    /// 失败类型（只有 `status = 异常` 时有意义）：`localization` = 定位类失败。
+    ///
+    /// 服务端靠它决定要不要按 `tasks.locate_retries` 自动从断点重派。
+    /// 老客户端不发这个字段，服务端会退回「消息里带定位关键词」的关键字判据。
+    #[serde(default)]
+    pub failure_kind: Option<String>,
 }
 
 /// 客户端 → 服务端：航点 AI 识别请求
@@ -465,6 +471,16 @@ pub struct TaskDispatchPayload {
     /// 客户端上报 `waypointIndex` / 本地动作表查询时必须加回这个偏移量。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start_index: Option<i64>,
+    /// 计划级定位容错：客户端**单次**载图重定位等收敛的上限（秒）。
+    ///
+    /// 以前硬编码 60s；走廊 / 长直道完整重定位经常要 60~120s，太短会把「慢」
+    /// 当成「失败」。老客户端忽略本字段（仍用 60s），升级服务端不会让它变差。
+    pub locate_timeout_secs: i64,
+    /// 计划级定位容错：定位类失败后服务端**自动从断点重新派单**的次数。
+    ///
+    /// 客户端不需要这个值（重派由平台发起），下发给它是为了日志 / 排查时能看出
+    /// 「这条任务允许几轮自愈」。
+    pub locate_retries: i64,
 }
 
 /// 下发载荷中的地图绑定

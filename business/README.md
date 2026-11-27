@@ -1417,6 +1417,8 @@ service_token = "change-me"
 | `endTask` | `tasks.end_task` → 回退 `executeMode` 推断 | `return_to_charge` / `return_to_start` / `none`；老客端只认这个字段 |
 | `endTaskMode` | `tasks.end_task`（**仅显式配置时才带**） | 同上取值，包括显式 `none`；新客端用它区分「显式原地」与「跟随路线」 |
 | `startIndex` | `tasks.resume_index`（**仅「从断点继续」时才带**） | 0 基航点下标：客户端只把 `routeData.points[startIndex..]` 写进本体路径，之前的航点不再执行 |
+| `locateTimeoutSecs` | `tasks.locate_timeout_secs`（默认 60） | 客户端**单次**载图重定位等收敛的上限（秒）。走廊 / 长直道建议 90~180s |
+| `locateRetries` | `tasks.locate_retries`（默认 0，新计划 1） | 平台级定位重试预算（客户端不用，仅日志 / 排查） |
 
 ### 跑完要不要返航（`endTask`，2026-11-18）
 
@@ -1726,6 +1728,52 @@ curl -X POST /api/devices/12/locate -H 'Content-Type: application/json' \
 `gateway::tests::resume_point::*`（断点规则）、
 `client pump::tests::resumed_run_reports_the_original_waypoint_index`、
 `client dispatch::tests::start_index_is_parsed_for_breakpoint_resume`。
+
+### 定位失效自动重试：长直道 / 特征重复路段（迁移 040）
+
+现场两个典型场景：
+
+1. 巡检**途中**路过长直道、广场、走廊——周围特征几乎一样，SLAM 漂了，任务报「异常」；
+2. 在那种路段**起步**时定位不收敛（现场看到的常常是「定位连接超时」），任务直接下发失败。
+
+以前只有客户端硬编码的「2 次 × 60s」起步前重定位，失败就只能人工点「从断点继续」。
+现在两个旋钮放到计划上：
+
+| 字段 | 默认 | 作用 |
+| --- | --- | --- |
+| `locate_timeout_secs`（载荷 `locateTimeoutSecs`） | 60（10~600） | 客户端**单次**载图重定位等收敛的上限（`locate::ensure_localized`，原来硬编码 60s）；走廊 / 长直道建议 90~180s |
+| `locate_retries` | 1（0~10；存量计划迁移后也是 1） | 平台级自动重试预算：定位类失败后**自动从断点重新派单**的次数；不想自愈的计划改成 0 |
+| `locate_retry_count` | 0 | 本轮已自动重试几次（只读；人工下发 / 拖回待执行 / 报「已完成」清零） |
+
+重试按**平台级重新派单**做（不是客户端原地重发），复用的就是人工「从断点继续」那条路：
+
+```text
+客户端报 异常 + failureKind=localization
+  → handle_task_progress 记 resume_index（有断点 = 最后一个到达的航点）
+  → 只认「执行中 → 异常」这一跳（pump 与客户端收尾会各报一次，不能吃两次预算）
+  → CAS 吃掉一次预算（locate_retry_count + 1）
+  → 20s 后（`ROBODOG_LOCATE_RETRY_DELAY_SECS` 可覆盖，集成测试用）重新确认任务仍是「异常」
+  → dispatch_task_or_error：有断点带 startIndex 从断点跑，没有断点（起步定位失败）从起点重跑
+```
+
+三条边界：
+
+- **返程失败不重派**：所有航点都到过（`resume_index = NULL`）时重跑整条巡检没有意义；
+- **非定位类失败不重派**：终点进不去（`13377` / `13446`）、低电（`origin pose unavailable` 的文案里
+  也提「定位未收敛」）都不算；
+- **下发失败不影响任务本身**：设备离线 / 急停 / 被接管时只写一条事件，任务保持「异常」等人工处理。
+
+客户端的两个打标点：
+
+- 起步定位守卫失败 → `report_abnormal(... "localization")`；
+- 巡检途中 5009 持续 30s 报 `121`（重定位中）/ `122`（定位丢失）/ `203`、`210`（失败）→ 主动收尾并报
+  「定位失效：5009 定位状态 …」，不再干等 `180 s/点` 的总超时；终态错误再回看 4021 的
+  `13120` / `13136` / `13381` 补打标。
+
+老客户端不带 `failureKind` 时，服务端按消息里的「定位 / localiz」关键字兜底；老平台不认识这个字段，
+行为不变。回归：`cargo test --test task_locate_retry`（业务平台）、
+`client zhpro::route::tests::classifies_localization_failures` /
+`loc_status_loss_classification`。
 
 ## 完全接管：摇杆「走不动」的三种原因
 

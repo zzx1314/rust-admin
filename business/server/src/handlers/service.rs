@@ -453,6 +453,8 @@ pub async fn apply_task(
             light_led: None,
             light_night_start: None,
             light_night_end: None,
+            locate_retries: None,
+            locate_timeout_secs: None,
             level: payload.level.clone(),
             device_id: Some(device.id),
             park_id: Some(park_id),

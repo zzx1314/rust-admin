@@ -522,6 +522,7 @@ pub(crate) async fn run_client(
                     stage: task.stage.clone(),
                     robot_task_id: runner_nav_task.or_else(|| task.nav_task_id.clone()),
                     total_points: None,
+                    failure_kind: None,
                 };
                 // 智航导航进度按航点折算；模拟模式按时间推演
                 if let Some(runner) = runner {
