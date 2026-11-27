@@ -448,6 +448,11 @@ export interface RoutePoint {
    * 本体协议没有云台/PTZ 指令，这里转的是整只狗。
    */
   heading: number;
+  /**
+   * 朝向口径：`auto` = 自动朝向下一个航点（保存 / 下发时按几何重算 `heading`），
+   * 缺省 / `manual` = 手动（用 `heading` 的绝对角度，历史路线就是这个行为）。
+   */
+  headingMode?: "auto" | "manual";
   actions: RoutePointAction[];
 }
 

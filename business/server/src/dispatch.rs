@@ -149,7 +149,14 @@ pub async fn build_dispatch_payload(
         None => None,
     };
     let (route_data_text, default_speed, _loop_mode) = route_row.unwrap_or((None, None, None));
-    let route_data: Option<Value> = route_data_text.and_then(|s| serde_json::from_str(&s).ok());
+    let mut route_data: Option<Value> =
+        route_data_text.and_then(|s| serde_json::from_str(&s).ok());
+    // 到点朝向 = `auto` 的航点按几何重算一次（朝向下一个航点 / 闭环回首点 /
+    // 开放路线末点保持进站方向）。保存与顺序优化时也会算，这里兜底：
+    // 历史库里可能存着拖动前的旧角度，不能让狗按过期方向转头。
+    if let Some(data) = route_data.as_mut() {
+        crate::geo::apply_auto_headings(data);
+    }
 
     let map = resolve_map(db, task).await?;
     let (end_task, end_task_mode) = resolve_task_end(task);

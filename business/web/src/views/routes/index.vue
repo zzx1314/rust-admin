@@ -40,13 +40,17 @@ import {
 } from "@/utils/constants";
 import { normalizeSpeakText } from "@/utils/speak";
 import {
+  autoHeadingOf,
   cloneRouteData,
   computeRouteMetrics,
   formatDuration,
+  headingOf,
+  isAutoHeading,
   newLeg,
   newPoint,
   newRouteData,
-  parseRouteData
+  parseRouteData,
+  resolveAutoHeadings
 } from "@/utils/format";
 import {
   CANVAS_HEIGHT,
@@ -587,6 +591,20 @@ const selectedPoint = computed<RoutePoint | null>(() => {
   if (!draft.value || selType.value !== "point") return null;
   return draft.value.data.points[selIdx.value] ?? null;
 });
+
+/**
+ * 选中航点**实际生效**的到点朝向（度）：自动模式按几何算（朝下一个航点），
+ * 手动模式用存下来的值。见 [`headingOf`]。
+ */
+const selectedHeading = computed<number | null>(() => {
+  if (!draft.value || !selectedPoint.value) return null;
+  return headingOf(draft.value.data, selIdx.value);
+});
+
+/** 还有没有手动点：没有就不用显示「全部改为自动」 */
+const hasManualHeading = computed(
+  () => Boolean(draft.value) && draft.value!.data.points.some(point => !isAutoHeading(point))
+);
 
 const selectedLeg = computed<RouteLeg | null>(() => {
   if (!draft.value || selType.value !== "leg") return null;
@@ -1163,6 +1181,49 @@ function round3(value: number) {
   return Math.round(value * 1000) / 1000;
 }
 
+/** 选中航点的朝向口径（缺省 = 手动，历史路线行为不变） */
+function headingModeOf(point: RoutePoint | null): "auto" | "manual" {
+  return point && isAutoHeading(point) ? "auto" : "manual";
+}
+
+/**
+ * 切换选中航点的朝向口径。
+ *
+ * 切到「自动」时 `heading` 先不动（保存 / 下发前才写）；切回「手动」时**把当前
+ * 生效角度抄进输入框**，否则会从一个看不出含义的旧值（历史数据里的 0）开始改。
+ */
+function setHeadingMode(value: "auto" | "manual") {
+  const point = selectedPoint.value;
+  if (!point || !draft.value) return;
+  snapshot();
+  if (value === "auto") {
+    point.headingMode = "auto";
+  } else {
+    point.heading = headingOf(draft.value.data, selIdx.value);
+    point.headingMode = "manual";
+  }
+}
+
+/** 全部航点改为自动朝向（把已有路线从「绝对角度」一次性切过来） */
+async function makeAllHeadingsAuto() {
+  if (!draft.value) return;
+  try {
+    await ElMessageBox.confirm(
+      "所有航点的到点朝向都会改成「朝向下一个航点」自动计算，手动填写的角度将被覆盖（可撤销）。继续？",
+      "全部改为自动朝向",
+      { type: "warning", confirmButtonText: "全部改为自动", cancelButtonText: "取消" }
+    );
+  } catch {
+    return;
+  }
+  snapshot();
+  draft.value.data.points.forEach(point => {
+    point.headingMode = "auto";
+  });
+  resolveAutoHeadings(draft.value.data);
+  ElMessage.success("已按航线走向重算全部航点朝向");
+}
+
 function legDistance(index: number) {
   const data = draft.value?.data;
   if (!data) return 0;
@@ -1174,11 +1235,14 @@ function legDistance(index: number) {
 }
 
 function timelineSteps() {
-  const data = draft.value?.data;
-  if (!data) return [];
+  if (!draft.value) return [];
+  const data = draft.value.data;
   return data.points.map((point, index) => ({
     point,
     index,
+    // 自动朝向在拖点 / 改下一点后会变，执行时序要显示**实际生效**的角度
+    heading: headingOf(data, index),
+    auto: isAutoHeading(point),
     legActions: data.legs[index]?.actions.length ?? 0,
     isLast: index === data.points.length - 1
   }));
@@ -1191,6 +1255,9 @@ async function persist(silent = true) {
   // 不要预置「静默通行」之类的东西——动作一律等操作员在右侧自己加。
   withoutAutoSave(() => {
     if (!draft.value) return;
+    // 自动朝向（`headingMode = auto`）落库前按几何写回 `heading`：服务端保存 / 下发时
+    // 还会再算一次（`geo::apply_auto_headings`），这里只是为了草稿与落库值一致。
+    resolveAutoHeadings(draft.value.data);
     if (draft.value.data.loop === "闭环" && !draft.value.data.returnLeg) {
       draft.value.data.returnLeg = {
         speed: draft.value.defaultSpeed,
@@ -2182,6 +2249,23 @@ onBeforeUnmount(() => {
                   >
                     <!-- 隐形的点击区：18px 屏幕半径，两个点叠得很近时由「取最近」定夺 -->
                     <circle r="14" fill="transparent" pointer-events="all" />
+                    <!-- 到点朝向：地图 +X 为 0°、逆时针为正；画布 y 轴向下，所以 SVG
+                         里的旋转角取负。只转显示，不影响保存 / 下发的坐标与角度。 -->
+                    <g :transform="`rotate(${-headingOf(draft.data, index)})`" opacity="0.9">
+                      <line
+                        x1="11"
+                        y1="0"
+                        x2="20"
+                        y2="0"
+                        :stroke="selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                      />
+                      <path
+                        d="M20 0 l-5 -3 v6 z"
+                        :fill="selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
+                      />
+                    </g>
                     <circle
                       v-if="selType === 'point' && selIdx === index"
                       r="16"
@@ -2312,7 +2396,7 @@ onBeforeUnmount(() => {
               <b>{{ step.point.name }}</b>
               <span
                 >{{ step.point.actions.length }} 项点动作 · 停留 {{ step.point.dwell }}s · 机身
-                {{ step.point.heading }}°</span
+                {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }}</span
               >
               <span v-if="!step.isLast" style="color: #0284c7">
                 ↓ 段 {{ step.index + 1 }}：{{ step.legActions }} 项行进任务
@@ -2375,6 +2459,32 @@ onBeforeUnmount(() => {
                   <span class="muted" style="font-size: 11px">s（2 s 粒度）</span>
                 </div>
                 <div class="rt-field">
+                  <label>到点朝向</label>
+                  <select
+                    class="input"
+                    :value="headingModeOf(selectedPoint)"
+                    @change="
+                      setHeadingMode(
+                        ($event.target as HTMLSelectElement).value === 'auto' ? 'auto' : 'manual'
+                      )
+                    "
+                  >
+                    <option value="auto">自动（朝向下一个航点）</option>
+                    <option value="manual">手动指定角度</option>
+                  </select>
+                </div>
+                <div v-if="headingModeOf(selectedPoint) === 'auto'" class="rt-field">
+                  <label>生效偏航角</label>
+                  <span class="mono">{{ selectedHeading }}°</span>
+                  <span class="muted" style="font-size: 11px">
+                    {{
+                      selIdx === draft.data.points.length - 1 && draft.data.loop !== "闭环"
+                        ? "最后一个航点：保持进站方向"
+                        : "朝向下一个航点，随航点位置自动变"
+                    }}
+                  </span>
+                </div>
+                <div v-else class="rt-field">
                   <label>机身偏航角</label>
                   <input
                     v-model.number="selectedPoint.heading"
@@ -2382,9 +2492,14 @@ onBeforeUnmount(() => {
                     type="number"
                     min="0"
                     max="360"
-                    title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向；下发为本体路径点的 orientation 四元数"
+                    title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向（建图出发时的朝向）；下发为本体路径点的 orientation 四元数"
                   />
                   <span class="muted" style="font-size: 11px">° 到点转头</span>
+                </div>
+                <div v-if="hasManualHeading" class="rt-hint" style="margin: 2px 0 0">
+                  <button class="btn sm ghost" @click="makeAllHeadingsAuto">
+                    全部航点改为自动朝向
+                  </button>
                 </div>
 
                 <div class="rt-sec-title">

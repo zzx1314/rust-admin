@@ -3454,6 +3454,129 @@ async fn task_end_action_drives_dispatch_payload() {
     );
 }
 
+/// 航点「到点朝向」自动口径：`headingMode = auto` 的点在下发载荷里按几何
+/// **朝向下一个航点**重算（闭环末点朝首点、开放路线末点保持进站方向），
+/// 手动点 / 缺 `headingMode` 的历史数据原样保留。
+///
+/// 现场背景：以前只能填「地图 +X 为 0°」的绝对角度（坐标轴由建图时的出发方向决定），
+/// 调路线的人得自己心算每个点该转多少度；现在默认按航线走向自动算，个别需要
+/// 盯着设备看的点再改回手动。
+#[tokio::test]
+async fn auto_heading_points_face_the_next_waypoint_in_the_payload() {
+    let (state, _db) = test_state().await;
+    let pool = state.db.clone();
+    let map_id = insert_real_map(&pool).await;
+    // 库里刻意存着过期的角度（30 / 120）：下发前必须重算，不能按旧值转头
+    let route_id = insert_route(
+        &pool,
+        "RT-HEADING-1",
+        &map_id,
+        serde_json::json!({
+            "schemaVersion": 3,
+            "coordFrame": "map",
+            "loop": "往返",
+            "points": [
+                {"name": "P1", "x": -10.0, "y": -10.0, "dwell": 0,
+                 "heading": 30, "headingMode": "auto", "actions": []},
+                {"name": "P2", "x": 0.0, "y": -10.0, "dwell": 0,
+                 "heading": 120, "headingMode": "auto", "actions": []},
+                {"name": "P3", "x": 0.0, "y": 0.0, "dwell": 5,
+                 "heading": 200, "headingMode": "manual", "actions": []},
+                {"name": "P4", "x": 10.0, "y": 0.0, "dwell": 0,
+                 "heading": 77, "headingMode": "auto", "actions": []},
+                {"name": "P5", "x": 10.0, "y": 10.0, "dwell": 0,
+                 "heading": 45, "actions": []}
+            ],
+            "legs": [{"speed": 1.2, "actions": []}],
+            "returnLeg": null
+        }),
+    )
+    .await;
+    let device_pk = bound_device_pk(&pool).await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::post("/api/tasks")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(format!(
+                    r#"{{"taskName":"朝向自动任务","deviceId":{device_pk},"parkId":1,
+                        "routeId":{route_id}}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
+    let task = fetch_task_row(&pool, task_id).await;
+    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+        .await
+        .expect("应能组装载荷");
+    let points = payload.route_data.as_ref().unwrap()["points"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let heading = |index: usize| points[index]["heading"].as_f64().unwrap();
+    assert_eq!(heading(0), 0.0, "P1 面向东边的 P2");
+    assert_eq!(heading(1), 90.0, "P2 面向北边的 P3");
+    assert_eq!(heading(2), 200.0, "手动点位不能被自动口径覆盖");
+    assert_eq!(heading(3), 90.0, "P4 面向北边的 P5");
+    assert_eq!(
+        heading(4),
+        45.0,
+        "缺 headingMode 的历史数据按手动处理，原样保留"
+    );
+
+    // 保存路线时也要落库：前端拖完点直接保存，库里存的就是实际下发值
+    let response = app
+        .clone()
+        .oneshot(
+            Request::put(format!("/api/routes/{route_id}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    serde_json::json!({
+                        "routeName": "朝向自动路线",
+                        "loopMode": "往返",
+                        "routeData": {
+                            "schemaVersion": 3,
+                            "coordFrame": "map",
+                            "loop": "往返",
+                            "points": [
+                                {"name": "P1", "x": -10.0, "y": -10.0, "heading": 0,
+                                 "headingMode": "auto", "actions": []},
+                                {"name": "P2", "x": -10.0, "y": 0.0, "heading": 0,
+                                 "headingMode": "auto", "actions": []},
+                                {"name": "P3", "x": 0.0, "y": 0.0, "heading": 15,
+                                 "headingMode": "manual", "actions": []}
+                            ],
+                            "legs": [{"speed": 1.2, "actions": []}],
+                            "returnLeg": null
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let saved = json_body(response).await;
+    let stored: Value = serde_json::from_str(
+        saved["data"]["routeData"]
+            .as_str()
+            .expect("接口应返回 routeData 字符串"),
+    )
+    .expect("routeData 应是合法 JSON");
+    assert_eq!(stored["points"][0]["heading"], 90.0, "保存时重算：P1 面向北边的 P2");
+    assert_eq!(stored["points"][2]["heading"], 15.0, "手动角度原样落库");
+}
+
 /// 计划级「仅夜间自动开灯」：建计划时能存下来，并原样进下发载荷
 /// （客户端只把它转给板端 Agent，白天/夜间的判定在板端）。
 #[tokio::test]

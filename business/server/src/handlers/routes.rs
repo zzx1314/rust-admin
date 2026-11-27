@@ -85,9 +85,12 @@ pub async fn create_route(
         .unwrap_or_else(|| format!("RT-{next_id:03}"));
     let loop_mode = payload.loop_mode.unwrap_or_else(|| "闭环".to_string());
     let speed = payload.default_speed.unwrap_or(1.2);
-    let route_data = payload
+    let mut route_data = payload
         .route_data
         .unwrap_or_else(|| empty_route_data(&loop_mode));
+    // 自动朝向（`headingMode = auto`）落库前先按几何算好，库里存的 `heading`
+    // 就是实际下发值；缺省 / 手动点位原样保留。
+    crate::geo::apply_auto_headings(&mut route_data);
     let metrics = route_metrics(&route_data, speed);
     let timestamp = now();
     let map = resolve_route_map(&state, payload.park_id, payload.map_version_id.as_deref()).await?;
@@ -136,11 +139,13 @@ pub async fn update_route(
         .clone()
         .unwrap_or_else(|| existing.loop_mode.clone());
     let speed = payload.default_speed.unwrap_or(existing.default_speed);
-    let route_data = payload
+    let mut route_data = payload
         .route_data
         .clone()
         .or_else(|| existing.route_data.as_deref().map(parse_route_data))
         .unwrap_or_else(|| empty_route_data(&loop_mode));
+    // 同上：拖点 / 改下一个航点之后，自动朝向要跟着重算
+    crate::geo::apply_auto_headings(&mut route_data);
     let metrics = route_metrics(&route_data, speed);
     let park_id = payload.park_id.or(existing.park_id);
     let map_version_id = if let Some(requested) = payload.map_version_id.as_deref() {
@@ -567,8 +572,10 @@ pub async fn optimize_route(
         .as_deref()
         .map(parse_route_data)
         .unwrap_or_else(|| empty_route_data(&route.loop_mode));
-    let optimized = nearest_neighbor_order(&data)
+    let mut optimized = nearest_neighbor_order(&data)
         .ok_or_else(|| AppError::BadRequest("航点不足 3 个，无需优化".to_string()))?;
+    // 重排会改变「下一个航点」，自动朝向必须跟着重算（否则狗到点还按旧方向转头）
+    crate::geo::apply_auto_headings(&mut optimized);
     let metrics = route_metrics(&optimized, route.default_speed);
     sqlx::query(
         "UPDATE routes SET route_data = ?1, point_count = ?2, distance_m = ?3,

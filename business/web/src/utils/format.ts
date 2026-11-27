@@ -211,6 +211,75 @@ export function cloneRouteData(data: RouteData): RouteData {
   return JSON.parse(JSON.stringify(data)) as RouteData;
 }
 
+/**
+ * 从 a 看向 b 的偏航角（度）：0° = 地图 +X，逆时针为正，归一化到 [0, 360)。
+ *
+ * 与本体一致（`heading` → `Pose::new(x, y, heading.to_radians())`），保留 1 位小数；
+ * 服务端 `geo::bearing_degrees` 是同一份口径（下发前还会再算一次）。
+ */
+export function bearingDegrees(from: { x: number; y: number }, to: { x: number; y: number }): number {
+  const deg = (Math.atan2(to.y - from.y, to.x - from.x) * 180) / Math.PI;
+  return Math.round(((deg % 360) + 360) % 360 * 10) / 10;
+}
+
+/** 航点是否「自动朝向」（缺省 / `manual` = 手动，历史路线行为不变） */
+export function isAutoHeading(point: RoutePoint): boolean {
+  return point.headingMode === "auto";
+}
+
+/**
+ * 航点 `index` 在自动模式下应使用的偏航角（度）；算不出来（点重合 / 只有一个点）返回 `null`。
+ *
+ * 规则与 `business/server/src/geo.rs::auto_heading` 完全一致：
+ * - 有下一个航点 → 面向下一个航点（顺着航线往前走）；
+ * - 闭环的最后一个点 → 面向首点（返航起点）；
+ * - 开放路线（往返 / 单向）的最后一个点 → 没有「下一个」，保持进站方向（上一段）。
+ */
+export function autoHeadingOf(data: RouteData, index: number): number | null {
+  const points = data.points;
+  const current = points[index];
+  if (!current) return null;
+  const closed = data.loop === "闭环";
+  const [from, to] =
+    points[index + 1] != null
+      ? [current, points[index + 1]]
+      : closed && points.length > 1
+        ? [current, points[0]]
+        : [points[index - 1], current];
+  if (!from || !to) return null;
+  if (Math.hypot(to.x - from.x, to.y - from.y) < 0.05) return null;
+  return bearingDegrees(from, to);
+}
+
+/**
+ * 这个航点实际生效的到点朝向（度）：自动按几何算，算不出来 / 手动用存下来的值。
+ *
+ * 画布箭头、执行时序、属性面板都走它，避免「刚拖完点、还没保存」时界面显示旧角度。
+ */
+export function headingOf(data: RouteData, index: number): number {
+  const point = data.points[index];
+  if (!point) return 0;
+  if (isAutoHeading(point)) {
+    return autoHeadingOf(data, index) ?? point.heading ?? 0;
+  }
+  return point.heading ?? 0;
+}
+
+/**
+ * 把 `headingMode = auto` 的航点按几何重算写回 `heading`（保存前调用）。
+ *
+ * 服务端保存 / 顺序优化 / 下发时都会算一遍（`geo::apply_auto_headings`），这里是让
+ * 前端草稿与落库值保持一致：保存后切到别的路线再回来，看到的还是同一组角度。
+ */
+export function resolveAutoHeadings(data: RouteData): void {
+  data.points.forEach((point, index) => {
+    if (!isAutoHeading(point)) return;
+    const heading = autoHeadingOf(data, index);
+    if (heading == null) return;
+    if (point.heading !== heading) point.heading = heading;
+  });
+}
+
 export interface RouteMetrics {
   pointCount: number;
   distanceM: number;
@@ -270,8 +339,11 @@ export function newPoint(index: number, x: number, y: number): RoutePoint {
     x,
     y,
     dwell: 5,
-    // 到点机身偏航角（度）：0° = 地图 +X；下发成本体路径点 orientation 的 yaw
+    // 到点机身偏航角（度）：0° = 地图 +X；下发成本体路径点 orientation 的 yaw。
+    // 默认「自动」= 到点后转向下一个航点，`heading` 里只是占位值，保存 / 下发时按
+    // 几何重算（拖动航点、增删点都会跟着变）；要盯着某一侧设备看的点改成 `manual`。
     heading: 0,
+    headingMode: "auto",
     // 新航点**不带默认动作**（以前这里预置「可见光拍照」、`newLeg` 预置「录像采集」，
     // 结果每点一下地图就多拍一张照、每加一段就多录一段，现场既费带宽又费磁盘）。
     // 要采集由操作员在右侧「添加航点动作 / 添加行进任务」里自己加。
