@@ -10,6 +10,9 @@
 //! 3. **充电 / 电量回升自动结案**：结完案下一次真低电量还能再报（边沿触发）；
 //! 4. **恢复余量**：电量刚回到阈值上方不结案，避免阈值边缘来回刷；
 //! 5. **假数据不报警**：模拟模式 / 本体掉线 / 还没绑园区都不落告警。
+//! 6. **`0%` 是「读不到」不是「没电」**：本体重连后的第一帧 1315 带
+//!    `power1 = power2 = 0`（2026-11-27 18:10 现场 `AL-BAT-…181011907`），
+//!    不落告警、不写库、不建工单（以前 10 秒后才自动结案，群里白刷一条）。
 
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
@@ -396,4 +399,78 @@ async fn simulated_offline_and_unbound_devices_are_ignored() {
         "未绑定园区的设备不该报警"
     );
     assert!(rx.try_recv().is_err());
+}
+
+/// `0%` 不是「没电」，是「读不到」：本体重连后的第一帧 1315 会带 `power1 = power2 = 0`
+/// （`ctrl_source = 0`，BMS 还没出数）。
+///
+/// 现场 2026-11-27 18:10（`TK-1127-22` 18:09:55 报 body-link-lost，18:10:11 重连后第一帧
+/// 到达）落了 `AL-BAT-0202222672400230-20261127181011907`「电量 0%」：告警 + 工单 +
+/// 企业微信群，10 秒后电量回升又自动结案。同一窗口内派单还会被客户端低电守卫拒掉，
+/// 任务直接判 `0/N（100%）` 异常。
+#[tokio::test]
+async fn zero_battery_is_treated_as_a_read_glitch() {
+    let (state, mut rx, _temp) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    bind_park(&state, DEVICE_CODE).await;
+
+    let before: i64 = sqlx::query_scalar("SELECT battery FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("查设备电量失败");
+    assert!(before > 0, "播种数据应该有一个正常电量: {before}");
+
+    heartbeat(&mut ws, 0, Some(false), Some(true), Some("robot")).await;
+
+    assert!(
+        battery_alerts(&state, DEVICE_CODE).await.is_empty(),
+        "0% 是读取异常，不能落低电量告警"
+    );
+    assert!(rx.try_recv().is_err(), "0% 不能推企业微信群");
+    assert_eq!(auto_order_count(&state).await, 0, "0% 不能建工单");
+    let after: i64 = sqlx::query_scalar("SELECT battery FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("查设备电量失败");
+    assert_eq!(after, before, "坏帧不能把 devices.battery 写成 0");
+
+    // 下一帧恢复正常：也不该因为「刚才是 0」补一条 / 结案
+    heartbeat(&mut ws, 42, Some(false), Some(true), Some("robot")).await;
+    assert!(battery_alerts(&state, DEVICE_CODE).await.is_empty());
+    let after: i64 = sqlx::query_scalar("SELECT battery FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("查设备电量失败");
+    assert_eq!(after, 42);
+}
+
+/// 阈值边界：设置页写的是「低于即推群」，`battery == threshold` 不报。
+///
+/// 以前用 `battery > threshold` 提前返回，`20%`（正好等于默认阈值 20）会被判低电：
+/// 2026-11-27 一天刷了 4 条 `20%`（10:42 / 14:11 / 16:24 / 19:06），全部挂在
+/// 同一张工单上，值班的人只看到「同一问题第 2 次」。
+#[tokio::test]
+async fn battery_equal_to_the_threshold_is_not_low() {
+    let (state, mut rx, _temp) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    bind_park(&state, DEVICE_CODE).await;
+
+    // 默认阈值 20：正好 20 不报
+    heartbeat(&mut ws, 20, Some(false), Some(true), Some("robot")).await;
+    assert!(
+        battery_alerts(&state, DEVICE_CODE).await.is_empty(),
+        "等于阈值不算「低于阈值」"
+    );
+    assert!(rx.try_recv().is_err());
+
+    // 19 才报
+    heartbeat(&mut ws, 19, Some(false), Some(true), Some("robot")).await;
+    let alerts = battery_alerts(&state, DEVICE_CODE).await;
+    assert_eq!(alerts.len(), 1, "19% 应落一条告警: {alerts:?}");
+    assert!(alerts[0].1.contains("19%"), "{}", alerts[0].1);
 }

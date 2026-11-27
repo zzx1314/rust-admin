@@ -51,6 +51,10 @@ use zhpro::protocol::*;
 const CTRL_PREEMPT_GRACE: Duration = Duration::from_secs(5);
 const CTRL_PREEMPT_GRACE_STEP: Duration = Duration::from_millis(500);
 
+/// 巡检下发前等一帧**可信**电量的窗口与步长（1315 是 1Hz，通常 1~2 帧就恢复）
+const BATTERY_GRACE: Duration = Duration::from_secs(5);
+const BATTERY_GRACE_STEP: Duration = Duration::from_millis(500);
+
 /// 只为了日志好看：数一数航点灯 / 航段灯各有多少个（同一份 `light_points` 里的两种 scope）
 fn count_light_scope(points: &[lights::LightPoint], scope: lights::LightScope) -> usize {
     points.iter().filter(|point| point.scope == scope).count()
@@ -82,6 +86,39 @@ async fn wait_only_ctrl_preempt(state: &Shared<RobotState>) -> Option<String> {
         }
     }
     block
+}
+
+/// 等一帧**可信**电量（`RobotState::battery_fresh`），最多 [`BATTERY_GRACE`]。
+///
+/// 巡检低电守卫只认可信读数：本体重连后的第一帧 1315 常常带 `power1 = power2 = 0`
+/// （BMS / 算法节点还没出数，`ctrl_source` 同时是 0）。现场 2026-11-27 18:10 就是
+/// 这一帧让平台落了「电量 0%」假告警；同一窗口内派单还会被低电守卫直接拒掉，
+/// 任务 `0/N（100%）` 异常。这里先等几秒等它恢复正常；仍拿不到就返回 `None`，
+/// 由 `RouteRunner` 跳过低电守卫、交给本体 `min_recharge_battery` 兜底。
+async fn wait_for_battery(state: &Shared<RobotState>) -> Option<i64> {
+    let started = std::time::Instant::now();
+    loop {
+        {
+            let guard = state.lock().await;
+            if guard.battery_fresh() {
+                return Some(guard.battery_min);
+            }
+        }
+        if started.elapsed() >= BATTERY_GRACE {
+            break;
+        }
+        tokio::time::sleep(BATTERY_GRACE_STEP).await;
+    }
+    let guard = state.lock().await;
+    warn!(
+        "巡检下发前 {}s 内没拿到可信电量（当前 {}% / 可用 {}%，known={}）：\
+         跳过低电守卫，由本体 min_recharge_battery 兜底",
+        BATTERY_GRACE.as_secs(),
+        guard.battery,
+        guard.battery_min,
+        guard.battery_known
+    );
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -612,8 +649,9 @@ pub(crate) async fn dispatch(
             // `motion_block_reason(true)` 统一拦过，这里不再重复检查
             let runner = Arc::new(RouteRunner::new(client.clone()));
             // 巡检下发前用它和 min_recharge_battery 做低电守卫（双电池取较低那节）；
-            // 先取出来再 await，避免把 state 的锁带过 await 点
-            let battery_percent = state.lock().await.battery_min;
+            // 只认**可信**读数：坏帧 / 过期最多等 [`BATTERY_GRACE`]，仍拿不到就放行
+            // （见 `wait_for_battery` / `RouteRunner::set_battery_percent`）。
+            let battery_percent = wait_for_battery(state).await;
             runner.set_battery_percent(battery_percent).await;
             runner
                 .set_patrol_options(&config.patrol_path_prefix, config.min_recharge_battery)

@@ -742,8 +742,8 @@ pub struct RouteRunner {
     patrol_path_prefix: Mutex<String>,
     /// 巡检任务返充电量阈值
     min_recharge_battery: Mutex<f64>,
-    /// 本体可用电量（双电池取较低那节，%）：巡检下发前做低电守卫
-    battery_percent: Mutex<i64>,
+    /// 本体可用电量（双电池取较低那节，%）。`None` = 未知 / 坏帧 / 过期，低电守卫不据此拒发
+    battery_percent: Mutex<Option<i64>>,
     /// 本体链路监视（`true` = control / bulkdata 已断）
     ///
     /// 断链后重连会换一个新的 `ZhProClient`，本 runner 里的 `client` 就永久死了：
@@ -767,7 +767,7 @@ impl RouteRunner {
             skipped: Mutex::new(0),
             patrol_path_prefix: Mutex::new("平台".to_string()),
             min_recharge_battery: Mutex::new(25.0),
-            battery_percent: Mutex::new(100),
+            battery_percent: Mutex::new(None),
             body_down,
         }
     }
@@ -781,8 +781,11 @@ impl RouteRunner {
     /// 低于阈值时本体 ALG 会在起步阶段中断巡检，报的却是
     /// `origin pose unavailable for return-to-start`（因为起点位姿还没采），
     /// 现场完全看不出是电量问题，所以这里提前拦掉。
-    pub async fn set_battery_percent(&self, percent: i64) {
-        *self.battery_percent.lock().await = percent;
+    ///
+    /// ⚠️ 传 `None` 表示「读不到」（1315 坏帧 / 过期）：重连瞬间的 `power1=power2=0`
+    /// 不是真的没电（见 `state::RobotState::battery_fresh`），拿它去拦会把整轮巡检误杀。
+    pub async fn set_battery_percent(&self, percent: Option<i64>) {
+        *self.battery_percent.lock().await = percent.filter(|value| *value > 0);
     }
 
     /// 巡检相关参数：本体路径名前缀、返充电量阈值
@@ -972,17 +975,20 @@ impl RouteRunner {
         //    如果**起步时**就已经不高于阈值，它会先中断、再因为还没采到起点位姿而报
         //    `origin pose unavailable for return-to-start`——现场完全看不出是电量问题。
         //    这里提前拦掉，给一句人能看懂的话。
+        //    ⚠️ 只认**可信**读数：坏帧 / 过期（`None`）不拦，交给本体兜底。
         let threshold = *self.min_recharge_battery.lock().await;
         let battery = *self.battery_percent.lock().await;
-        if threshold > 0.0 && (battery as f64) <= threshold {
-            let message = format!(
-                "本体可用电量 {battery}% 不高于巡检阈值 {threshold:.0}%（min_recharge_battery）：\
-                 本体低电保护会在起步阶段中断巡检，并报成 “origin pose unavailable for \
-                 return-to-start”。请先充电到 {:.0}% 以上，或调低 --min-recharge-battery",
-                threshold + 10.0
-            );
-            warn!("巡检任务拒绝下发: {message}");
-            return Ok(self.outcome(false, message, total).await);
+        match low_battery_check(battery, threshold) {
+            LowBattery::Reject(message) => {
+                warn!("巡检任务拒绝下发: {message}");
+                return Ok(self.outcome(false, message, total).await);
+            }
+            LowBattery::Unknown => warn!(
+                "巡检任务 {}：本体可用电量未知（坏帧 / 过期），跳过低电守卫，\
+                 由本体 min_recharge_battery 兜底",
+                plan.task_code
+            ),
+            LowBattery::Pass => {}
         }
 
         // 0) 链路已经死了就别装下发：断链后重连会换新的 `ZhProClient`，本 runner 的
@@ -1488,6 +1494,43 @@ pub async fn release_nav_capability(client: &ZhProClient, task_id: &str, task_st
     }
 }
 
+/// 低电守卫的判定结果（见 [`low_battery_check`]）。
+#[derive(Debug, PartialEq, Eq)]
+enum LowBattery {
+    /// 放行：读数高于阈值，或守卫本身关了（阈值 ≤ 0）
+    Pass,
+    /// 读数未知 / 不可信：放行，但记一条 warn（交给本体 `min_recharge_battery` 兜底）
+    Unknown,
+    /// 真的不高于阈值：拒发，附一句人能看懂的话
+    Reject(String),
+}
+
+/// 巡检下发前的低电判定（纯函数，便于回归）。
+///
+/// 现场事故（2026-11-27 18:10，告警 `AL-BAT-0202222672400230-20261127181011907`）：
+/// 本体重连后的第一帧 1315 带 `power1=power2=0`（`ctrl_source=0`，BMS 还没出数），
+/// 老代码把它当「电量 0%」直接拒发 —— 一次坏帧就把整轮巡检判成 `0/N（100%）` 异常。
+/// 现在「未知 / 0」= 读不到，**不拦**：宁可让本体自己的 `min_recharge_battery`
+/// 去兜底（它会中断并报 origin pose），也不要为一次坏帧白丢一整轮巡检。
+fn low_battery_check(battery: Option<i64>, threshold: f64) -> LowBattery {
+    if threshold <= 0.0 {
+        return LowBattery::Pass;
+    }
+    match battery {
+        Some(battery) if battery > 0 && (battery as f64) <= threshold => {
+            LowBattery::Reject(format!(
+                "本体可用电量 {battery}% 不高于巡检阈值 {threshold:.0}%（min_recharge_battery）：\
+                 本体低电保护会在起步阶段中断巡检，并报成 “origin pose unavailable for \
+                 return-to-start”。请先充电到 {:.0}% 以上，或调低 --min-recharge-battery",
+                threshold + 10.0
+            ))
+        }
+        Some(battery) if battery <= 0 => LowBattery::Unknown,
+        Some(_) => LowBattery::Pass,
+        None => LowBattery::Unknown,
+    }
+}
+
 /// 把巡检任务终态里的「本体原话」翻成能操作的提示。
 ///
 /// 现场踩过的两条：
@@ -1496,11 +1539,15 @@ pub async fn release_nav_capability(client: &ZhProClient, task_id: &str, task_st
 ///   其次才是定位没收敛/地图没载好。
 /// - `capture_image(/capture_image): service not ready`（14005）：上装拍照服务没起，
 ///   拍照会失败但巡检本身还能继续。
-fn explain_patrol_error(raw: &str, threshold: f64, battery: i64) -> String {
+fn explain_patrol_error(raw: &str, threshold: f64, battery: Option<i64>) -> String {
     if raw.contains("origin pose unavailable") {
+        let measured = match battery {
+            Some(battery) => format!("{battery}%"),
+            None => "未知（读数缺失 / 坏帧，未用来判低电）".to_string(),
+        };
         return format!(
             "本体拒绝返回起点（origin pose 缺失）：最常见原因是**低电保护**在起步阶段中断巡检——\
-             本体读到的电量 {battery}% 不高于巡检阈值 {threshold:.0}%（min_recharge_battery）；\
+             本体读到的电量 {measured} 与巡检阈值 {threshold:.0}%（min_recharge_battery）比较；\
              其次可能是定位未收敛或地图未载好。请先充电或调低 --min-recharge-battery。本体原话: {raw}"
         );
     }
@@ -1567,7 +1614,7 @@ mod tests {
     #[test]
     fn patrol_error_explains_origin_pose_as_low_battery() {
         let raw = "导航失败: patrol step failed: origin pose unavailable for return-to-start";
-        let text = explain_patrol_error(raw, 25.0, 23);
+        let text = explain_patrol_error(raw, 25.0, Some(23));
         assert!(text.contains("低电保护"), "要说清是低电: {text}");
         assert!(
             text.contains("23%") && text.contains("25%"),
@@ -1583,15 +1630,54 @@ mod tests {
     #[test]
     fn patrol_error_explains_capture_image_service() {
         let raw = "payload capture image failed: capture_image(/capture_image): service not ready";
-        let text = explain_patrol_error(raw, 25.0, 80);
+        let text = explain_patrol_error(raw, 25.0, Some(80));
         assert!(text.contains("/capture_image"), "{text}");
         assert!(text.contains("不影响导航"), "要说清「不影响整体」: {text}");
+    }
+
+    /// 电量未知（坏帧 / 过期）时不要把锅甩给低电，实话实说：读数缺失，未用来判低电
+    #[test]
+    fn patrol_error_handles_unknown_battery() {
+        let raw = "导航失败: patrol step failed: origin pose unavailable for return-to-start";
+        let text = explain_patrol_error(raw, 25.0, None);
+        assert!(text.contains("读数缺失"), "要说明读数缺失: {text}");
+        assert!(!text.contains("0%"), "不能把未知说成 0%: {text}");
+        assert!(text.contains("25%"), "仍要给出阈值: {text}");
+    }
+
+    /// 坏帧 / 未知 / 过期（`None`）不能被当成「电量 0%」拒发（2026-11-27 18:10 现场）
+    #[test]
+    fn low_battery_guard_ignores_unknown_readings() {
+        assert_eq!(low_battery_check(None, 25.0), LowBattery::Unknown);
+        assert_eq!(low_battery_check(Some(0), 25.0), LowBattery::Unknown);
+        assert_eq!(low_battery_check(Some(-1), 25.0), LowBattery::Unknown);
+        // 阈值 0 = 关掉守卫（老配置 / `--min-recharge-battery 0`）
+        assert_eq!(low_battery_check(Some(5), 0.0), LowBattery::Pass);
+        assert_eq!(low_battery_check(None, 0.0), LowBattery::Pass);
+    }
+
+    /// 真的不高于阈值仍然要拦（否则本体会报含糊的 origin pose unavailable）
+    #[test]
+    fn low_battery_guard_still_rejects_real_low_battery() {
+        match low_battery_check(Some(22), 25.0) {
+            LowBattery::Reject(message) => {
+                assert!(message.contains("22%"), "{message}");
+                assert!(message.contains("25%"), "{message}");
+                assert!(message.contains("min_recharge_battery"), "{message}");
+            }
+            other => panic!("22% 不高于 25% 应拒发: {other:?}"),
+        }
+        assert!(matches!(
+            low_battery_check(Some(25), 25.0),
+            LowBattery::Reject(_)
+        ));
+        assert_eq!(low_battery_check(Some(26), 25.0), LowBattery::Pass);
     }
 
     #[test]
     fn patrol_error_passes_through_unknown_messages() {
         let raw = "5001 响应失败: code=13897 resource conflict (capability busy)";
-        assert_eq!(explain_patrol_error(raw, 25.0, 80), raw);
+        assert_eq!(explain_patrol_error(raw, 25.0, Some(80)), raw);
     }
 
     #[test]

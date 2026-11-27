@@ -22,7 +22,11 @@ pub(crate) struct WsMessage {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct HeartbeatPayload {
-    pub(crate) battery: i64,
+    /// 本体电量（%）。读不到 / 读数可疑（重连瞬间 `power1=power2=0`、字段缺失）时
+    /// **不带这个字段**，平台保留上一次有效值：宁可显示旧值，也不要把坏帧的 0 写进
+    /// `devices.battery`（那是「电量 0%」假告警 + 巡检低电守卫误杀任务的根源）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) battery: Option<i64>,
     pub(crate) temperature: f64,
     pub(crate) position: String,
     pub(crate) odometer: f64,

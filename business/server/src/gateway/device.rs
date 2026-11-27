@@ -317,6 +317,11 @@ async fn open_low_battery_alert(db: &SqlitePool, device_id: &str) -> bool {
 /// 3. **本体掉线 / 模拟模式不判**：那时的电量是上一帧的残留或假数据（调用方先过滤）。
 /// 4. **没绑园区不报警**：还在建档的设备没有责任人可派，硬报只会变成群里的
 ///    「未绑定设备」。
+///
+/// 额外一条（2026-11-27 现场）：**`battery <= 0` 不是「没电」，是「读不到」**。
+/// 本体重连后的第一帧 1315 会带 `power1 = power2 = 0`（BMS 还没出数，`ctrl_source = 0`），
+/// 以前会落一条「电量 0%」告警 + 工单 + 企业微信群（`AL-BAT-…181011907`），
+/// 10 秒后电量回升又自动结案。真·0% 的狗已经断电，不会还这么报。
 pub(crate) async fn check_low_battery(
     state: &crate::app::AppState,
     device_id: &str,
@@ -325,6 +330,14 @@ pub(crate) async fn check_low_battery(
     timestamp: &str,
 ) {
     let db = &state.db;
+    // 0 / 负数按读取异常忽略：不清告警、不建告警（坏帧不该改变任何状态）
+    if battery <= 0 {
+        warn!(
+            "设备 {device_id} 上报电量 {battery}%，按读取异常忽略（不落低电量告警）：\
+             通常出现在本体重连后的第一帧 1315（BMS 未出数）"
+        );
+        return;
+    }
     let threshold = battery_threshold(db).await;
     let open = open_low_battery_alert(db, device_id).await;
 
@@ -341,7 +354,9 @@ pub(crate) async fn check_low_battery(
         }
         return;
     }
-    if battery > threshold {
+    // 设置页写的是「低于阈值才推」：`20%` 正好等于阈值 20 不报
+    // （现场以前一天会刷 4 条 `20%`，全挂在同一张工单上）
+    if battery >= threshold {
         return;
     }
 
@@ -502,24 +517,35 @@ pub(crate) async fn handle_heartbeat(
             .await;
 
     if let Some(b) = payload.battery {
-        let _ =
-            sqlx::query("UPDATE devices SET battery = ?1, updated_at = ?2 WHERE device_id = ?3")
-                .bind(b)
-                .bind(&timestamp_clone)
-                .bind(&device_id_clone)
-                .execute(db)
-                .await;
-        // 低电量告警：模拟模式（假电量）与本体掉线（上一帧残留值）都不判，
-        // 否则群里会出现「电量 0%」这种设备页自己都显示成「—」的假告警。
-        if payload.mode.as_deref() != Some("sim") && payload.body_online != Some(false) {
-            check_low_battery(
-                state,
-                &device_id_clone,
-                b,
-                payload.charging,
-                &timestamp_clone,
+        // `battery = 0` 是「读不到」（本体重连后的第一帧 1315，BMS 还没出数），
+        // 不是「没电」：不写库、不判低电，库里保留上一次有效值。
+        // 真·0% 的狗已经断电，不可能还发心跳；写进去只会让设备页显示 0%。
+        if b <= 0 {
+            warn!(
+                "设备 {device_id_clone} 心跳电量 {b}%，按读取异常忽略（不写库、不判低电）：\
+                 通常出现在本体重连后的第一帧 1315"
+            );
+        } else {
+            let _ = sqlx::query(
+                "UPDATE devices SET battery = ?1, updated_at = ?2 WHERE device_id = ?3",
             )
+            .bind(b)
+            .bind(&timestamp_clone)
+            .bind(&device_id_clone)
+            .execute(db)
             .await;
+            // 低电量告警：模拟模式（假电量）与本体掉线（上一帧残留值）都不判，
+            // 否则群里会出现「电量 0%」这种设备页自己都显示成「—」的假告警。
+            if payload.mode.as_deref() != Some("sim") && payload.body_online != Some(false) {
+                check_low_battery(
+                    state,
+                    &device_id_clone,
+                    b,
+                    payload.charging,
+                    &timestamp_clone,
+                )
+                .await;
+            }
         }
     }
     if let Some(t) = payload.temperature {

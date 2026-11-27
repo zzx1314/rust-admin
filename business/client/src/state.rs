@@ -21,6 +21,13 @@ pub(crate) struct RobotState {
     /// 双电池里**较低**的那一节（`power1/power2` 取 min）——平台展示用 max，
     /// 但低电保护/巡检阈值必须按较低的那节算（ALG 就是按这个值判低电的）
     pub(crate) battery_min: i64,
+    /// 是否拿到过**可信**电量读数（模拟模式用配置值算可信）
+    ///
+    /// 重连瞬间的 1315 会带 `power1 = power2 = 0`（BMS 还没出数），那是「读不到」
+    /// 不是「没电」。这种帧不清零、也不置 false，只保留上一次有效值。
+    pub(crate) battery_known: bool,
+    /// 最近一次**可信**电量读数的时刻；坏帧不刷新，超过 `BATTERY_FRESH` 就当未知
+    pub(crate) battery_at: Option<Instant>,
     pub(crate) temperature: f64,
     pub(crate) position: String,
     pub(crate) runtime_minutes: i64,
@@ -64,6 +71,12 @@ pub(crate) struct RobotState {
 /// 本体状态新鲜窗口：1315 是 1Hz，30s 收不到就认为本体链路已不可信
 pub(crate) const BODY_STATUS_FRESH: Duration = Duration::from_secs(30);
 
+/// 电量读数新鲜窗口：超过这么久的最后一条可信读数不再用来做低电守卫
+///
+/// 与 `BODY_STATUS_FRESH` 分开：本体链路新鲜（1315 照常 1Hz）不代表**电量**可信——
+/// 重连后的坏帧会被丢弃、不刷新这个时刻（见 [`RobotState::apply_robot_status`]）。
+pub(crate) const BATTERY_FRESH: Duration = Duration::from_secs(30);
+
 /// 「摇杆被门禁拒绝」上报平台的限频窗口（原因相同则最多这么久一条）
 pub(crate) const TELEOP_BLOCK_NOTICE_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -88,6 +101,8 @@ impl RobotState {
             robot_mode: None,
             motion_status: None,
             battery_min: 100,
+            battery_known: true,
+            battery_at: None,
             estop_software: None,
             sdk_node_available: None,
             fill_light_front: None,
@@ -101,6 +116,32 @@ impl RobotState {
         self.body_status_at
             .map(|at| at.elapsed() < BODY_STATUS_FRESH)
             .unwrap_or(false)
+    }
+
+    /// 电量读数是否可信：低电守卫只认这个。
+    ///
+    /// 现场事故（2026-11-27 18:10，`AL-BAT-0202222672400230-20261127181011907`）：
+    /// 本体重连后的第一帧 1315 带 `power1=power2=0`（`ctrl_source=0`，算法节点刚起来），
+    /// 心跳把这帧当「电量 0%」上报 → 假低电量告警 + 工单 + 企业微信群；同一窗口内派单
+    /// 还会被巡检低电守卫直接拒掉（任务 `0/N（100%）` 异常）。
+    /// 所以：坏帧 / 过期一律「未知」，不拿去做低电判定；模拟模式没有 1315，按配置值算可信。
+    pub(crate) fn battery_fresh(&self) -> bool {
+        if !self.battery_known {
+            return false;
+        }
+        match self.battery_at {
+            Some(at) => at.elapsed() < BATTERY_FRESH,
+            None => self.mode == "sim",
+        }
+    }
+
+    /// 心跳里要不要带电量：只有可信读数才报（老平台 / 模拟模式不受影响）。
+    ///
+    /// 不带这个字段时平台保留上一次有效值——宁可显示旧值，也不要把一次坏帧的 0
+    /// 写进 `devices.battery`（那正是假低电量告警的来源）。
+    pub(crate) fn heartbeatable_battery(&self) -> Option<i64> {
+        (self.battery_known && (self.battery_at.is_some() || self.mode == "sim"))
+            .then_some(self.battery)
     }
 
     /// 运动/任务前置条件（对齐官方 App 的 ready 门禁）。
@@ -158,25 +199,53 @@ impl RobotState {
         self.body_status_at = Some(Instant::now());
 
         if let Some(battery) = data.get("battery") {
-            // 双电池取较高的那一节作为展示电量
-            let p1 = battery.get("power1").and_then(Value::as_f64).unwrap_or(0.0);
-            let p2 = battery.get("power2").and_then(Value::as_f64).unwrap_or(0.0);
-            let present2 = battery
-                .get("present2")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let power = if present2 { p1.max(p2) } else { p1 };
-            let power_min = if present2 { p1.min(p2) } else { p1 };
-            self.battery = power.round() as i64;
-            self.battery_min = power_min.round() as i64;
-            if present2 && (p1 - p2).abs() >= 5.0 {
-                // 平台上展示的是较高那节，本体 ALG 用的是可用电量（较低那节），差值大时
-                // 会出现「平台 52%、ALG 23%」这种误判，巡检查电量阈值时要用 battery_min
-                warn!(
-                    "两节电池差异较大：power1={p1:.0}% power2={p2:.0}%，平台展示取较高值 {}%，\
-                     按可用电量 {}% 判断低电保护",
-                    self.battery, self.battery_min
-                );
+            // 电量：只接受**可信**读数。重连后的第一帧常常是 `power1 = power2 = 0`
+            // （BMS / 算法节点还没出数，`ctrl_source` 通常同时是 0），字段也可能缺失、
+            // `present*=false`。那些都不代表「没电」——老代码 `unwrap_or(0.0)` 会把
+            // `battery` / `battery_min` 直接刷成 0，于是：
+            //   ① 心跳上报 0% → 平台假低电量告警（建单 + 推群）；
+            //   ② 巡检低电守卫拿 0 比阈值 → 任务当场判失败（2026-11-27 18:10 现场）。
+            // 现在：不可信的帧**只记日志**，保留上一次有效值。
+            match plausible_battery(battery) {
+                Some((power, power_min)) => {
+                    self.battery = power.round().clamp(0.0, 100.0) as i64;
+                    self.battery_min = power_min.round().clamp(0.0, 100.0) as i64;
+                    self.battery_known = true;
+                    self.battery_at = Some(Instant::now());
+                    if power - power_min >= 5.0 {
+                        // 平台上展示的是较高那节，本体 ALG 用的是可用电量（较低那节），差值大时
+                        // 会出现「平台 52%、ALG 23%」这种误判，巡检查电量阈值时要用 battery_min
+                        warn!(
+                            "两节电池差异较大：较高 {:.0}%、较低 {:.0}%，平台展示取较高值 {}%，\
+                             按可用电量 {}% 判断低电保护",
+                            power, power_min, self.battery, self.battery_min
+                        );
+                    }
+                }
+                None => {
+                    let field = |key: &str| {
+                        battery
+                            .get(key)
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    };
+                    warn!(
+                        "本体电量读数不可用（疑似读取异常），保留上次有效值 {}%/{}%：\
+                         power1={} power2={} present1={} present2={} voltage1={} voltage2={} \
+                         ctrl_source={}",
+                        self.battery,
+                        self.battery_min,
+                        field("power1"),
+                        field("power2"),
+                        field("present1"),
+                        field("present2"),
+                        field("voltage1"),
+                        field("voltage2"),
+                        data.get("ctrl_source")
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "-".to_string())
+                    );
+                }
             }
 
             // 充电判定：充电桩接入，或电池电源状态为 charging(1) / full(4)。
@@ -320,7 +389,7 @@ impl RobotState {
 
     pub(crate) fn heartbeat(&self) -> HeartbeatPayload {
         HeartbeatPayload {
-            battery: self.battery,
+            battery: self.heartbeatable_battery(),
             temperature: f64::trunc(self.temperature * 10.0) / 10.0,
             position: self.position.clone(),
             odometer: f64::trunc(self.odometer * 10.0) / 10.0,
@@ -343,6 +412,31 @@ impl RobotState {
             signal: None,
             signal_source: None,
         }
+    }
+}
+
+/// 从 1315 `battery{}` 里取出可信电量：`(展示值, 可用值)`；不可信时返回 `None`。
+///
+/// 规则（都是现场踩过的误报来源）：
+/// - `present* = false` 的那一节不算（电池不在 / 没识别到），以前会读到它的 `power=0`；
+/// - `power` 缺失、`null`、`<= 0` 或 `> 100.5` 都不可信：真·0% 的狗已经断电，
+///   能上网报 0 的帧基本都是 BMS / 算法节点刚启动（重连瞬间第一帧带 `ctrl_source=0`）；
+/// - 两节都在时，展示取 max、低电判定取 min（与 ALG 一致）。
+fn plausible_battery(battery: &Value) -> Option<(f64, f64)> {
+    let read = |present: &str, power: &str| -> Option<f64> {
+        if battery.get(present).and_then(Value::as_bool) == Some(false) {
+            return None;
+        }
+        battery
+            .get(power)
+            .and_then(Value::as_f64)
+            .filter(|value| value.is_finite() && *value > 0.0 && *value <= 100.5)
+    };
+    match (read("present1", "power1"), read("present2", "power2")) {
+        (Some(p1), Some(p2)) => Some((p1.max(p2), p1.min(p2))),
+        (Some(p1), None) => Some((p1, p1)),
+        (None, Some(p2)) => Some((p2, p2)),
+        (None, None) => None,
     }
 }
 
@@ -540,5 +634,138 @@ mod active_task_light_tests {
         // 计划灯仍然压倒两者
         task.plan_lights = Some(light(PLAN_LIGHT_INDEX, true, true));
         assert_eq!(task.light_at(2), Some(light(PLAN_LIGHT_INDEX, true, true)));
+    }
+}
+
+/// 电量读数「可信 / 不可信」的回归：2026-11-27 18:10 现场（`TK-1127-22` / `AL-BAT-…181011907`）。
+///
+/// 本体重连后的第一帧 1315 带 `power1 = power2 = 0`（`ctrl_source = 0`，BMS 还没出数），
+/// 老代码把它当「电量 0%」：心跳上报 0 → 平台假低电量告警 + 工单 + 企业微信群；
+/// 同一窗口内派单还会被巡检低电守卫直接拒掉（任务 `0/N（100%）` 异常）。
+#[cfg(test)]
+mod battery_tests {
+    use super::*;
+    use robodog_device_client::config::{CliArgs, EnvConfig, FileConfig};
+    use serde_json::json;
+
+    fn robot() -> RobotState {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state
+    }
+
+    /// 重连瞬间的 `power = 0` 是「读不到」，不是「没电」：保留上次有效值，也不刷新可信时刻
+    #[test]
+    fn zero_battery_frame_keeps_the_last_known_value() {
+        let mut state = robot();
+        state.apply_robot_status(&json!({
+            "battery": {"power1": 68, "power2": 70, "present2": true}
+        }));
+        assert_eq!(state.battery, 70, "展示取较高那节");
+        assert_eq!(state.battery_min, 68, "低电守卫取较低那节");
+        assert!(state.battery_fresh());
+        let trusted_at = state.battery_at;
+
+        state.apply_robot_status(&json!({
+            "battery": {"power1": 0, "power2": 0, "present2": true},
+            "ctrl_source": 0,
+        }));
+        assert_eq!(state.battery, 70, "坏帧不能把电量刷成 0");
+        assert_eq!(state.battery_min, 68, "坏帧不能把可用电量刷成 0");
+        assert_eq!(state.battery_at, trusted_at, "坏帧不算一次可信读数");
+        assert!(state.battery_fresh());
+    }
+
+    /// 字段缺失 / `present=false` / 超范围 都不算可信读数
+    #[test]
+    fn implausible_readings_are_ignored() {
+        let mut state = robot();
+        state.apply_robot_status(&json!({"battery": {"power1": 55}}));
+        assert_eq!(state.battery, 55);
+
+        for frame in [
+            json!({"battery": {}}),
+            json!({"battery": {"power1": null, "power2": null}}),
+            json!({"battery": {"present1": false, "power1": 0}}),
+            json!({"battery": {"power1": 0, "power2": 0, "present2": true}}),
+            json!({"battery": {"power1": 130}}),
+        ] {
+            state.apply_robot_status(&frame);
+            assert_eq!(state.battery, 55, "坏帧不能改电量: {frame}");
+            assert_eq!(state.battery_min, 55, "坏帧不能改可用电量: {frame}");
+        }
+    }
+
+    /// 双节电池口径没变：展示取 max、低电守卫取 min；`present2=false` 时不能算第二节的 0
+    #[test]
+    fn dual_battery_keeps_max_for_display_and_min_for_the_guard() {
+        let mut state = robot();
+        state.apply_robot_status(&json!({
+            "battery": {"power1": 52, "power2": 23, "present2": true}
+        }));
+        assert_eq!(state.battery, 52);
+        assert_eq!(state.battery_min, 23);
+
+        // 第二节不在：它的 `power2=0` 不能把可用电量拉到 0
+        state.apply_robot_status(&json!({
+            "battery": {"power1": 60, "power2": 0, "present2": false}
+        }));
+        assert_eq!(state.battery, 60);
+        assert_eq!(state.battery_min, 60);
+
+        // 单节电池（老固件不带 present 字段）照旧
+        state.apply_robot_status(&json!({"battery": {"power1": 41}}));
+        assert_eq!(state.battery, 41);
+        assert_eq!(state.battery_min, 41);
+    }
+
+    /// 心跳：读不到电量时**不带** `battery` 字段，让平台保留上一次有效值
+    #[test]
+    fn heartbeat_omits_battery_when_the_reading_is_unusable() {
+        let mut state = robot();
+        assert!(
+            state.heartbeat().battery.is_none(),
+            "还没收到 1315 时不该报一个假电量"
+        );
+
+        state.apply_robot_status(&json!({"battery": {"power1": 0, "power2": 0}}));
+        assert!(state.heartbeat().battery.is_none(), "坏帧不能报 0%");
+        let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
+        assert!(
+            serialized.get("battery").is_none(),
+            "未知电量时心跳不应带 battery 字段（平台保留上次有效值）: {serialized}"
+        );
+
+        state.apply_robot_status(&json!({"battery": {"power1": 37}}));
+        assert_eq!(state.heartbeat().battery, Some(37));
+    }
+
+    /// 模拟模式没有 1315：按配置值上报（不能因为「没收到本体帧」就一个字段都不发）
+    #[test]
+    fn sim_mode_keeps_reporting_the_configured_battery() {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let state = RobotState::new(&config);
+        assert_eq!(state.mode, "sim");
+        assert_eq!(state.heartbeat().battery, Some(state.battery));
+        assert!(state.battery_fresh());
     }
 }

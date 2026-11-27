@@ -184,7 +184,7 @@
 | 1 | 设备事件 `error` / `fault` / `obstacle` | `gateway.rs:1587` | `error`→严重，`fault` 看 `severity>=2` |
 | 2 | 心跳超时被置离线 | `gateway.rs:625` | 警告 |
 | 3 | `ctrl_source=3` 控制权被抢 | `gateway.rs:1363` | 警告 |
-| 3b | 心跳电量 ≤ `battery_threshold`（默认 20%） | `gateway.rs` `check_low_battery` | 警告（接入充电桩 / 回升到阈值 +5% 自动结案；**不看执行计划期间**） |
+| 3b | 心跳电量 **<** `battery_threshold`（默认 20%；等于阈值不报，`0` / 负数按读取异常忽略） | `gateway.rs` `check_low_battery` | 警告（接入充电桩 / 回升到阈值 +5% 自动结案；**不看执行计划期间**） |
 | 4 | AI 识别检出 / 数量核对不一致 /**未检出** | `ai_patrol.rs` `record_hit` / `record_count_alert` / `record_missing_alert` | 警告（前两个带证据图） |
 | 4b | 数量核对**一致**（航点勾了 `notifyWhenCountOk`） | `ai_patrol.rs` `record_count_ok` → `notify::count_matched` | 提示（`bypass_min_level`：显式开关优先于全局级别过滤） |
 
@@ -267,7 +267,10 @@
 - 边沿触发：已有一条未处理的 `AL-BAT-*` 就不再新建（心跳 10s 一帧，不能每帧一条）；
   接入充电桩（`charging=true`）或电量回到「阈值 + 5%」以上自动结案。
 - 不判的情况：客户端 `mode=sim`（假电量）、`bodyOnline=false`（上一帧残留值）、设备还没绑园区
-  （没有责任人可派）。
+  （没有责任人可派）、心跳电量 `<= 0`（**读不到**：本体重连后的第一帧 `1315` 会带
+  `power1 = power2 = 0`，BMS 还没出数 —— 2026-11-27 18:10 的
+  `AL-BAT-0202222672400230-20261127181011907`「电量 0%」就是这一帧，10 秒后回升自动结案；
+  现在这种帧既不落告警、也不写 `devices.battery`）。
 - 回归用例：`server/tests/battery_alert.rs`。
 
 ---

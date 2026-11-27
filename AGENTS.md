@@ -722,7 +722,14 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 电量掉到 `settings.battery_threshold`（默认 20%）以下也要建单 + 推群（否则下一次派单直接
 因电量不足失败），由 `alert_flow::always_dispatched_key` 放行。边沿触发：已有一条未处理
 就不再新建，充电 / 电量回到「阈值 + 5%」自动结案；模拟模式、本体掉线、没绑园区不判。
-回归用例：`business/server/tests/battery_alert.rs`。
+**正好等于阈值不算低电**；`battery <= 0` / 字段缺失一律当「读不到」——本体重连后的第一帧
+1315 会带 `power1=power2=0`（BMS 未出数，2026-11-27 18:10 的「电量 0%」假告警就是它），
+平台不写库、不落告警，客户端也不拿它做巡检低电守卫（`battery_fresh`：坏帧/过期 = 未知，
+最多等 5s，仍未知就放行、交给本体 `min_recharge_battery` 兜底）。改这块先读
+`business/README.md`「运行态哪些是真数据」那节。
+回归用例：`business/server/tests/battery_alert.rs`（`zero_battery_is_treated_as_a_read_glitch` /
+`battery_equal_to_the_threshold_is_not_low`）、`business/client` 的
+`state::battery_tests` 与 `zhpro::route::tests::low_battery_guard_*`。
 
 告警**证据图**（AI 识别**检出** / **数量核对不一致**时的板端抓拍）走企业微信
 `msgtype=image`，作为 markdown 卡片之后的**第二条**消息：板端图在

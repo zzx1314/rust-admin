@@ -334,7 +334,7 @@ GET    /api/zentai/devices/{deviceId}/runtime     # 中台读取设备运行态�
 
 | 1315 字段 | 用途 |
 | --- | --- |
-| `battery.power1` / `power2`（`present2` 为真时取较大值） | 电量 % |
+| `battery.power1` / `power2`（`present*=false` 的那节不算；展示取 max、低电守卫取 min） | 电量 % |
 | `battery.power_supply_status1/2`（1=充电中 2=充满）、`charging_pile_connect` | 充电状态 → `devices.charging` |
 | `temp`（为 0 时退回 `battery.temperature1/2`） | 机身温度 |
 | `mile_data` | 里程 |
@@ -351,6 +351,15 @@ WiFi 是 `nmcli` 的 SIGNAL，4G 是 `AT+CSQ` 按 −113~−51 dBm 线性折算�
 宁可空着，也不要拿假数字误导「是不是信号差导致掉线」的排查。
 充电状态以前是按「电量 ≤ 10% 就判充电中」猜的，现在以本体上报为准
 （未绑定园区的设备始终是「待绑定」，执行中的设备不会被心跳改状态）。
+
+**电量读不到 ≠ 电量 0%**（2026-11-27 18:10 现场 `AL-BAT-…181011907`）：本体重连后的
+第一帧 `1315` 会带 `power1 = power2 = 0`（BMS / 算法节点还没出数，`ctrl_source` 同时是 0）。
+客户端把这种帧（以及字段缺失、`present*=false`、超范围的值）一律当「读不到」：
+保留上一次有效值、**心跳不带 `battery` 字段**（平台保留库里旧值），低电守卫也不拿它判。
+平台侧还有两道同口径的门：心跳 `battery <= 0` 不写库、`check_low_battery` 直接忽略；
+`battery == battery_threshold`（正好 20%）按「低于阈值才推」不报警。回归
+`server/tests/battery_alert.rs`、`client state::battery_tests`、
+`client zhpro::route::tests::low_battery_guard_*`。
 
 两条兜底规则：
 
@@ -1038,6 +1047,8 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 **低电量是唯一例外**：电量掉到「系统设置 → 低电量阈值」（`battery_threshold`，默认 20%）
 以下时，不管有没有计划在跑都会建单 + 推群（狗闲置时电量掉光，下一次派单直接失败）；
 接入充电桩或电量回到阈值 +5% 以上自动结案，一轮只报一条（`AL-BAT-*`，`battery:`）。
+**正好等于阈值不算低电**；上报 `0%` / 负数按「读取异常」忽略（本体重连后第一帧的
+`power1=power2=0`，见上节），既不落告警也不写 `devices.battery`。
 
 > **本节是使用手册。改这个功能之前先读
 > [`docs/wecom-alert-push.md`](docs/wecom-alert-push.md)** —— 那里有架构图、
