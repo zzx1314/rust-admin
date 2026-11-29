@@ -94,15 +94,12 @@ function mapOf(mapId: string | null | undefined) {
 }
 
 /**
- * 园区名下**可用的全部地图** = 绑定表（`Park.mapVersionIds`，可多张，含共用别园区的图）
- * ∪ 归属本园区的（`map_versions.park_id`）∪ 当前基线。
+ * 园区**绑定**的地图（`park_map_bindings` → `Park.mapVersionIds`）∪ 当前基线。
  *
- * 三处都要算，少一处就会出现「编辑里勾了 2 张、外面只显示 1 张」：
- * - 只算归属（`parkId === park.id`）→ 共用别园区的绑定图看不见；
- * - 只算基线 → 多绑定等于白绑（2026-11-29 现场就是这个）。
- *
- * 园区基线只有一个（路线未指定地图时的兜底），这里列的是园区可用的整批地图，
- * 新建巡检路线时能任选一张（与 `routes/index.vue::mapsOfPark` 同一口径）。
+ * 「绑定」是运维在编辑园区里显式勾选出来的那几张，**不再把 `map_versions.park_id`
+ * 归属本园区的历史建图混进来**：以前按归属算，园区资产有 4 张、只绑了 1 张，
+ * 卡片上却显示 4，和编辑弹窗对不上（2026-11-29 金澳国际现场）。
+ * 归属但没绑的图仍然能在「查看全部」里看到（标「未绑定」），路线里也仍然可选。
  */
 function mapsBoundToPark(parkId: number | null | undefined) {
   if (!parkId) return [];
@@ -124,16 +121,23 @@ function mapsBoundToPark(parkId: number | null | undefined) {
     seen.add(id);
     list.push(map);
   }
-  for (const map of maps.value) {
-    if (map.parkId !== parkId || seen.has(map.id)) continue;
-    seen.add(map.id);
-    list.push(map);
-  }
   return list.sort((a, b) => {
     if (a.id === baselineId) return -1;
     if (b.id === baselineId) return 1;
     return (b.publishedAt ?? b.createdAt).localeCompare(a.publishedAt ?? a.createdAt);
   });
+}
+
+/**
+ * 归属本园区、但**没有绑定**的地图（历史建图 / 旧版本）。
+ *
+ * 只用于「查看全部」里单独列一组：它们仍算园区资产、路线里可选，但不计入
+ * 「绑定地图 N」，也不再决定园区徽章。
+ */
+function parkUnboundMaps(parkId: number | null | undefined) {
+  if (!parkId) return [];
+  const bound = new Set(mapsBoundToPark(parkId).map(item => item.id));
+  return maps.value.filter(item => item.parkId === parkId && !bound.has(item.id));
 }
 
 /** 卡片 / 表格上提示的地图数量：不含已归档（归档图只在弹窗里作为历史版本可见） */
@@ -249,23 +253,13 @@ const bindingCandidates = computed<MapVersion[]>(() => {
   return list;
 });
 
-/**
- * 能当园区基线的地图：**只有中台「已发布」的**（后端 `resolve_park_map` 同样只收这个），
- * 外加「园区当前基线」那一条。
- *
- * 当前基线即使中台退回了草稿 / 部分标定也要留在候选里：否则下拉会变成空白、
- * 保存时也认不出原值（提交同一个 id 后端是放行的，只想「保持现状」）。
- * 未发布的其它图一律不进候选：选了也存不进去，列出来只会让人以为能绑。
- */
-const baselineCandidates = computed(() => editParkMaps.value.filter(selectableBaseline));
-
-/** 本园区名下因「中台未发布」而不能当基线的张数（只在提示里露数，不列具体条目） */
-const unpublishedMapCount = computed(
-  () => editParkMaps.value.length - baselineCandidates.value.length
-);
-
-/** 下拉候选（与「本园区绑定的地图」清单同一份） */
-const activeMapOptions = baselineCandidates;
+/** 默认基线的展示名（表单头部那个「默认：xxx」） */
+const defaultBaselineName = computed(() => {
+  const id = parkForm.mapVersionId;
+  if (!id) return "";
+  const map = maps.value.find(item => item.id === id);
+  return map ? `${map.mapName} · ${map.version}` : id;
+});
 
 /**
  * 设备地图：机器人回传的地图先只跟设备挂钩（`parkId` 为空），
@@ -287,8 +281,7 @@ const deviceMapOptions = computed(() =>
  */
 const otherParkMapOptions = computed(() => {
   const parkId = editingPark.value?.id;
-  // 当前基线（可能正是共用别园区的图）已经在 `activeMapOptions` 里展示，
-  // 这里排除掉，否则同一个 `value` 会出现两次、下拉里一串重名。
+  // 当前基线 / 已绑定的那几张已经在勾选清单里，这里排除掉，免得同一个 id 出现两次
   const baselineId = parkForm.mapVersionId;
   return maps.value.filter(
     item =>
@@ -376,9 +369,14 @@ async function savePark() {
   }
   // 基线只能是业务库里已有的地图（设备回传 / 中台下发），且必须中台已发布：
   // 不再提供「backend 地图库导入」，见 `resolve_park_map`。
-  const mapVersionIds = [...parkForm.mapVersionIds];
+  // 多选提交：默认图必须在绑定集合里（后端也会补，这里保证表单状态自洽）；
+  // 一张都没勾 = 不绑定（默认图清空，园区退回「待标定」）
+  let mapVersionIds = [...parkForm.mapVersionIds];
   if (parkForm.mapVersionId && !mapVersionIds.includes(parkForm.mapVersionId)) {
-    mapVersionIds.unshift(parkForm.mapVersionId);
+    mapVersionIds = [parkForm.mapVersionId, ...mapVersionIds];
+  }
+  if (!parkForm.mapVersionId && mapVersionIds.length) {
+    parkForm.mapVersionId = mapVersionIds[0];
   }
   const payload = {
     ...parkForm,
@@ -803,50 +801,23 @@ onMounted(load);
           <input v-model="parkForm.color" class="input" type="color" style="height: 34px; padding: 3px" />
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>地图基线绑定 <em>*</em></label>
-          <select v-model="parkForm.mapVersionId" class="select">
-            <option value="">待标定 · 已登记坐标系，建图采集中（不可编排路线）</option>
-            <option value="__none__">暂不绑定 · 仅资产台账（不可编排路线）</option>
-            <option v-for="map in activeMapOptions" :key="map.id" :value="map.id">
-              {{ map.mapName }} · {{ map.id }} · {{ map.status }}
-              {{ map.status === "已发布" ? "" : "（未发布·仅保持现状）" }} ·
-              {{ map.parkId !== editingPark?.id ? "共用其他园区的图 · " : "" }}{{
-                map.sourceId ? `中台 #${map.sourceId}` : "无中台记录"
-              }}
-            </option>
-            <optgroup
-              v-if="deviceMapOptions.length"
-              label="我的设备地图 · 未归属园区（选中即绑定到本园区）"
-            >
-              <option v-for="map in deviceMapOptions" :key="map.id" :value="map.id">
-                {{ map.mapName }} · {{ map.id }} · {{ map.status }}
-                {{ map.status === "已发布" ? "" : "（未发布·仅保持现状）" }} ·
-                {{ map.sourceId ? `中台 #${map.sourceId}` : "无中台记录" }} ·
-                {{ map.deviceCode ? `设备 ${map.deviceCode}` : "设备未知" }}
-              </option>
-            </optgroup>
-            <optgroup
-              v-if="otherParkMapOptions.length"
-              label="我的设备地图 · 已有其他园区在用（可共用同一张）"
-            >
-              <option v-for="map in otherParkMapOptions" :key="map.id" :value="map.id">
-                {{ map.mapName }} · {{ map.id }} · {{ map.status }}
-                {{ map.status === "已发布" ? "" : "（未发布·仅保持现状）" }} ·
-                {{ map.sourceId ? `中台 #${map.sourceId}` : "无中台记录" }} ·
-                {{ map.deviceCode ? `设备 ${map.deviceCode}` : "设备未知" }}
-              </option>
-            </optgroup>
-          </select>
-
-          <!-- 一个园区可以绑定多张地图（多区域 / 多层）：默认基线只有一张，见上面下拉 -->
+          <label>地图基线绑定（可多选） <em>*</em></label>
           <div class="bound-maps">
             <div class="bm-head">
-              <b>同时绑定到本园区（可多张）</b>
-              <span class="tag blue">{{ parkForm.mapVersionIds.length }} 张</span>
+              <b>已绑定 {{ parkForm.mapVersionIds.length }} 张</b>
+              <span v-if="defaultBaselineName" class="tag teal">默认：{{ defaultBaselineName }}</span>
               <span class="bm-hint">
-                绑定只是把图挂到这个园区下（建路线时都能选）；默认基线只有一张，
-                路线没指定地图时用它
+                勾选即绑定到本园区，建路线时都能选；「默认基线」只有一张（路线没指定地图时用它），
+                在下面点「设为默认」切换；全部不勾 = 仅资产台账
               </span>
+              <button
+                v-if="editingPark"
+                class="btn sm ghost"
+                title="查看这个园区绑定的全部地图与引用情况"
+                @click="openParkMaps(editingPark)"
+              >
+                <AppIcon name="grid" />查看全部
+              </button>
             </div>
             <div v-if="bindingCandidates.length" class="bm-list">
               <label
@@ -875,13 +846,14 @@ onMounted(load);
                 <span class="bm-meta">{{
                   map.deviceCode ? `设备 ${map.deviceCode}` : "设备未登记"
                 }}</span>
+                <span class="bm-meta">{{ map.routeCount }} 条路线</span>
                 <span v-if="parkForm.mapVersionId === map.id" class="tag teal">默认基线</span>
                 <span v-else-if="map.parkId !== editingPark?.id" class="tag orange">共用</span>
                 <button
                   v-if="isBound(map.id) && parkForm.mapVersionId !== map.id"
                   class="btn sm ghost"
                   title="设为默认基线（保存后生效）"
-                  @click.prevent="pickBaseline(map)"
+                  @click.prevent.stop="pickBaseline(map)"
                 >
                   设为默认
                 </button>
@@ -889,56 +861,6 @@ onMounted(load);
             </div>
             <div v-else class="rt-hint" style="margin-top: 8px">
               还没有可选的地图：先在「设备管理」同步地图，并等中台「发布」。
-            </div>
-          </div>
-
-          <!-- 园区名下可以有多张地图（多个建图版本）：只给一个基线下拉看不出家底 -->
-          <div v-if="editingPark" class="bound-maps">
-            <div class="bm-head">
-              <b>本园区可用的地图</b>
-              <span class="tag blue">{{ baselineCandidates.length }} 张</span>
-              <span class="bm-hint">
-                只列中台「已发布」的图（业务平台不维护地图状态）；路线创建时可选本园区任意一张
-              </span>
-              <button class="btn sm ghost" @click="openParkMaps(editingPark)">
-                <AppIcon name="grid" />查看全部
-              </button>
-            </div>
-            <div v-if="editParkMaps.length" class="bm-list">
-              <div
-                v-for="map in baselineCandidates"
-                :key="map.id"
-                class="bm-row"
-                :class="{ on: parkForm.mapVersionId === map.id }"
-              >
-                <div class="bm-name">
-                  <b>{{ map.mapName }}</b>
-                  <span class="bm-id">{{ map.id }}</span>
-                </div>
-                <span class="bm-meta">{{ map.version }}</span>
-                <StatusBadge :status="map.status" />
-                <span class="bm-meta">{{ map.deviceCode ? `设备 ${map.deviceCode}` : "设备未登记" }}</span>
-                <span class="bm-meta">{{ map.routeCount }} 条路线</span>
-                <span v-if="parkForm.mapVersionId === map.id" class="tag teal"
-                  >当前基线</span
-                >
-                <span v-else-if="map.parkId !== editingPark?.id" class="tag orange">共用</span>
-                <button
-                  class="btn sm ghost"
-                  :disabled="parkForm.mapVersionId === map.id"
-                  title="设为园区基线（保存后生效）"
-                  @click="pickBaseline(map)"
-                >
-                  设为基线
-                </button>
-              </div>
-              <div v-if="unpublishedMapCount > 0" class="bm-hint" style="padding: 0 8px">
-                另有 {{ unpublishedMapCount }} 张本园区的地图是中台「草稿 / 部分标定」，
-                发布后才能设为基线（可在「查看全部」里看到明细）。
-              </div>
-            </div>
-            <div v-else class="rt-hint" style="margin-top: 8px">
-              该园区还没有绑定任何地图：先在「设备管理」同步地图，或在新建路线时选一张图（自动归属到本园区）。
             </div>
           </div>
         </div>
@@ -1018,9 +940,8 @@ onMounted(load);
 
     <el-dialog v-model="mapsDialog" :title="`${mapsParkName} · 绑定的地图`" width="780px">
       <div class="rt-hint" style="margin: 0 0 10px">
-        园区基线只有一个（路线未指定地图时的兜底）；同一个园区名下的地图可以有多个版本，
-        新建巡检路线时能在这里任选一张，路线创建即冻结引用。
-        已归档的历史版本仍列出来（灰色），但不能再用于新建路线。
+        这里是这个园区**绑定**的地图（编辑园区里勾选的那几张）；园区基线只有一个
+        （路线未指定地图时的兜底）。已归档的历史版本仍列出来（灰色），但不能再用于新建路线。
       </div>
       <div class="table-wrap">
         <table class="table">
@@ -1072,6 +993,46 @@ onMounted(load);
           </tbody>
         </table>
       </div>
+
+      <!-- 归属本园区但没绑定的图：不算「绑定地图 N」，但仍是园区资产、路线里可选 -->
+      <template v-if="parkUnboundMaps(mapsParkId).length">
+        <div class="bm-head" style="margin: 14px 0 6px">
+          <b>归属本园区但未绑定</b>
+          <span class="tag orange">{{ parkUnboundMaps(mapsParkId).length }} 张</span>
+          <span class="bm-hint">
+            这些图历史上归属本园区（建图回传时认领），没有勾选「绑定」；
+            不计入「绑定地图 N」，但路线里仍然可选。要纳入园区绑定：
+            编辑园区 →「地图基线绑定（可多选）」里勾上
+          </span>
+        </div>
+        <div class="table-wrap">
+          <table class="table">
+            <thead>
+              <tr>
+                <th>地图名称 / 编号</th>
+                <th>版本</th>
+                <th>状态</th>
+                <th>采集设备</th>
+                <th>引用路线</th>
+                <th>说明</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="map in parkUnboundMaps(mapsParkId)" :key="`unbound-${map.id}`">
+                <td>
+                  <div class="cell-main">{{ map.mapName }}</div>
+                  <div class="cell-sub mono">{{ map.id }}</div>
+                </td>
+                <td>{{ map.version }}</td>
+                <td><StatusBadge :status="map.status" /></td>
+                <td>{{ map.deviceCode || "—" }}</td>
+                <td>{{ map.routeCount }} 条</td>
+                <td><span class="tag orange">未绑定</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </template>
       <template #footer>
         <button class="btn" @click="mapsDialog = false"><AppIcon name="close" />关闭</button>
       </template>
@@ -1114,10 +1075,12 @@ onMounted(load);
 .bm-row{
   display:flex;
   align-items:center;
+  flex-wrap:wrap;
   gap:8px;
   padding:6px 8px;
   border:1px solid transparent;
   border-radius:8px;
+  cursor:pointer;
 }
 .bm-row.on{background:#eef7ff;border-color:#cfe4f5}
 .bm-name{display:flex;flex-direction:column;min-width:0;flex:1 1 150px}
