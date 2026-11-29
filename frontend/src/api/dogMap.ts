@@ -17,6 +17,7 @@ const dogMapUrls = {
   edit: "/api/dogMap/",
   restore: "/api/dogMap/",
   forbidden: "/api/dogMap/",
+  markers: "/api/dogMap/",
   publish: "/api/dogMap/",
   newVersion: "/api/dogMap/",
   push: "/api/dogMap/",
@@ -59,6 +60,8 @@ export type MapImageResult = {
     erasedPixels?: number;
     /** 这张图当前的禁止区域（`map_edit/edit_info.json` 的 forbidden_areas） */
     forbiddenAreas?: MapForbiddenArea[];
+    /** 这张图当前的标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他，平台独有） */
+    markers?: MapMarker[];
   };
 };
 
@@ -139,6 +142,41 @@ export const dogMapRestoreOriginal = (id: string | number) =>
     `${dogMapUrls.restore}${id}/restore`,
     {}
   );
+
+/**
+ * 地图标注点位：垃圾桶 / 消防栓 / 灭火器 / 其他。
+ *
+ * **只给平台看**：用于在图上提示「这里有什么」，不参与导航，也不随
+ * 「下发到狗体」同步给本体（存在 `dog_map_marker`，不写地图包、不改 `mapHash`）。
+ * 坐标与禁止区域同口径——**栅格像素坐标**（左上角原点，y 向下）。
+ */
+export type MapMarkerType = "trash" | "hydrant" | "extinguisher" | "other";
+
+export type MapMarker = {
+  /** 已有标注的 id；新增时省略 / 0（保存后由服务端生成） */
+  id?: number;
+  markerType: MapMarkerType;
+  /** 可选备注名（「其他」建议填，如「东门垃圾桶」），≤40 字 */
+  markerName?: string;
+  x: number;
+  y: number;
+  remarks?: string;
+};
+
+/** 这张图上的标注点位。 */
+export const dogMapListMarkers = (id: string | number) =>
+  http.axiosGetRequest<Result>(`${dogMapUrls.markers}${id}/markers`, {});
+
+/**
+ * 设置标注点位（**整表替换**：传进来的列表就是最终状态，不在列表里的会被删掉）。
+ *
+ * 与橡皮擦 / 禁止区域不同，标注**不改地图包**（`mapHash` 不变、也不会被
+ * 「下发到狗体」带到机器人上），所以已发布 / 已归档的地图也能加标注。
+ */
+export const dogMapSetMarkers = (id: string | number, markers: MapMarker[]) =>
+  http.axiosPostRequest<Result>(`${dogMapUrls.markers}${id}/markers`, {
+    markers
+  });
 
 /**
  * 把编辑后的地图下发到狗体（本体）。

@@ -1,5 +1,6 @@
 use crate::business::dog::map::entity::ActiveModel as MapActiveModel;
 use crate::business::dog::map::entity::Model as MapModel;
+use crate::business::dog::map::marker_entity::Model as MarkerModel;
 use crate::common::error::AppError;
 use crate::common::util::format_datetime;
 use chrono::{DateTime, Utc};
@@ -334,6 +335,112 @@ pub struct MapForbiddenRequest {
     pub areas: Vec<MapForbiddenArea>,
 }
 
+/// 地图标注点位的类型（与前端 `MapEditorDialog` 的图标一一对应）。
+pub const MAP_MARKER_TRASH: &str = "trash";
+pub const MAP_MARKER_HYDRANT: &str = "hydrant";
+pub const MAP_MARKER_EXTINGUISHER: &str = "extinguisher";
+pub const MAP_MARKER_OTHER: &str = "other";
+
+pub const MAP_MARKER_TYPES: [&str; 4] = [
+    MAP_MARKER_TRASH,
+    MAP_MARKER_HYDRANT,
+    MAP_MARKER_EXTINGUISHER,
+    MAP_MARKER_OTHER,
+];
+
+/// 一张地图最多允许的标注点位（防止误操作一次提交几万个点）。
+pub const MAX_MAP_MARKERS: usize = 500;
+
+pub fn is_valid_marker_type(marker_type: &str) -> bool {
+    MAP_MARKER_TYPES.contains(&marker_type)
+}
+
+/// 地图标注点位：**只给平台看**，不参与导航、也不进地图包（`map_hash` 不变）。
+///
+/// 坐标系与禁止区域一致：`x` / `y` 是栅格像素坐标（左上角原点、`y` 向下），
+/// 前端按 `resolution` / `origin` 换米制展示。
+#[derive(Debug, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct MapMarker {
+    /// 缺省 / 0 表示新增（保存时由服务端生成 id）
+    #[serde(default)]
+    pub id: i64,
+    /// `trash` / `hydrant` / `extinguisher` / `other`
+    pub marker_type: String,
+    /// 可选备注名（「其他」建议填）
+    #[serde(default)]
+    pub marker_name: Option<String>,
+    pub x: f64,
+    pub y: f64,
+    #[serde(default)]
+    pub remarks: Option<String>,
+}
+
+impl MapMarker {
+    /// 校验类型 / 坐标；栅格范围由调用方按地图尺寸再判。
+    pub fn validate(&self) -> Result<(), AppError> {
+        let marker_type = self.marker_type.trim();
+        if !is_valid_marker_type(marker_type) {
+            return Err(AppError::BadRequest(format!(
+                "不支持的标注类型「{}」，只支持垃圾桶 / 消防栓 / 灭火器 / 其他",
+                self.marker_type
+            )));
+        }
+        if !self.x.is_finite() || !self.y.is_finite() {
+            return Err(AppError::BadRequest("标注坐标无效".to_string()));
+        }
+        if self.x < 0.0 || self.y < 0.0 {
+            return Err(AppError::BadRequest(
+                "标注坐标必须是栅格像素坐标（左上角为原点）".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// 规范化文本：类型去空白、名称 / 备注去空白且空串转 `None`。
+    pub fn normalized(&self) -> Self {
+        Self {
+            id: self.id,
+            marker_type: self.marker_type.trim().to_string(),
+            marker_name: self
+                .marker_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(str::to_string),
+            x: self.x,
+            y: self.y,
+            remarks: self
+                .remarks
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        }
+    }
+}
+
+/// 设置标注（整表替换：本次提交的列表就是最终状态，不在列表里的软删除）。
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct MapMarkerRequest {
+    #[serde(default)]
+    pub markers: Vec<MapMarker>,
+}
+
+impl From<MarkerModel> for MapMarker {
+    fn from(row: MarkerModel) -> Self {
+        Self {
+            id: row.id,
+            marker_type: row.marker_type,
+            marker_name: row.marker_name,
+            x: row.x,
+            y: row.y,
+            remarks: row.remarks,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct MapImageVO {
@@ -352,6 +459,11 @@ pub struct MapImageVO {
     /// 这张图当前的禁止区域（`map_edit/edit_info.json` 的 `forbidden_areas`）。
     #[serde(default)]
     pub forbidden_areas: Vec<MapForbiddenArea>,
+    /// 这张图当前的标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+    ///
+    /// **平台独有**：只存在数据库里，不写进地图包，也不随「下发到狗体」同步。
+    #[serde(default)]
+    pub markers: Vec<MapMarker>,
 }
 
 impl From<DogMap> for MapVO {

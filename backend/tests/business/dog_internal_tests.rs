@@ -372,10 +372,8 @@ async fn media_sync_status_report_updates_only_its_own_audit() {
 #[tokio::test]
 async fn map_sync_status_report_updates_its_own_audit() {
     let state = test_state(Some(TOKEN)).await;
-    for (request_id, action) in [
-        ("req-map-sync-1", "同步地图"),
-        ("req-media-2", "同步媒体"),
-    ] {
+    for (request_id, action) in [("req-map-sync-1", "同步地图"), ("req-media-2", "同步媒体")]
+    {
         state
             .dog_device_service
             .begin_command(NewCommandAudit {

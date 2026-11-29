@@ -193,6 +193,8 @@ Authorization: Bearer <access_token>
 | `/api/dogMap/{id}/edit`               | POST               | 橡皮擦：按笔画改写编辑版栅格（优先 `map_edit/map.pgm`，没有时才用 `model.pgm` / `map.pgm`）的噪点，并把**擦成 254 的笔画**记进包内 `map_edit/edit_info.json`（遥控器保存地图按「根图 + 这些擦除圆」重算，不记就会被它一保存冲掉），返回新 PNG、`mapHash` 与 `erasedPixels`。仅草稿 / 部分标定可编辑 |
 | `/api/dogMap/{id}/restore`            | POST               | 恢复原图：`map_edit/map.pgm` 换回根目录建图原图，`map_edit/edit_info.json` 重置成空记录（遥控器的编辑历史一并作废），返回新 PNG 与 `mapHash`。只改平台侧的包，写回本体仍需 `push`；仅草稿 / 部分标定可用                                                                                            |
 | `/api/dogMap/{id}/forbidden`          | POST               | 禁止区域（**整表替换**）：`{ areas: [{ id?, center: {x,y}, width, height, rotation }] }`，坐标/边长是栅格像素、`rotation` 按弧度；该矩形在编辑版栅格上刷成 `0`（占据），不在列表里的按建图原图还原，`edit_info.json` 的 `forbidden_areas` / `edit_ops` 同步替换。仅草稿 / 部分标定可用              |
+| `/api/dogMap/{id}/markers`            | GET                | 地图标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）：`[{ id, markerType, markerName, x, y, remarks }]`，坐标为栅格像素。**只存平台**，不同步给狗体                                                                                                                                                      |
+| `/api/dogMap/{id}/markers`            | POST               | 设置标注点位（**整表替换**）：`{ markers: [{ id?, markerType, markerName?, x, y, remarks? }] }`；不在地图包里、不改 `mapHash`、不随 `push` 同步，所以**已发布 / 已归档的地图也能加**；类型只认 `trash` / `hydrant` / `extinguisher` / `other`，越界坐标直接 400                                     |
 | `/api/dogMap/{id}/push`               | POST               | 把编辑后的地图下发到狗体（本体）：`{ deviceCode?, requestId? }`，经业务平台 + 设备客户端写回本体并重新载图；`deviceCode` 缺省用上报设备，可选被分享的设备                                                                                                                                           |
 | `/api/dogMap/{id}/share`              | POST               | 把地图分享给其他设备使用（不复制地图包、不新建地图）：`{ deviceCodes: ["RD-002"], mode: "append"\|"replace" }`；`replace` 以本次提交为准（空数组 = 清空分享）                                                                                                                                       |
 | `/api/dogMap/{id}/shares`             | GET                | 当前分享给了哪些设备：`[{ mapId, deviceCode, createTime }]`                                                                                                                                                                                                                                         |
@@ -231,6 +233,14 @@ Authorization: Bearer <access_token>
   根目录原始地图与 `model.yaml` 等其余条目原样保留，落盘为新包并回写
   `filePath` / `mapHash` / 尺寸，旧包保留在磁盘上。仅 `草稿` / `部分标定` 可编辑，
   已发布 / 已归档返回 400（请在列表里点「新版本」派生一版草稿，编辑完再「发布」）；单次最多 2000 笔 / 20 万个采样点。
+- **标注点位**：`POST /api/dogMap/{id}/markers` 的请求体为
+  `{ "markers": [{ "id": 0, "markerType": "trash", "markerName": "东门垃圾桶", "x": 120.5, "y": 88 }] }`，
+  `markerType` 只认 `trash`（垃圾桶）/ `hydrant`（消防栓）/ `extinguisher`（灭火器）/
+  `other`（其他），坐标同样是**栅格像素坐标**。它是**整表替换**：保留已有 `id`、
+  `id` 缺省 / 0 的是新增、不在列表里的会被软删除。
+  ⚠️ 标注**只存在中台数据库**（`dog_map_marker`）：不写进地图包、不改 `mapHash`、
+  也不会随「下发到狗体」同步给本体。因此它**不受地图状态限制**（已发布 / 已归档也能加，
+  栅格与禁止区域仍然不可改），保存后也**不需要** `push`。
 
 ---
 

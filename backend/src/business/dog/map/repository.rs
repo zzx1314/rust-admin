@@ -1,10 +1,15 @@
 use crate::business::dog::map::domain::{
-    CreateMapRequest, MAP_STATUS_ARCHIVED, MAP_STATUS_PUBLISHED, MapPageQuery, UpdateMapRequest,
+    CreateMapRequest, MAP_STATUS_ARCHIVED, MAP_STATUS_PUBLISHED, MapMarker, MapPageQuery,
+    UpdateMapRequest,
 };
 use crate::business::dog::map::entity::ActiveModel as MapActiveModel;
 use crate::business::dog::map::entity::Column as MapColumn;
 use crate::business::dog::map::entity::Entity as MapEntity;
 use crate::business::dog::map::entity::Model as Map;
+use crate::business::dog::map::marker_entity::ActiveModel as MarkerActiveModel;
+use crate::business::dog::map::marker_entity::Column as MarkerColumn;
+use crate::business::dog::map::marker_entity::Entity as MarkerEntity;
+use crate::business::dog::map::marker_entity::Model as Marker;
 use crate::business::dog::map::share_entity::ActiveModel as MapShareActiveModel;
 use crate::business::dog::map::share_entity::Column as MapShareColumn;
 use crate::business::dog::map::share_entity::Entity as MapShareEntity;
@@ -346,6 +351,8 @@ impl SeaOrmDogMapRepository {
         update.exec(&*self.conn).await?;
         // 地图删了，分享关系一并收起（软删；重新建同名 id 不会撞唯一索引）
         self.delete_shares(id).await?;
+        // 标注点位也跟着收起：图没了，点位没有意义
+        self.delete_markers(id).await?;
         Ok(true)
     }
 
@@ -399,10 +406,7 @@ impl SeaOrmDogMapRepository {
         }
         let mut update = MapEntity::update_many()
             .col_expr(MapColumn::MapStatus, Expr::value(MAP_STATUS_ARCHIVED))
-            .col_expr(
-                MapColumn::UpdateTime,
-                Expr::value(Some(chrono::Utc::now())),
-            )
+            .col_expr(MapColumn::UpdateTime, Expr::value(Some(chrono::Utc::now())))
             .filter(MapColumn::Id.ne(id))
             .filter(MapColumn::IsDeleted.eq(0))
             .filter(MapColumn::MapStatus.eq(MAP_STATUS_PUBLISHED))
@@ -664,6 +668,105 @@ impl SeaOrmDogMapRepository {
             .iter()
             .filter_map(|row| row.try_get::<i64>("", "map_id").ok())
             .collect())
+    }
+
+    /// 一张地图的全部标注点位（按创建时间，稳定的展示顺序）。
+    pub async fn find_markers(&self, map_id: i64) -> Result<Vec<Marker>, sea_orm::DbErr> {
+        MarkerEntity::find()
+            .filter(MarkerColumn::MapId.eq(map_id))
+            .filter(MarkerColumn::IsDeleted.eq(0))
+            .order_by(MarkerColumn::CreateTime, order_asc())
+            .order_by(MarkerColumn::Id, order_asc())
+            .all(&*self.conn)
+            .await
+    }
+
+    /// 标注点位**整表替换**：列表里的新增 / 更新（保留已有 id），不在列表里的软删除。
+    ///
+    /// 保留 id 是有意的：现场拖动 / 改名后不应变成一条新记录，前端也靠 id 做
+    /// 高亮与「撤销」。软删除的行再次提交同 id 会被恢复（与分享关系同一套做法）。
+    pub async fn replace_markers(
+        &self,
+        map_id: i64,
+        markers: &[MapMarker],
+        user_id: i64,
+    ) -> Result<Vec<Marker>, sea_orm::DbErr> {
+        let now = Utc::now();
+        let existing = MarkerEntity::find()
+            .filter(MarkerColumn::MapId.eq(map_id))
+            .all(&*self.conn)
+            .await?;
+        let by_id: HashMap<i64, Marker> = existing.into_iter().map(|row| (row.id, row)).collect();
+
+        let mut keep: Vec<i64> = Vec::with_capacity(markers.len());
+        for marker in markers {
+            match by_id.get(&marker.id).filter(|_| marker.id > 0) {
+                Some(row) => {
+                    let mut active_model: MarkerActiveModel = row.clone().into();
+                    active_model.marker_type = ActiveValue::set(marker.marker_type.clone());
+                    active_model.marker_name = ActiveValue::set(marker.marker_name.clone());
+                    active_model.x = ActiveValue::set(marker.x);
+                    active_model.y = ActiveValue::set(marker.y);
+                    active_model.remarks = ActiveValue::set(marker.remarks.clone());
+                    active_model.user_id = ActiveValue::set(Some(user_id));
+                    active_model.update_time = ActiveValue::set(Some(now));
+                    active_model.is_deleted = ActiveValue::set(0);
+                    MarkerEntity::update(active_model).exec(&*self.conn).await?;
+                    keep.push(row.id);
+                }
+                None => {
+                    let id = generate_id();
+                    MarkerEntity::insert(MarkerActiveModel {
+                        id: ActiveValue::set(id),
+                        map_id: ActiveValue::set(map_id),
+                        marker_type: ActiveValue::set(marker.marker_type.clone()),
+                        marker_name: ActiveValue::set(marker.marker_name.clone()),
+                        x: ActiveValue::set(marker.x),
+                        y: ActiveValue::set(marker.y),
+                        remarks: ActiveValue::set(marker.remarks.clone()),
+                        user_id: ActiveValue::set(Some(user_id)),
+                        create_time: ActiveValue::set(now),
+                        update_time: ActiveValue::set(Some(now)),
+                        is_deleted: ActiveValue::set(0),
+                    })
+                    .exec(&*self.conn)
+                    .await?;
+                    keep.push(id);
+                }
+            }
+        }
+
+        let stale = MarkerEntity::find()
+            .filter(MarkerColumn::MapId.eq(map_id))
+            .filter(MarkerColumn::IsDeleted.eq(0))
+            .all(&*self.conn)
+            .await?;
+        for row in stale {
+            if keep.contains(&row.id) {
+                continue;
+            }
+            let mut active_model: MarkerActiveModel = row.into();
+            active_model.is_deleted = ActiveValue::set(1);
+            active_model.update_time = ActiveValue::set(Some(now));
+            MarkerEntity::update(active_model).exec(&*self.conn).await?;
+        }
+
+        self.find_markers(map_id).await
+    }
+
+    /// 清空一张地图的标注点位（地图软删除时调用），返回实际软删除的条数。
+    pub async fn delete_markers(&self, map_id: i64) -> Result<u64, sea_orm::DbErr> {
+        let now = Utc::now();
+        let rows = self.find_markers(map_id).await?;
+        let mut removed = 0;
+        for row in rows {
+            let mut active_model: MarkerActiveModel = row.into();
+            active_model.is_deleted = ActiveValue::set(1);
+            active_model.update_time = ActiveValue::set(Some(now));
+            MarkerEntity::update(active_model).exec(&*self.conn).await?;
+            removed += 1;
+        }
+        Ok(removed)
     }
 }
 

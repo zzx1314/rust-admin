@@ -693,7 +693,10 @@ async fn upload_with_id_creates_new_version_when_published() {
         .await
         .unwrap();
     assert_eq!(after.map_status, "已发布");
-    assert_eq!(after.map_hash, before.map_hash, "已发布版本的地图包不能被改");
+    assert_eq!(
+        after.map_hash, before.map_hash,
+        "已发布版本的地图包不能被改"
+    );
     assert_eq!(after.file_path, before.file_path);
 }
 
@@ -826,12 +829,7 @@ async fn forbidden_area_on_fresh_robot_package_derives_the_edit_raster() {
     let image = fixture
         .state
         .dog_map_service
-        .set_forbidden_areas(
-            fixture.map_id,
-            request,
-            &fixture.state.upload_dir,
-            &scope,
-        )
+        .set_forbidden_areas(fixture.map_id, request, &fixture.state.upload_dir, &scope)
         .await
         .expect("刚建好图的地图也要能设置禁止区域");
     assert_eq!(image.forbidden_areas.len(), 1);

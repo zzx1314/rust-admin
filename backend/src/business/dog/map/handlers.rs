@@ -1,9 +1,9 @@
 use crate::api::AppState;
 use crate::api::middleware::RequestUser;
 use crate::business::dog::map::domain::{
-    CreateMapRequest, MapEditRequest, MapForbiddenRequest, MapImageVO, MapPageQuery,
-    MapShareResult, MapShareVO, MapVO, PushMapRequest, ShareMapRequest, UpdateMapRequest,
-    UploadMapRequest,
+    CreateMapRequest, MapEditRequest, MapForbiddenRequest, MapImageVO, MapMarker, MapMarkerRequest,
+    MapPageQuery, MapShareResult, MapShareVO, MapVO, PushMapRequest, ShareMapRequest,
+    UpdateMapRequest, UploadMapRequest,
 };
 use crate::common::error::{ApiResponse, AppError};
 use crate::common::pagination::PageResponse;
@@ -178,6 +178,41 @@ pub async fn set_forbidden_areas_handler(
         .set_forbidden_areas(params.id, req, &state.upload_dir, &user.data_scope())
         .await?;
     Ok(Json(ApiResponse::ok(image)))
+}
+
+/// `GET /api/dogMap/{id}/markers` — 这张图上的标注点位（垃圾桶 / 消防栓 /
+/// 灭火器 / 其他）。
+///
+/// 标注是**平台独有**的信息：只存在 `dog_map_marker`，不写进地图包、不改
+/// `map_hash`，也不随「下发到狗体」同步给本体。
+pub async fn list_map_markers_handler(
+    State(state): State<AppState>,
+    Extension(user): Extension<RequestUser>,
+    Path(params): Path<IdParam>,
+) -> Result<Json<ApiResponse<Vec<MapMarker>>>, AppError> {
+    let markers = state
+        .dog_map_service
+        .list_markers(params.id, &user.data_scope())
+        .await?;
+    Ok(Json(ApiResponse::ok(markers)))
+}
+
+/// `POST /api/dogMap/{id}/markers` — 设置标注点位（**整表替换**）。
+///
+/// 请求体：`{ markers: [{ id?, markerType, markerName?, x, y, remarks? }] }`，
+/// 坐标是栅格像素（左上角原点）。不在列表里的已有标注会被软删除；
+/// 与橡皮擦 / 禁止区域不同，已发布 / 已归档的地图也能加标注（它不碰地图包）。
+pub async fn set_map_markers_handler(
+    State(state): State<AppState>,
+    Extension(user): Extension<RequestUser>,
+    Path(params): Path<IdParam>,
+    Json(req): Json<MapMarkerRequest>,
+) -> Result<Json<ApiResponse<Vec<MapMarker>>>, AppError> {
+    let markers = state
+        .dog_map_service
+        .set_markers(params.id, req, &user.data_scope())
+        .await?;
+    Ok(Json(ApiResponse::ok(markers)))
 }
 
 /// `POST /api/dogMap/{id}/restore` — 恢复原图。

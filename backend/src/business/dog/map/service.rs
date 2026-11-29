@@ -1,8 +1,8 @@
 use crate::business::dog::map::domain::{
     CreateMapRequest, DogMap, MAP_STATUS_ARCHIVED, MAP_STATUS_DRAFT, MAP_STATUS_PARTIAL,
-    MAP_STATUS_PUBLISHED, MapEditRequest, MapEditStroke, MapForbiddenRequest, MapImageVO,
-    MapPageQuery, MapShareResult, MapShareVO, MapVO, ShareMapRequest, UpdateMapRequest,
-    UploadMapRequest, is_valid_map_status,
+    MAP_STATUS_PUBLISHED, MAX_MAP_MARKERS, MapEditRequest, MapEditStroke, MapForbiddenRequest,
+    MapImageVO, MapMarker, MapMarkerRequest, MapPageQuery, MapShareResult, MapShareVO, MapVO,
+    ShareMapRequest, UpdateMapRequest, UploadMapRequest, is_valid_map_status,
 };
 use crate::business::dog::map::package::{
     MAX_EDIT_POINTS, MAX_EDIT_STROKES, ParsedMapPackage, normalize_erase_value, parse_map_package,
@@ -475,7 +475,10 @@ impl DogMapService {
                 let derived = format!(
                     "由 #{}（{}）的{}版本派生 · 遥控器改动同步",
                     id,
-                    existing.map_version.clone().unwrap_or_else(|| "v0".to_string()),
+                    existing
+                        .map_version
+                        .clone()
+                        .unwrap_or_else(|| "v0".to_string()),
                     existing.map_status
                 );
                 let base_note = info.remarks.clone().unwrap_or_default();
@@ -596,6 +599,7 @@ impl DogMapService {
             map_hash: None,
             erased_pixels: None,
             forbidden_areas: read_forbidden_areas(&bytes),
+            markers: self.markers_of(map.id).await?,
         })
     }
 
@@ -643,6 +647,7 @@ impl DogMapService {
             map_hash: Some(parsed.sha256),
             erased_pixels: Some(erased_pixels),
             forbidden_areas: read_forbidden_areas(&edited),
+            markers: self.markers_of(id).await?,
         })
     }
 
@@ -694,7 +699,54 @@ impl DogMapService {
             map_hash: Some(parsed.sha256),
             erased_pixels: None,
             forbidden_areas: read_forbidden_areas(&updated),
+            markers: self.markers_of(id).await?,
         })
+    }
+
+    /// 一张地图的标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+    ///
+    /// 读接口：看得见这张图（自己的 / 自己管辖设备上报的 / 分享给自己设备的）
+    /// 就能看标注。
+    pub async fn list_markers(
+        &self,
+        id: i64,
+        scope: &DataScope,
+    ) -> Result<Vec<MapMarker>, AppError> {
+        let map = self.get_by_id(id, scope).await?;
+        self.markers_of(map.id).await
+    }
+
+    /// 设置标注点位（**整表替换**）。
+    ///
+    /// 与橡皮擦 / 禁止区域**不同**，标注**不受地图状态限制**：它只写数据库，
+    /// 既不改进地图包、也不动 `map_hash`、也不会随「下发到狗体」同步给本体
+    /// （已发布的包仍然不可变）。所以已发布 / 已归档的图也能加标注——现场就是
+    /// 在已发布的基线上标记「这里有垃圾桶」的。
+    /// 写权限仍按「自己的图」判定（分享出去的图不能改别人的标注）。
+    pub async fn set_markers(
+        &self,
+        id: i64,
+        req: MapMarkerRequest,
+        scope: &DataScope,
+    ) -> Result<Vec<MapMarker>, AppError> {
+        let map = self.get_owned_by_id(id, scope).await?;
+        let markers = validate_markers(&req.markers, map.map_width, map.map_height)?;
+        let rows = self
+            .repo
+            .replace_markers(map.id, &markers, scope.user_id())
+            .await
+            .map_err(AppError::DatabaseError)?;
+        Ok(rows.into_iter().map(MapMarker::from).collect())
+    }
+
+    /// 读库里的标注点位（供 `load_image` / 编辑接口一并返回）。
+    async fn markers_of(&self, map_id: i64) -> Result<Vec<MapMarker>, AppError> {
+        let rows = self
+            .repo
+            .find_markers(map_id)
+            .await
+            .map_err(AppError::DatabaseError)?;
+        Ok(rows.into_iter().map(MapMarker::from).collect())
     }
 
     /// 恢复原图：把编辑版栅格换回建图原图，并清空遥控器的编辑记录。
@@ -733,6 +785,7 @@ impl DogMapService {
             map_hash: Some(parsed.sha256),
             erased_pixels: None,
             forbidden_areas: read_forbidden_areas(&restored),
+            markers: self.markers_of(id).await?,
         })
     }
 
@@ -832,6 +885,57 @@ impl DogMapService {
 
         Ok(bytes)
     }
+}
+
+/// 校验标注点位：类型、坐标、数量与文字长度。
+///
+/// 栅格范围只在图上已知宽高时才判（手工上传的老包可能没有 `map_width` /
+/// `map_height`），越界一律拒绝，不静默裁剪——裁剪后点位会跑到图边，
+/// 现场只会以为「点错了」。
+fn validate_markers(
+    markers: &[MapMarker],
+    width: Option<i32>,
+    height: Option<i32>,
+) -> Result<Vec<MapMarker>, AppError> {
+    if markers.len() > MAX_MAP_MARKERS {
+        return Err(AppError::BadRequest(format!(
+            "一张地图最多 {MAX_MAP_MARKERS} 个标注点位，请分批保存"
+        )));
+    }
+    let mut result: Vec<MapMarker> = Vec::with_capacity(markers.len());
+    for marker in markers {
+        marker.validate()?;
+        let marker = marker.normalized();
+        if marker
+            .marker_name
+            .as_deref()
+            .is_some_and(|name| name.chars().count() > 40)
+        {
+            return Err(AppError::BadRequest("标注名称最多 40 个字".to_string()));
+        }
+        if marker
+            .remarks
+            .as_deref()
+            .is_some_and(|text| text.chars().count() > 200)
+        {
+            return Err(AppError::BadRequest("标注备注最多 200 个字".to_string()));
+        }
+        if let (Some(width), Some(height)) = (width, height)
+            && (marker.x > f64::from(width) || marker.y > f64::from(height))
+        {
+            return Err(AppError::BadRequest(format!(
+                "标注坐标 ({}, {}) 超出栅格范围 {width}×{height}，请点击地图内部",
+                marker.x.round(),
+                marker.y.round()
+            )));
+        }
+        // 同一个 id 提交两次没有意义，只留第一条（前端不应该出现，防脏数据）
+        if marker.id > 0 && result.iter().any(|known| known.id == marker.id) {
+            continue;
+        }
+        result.push(marker);
+    }
+    Ok(result)
 }
 
 /// 校验橡皮擦请求的规模，返回待应用的笔画。

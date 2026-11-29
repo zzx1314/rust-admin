@@ -27,6 +27,11 @@
  *   也会高亮对应行；
  * - 列表显示**米制**尺寸 / 面积 / 中心坐标（与路线坐标系同一套换算）；
  * - 「删区域」工具：在图上点哪块删哪块，删掉的可以用「撤销」找回。
+ *
+ * 标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）是**平台独有**的提示信息：
+ * 用「标注」工具在图上点一下放一个图标，右侧列表可改备注名 / 定位 / 删除。
+ * 它只存在中台数据库（`dog_map_marker`），**不写进地图包、不改 map_hash，
+ * 也不会被「下发到狗体」带到机器人上**，所以已发布 / 已归档的图也能加标注。
  */
 import { computed, nextTick, ref, watch } from "vue";
 import { ElMessageBox } from "element-plus";
@@ -35,14 +40,18 @@ import {
   dogMapGetImage,
   dogMapPushToDevice,
   dogMapSetForbiddenAreas,
+  dogMapSetMarkers,
   type MapEditStroke,
-  type MapForbiddenArea
+  type MapForbiddenArea,
+  type MapMarker,
+  type MapMarkerType
 } from "@/api/dogMap";
 import { SUCCESS } from "@/api/base";
 import { message } from "@/utils/message";
 import { useRenderIcon } from "@/components/ReIcon/src/hooks";
 import EraserIcon from "~icons/ri/eraser-line";
 import ForbiddenIcon from "~icons/ri/forbid-line";
+import MarkerIcon from "~icons/ri/map-pin-line";
 import HandIcon from "~icons/ri/hand";
 import ZoomIn from "~icons/ri/zoom-in-line";
 import ZoomOut from "~icons/ri/zoom-out-line";
@@ -58,7 +67,24 @@ defineOptions({ name: "MapEditorDialog" });
 
 const emit = defineEmits<{ saved: [row: any]; pushed: [row: any] }>();
 
-type Tool = "pan" | "rotate" | "eraser" | "forbidden" | "remove";
+type Tool = "pan" | "rotate" | "eraser" | "forbidden" | "remove" | "marker";
+
+/** 标注点位类型：图标 + 画布上的单字（不依赖 emoji / 外部图资源）。 */
+const MARKER_TYPES: Array<{
+  value: MapMarkerType;
+  label: string;
+  glyph: string;
+  color: string;
+}> = [
+  { value: "trash", label: "垃圾桶", glyph: "桶", color: "#16a34a" },
+  { value: "hydrant", label: "消防栓", glyph: "栓", color: "#2563eb" },
+  { value: "extinguisher", label: "灭火器", glyph: "灭", color: "#dc2626" },
+  { value: "other", label: "其他", glyph: "标", color: "#7c3aed" }
+];
+
+function markerMeta(type: MapMarkerType) {
+  return MARKER_TYPES.find(item => item.value === type) ?? MARKER_TYPES[3];
+}
 
 /** `.map-canvas-wrap` 的 margin（px）：画布在滚动内容里的偏移，算旋转吸附点时要用。 */
 const CANVAS_MARGIN = 12;
@@ -113,6 +139,27 @@ const draftingRect = ref<{
 const areaSaving = ref(false);
 /** 悬停 / 选中的禁止区域：与列表行同一个键（见 `areaKey`），画布据此高亮 */
 const activeAreaKey = ref<string | null>(null);
+
+/**
+ * 标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+ *
+ * **平台独有**：只存数据库（`dog_map_marker`），不写进地图包、不改 `mapHash`，
+ * 也不会被「下发到狗体」带到机器人上。
+ * 列表就是唯一真源（整表替换）：新增的点 `id` 为 0，保存后由服务端回填。
+ */
+const markers = ref<MapMarker[]>([]);
+/** 加载时的标注快照（JSON）：`markerDirty` 与「放弃」都靠它 */
+const markersSnapshot = ref("[]");
+/** 标注的撤销栈（每步一个快照，最多留 30 步） */
+const markerHistory = ref<string[]>([]);
+/** 新放的点用哪个类型 */
+const markerType = ref<MapMarkerType>("trash");
+/** 新放的点带的备注名（「其他」建议填） */
+const markerName = ref("");
+/** 选中 / 悬停的标注（下标，画布与列表联动） */
+const activeMarkerIndex = ref<number | null>(null);
+/** 右侧面板：禁止区域 / 标注点位共用一个位置 */
+const panelTab = ref<"areas" | "markers">("areas");
 
 const canvasRef = ref<HTMLCanvasElement>();
 const viewportRef = ref<HTMLDivElement>();
@@ -206,7 +253,29 @@ const activeAreas = computed<MapForbiddenArea[]>(() => [
 const areaDirty = computed(
   () => pendingAreas.value.length > 0 || removedAreaIds.value.length > 0
 );
-const dirtyAny = computed(() => dirty.value || areaDirty.value);
+/** 标注有没有改动：整表 JSON 比对（新增 / 删除 / 改名都算） */
+const markerDirty = computed(
+  () => JSON.stringify(markers.value) !== markersSnapshot.value
+);
+/** 需要写地图包（橡皮擦 / 禁止区域）的改动 */
+const rasterDirty = computed(() => dirty.value || areaDirty.value);
+const dirtyAny = computed(() => rasterDirty.value || markerDirty.value);
+/**
+ * 「保存」能不能点：
+ * - 橡皮擦 / 禁止区域需要可编辑状态（已发布 / 已归档要先派生新版本）；
+ * - 标注不碰包，已发布 / 已归档也能存。
+ */
+const canSave = computed(
+  () => (rasterDirty.value && canEdit.value) || markerDirty.value
+);
+
+/** 状态行里的「未保存」文案（擦除 / 区域 / 标注分开说，现场好判断该保存什么） */
+const dirtyText = computed(() => {
+  const parts: string[] = [];
+  if (rasterDirty.value) parts.push("擦除 / 禁止区域");
+  if (markerDirty.value) parts.push("标注");
+  return parts.join(" / ");
+});
 
 /** 列表行的稳定键：已保存的用 id，本次新画的用下标（与保存时的排序无关） */
 function areaKey(area: MapForbiddenArea, index: number) {
@@ -260,6 +329,31 @@ const areaRows = computed(() =>
   }))
 );
 
+/** 标注列表行（与画布上的图标同一个下标） */
+const markerRows = computed(() =>
+  markers.value.map((marker, index) => ({
+    marker,
+    index,
+    meta: markerMeta(marker.markerType),
+    coordText: markerCoordText(marker)
+  }))
+);
+
+/**
+ * 标注坐标（米）：与禁止区域同一套换算（PGM 行 0 在图顶，米制 y 要翻过来）。
+ * 没有分辨率 / 原点时退回像素。
+ */
+function markerCoordText(marker: MapMarker) {
+  const resolution = meta.value.resolution;
+  const origin = meta.value.origin;
+  if (!resolution || origin.length < 2) {
+    return `(${Math.round(marker.x)}, ${Math.round(marker.y)}) px`;
+  }
+  const x = origin[0] + marker.x * resolution;
+  const y = origin[1] + ((meta.value.height || 0) - 1 - marker.y) * resolution;
+  return `(${x.toFixed(1)}, ${y.toFixed(1)}) m`;
+}
+
 const brushStyle = computed(() => {
   const size = brushRadius.value * 2 * zoom.value;
   // canvas 是旋转后的坐标系，光标圆要按视图坐标定位（否则 90° 后会跑偏）
@@ -279,6 +373,13 @@ function resetState() {
   pendingAreas.value = [];
   removedAreaIds.value = [];
   activeAreaKey.value = null;
+  markers.value = [];
+  markersSnapshot.value = "[]";
+  markerHistory.value = [];
+  markerType.value = "trash";
+  markerName.value = "";
+  activeMarkerIndex.value = null;
+  panelTab.value = "areas";
   draftingRect.value = null;
   drawing = false;
   currentStroke = null;
@@ -325,6 +426,12 @@ async function load() {
     pendingAreas.value = [];
     removedAreaIds.value = [];
     activeAreaKey.value = null;
+    markers.value = data.markers ?? [];
+    markersSnapshot.value = JSON.stringify(markers.value);
+    markerHistory.value = [];
+    activeMarkerIndex.value = null;
+    if (markers.value.length && !savedAreas.value.length)
+      panelTab.value = "markers";
     await nextTick();
     // el-dialog 内容是懒挂载：等画布真正挂上再画，避免首帧空白
     for (let tries = 0; tries < 5 && !canvasRef.value; tries++) {
@@ -558,6 +665,8 @@ function render() {
   paintDraftingRect(ctx);
   // 序号画在最上层（视图坐标，旋转时不歪）
   paintAreaLabels(ctx);
+  // 标注图标也画在视图坐标里：圆形 + 单字，旋转后依然正着看
+  paintMarkers(ctx);
 }
 
 /** 画一个禁止区域矩形（`rotation` 绕 center，按弧度，栅格坐标系）。 */
@@ -637,6 +746,167 @@ function paintAreaLabels(context: CanvasRenderingContext2D) {
     context.fillText(label, point.x, point.y);
   }
   context.restore();
+}
+
+/**
+ * 在**视图坐标**里画标注点位：彩色圆 + 白色单字（桶 / 栓 / 灭 / 标）。
+ *
+ * 不用 emoji 也不用外部图标资源：现场浏览器字体五花八门，emoji 缺字就是豆腐块。
+ * 圆的半径按 zoom 反向缩放，屏幕上大小恒定；选中的再加一圈深色描边。
+ */
+function paintMarkers(context: CanvasRenderingContext2D) {
+  const list = markers.value;
+  if (!list.length) return;
+  // 画布像素半径 = 屏幕半径 / zoom（屏幕上始终约 10px）；
+  // 只防极端 zoom（框选到 2% / 放大到 1600%）时算出荒谬值
+  const radius = Math.min(Math.max(10 / zoom.value, 1), 400);
+  context.save();
+  context.textAlign = "center";
+  context.textBaseline = "middle";
+  context.lineJoin = "round";
+  for (let index = 0; index < list.length; index++) {
+    const marker = list[index];
+    if (!inRaster(marker)) continue;
+    const meta = markerMeta(marker.markerType);
+    const point = rasterToCanvas(marker);
+    const active = index === activeMarkerIndex.value;
+    context.beginPath();
+    context.arc(point.x, point.y, radius, 0, Math.PI * 2);
+    context.fillStyle = meta.color;
+    context.globalAlpha = active ? 1 : 0.92;
+    context.fill();
+    context.globalAlpha = 1;
+    context.lineWidth = Math.max(radius / 5, 0.6);
+    context.strokeStyle = "rgba(255, 255, 255, 0.95)";
+    context.stroke();
+    if (active) {
+      context.beginPath();
+      context.arc(point.x, point.y, radius * 1.55, 0, Math.PI * 2);
+      context.lineWidth = Math.max(radius / 6, 0.8);
+      context.strokeStyle = "rgba(15, 23, 42, 0.9)";
+      context.stroke();
+    }
+    context.font = `600 ${radius * 1.1}px ui-sans-serif, system-ui, sans-serif`;
+    context.fillStyle = "#ffffff";
+    context.fillText(meta.glyph, point.x, point.y);
+  }
+  context.restore();
+}
+
+/** 画布坐标下命中的标注下标（后画在上，倒着找）；没命中返回 -1。 */
+function markerIndexAtCanvasPoint(point: { x: number; y: number }) {
+  const radius = Math.min(Math.max(12 / zoom.value, 1), 480);
+  for (let index = markers.value.length - 1; index >= 0; index--) {
+    const marker = markers.value[index];
+    const canvasPoint = rasterToCanvas(marker);
+    if (
+      Math.hypot(canvasPoint.x - point.x, canvasPoint.y - point.y) <= radius
+    ) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+/** 推送一次标注快照（新增 / 删除前调），供「撤销」回退。 */
+function pushMarkerHistory() {
+  markerHistory.value.push(JSON.stringify(markers.value));
+  if (markerHistory.value.length > 30) markerHistory.value.shift();
+}
+
+/** 「标注」工具：在图上点一下放一个图标。 */
+function addMarkerAt(event: PointerEvent) {
+  const view = toCanvasPoint(event);
+  const raw = canvasToRasterRaw(view);
+  if (!inRaster(raw)) {
+    message("请点在地图内部（旋转后画布四角是空的）", { type: "info" });
+    return;
+  }
+  pushMarkerHistory();
+  const name = markerName.value.trim();
+  markers.value = [
+    ...markers.value,
+    {
+      id: 0,
+      markerType: markerType.value,
+      markerName: name ? name : undefined,
+      x: Math.round(raw.x * 100) / 100,
+      y: Math.round(raw.y * 100) / 100
+    }
+  ];
+  activeMarkerIndex.value = markers.value.length - 1;
+  panelTab.value = "markers";
+  // 备注名只对刚放的那个生效（否则连续点几下会全叫同一个名字）
+  markerName.value = "";
+  render();
+}
+
+/** 删掉一个标注（保存后才真正从库里消失）。 */
+function removeMarker(index: number) {
+  if (index < 0 || index >= markers.value.length) return;
+  pushMarkerHistory();
+  markers.value = markers.value.filter((_, at) => at !== index);
+  activeMarkerIndex.value = null;
+  render();
+  syncPanelTab();
+}
+
+/** 改一个已有标注的备注名（弹窗输入，一次一笔撤销快照）。 */
+async function renameMarker(index: number) {
+  const marker = markers.value[index];
+  if (!marker) return;
+  try {
+    const { value } = await ElMessageBox.prompt(
+      "标注备注名（留空 = 不写；≤ 40 字）",
+      `修改标注 - ${markerMeta(marker.markerType).label}`,
+      {
+        confirmButtonText: "确定",
+        cancelButtonText: "取消",
+        inputValue: marker.markerName ?? "",
+        inputValidator: input => (input ?? "").length <= 40 || "最多 40 个字"
+      }
+    );
+    const name = (value ?? "").trim();
+    pushMarkerHistory();
+    markers.value = markers.value.map((item, at) =>
+      at === index ? { ...item, markerName: name || undefined } : item
+    );
+    render();
+  } catch {
+    // 取消 / 关闭弹窗：不改
+  }
+}
+
+/** 列表行 hover / 点击：高亮对应图标，点击时顺便滚到视口中心。 */
+function highlightMarker(index: number, focus = false) {
+  activeMarkerIndex.value = index;
+  if (focus) {
+    const viewport = viewportRef.value;
+    const marker = markers.value[index];
+    if (viewport && marker) {
+      const point = rasterToCanvas(marker);
+      viewport.scrollLeft =
+        point.x * zoom.value + CANVAS_MARGIN - viewport.clientWidth / 2;
+      viewport.scrollTop =
+        point.y * zoom.value + CANVAS_MARGIN - viewport.clientHeight / 2;
+    }
+  }
+  render();
+}
+
+/** 面板只剩一种内容时自动切到那一页（删光区域别停在空白页） */
+function syncPanelTab() {
+  if (!areaRows.value.length && markerRows.value.length)
+    panelTab.value = "markers";
+  if (!markerRows.value.length && areaRows.value.length)
+    panelTab.value = "areas";
+}
+
+/** 鼠标离开列表行：取消高亮（画布上的深色描边） */
+function clearMarkerHighlight() {
+  if (activeMarkerIndex.value === null) return;
+  activeMarkerIndex.value = null;
+  render();
 }
 
 /** 某个栅格坐标是否落在区域内（与后端 `point_in_forbidden` 同一套几何）。 */
@@ -896,11 +1166,36 @@ function onPointerDown(event: PointerEvent) {
   // 随后那次 click 的 target 不一定还是 canvas，挂在 click 上会漏。
   if (tool.value === "pan" || tool.value === "remove") {
     if (tool.value === "remove") {
+      if (!canEdit.value && !markers.value.length) return;
+      // 「删除」工具：标注和禁止区域都能点（标注不碰包，已发布也能删）
+      const markerIndex = markerIndexAtCanvasPoint(toCanvasPoint(event));
+      if (markerIndex >= 0) {
+        removeMarker(markerIndex);
+        message("已删除标注（点「保存」后才会落库，可用「撤销」找回）", {
+          type: "info"
+        });
+        return;
+      }
       if (canEdit.value) removeAreaAt(event);
+      else
+        message("该版本已发布 / 已归档，禁止区域不能改（标注仍可删）", {
+          type: "info"
+        });
     } else {
-      // 已发布 / 已归档的图也允许点一下看是哪块
+      // 已发布 / 已归档的图也允许点一下看是哪块 / 哪个标注
+      const markerIndex = markerIndexAtCanvasPoint(toCanvasPoint(event));
+      if (markerIndex >= 0) {
+        panelTab.value = "markers";
+        highlightMarker(markerIndex);
+        return;
+      }
       selectAreaAt(event);
     }
+    return;
+  }
+  if (tool.value === "marker") {
+    // 标注只写数据库：已发布 / 已归档的基线也能加
+    addMarkerAt(event);
     return;
   }
   if (!canEdit.value) return;
@@ -1002,7 +1297,10 @@ function onPointerUp(event: PointerEvent) {
     draftingRect.value = null;
     canvasRef.value?.releasePointerCapture?.(event.pointerId);
     const area = createAreaFromDraft(rect);
-    if (area) pendingAreas.value.push(area);
+    if (area) {
+      pendingAreas.value.push(area);
+      panelTab.value = "areas";
+    }
     render();
     return;
   }
@@ -1047,6 +1345,19 @@ function onViewportPointerMove(event: PointerEvent) {
 }
 
 function undo() {
+  // 先把最近的标注改动退掉（标注有自己的快照栈），再退禁止区域，最后退笔画
+  if (markerHistory.value.length) {
+    const previous = markerHistory.value.pop();
+    if (previous) markers.value = JSON.parse(previous) as MapMarker[];
+    if (
+      activeMarkerIndex.value !== null &&
+      activeMarkerIndex.value >= markers.value.length
+    ) {
+      activeMarkerIndex.value = null;
+    }
+    render();
+    return;
+  }
   // 优先撤销还没保存的禁止区域，再撤销「刚删掉的已有区域」，最后撤销笔画
   if (pendingAreas.value.length) {
     pendingAreas.value.pop();
@@ -1074,6 +1385,7 @@ function removeArea(area: MapForbiddenArea) {
   }
   activeAreaKey.value = null;
   render();
+  syncPanelTab();
 }
 
 /** 一次删掉本次视图里的全部区域（保存后才落盘，撤销 / 放弃都能退回）。 */
@@ -1091,22 +1403,30 @@ function clearAllAreas() {
         .filter((id): id is number => typeof id === "number");
       activeAreaKey.value = null;
       render();
+      syncPanelTab();
     })
     .catch(() => {});
 }
 
 function discard() {
   if (!dirtyAny.value) return;
-  ElMessageBox.confirm("放弃本次尚未保存的擦除 / 禁止区域改动？", "放弃编辑", {
-    type: "warning",
-    confirmButtonText: "放弃",
-    cancelButtonText: "取消"
-  })
+  ElMessageBox.confirm(
+    "放弃本次尚未保存的擦除 / 禁止区域 / 标注改动？",
+    "放弃编辑",
+    {
+      type: "warning",
+      confirmButtonText: "放弃",
+      cancelButtonText: "取消"
+    }
+  )
     .then(() => {
       strokes = [];
       dirty.value = false;
       pendingAreas.value = [];
       removedAreaIds.value = [];
+      markers.value = JSON.parse(markersSnapshot.value) as MapMarker[];
+      markerHistory.value = [];
+      activeMarkerIndex.value = null;
       render();
     })
     .catch(() => {});
@@ -1115,7 +1435,9 @@ function discard() {
 async function save() {
   const row = currentMap.value;
   if (!row?.id || saving.value || areaSaving.value) return;
-  if (!dirty.value && !areaDirty.value) return;
+  if (!canSave.value) return;
+  // 只剩标注时不需要下发狗体：标注不进地图包，下发也不会带上它们
+  const packageChanged = rasterDirty.value;
   saving.value = true;
   try {
     let erasedPixels = 0;
@@ -1154,25 +1476,43 @@ async function save() {
       }
     }
 
-    if (!latest) return;
-    meta.value = {
-      resolution: latest.resolution,
-      origin: latest.origin ?? [],
-      width: latest.width,
-      height: latest.height
-    };
-    await drawBase(latest.image, false);
+    // 标注：只写 `dog_map_marker`，不回图、不改 map_hash、不会同步到狗体
+    let markerCount = markers.value.length;
+    const markersSaved = markerDirty.value;
+    if (markersSaved) {
+      const { code, msg, data } = await dogMapSetMarkers(row.id, markers.value);
+      if (code !== SUCCESS) {
+        message(msg || "标注保存失败", { type: "error" });
+        return;
+      }
+      markers.value = (data ?? []) as MapMarker[];
+      markersSnapshot.value = JSON.stringify(markers.value);
+      markerHistory.value = [];
+      activeMarkerIndex.value = null;
+      markerCount = markers.value.length;
+    }
+
+    if (latest) {
+      meta.value = {
+        resolution: latest.resolution,
+        origin: latest.origin ?? [],
+        width: latest.width,
+        height: latest.height
+      };
+      await drawBase(latest.image, false);
+    }
     render();
     const parts: string[] = [];
     if (erasedPixels) parts.push(`擦除 ${erasedPixels} 个像素`);
     if (activeAreas.value.length)
       parts.push(`禁止区域 ${activeAreas.value.length} 块`);
-    message(
-      `已保存${parts.length ? "：" + parts.join("，") : ""}（map_hash 已更新）`,
-      { type: "success" }
-    );
+    if (markersSaved) parts.push(`标注点位 ${markerCount} 个`);
+    const suffix = latest ? "（map_hash 已更新）" : "（地图包未变）";
+    message(`已保存${parts.length ? "：" + parts.join("，") : ""}${suffix}`, {
+      type: "success"
+    });
     emit("saved", row);
-    confirmPushAfterSave();
+    if (packageChanged) confirmPushAfterSave();
   } finally {
     saving.value = false;
   }
@@ -1188,7 +1528,7 @@ async function pushToDog() {
     });
     return;
   }
-  if (dirtyAny.value) {
+  if (rasterDirty.value) {
     message("还有未保存的擦除 / 禁止区域，请先保存再下发到狗体", {
       type: "warning"
     });
@@ -1222,7 +1562,7 @@ async function pushToDog() {
 function confirmPushAfterSave() {
   if (!canPush.value) return;
   ElMessageBox.confirm(
-    "地图已保存。是否立即下发到狗体并重新载图？下发会覆盖本体上的地图栅格（有 map_edit/ 时只改编辑版，原始地图保持不动），禁止区域也会连同编辑记录一起写回，设备需处于空闲状态。",
+    "地图已保存。是否立即下发到狗体并重新载图？下发会覆盖本体上的地图栅格（有 map_edit/ 时只改编辑版，原始地图保持不动），禁止区域也会连同编辑记录一起写回，设备需处于空闲状态。\n标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）只是平台提示，不会下发到狗体。",
     "下发到狗体",
     { type: "warning", confirmButtonText: "立即下发", cancelButtonText: "稍后" }
   )
@@ -1266,9 +1606,16 @@ defineExpose({ open });
             <el-icon><ForbiddenIcon /></el-icon>
             禁止区域
           </el-radio-button>
-          <el-radio-button value="remove" :disabled="!canEdit">
+          <el-radio-button value="marker">
+            <el-icon><MarkerIcon /></el-icon>
+            标注
+          </el-radio-button>
+          <el-radio-button
+            value="remove"
+            :disabled="!canEdit && !markers.length"
+          >
             <el-icon><DeleteIcon /></el-icon>
-            删区域
+            删除
           </el-radio-button>
           <el-radio-button value="rotate">
             <el-icon><RotateIcon /></el-icon>
@@ -1296,13 +1643,46 @@ defineExpose({ open });
           </span>
         </el-tooltip>
 
+        <template v-if="tool === 'marker'">
+          <el-select
+            v-model="markerType"
+            size="small"
+            style="width: 108px"
+            title="选择要放的标注类型"
+          >
+            <el-option
+              v-for="item in MARKER_TYPES"
+              :key="item.value"
+              :value="item.value"
+              :label="item.label"
+            />
+          </el-select>
+          <el-input
+            v-model="markerName"
+            size="small"
+            style="width: 160px"
+            maxlength="40"
+            clearable
+            placeholder="备注名（可选，≤ 40 字）"
+          />
+          <el-tooltip
+            content="标注只存在平台数据库（dog_map_marker），不写进地图包、不改 map_hash，也不会随「下发到狗体」同步给机器人。已发布 / 已归档的地图也能加。"
+            placement="top"
+          >
+            <span class="marker-hint">
+              在图上点一下放一个 · 已有 {{ markers.length }} 个
+            </span>
+          </el-tooltip>
+        </template>
+
         <el-tooltip
           v-if="tool === 'remove'"
-          content="在图上点一下已有的红色区域就能删掉它（也可以点右侧列表行的「删除」）。保存后栅格才会按建图原图还原；删错了用「撤销」找回。"
+          content="在图上点一下就删掉命中的标注（圆标）或禁止区域；也可以点右侧列表行的「删除」。标记删错了用「撤销」找回，需点「保存」才落库。"
           placement="top"
         >
           <span class="forbidden-hint">
-            在图上点哪块删哪块 · 已有 {{ activeAreas.length }} 块
+            在图上点哪块删哪块 · 区域 {{ activeAreas.length }} / 标注
+            {{ markers.length }}
           </span>
         </el-tooltip>
 
@@ -1386,7 +1766,7 @@ defineExpose({ open });
           size="small"
           type="primary"
           :loading="saving"
-          :disabled="!dirtyAny || !canEdit"
+          :disabled="!canSave"
           @click="save"
           >保存</el-button
         >
@@ -1397,16 +1777,16 @@ defineExpose({ open });
         type="warning"
         show-icon
         :closable="false"
-        title="当前版本已发布 / 已归档，只能预览，不能编辑。"
-        description="需要擦除噪点时，请先在列表中派生出新版本（新版本为草稿），再对新版本编辑。"
+        title="当前版本已发布 / 已归档：栅格与禁止区域只能预览，不能编辑。"
+        description="需要擦除噪点时，请先在列表中派生出新版本（新版本为草稿），再对新版本编辑。标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）不碰地图包，已发布版本也能加。"
       />
       <el-alert
         v-else
         type="info"
         show-icon
         :closable="false"
-        title="橡皮擦与禁止区域只改写编辑版栅格（优先 map_edit/map.pgm），不会改根目录的建图原始地图。"
-        description="保存后已下载过该图的设备需要重新同步地图；分辨率、原点与版本号保持不变。"
+        title="橡皮擦与禁止区域只改写编辑版栅格（优先 map_edit/map.pgm），不会改根目录的建图原始地图；标注只存在平台，不进地图包。"
+        description="保存后已下载过该图的设备需要重新同步地图；分辨率、原点与版本号保持不变；标注不会被「下发到狗体」同步给机器人。"
       />
 
       <div class="map-meta">
@@ -1421,7 +1801,7 @@ defineExpose({ open });
           共享设备：{{ currentMap.sharedDeviceCodes.join("、") }}
         </span>
         <span>版本：{{ currentMap?.mapVersion || "-" }}</span>
-        <span v-if="dirtyAny" class="dirty">有未保存的擦除 / 禁止区域</span>
+        <span v-if="dirtyAny" class="dirty">有未保存的{{ dirtyText }}</span>
       </div>
 
       <div class="map-body">
@@ -1432,7 +1812,8 @@ defineExpose({ open });
             'is-pan': tool === 'pan',
             'is-rotate': tool === 'rotate',
             'is-erase': tool === 'eraser' && canEdit,
-            'is-remove': tool === 'remove' && canEdit
+            'is-remove': tool === 'remove' && (canEdit || markers.length),
+            'is-marker': tool === 'marker'
           }"
           @wheel.prevent="onWheel"
           @pointerdown="onViewportPointerDown"
@@ -1461,10 +1842,18 @@ defineExpose({ open });
           </div>
         </div>
 
-        <div v-if="areaRows.length" class="area-panel">
+        <div v-if="areaRows.length || markerRows.length" class="area-panel">
           <div class="area-panel-head">
-            <span>禁止区域 {{ areaRows.length }} 块</span>
+            <el-radio-group v-model="panelTab" size="small">
+              <el-radio-button value="areas">
+                禁止区域 {{ areaRows.length }}
+              </el-radio-button>
+              <el-radio-button value="markers">
+                标注点位 {{ markerRows.length }}
+              </el-radio-button>
+            </el-radio-group>
             <el-button
+              v-if="panelTab === 'areas'"
               size="small"
               type="danger"
               link
@@ -1473,7 +1862,12 @@ defineExpose({ open });
               >清空</el-button
             >
           </div>
-          <div ref="areaRowsRef" class="area-rows">
+
+          <div
+            v-show="panelTab === 'areas'"
+            ref="areaRowsRef"
+            class="area-rows"
+          >
             <div
               v-for="row in areaRows"
               :key="row.key"
@@ -1499,8 +1893,52 @@ defineExpose({ open });
               >
             </div>
           </div>
+
+          <div v-show="panelTab === 'markers'" class="area-rows">
+            <div
+              v-for="row in markerRows"
+              :key="`marker-${row.index}-${row.marker.id ?? 0}`"
+              class="area-row marker-row"
+              :class="{ active: row.index === activeMarkerIndex }"
+              @mouseenter="highlightMarker(row.index)"
+              @mouseleave="clearMarkerHighlight"
+              @click="highlightMarker(row.index, true)"
+            >
+              <span
+                class="marker-dot"
+                :style="{ backgroundColor: row.meta.color }"
+                >{{ row.meta.glyph }}</span
+              >
+              <span class="text">
+                <span class="size">
+                  {{ row.meta.label }}
+                  <template v-if="row.marker.markerName">
+                    · {{ row.marker.markerName }}
+                  </template>
+                </span>
+                <span class="muted">{{ row.coordText }}</span>
+              </span>
+              <el-button size="small" link @click.stop="renameMarker(row.index)"
+                >改名</el-button
+              >
+              <el-button
+                size="small"
+                type="danger"
+                link
+                @click.stop="removeMarker(row.index)"
+                >删除</el-button
+              >
+            </div>
+          </div>
+
           <div class="area-panel-foot">
-            删除后需点「保存」才会按建图原图还原该块栅格；没保存可用「放弃」整体退回。
+            <template v-if="panelTab === 'areas'">
+              删除后需点「保存」才会按建图原图还原该块栅格；没保存可用「放弃」整体退回。
+            </template>
+            <template v-else>
+              标注只存在平台（dog_map_marker）：不改地图包 /
+              map_hash，也不会被「下发到狗体」同步给机器人。需点「保存」才落库。
+            </template>
           </div>
         </div>
       </div>
@@ -1564,6 +2002,12 @@ defineExpose({ open });
     white-space: nowrap;
   }
 
+  .marker-hint {
+    font-size: var(--dog-font-sm);
+    color: var(--el-color-primary);
+    white-space: nowrap;
+  }
+
   .erase-hint {
     font-size: var(--dog-font-sm);
     color: var(--dog-text-secondary);
@@ -1613,7 +2057,7 @@ defineExpose({ open });
 
 .area-panel {
   display: flex;
-  flex: 0 0 268px;
+  flex: 0 0 300px;
   flex-direction: column;
   max-height: 62vh;
   border: 1px solid var(--el-border-color);
@@ -1622,12 +2066,19 @@ defineExpose({ open });
   .area-panel-head {
     display: flex;
     flex: none;
+    flex-wrap: wrap;
+    gap: 4px;
     align-items: center;
     justify-content: space-between;
     padding: 6px 8px;
     font-size: var(--dog-font-sm);
     font-weight: 600;
     border-bottom: 1px solid var(--el-border-color-lighter);
+
+    :deep(.el-radio-button__inner) {
+      padding: 4px 8px;
+      font-size: var(--dog-font-xs);
+    }
   }
 
   .area-rows {
@@ -1664,6 +2115,21 @@ defineExpose({ open });
       color: #fff;
       background-color: var(--el-color-danger);
       border-radius: 50%;
+    }
+
+    /* 标注行：与画布上的圆标同一套颜色 + 单字 */
+    .marker-dot {
+      display: inline-flex;
+      flex: none;
+      align-items: center;
+      justify-content: center;
+      width: 20px;
+      height: 20px;
+      font-size: var(--dog-font-xs);
+      font-weight: 600;
+      color: #fff;
+      border-radius: 50%;
+      box-shadow: inset 0 0 0 1px rgb(255 255 255 / 60%);
     }
 
     .text {
@@ -1722,6 +2188,10 @@ defineExpose({ open });
   }
 
   &.is-remove {
+    cursor: crosshair;
+  }
+
+  &.is-marker {
     cursor: crosshair;
   }
 

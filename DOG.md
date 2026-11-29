@@ -18,7 +18,7 @@
 | 后端业务代码 | `backend/src/business/dog/{map,media,model,config,statistics,device}/` |
 | 后端路由 | `backend/src/api/routes.rs`（每个子域一个 `dog_*_routes`，统一挂 `require_auth`） |
 | 服务装配 | `backend/src/app.rs` → `App::build_state_with_token_store` |
-| 数据库迁移 | `.../7_create_dog_tables.sql`、`.../19_add_map_file_fields.sql`、`.../22_add_map_baseline_*.sql`、`.../23_add_map_dimensions.sql`、`.../24_drop_retired_dog_tables.sql`、`.../25_drop_command_services_tables.sql`、`.../26_add_map_park.sql`、`.../27_add_device_management.sql`（重建 `dog_device` / `dog_user_device`）、`.../29_add_map_device_code.sql`、`.../31_add_media_origin_fields.sql`（媒体来源字段 + 参数配置预置 `media_picture_dir` / `media_frames`）、`.../32_media_sha_plain_unique_index.sql` + `.../33_media_sha_index_repair.sql`（sha256 去重键用**普通**唯一索引：正式机 sqlite3 3.7 不认 partial index）、`.../34_add_media_capture_switch.sql`（预置 `media_capture_enabled=0`，航点自动采集默认关）、`.../35_add_map_share.sql`（`dog_map_share`：地图分享给其他设备，不用重新建图） |
+| 数据库迁移 | `.../7_create_dog_tables.sql`、`.../19_add_map_file_fields.sql`、`.../22_add_map_baseline_*.sql`、`.../23_add_map_dimensions.sql`、`.../24_drop_retired_dog_tables.sql`、`.../25_drop_command_services_tables.sql`、`.../26_add_map_park.sql`、`.../27_add_device_management.sql`（重建 `dog_device` / `dog_user_device`）、`.../29_add_map_device_code.sql`、`.../31_add_media_origin_fields.sql`（媒体来源字段 + 参数配置预置 `media_picture_dir` / `media_frames`）、`.../32_media_sha_plain_unique_index.sql` + `.../33_media_sha_index_repair.sql`（sha256 去重键用**普通**唯一索引：正式机 sqlite3 3.7 不认 partial index）、`.../34_add_media_capture_switch.sql`（预置 `media_capture_enabled=0`，航点自动采集默认关）、`.../35_add_map_share.sql`（`dog_map_share`：地图分享给其他设备，不用重新建图）、`.../37_add_map_markers.sql`（`dog_map_marker`：垃圾桶 / 消防栓 / 灭火器 / 其他标注，只存平台、不进地图包） |
 | 菜单 | `backend/migrations/p_sys/9_add_dog_menus.sql`、`.../21_remove_retired_dog_menus.sql`、`.../22_remove_command_services_menus.sql`、`.../27_add_device_management_menu.sql` |
 | 前端页面 | `frontend/src/views/dog/{map,media,model,config,device}/` |
 | 前端请求封装 | `frontend/src/api/dog{Map,Media,Model,Config,Statistics,Device}.ts` |
@@ -35,6 +35,7 @@
 | --- | --- | --- |
 | `dog_map` | 地图基线版本 | `map_name`、`map_type`、`file_name`、`file_path`、`file_format`、`file_size`、`remarks`、`user_id`(创建者)、`map_version`、`frame_id`、`crs`、`map_origin`、`resolution`、`floors`、`road_count`、`nogo_count`、`map_status`(草稿/部分标定/已发布/已归档)、`map_hash`(上传时计算的 SHA-256)、`map_width`/`map_height`、`publish_time`、`park_code`/`park_name`(业务园区归属，可选)、`device_code`(上报该地图的设备编号，可选)；地图以 `.zip` 包上传，文件落盘到 `<upload_dir>/maps/`。上传时后端解析 PGM/YAML 并回写 resolution/origin/尺寸/哈希，表单值与包内容冲突会被拒绝。发布后版本不可变 |
 | `dog_map_share` | 地图分享（多对多） | `map_id`(中台 `dog_map.id`)、`device_code`(共享给哪台设备，与 `dog_map.device_code` 同口径)、`user_id`(操作人)；`(map_id, device_code)` 唯一索引覆盖软删除行，重复分享恢复旧行。分享不复制地图包，只让同一张图可被其他设备使用、且其管理者可见 |
+| `dog_map_marker` | 地图标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他） | `map_id`、`marker_type`(`trash`/`hydrant`/`extinguisher`/`other`)、`marker_name`(可选备注名)、`x`/`y`(栅格像素坐标，左上角原点)、`remarks`、`user_id`；**只存平台，不写进地图包、不改 `map_hash`、不随「下发到狗体」同步给本体**（已发布地图也能加）。整表替换：不在提交列表里的软删除 |
 | `dog_model` | 模型 | `model_name`、`model_type`、`file_name`、`file_path`、`file_format`、`file_size`、`remarks` |
 | `dog_media` | 媒体 | `media_name`、`media_type`、`media_path`、`media_size`、`remarks`；迁移 31 起还有来源字段：`device_code`、`park_code`、`plan_id`、`point_index`、`captured_at`、`source`(`ai-patrol`/`manual`)、`sha256`(去重键)。图片落盘 `<upload_dir>/media/<设备>/<计划>/pt<n>/<sha256>.<ext>` |
 | `dog_config` | 参数配置 | `config_name`、`config_value`、`description`；媒体相关预置项：`media_picture_dir`（板端存证目录）、`media_frames`（每航点固定帧数）、`media_capture_enabled`（**巡检到点自动采集总开关，默认 `0` 关**；关着只写告警证据图，不攒训练数据） |
@@ -67,6 +68,8 @@ GET    /api/dogMedia/{id}/file      下载单张原图（attachment；手工登�
 GET    /api/dogMedia/export         批量下载 zip（ids 或筛选条件；原图 + manifest.json；上限 200 张 / 100MB）
 POST   /api/dogMap/{id}/restore       恢复原图：编辑版栅格换回建图原图 + 清空遥控器编辑记录
 POST   /api/dogMap/{id}/forbidden     禁止区域：整表替换（栅格刷占据 + edit_info 同步）
+GET    /api/dogMap/{id}/markers       地图标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他，平台独有）
+POST   /api/dogMap/{id}/markers       设置标注点位：整表替换（不写地图包、不同步狗体）
 POST   /api/dogMap/{id}/edit        橡皮擦：按像素笔画改写包内 model.pgm 噪点
 POST   /api/dogMap/{id}/push        把编辑后的地图下发到狗体（本体）并重新载图
 POST   /api/dogMap/{id}/share       把地图分享给其他设备使用（`deviceCodes` + `mode: append|replace`）
@@ -212,6 +215,31 @@ ROS `model.pgm` 包）时才退回 `model.pgm` / `map.pgm`。编辑只改写编�
   放开：分享给「分配给当前中台账号的设备」的地图，目标设备的管理员在业务控制台里能看到并
   导入，不需要重新建图。业务平台读取前会先探测 `dog_map_share` 是否存在，旧库退回原行为。
 - 删除地图时分享记录一并软删除（`repo.delete` → `delete_shares`）。
+
+### 3.0.3 地图标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）
+
+地图预览 / 编辑弹窗（`MapEditorDialog.vue`）的「标注」工具可以在图上点放提示图标：
+垃圾桶 / 消防栓 / 灭火器 / 其他，仅用于在图上提示「这里有什么」，右侧列表可改备注名、
+定位、删除。
+
+- **只存在平台，不同步给狗体**：标注落 `dog_map_marker`（`map_id` / `marker_type` /
+  `marker_name` / `x` / `y` / `remarks`），**不写进地图包、不改 `map_hash`、
+  也不随「下发到狗体」同步给本体**（本体既不认识也不需要）。所以它和禁止区域
+  有两个关键区别：
+  - **不受地图状态限制**：已发布 / 已归档的基线也能加标注（栅格与禁止区域仍然不可改）；
+  - **保存后不需要下发**：前端只在栅格 / 禁止区域改过时才提示「下发到狗体」。
+- 坐标与禁止区域同口径：**栅格像素坐标**（左上角原点、`y` 向下），前端按
+  `resolution` / `origin` 换算成米展示。服务层按 `dog_map.map_width` / `map_height`
+  校验越界（越界直接 400，不静默裁剪），类型只认 `trash` / `hydrant` /
+  `extinguisher` / `other`。
+- 接口（都要登录，写权限只认地图归属人 / 管理员）：
+  - `GET /api/dogMap/{id}/markers` → `[{ id, markerType, markerName, x, y, remarks }]`；
+  - `POST /api/dogMap/{id}/markers`，请求体 `{ markers: [...] }`，**整表替换**
+    （保留已有 `id`、新增的 `id` 缺省 / 0、不在列表里的软删除）；
+  - `GET /api/dogMap/{id}/image` 也会带回 `markers`，弹窗一次请求拿到底图 +
+    禁止区域 + 标注。
+- 删除地图时标注一并软删除。回归：`tests/business/dog_map_marker_tests.rs`
+  （`markers_never_touch_the_map_package` 就是「不用于狗体同步」那条红线）。
 
 ### 3.0 地图归属园区与上报设备
 

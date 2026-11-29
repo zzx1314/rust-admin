@@ -324,6 +324,11 @@ pub fn dog_map_routes(state: AppState) -> Router<AppState> {
             post(dog_map_handlers::restore_map_handler),
         )
         .route(
+            "/dogMap/{id}/markers",
+            get(dog_map_handlers::list_map_markers_handler)
+                .post(dog_map_handlers::set_map_markers_handler),
+        )
+        .route(
             "/dogMap/{id}/publish",
             post(dog_map_handlers::publish_map_handler),
         )
