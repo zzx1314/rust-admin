@@ -43,6 +43,16 @@ impl From<sqlx::Error> for AppError {
                 tracing::warn!(error = %database, "database unique violation");
                 Self::BadRequest("记录已存在（编号或唯一绑定重复），请检查后重试".to_string())
             }
+            // 外键约束失败 = 「还有别的数据引用它」，是调用方能用动作解决的状态
+            // （删园区前先清掉工单 / 排班等引用），按 400 回可读文案，不要当成 500。
+            // 现场：删 test 园区时 `work_orders.park_id` 还指着它，前端只看到
+            // 「数据库操作失败」，根本看不出是被工单引用了（2026-11-29）。
+            sqlx::Error::Database(database) if database.is_foreign_key_violation() => {
+                tracing::warn!(error = %database, "database foreign key violation");
+                Self::BadRequest(
+                    "这条记录仍被其它数据引用（外键约束），请先处理引用它的记录后重试".to_string(),
+                )
+            }
             other => {
                 tracing::error!(error = %other, "database error");
                 Self::Internal("数据库操作失败".to_string())

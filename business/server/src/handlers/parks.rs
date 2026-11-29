@@ -212,20 +212,15 @@ pub async fn delete_park(
     if !claims.is_admin && park.created_by.map(|uid| uid != claims.sub).unwrap_or(true) {
         return Err(AppError::NotFound("园区不存在".to_string()));
     }
+    // 删园区要先把所有指向它的引用清干净，否则 SQLite 的外键（`work_orders.park_id` /
+    // `shifts.park_id` 是真外键）会直接 `FOREIGN KEY constraint failed` ——
+    // 现场表现是「删 test 园区报数据库操作失败」，而 test 园区下面有 16 条工单。
+    //
+    // 口径：**园区专属的（区域）删掉，跨园区的业务数据（设备 / 任务 / 路线 / 告警 /
+    // 工单 / 排班 / 地图 / 录像 / 照片）保留，只把 `park_id` 清空**——这些是历史与
+    // 审计数据，跟着园区一起删掉等于把现场记录抹了；清空后它们退化成「未归属园区」。
     let mut transaction = state.db.begin().await?;
     sqlx::query("DELETE FROM zones WHERE park_id = ?1")
-        .bind(id)
-        .execute(&mut *transaction)
-        .await?;
-    sqlx::query(
-        "UPDATE devices SET park_id = NULL, zone_id = NULL,
-            status = CASE WHEN status = '离线' THEN '离线' ELSE '待绑定' END
-         WHERE park_id = ?1",
-    )
-    .bind(id)
-    .execute(&mut *transaction)
-    .await?;
-    sqlx::query("UPDATE tasks SET park_id = NULL, zone_id = NULL WHERE park_id = ?1")
         .bind(id)
         .execute(&mut *transaction)
         .await?;
@@ -233,11 +228,27 @@ pub async fn delete_park(
         .bind(id)
         .execute(&mut *transaction)
         .await?;
+    for sql in [
+        "UPDATE devices SET park_id = NULL, zone_id = NULL,
+            status = CASE WHEN status = '离线' THEN '离线' ELSE '待绑定' END
+         WHERE park_id = ?1",
+        "UPDATE tasks SET park_id = NULL, zone_id = NULL WHERE park_id = ?1",
+        "UPDATE routes SET park_id = NULL, zone_id = NULL WHERE park_id = ?1",
+        "UPDATE alerts SET park_id = NULL WHERE park_id = ?1",
+        "UPDATE work_orders SET park_id = NULL WHERE park_id = ?1",
+        "UPDATE shifts SET park_id = NULL, zone_id = NULL WHERE park_id = ?1",
+        "UPDATE map_versions SET park_id = NULL WHERE park_id = ?1",
+        "UPDATE task_recordings SET park_id = NULL WHERE park_id = ?1",
+        "UPDATE task_photos SET park_id = NULL WHERE park_id = ?1",
+    ] {
+        sqlx::query(sql).bind(id).execute(&mut *transaction).await?;
+    }
     let result = sqlx::query("DELETE FROM parks WHERE id = ?1")
         .bind(id)
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
+    tracing::info!("园区 {id} 已删除（关联数据的园字段已清空，历史记录保留）");
     Ok(ApiResponse::ok(result.rows_affected() > 0))
 }
 
