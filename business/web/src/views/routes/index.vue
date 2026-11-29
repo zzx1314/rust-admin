@@ -475,8 +475,22 @@ const zonesOfForm = computed(() =>
   zones.value.filter(zone => zone.parkId === routeForm.parkId)
 );
 
-/** 园区可用的地图基线（含共用的）：归属本园区的 + 园区当前基线。见 `mapsOfPark`。 */
-const mapsOfForm = computed(() => mapsOfPark(routeForm.parkId));
+/** 基本信息编辑：路线**当前**用的地图 / 它当时所属的园区（切换园区后不再当候选保留） */
+const editingMapId = ref<string | null>(null);
+const editingMapParkId = ref<number | null>(null);
+
+/**
+ * 这条路线可选的地图 = 园区**绑定**的地图（含共用别园区的）+ 园区当前基线；
+ * 编辑已有路线时还要把**它现在用的那张**带上，否则下拉会变成空值（见 `mapsOfPark`）。
+ */
+const mapsOfForm = computed(() =>
+  mapsOfPark(
+    routeForm.parkId,
+    editingMapId.value && routeForm.parkId === editingMapParkId.value
+      ? editingMapId.value
+      : null
+  )
+);
 
 const draftMap = computed(() =>
   maps.value.find(item => item.id === draft.value?.mapVersionId) ?? null
@@ -640,27 +654,36 @@ const markerPoints = computed(() => {
  * 不同园区可以共用同一张地图基线——这时基线图的 `parkId` 指向的是别的园区，
  * 只按 `item.parkId === parkId` 筛会把新建路线的版本下拉变空，路线就编不下去了。
  */
-function mapsOfPark(parkId: number | null) {
+/**
+ * 这条路线可用的地图 = 园区**绑定**的地图（`park_map_bindings`）+ 园区当前基线。
+ *
+ * ⚠️ **不再把 `map_versions.park_id` 归属本园区的历史建图并进来**：园区可能认领过 4 张
+ * 老图、只绑了 1 张，新建路线时却列出 4 张让人误选（2026-11-29 金澳国际现场，和园区卡片
+ * 「绑定地图 N」口径对不上）。要用老图就先在「园区管理 → 地图基线绑定（可多选）」里勾上。
+ *
+ * `keepId`：编辑已有路线时把它**当前**的地图带上——那张可能已经不在绑定里了
+ * （绑定被改过 / 老版园区），不下拉里保留就会变成空值、保存时丢掉引用。
+ * 归档的图一律不进候选（新建路线本来也不允许）。
+ */
+function mapsOfPark(parkId: number | null, keepId: string | null = null) {
   if (!parkId) return [];
   const park = parks.value.find(item => item.id === parkId) ?? null;
   const baselineId = park?.mapVersionId ?? null;
-  const baseline = baselineId
-    ? (maps.value.find(map => map.id === baselineId && map.status !== "已归档") ?? null)
-    : null;
-  // 园区**绑定**的地图（可多张，见 `park_map_bindings`）：可能是别的园区的图（共用），
-  // 只按 `parkId === parkId` 筛会把它们漏掉，路线就选不到园区绑定的那几张。
-  const bound = (park?.mapVersionIds ?? [])
-    .filter(id => id !== baseline?.id)
-    .map(id => maps.value.find(map => map.id === id && map.status !== "已归档"))
-    .filter((map): map is MapVersion => Boolean(map));
-  const own = maps.value.filter(
-    item =>
-      item.parkId === parkId &&
-      item.status !== "已归档" &&
-      item.id !== baseline?.id &&
-      !bound.some(map => map.id === item.id)
+  const findUsable = (id: string | null) => {
+    if (!id) return null;
+    const map = maps.value.find(item => item.id === id);
+    return map && map.status !== "已归档" ? map : null;
+  };
+  const baseline = findUsable(baselineId);
+  const boundIds = (park?.mapVersionIds ?? []).filter(
+    id => id !== baselineId && id !== keepId
   );
-  return [...(baseline ? [baseline] : []), ...bound, ...own];
+  const bound = boundIds
+    .map(id => findUsable(id))
+    .filter((map): map is MapVersion => Boolean(map));
+  // 编辑态：当前用的那张（即使已不在绑定里）也要在候选里
+  const kept = keepId && keepId !== baselineId ? findUsable(keepId) : null;
+  return [...(baseline ? [baseline] : []), ...bound, ...(kept ? [kept] : [])];
 }
 
 /** 有可用地图基线（且至少有一张未归档地图）的园区，空状态下用来给出可行引导 */
@@ -1769,6 +1792,8 @@ async function publishRoute() {
 function openNewRoute() {
   const park = preferredPark();
   const parkId = park?.id ?? 1;
+  editingMapId.value = null;
+  editingMapParkId.value = null;
   Object.assign(routeForm, {
     routeName: "",
     parkId,
@@ -1843,6 +1868,10 @@ async function deleteRoute(route: Route) {
 
 function openBaseDialog() {
   if (!draft.value) return;
+  // 记住路线当前用的地图：它可能已经不在园区绑定里（老园区 / 绑定被改过），
+  // 候选里留着才不会把引用清空；换了园区就自然不再保留
+  editingMapId.value = draft.value.mapVersionId ?? null;
+  editingMapParkId.value = draft.value.parkId ?? null;
   Object.assign(routeForm, {
     routeName: draft.value.routeName,
     parkId: draft.value.parkId ?? parks.value[0]?.id ?? 1,
@@ -3162,7 +3191,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>地图基线版本 <em>*</em> · 创建后冻结引用</label>
+          <label>地图版本 <em>*</em> · 创建后冻结引用</label>
           <select v-model="routeForm.mapVersionId" class="select">
             <option value="">该园区无可用基线 · 需先完成建图标定</option>
             <option v-for="map in mapsOfForm" :key="map.id" :value="map.id">
@@ -3170,8 +3199,12 @@ onBeforeUnmount(() => {
               {{ map.sourceId ? ` · 中台 #${map.sourceId}` : "" }}
             </option>
           </select>
+          <div class="rt-hint" style="margin: 6px 0 0">
+            候选 = 这个园区**绑定**的地图（含共用别园区的）+ 默认基线；
+            要把其它图也放进来，去「园区管理 → 编辑园区 → 地图基线绑定（可多选）」勾上。
+          </div>
           <div v-if="!mapsOfForm.length" class="rt-hint" style="margin: 6px 0 0">
-            该园区还没有地图基线，创建后无法编排路线：请到「园区管理」给园区绑定地图后再来。
+            该园区还没有绑定任何地图，创建后无法编排路线：请先到「园区管理」给园区绑定地图。
           </div>
         </div>
         <div class="field">
