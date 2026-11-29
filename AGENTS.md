@@ -457,9 +457,13 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 
 ⚠️ **同一张本体图可能有多条「已发布」的中台记录**（中台按「名字 + 设备」认图，改名上传就是
 另一条：现场 `2026_11_27_09_54_17` v1.0 与 `2026_11_27_09_54_17_1` v1.1 都停在已发布）。
-自愈因此有两条硬规则，缺一个就是每 30s 来回翻：① 候选按**发布时间倒序**，最新一版先占住
-业务行；② 业务行已指向**任一条仍已发布**的中台记录就跳过（`heal_one` 里的 `published` 集合），
-不跟它抢。回归：`tests/map_publish_align.rs::two_published_versions_do_not_flap_the_business_row`。两条硬约束：**发布不因通知失败而失败**
+自愈因此有两条硬规则，缺一个就出问题：① 候选按**发布时间倒序**，最新一版先占住业务行；
+② **只向前走**——业务行当前的链接还指一条已发布记录、且比候选**更新**时才跳过
+（`heal_one` 里的 `published` 表）。放宽成「指向任何已发布就跳过」会让停在旧版上的行永远
+追不上新发布的版本（现象：派生了、发布了，业务平台永远停在 v1.0）；收紧成「不管新旧都改」
+就是每 30s 在两版之间来回翻。回归：
+`tests/map_publish_align.rs::two_published_versions_do_not_flap_the_business_row`（含「旧版上
+向前追」与「追上后不再回头」两段）。两条硬约束：**发布不因通知失败而失败**
 （独立任务 + 只记日志），**自愈只做认得回的那一半**（不凭空造图，那种仍走
 `import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
 `dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
