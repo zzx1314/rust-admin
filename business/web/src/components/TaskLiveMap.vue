@@ -162,7 +162,9 @@ const note = computed(() => {
   <div class="tlm">
     <svg viewBox="0 0 800 460" role="img" aria-label="任务执行实时地图">
       <defs>
-        <!-- 与路线编辑器的 rtarrow 保持同一套尺寸（固定尺寸，不随 line 的 stroke-width 放大） -->
+        <!-- 航段箭头：markerUnits 用 userSpaceOnUse，尺寸不再跟着线的 stroke-width 放大
+             （默认（strokeWidth）下箭头 = 路径尺寸 × 线宽，线宽 3 时会被放大 3 倍）。
+             实时地图不能缩放，所以用 marker 就够；路线编辑器会缩放，那边改成按屏幕尺寸自己画。 -->
         <marker
           id="tlm-arrow"
           markerUnits="userSpaceOnUse"

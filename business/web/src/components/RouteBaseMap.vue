@@ -14,29 +14,6 @@
         <rect width="8" height="8" fill="#fef2f2" />
         <line x1="0" y1="0" x2="0" y2="8" stroke="#fecaca" stroke-width="3" />
       </pattern>
-      <!--
-        航段箭头：markerUnits 用 userSpaceOnUse，尺寸不再跟着线的 stroke-width 放大。
-        默认（strokeWidth）下箭头 = 路径尺寸 × 线宽，线宽 3 时会被放大 3 倍、看着过于粗大，
-        选中航段线宽变 5 时还会更大。
-      -->
-      <marker
-        id="rtarrow"
-        markerUnits="userSpaceOnUse"
-        markerWidth="9"
-        markerHeight="8"
-        refX="6.4"
-        refY="4"
-        orient="auto"
-      >
-        <path
-          d="M1.2 1.2 6.4 4 1.2 6.8"
-          fill="none"
-          stroke="#0284c7"
-          stroke-width="1.3"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
-      </marker>
     </defs>
     <rect width="800" height="460" fill="#f8fafc" />
     <rect width="800" height="460" fill="url(#rtgrid)" />

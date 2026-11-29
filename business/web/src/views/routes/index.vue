@@ -813,6 +813,47 @@ const zoomPct = computed(() => Math.round(zoom.value * 100));
  */
 const markerScale = computed(() => Math.min(1, 1 / zoom.value));
 
+/**
+ * 航段箭头的屏幕尺寸（像素）：与航点圆点同一套反向缩放。
+ *
+ * 以前用 SVG `<marker>`（marker-end），它挂在 `<g class="rt-view" scale(zoom)>` 里，
+ * 放大就跟着一起放大；线段又用了 `vector-effect="non-scaling-stroke"`，
+ * 结果 400% 下是「细线 + 巨大箭头」。marker 没有反向缩放的办法，所以直接按
+ * 画布坐标自己画 chevron，尺寸乘 markerScale（箭头末端始终贴住目标航点圆周）。
+ */
+const LEG_ARROW_LEN = 11;
+/** 箭头尖端离**目标航点圆心**的屏幕距离（圆点半径 10px + 1，正好贴住圆周） */
+const LEG_ARROW_TIP_GAP = 11;
+
+/** 一条航段的箭头路径（画布坐标）；段太短、放不下箭头时返回空串不画 */
+function legArrowPath(
+  a?: { cx: number; cy: number },
+  b?: { cx: number; cy: number }
+) {
+  if (!a || !b) return "";
+  const dx = b.cx - a.cx;
+  const dy = b.cy - a.cy;
+  const len = Math.hypot(dx, dy);
+  if (len < 1) return "";
+  const k = markerScale.value;
+  const size = LEG_ARROW_LEN * k;
+  const tipGap = LEG_ARROW_TIP_GAP * k;
+  // 屏幕上这一段本身就装不下「缺口 + 箭头」（< ~24px）：画出来会从起点那头趋出去，干脆不画
+  if (len * zoom.value < (LEG_ARROW_TIP_GAP + LEG_ARROW_LEN) * 1.1) return "";
+  const ux = dx / len;
+  const uy = dy / len;
+  const tipX = b.cx - ux * tipGap;
+  const tipY = b.cy - uy * tipGap;
+  const baseX = tipX - ux * size;
+  const baseY = tipY - uy * size;
+  // 箭头张开半宽（跟长度成比例，看起来才是同一个箭头）
+  const half = size * 0.5;
+  const px = -uy * half;
+  const py = ux * half;
+  const f = (n: number) => n.toFixed(2);
+  return `M${f(baseX + px)} ${f(baseY + py)} L${f(tipX)} ${f(tipY)} L${f(baseX - px)} ${f(baseY - py)}`;
+}
+
 /** 两个画布点之间在**屏幕上**的像素距离（名称牌 / 徽标是否叠字全看它） */
 function screenGap(
   a?: { cx: number; cy: number },
@@ -2177,9 +2218,20 @@ onBeforeUnmount(() => {
                         :stroke="selType === 'leg' && selIdx === index ? '#f59e0b' : '#0284c7'"
                         :stroke-width="selType === 'leg' && selIdx === index ? 5 : 3"
                         stroke-dasharray="9 7"
-                        marker-end="url(#rtarrow)"
                         :opacity="selType === 'leg' && selIdx === index ? 1 : 0.85"
                         vector-effect="non-scaling-stroke"
+                      />
+                      <!-- 箭头单独画：marker 会跟着画布放大，这里按屏幕尺寸反向缩放 -->
+                      <path
+                        :d="legArrowPath(canvasPoints[index], canvasPoints[index + 1])"
+                        fill="none"
+                        :stroke="selType === 'leg' && selIdx === index ? '#f59e0b' : '#0284c7'"
+                        :stroke-width="selType === 'leg' && selIdx === index ? 2.6 : 2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        :opacity="selType === 'leg' && selIdx === index ? 1 : 0.85"
+                        vector-effect="non-scaling-stroke"
+                        pointer-events="none"
                       />
                       <line
                         class="leg-hit"
