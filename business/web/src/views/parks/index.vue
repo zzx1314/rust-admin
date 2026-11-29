@@ -94,20 +94,42 @@ function mapOf(mapId: string | null | undefined) {
 }
 
 /**
- * 园区名下**绑定的全部地图**：归属本园区的（`map_versions.park_id`，可以有很多版本）
- * 加上园区当前基线。基线可能是别的园区的图（共用同一张基线），这时它不在
- * `parkId === park.id` 里，只按归属筛就会「明明绑着却看不到」。
+ * 园区名下**可用的全部地图** = 绑定表（`Park.mapVersionIds`，可多张，含共用别园区的图）
+ * ∪ 归属本园区的（`map_versions.park_id`）∪ 当前基线。
+ *
+ * 三处都要算，少一处就会出现「编辑里勾了 2 张、外面只显示 1 张」：
+ * - 只算归属（`parkId === park.id`）→ 共用别园区的绑定图看不见；
+ * - 只算基线 → 多绑定等于白绑（2026-11-29 现场就是这个）。
+ *
  * 园区基线只有一个（路线未指定地图时的兜底），这里列的是园区可用的整批地图，
  * 新建巡检路线时能任选一张（与 `routes/index.vue::mapsOfPark` 同一口径）。
  */
 function mapsBoundToPark(parkId: number | null | undefined) {
   if (!parkId) return [];
-  const baselineId = parks.value.find(park => park.id === parkId)?.mapVersionId ?? null;
-  const own = maps.value.filter(item => item.parkId === parkId);
-  const baseline = baselineId ? maps.value.find(item => item.id === baselineId) : null;
-  const list =
-    baseline && !own.some(item => item.id === baseline.id) ? [baseline, ...own] : own;
-  return [...list].sort((a, b) => {
+  const park = parks.value.find(item => item.id === parkId) ?? null;
+  const baselineId = park?.mapVersionId ?? null;
+  // 老数据（迁移 042 之前）没有 `mapVersionIds`：退回「基线这一张」
+  const boundIds =
+    park?.mapVersionIds?.length ?? 0
+      ? park!.mapVersionIds
+      : baselineId
+        ? [baselineId]
+        : [];
+  const seen = new Set<string>();
+  const list: MapVersion[] = [];
+  for (const id of [baselineId, ...boundIds]) {
+    if (!id || seen.has(id)) continue;
+    const map = maps.value.find(item => item.id === id);
+    if (!map) continue;
+    seen.add(id);
+    list.push(map);
+  }
+  for (const map of maps.value) {
+    if (map.parkId !== parkId || seen.has(map.id)) continue;
+    seen.add(map.id);
+    list.push(map);
+  }
+  return list.sort((a, b) => {
     if (a.id === baselineId) return -1;
     if (b.id === baselineId) return 1;
     return (b.publishedAt ?? b.createdAt).localeCompare(a.publishedAt ?? a.createdAt);

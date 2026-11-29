@@ -474,6 +474,20 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
 `dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
 
+**一个园区可以绑多张地图（2026-11-29 起，迁移 042 `park_map_bindings`）**：
+`parks.map_version_id` 仍是**默认基线**（路线没显式指定地图时 `resolve_route_map` 用它兜底，
+园区徽章 `parks.map_status` 也跟着它），多绑定放在新表
+`park_map_bindings(park_id, map_version_id, is_default, sort_order)`：一个园区挂 N 张图，
+其中一张是默认。三条别改坏：① 默认图**必须**是绑定集合的一员（`parks.rs::replace_bindings`
+写绑定表时强制补进来并标 `is_default=1`）；② 请求不带 `mapVersionIds` 时**不动**已有绑定
+（老前端 / 脚本改园区其它字段照样能用），带了就整表替换，**新加的那几张**过
+`resolve_park_map`（中台已发布 + 使用权 + 认领未归属的设备图），**已经绑着的**即使后来被
+中台归档也不卡编辑；③ 地图归属 `map_versions.park_id` 仍是「采集 / 主归属园区」**单值**，
+一张图可以被多个园区绑定（共用），别把它改成多值。前端：园区表单 =「默认基线」单选 +
+「同时绑定到本园区（可多张）」勾选清单；`mapsOfPark`（路线编辑的地图候选）按
+「默认 + 绑定 + 归属园区」合并去重，否则共用的绑定图在路线里选不到。
+回归：`tests/park_map_bindings.rs`。
+
 **中台「标注」点位在业务平台只读展示（2026-11-29 起）**：地图编辑器里的「标注」
 （垃圾桶 / 消防栓 / 灭火器 / 其他）是**中台独有**的数据——存 `dog_map_marker`、
 不写进地图包、也不随「下发到狗体」到本体（见中台迁移 `37_add_map_markers.sql`）。
