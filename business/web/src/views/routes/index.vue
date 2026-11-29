@@ -1008,8 +1008,13 @@ function onCanvasDown(event: PointerEvent) {
   if (!draft.value) return;
   const target = event.target as Element | null;
   const onWaypoint = Boolean(target?.closest?.(".wp-hit"));
+  // 航段命中带 / 「N 项」角标 / 返航角标同样是「可点选的目标」：在它们上面按下左键
+  // **不能**起平移。一旦 `setPointerCapture` 挂在 `<svg>` 上，随后的 click 会按
+  // 「mousedown 与 mouseup 的最近公共祖先」重定向到 `<svg>`，航段上的 `@click.stop`
+  // 永远收不到 —— 表现就是选择模式下航段（含角标）怎么点都选不中，而航点正常。
+  const onLeg = Boolean(target?.closest?.(".leg-hit, .leg-badge"));
   // 中键 / Shift+左键随时可平移；选择模式下空白处左键拖动也平移
-  const panWithLeft = mode.value === "select" && !onWaypoint;
+  const panWithLeft = mode.value === "select" && !onWaypoint && !onLeg;
   const wantPan =
     event.button === 1 || (event.button === 0 && (event.shiftKey || panWithLeft));
   if (!wantPan) return;
@@ -1113,10 +1118,11 @@ function projectOnSegment(
 /**
  * 位置命中的航段。
  *
- * 用几何判定，不用 `.leg-hit` 的命中带：那条 `<line>` 的 `stroke-width: 18` 是
- * **内容像素**，放大到 800% 就是 ±72 屏幕像素，拿它判「点在段上」会把「想追加航点」
- * 统统变成「插到段中间」。闭环返航段（最后一点 → 起点）也会命中，但只用于提示
- * （`onReturn`）：它只参与画布显示与里程估算，真正返航由本体按 `endTaskMode` 规划。
+ * 用几何判定，不用 `.leg-hit` 的命中带：那条 `<line>` 只在「选择」模式渲染（添加模式
+ * 下点线段是**插入航点**），而且它的宽度（18 屏幕像素）比这里的插入判定半径（12 px）
+ * 宽，拿它判「点在段上」会把手抖也算成插点。闭环返航段（最后一点 → 起点）也会命中，
+ * 但只用于提示（`onReturn`）：它只参与画布显示与里程估算，真正返航由本体按
+ * `endTaskMode` 规划。
  */
 function legAt(position: { x: number; y: number }, limit = INSERT_LEG_PX) {
   const data = draft.value?.data;
@@ -2447,10 +2453,12 @@ onBeforeUnmount(() => {
                         :y1="canvasPoints[index].cy"
                         :x2="canvasPoints[index + 1].cx"
                         :y2="canvasPoints[index + 1].cy"
+                        vector-effect="non-scaling-stroke"
                         @click.stop="selectLeg(index)"
                       />
                       <g
                         v-if="screenGap(canvasPoints[index], canvasPoints[index + 1]) >= LEG_BADGE_MIN_GAP"
+                        class="leg-badge"
                         style="cursor: pointer"
                         :transform="`translate(${(canvasPoints[index].cx + canvasPoints[index + 1].cx) / 2},${(canvasPoints[index].cy + canvasPoints[index + 1].cy) / 2 - 17}) scale(${labelScale})`"
                         @click.stop="selectLeg(index)"
@@ -2502,6 +2510,7 @@ onBeforeUnmount(() => {
                       :y1="canvasPoints[draft.data.points.length - 1].cy"
                       :x2="canvasPoints[0].cx"
                       :y2="canvasPoints[0].cy"
+                      vector-effect="non-scaling-stroke"
                       @click.stop="selectLeg(draft.data.legs.length)"
                     />
                     <g
@@ -2511,6 +2520,7 @@ onBeforeUnmount(() => {
                           canvasPoints[0]
                         ) >= LEG_BADGE_MIN_GAP
                       "
+                      class="leg-badge"
                       style="cursor: pointer"
                       :transform="`translate(${(canvasPoints[draft.data.points.length - 1].cx + canvasPoints[0].cx) / 2},${(canvasPoints[draft.data.points.length - 1].cy + canvasPoints[0].cy) / 2 - 2}) scale(${labelScale})`"
                       @click.stop="selectLeg(draft.data.legs.length)"
