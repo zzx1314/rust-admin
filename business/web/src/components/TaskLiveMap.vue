@@ -162,8 +162,24 @@ const note = computed(() => {
   <div class="tlm">
     <svg viewBox="0 0 800 460" role="img" aria-label="任务执行实时地图">
       <defs>
-        <marker id="tlm-arrow" markerWidth="9" markerHeight="9" refX="6" refY="4.5" orient="auto">
-          <path d="M1 1 7 4.5 1 8" fill="none" stroke="#0284c7" stroke-width="1.6" />
+        <!-- 与路线编辑器的 rtarrow 保持同一套尺寸（固定尺寸，不随 line 的 stroke-width 放大） -->
+        <marker
+          id="tlm-arrow"
+          markerUnits="userSpaceOnUse"
+          markerWidth="9"
+          markerHeight="8"
+          refX="6.4"
+          refY="4"
+          orient="auto"
+        >
+          <path
+            d="M1.2 1.2 6.4 4 1.2 6.8"
+            fill="none"
+            stroke="#0284c7"
+            stroke-width="1.3"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
         </marker>
         <pattern id="tlm-grid" width="32" height="32" patternUnits="userSpaceOnUse">
           <path d="M32 0H0V32" fill="none" stroke="#e9eff6" stroke-width="1" />
