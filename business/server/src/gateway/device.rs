@@ -901,6 +901,28 @@ pub(crate) async fn ctrl_preempt_reason(db: &SqlitePool, device_id: &str) -> Str
     }
 }
 
+/// `ctrl_source = 3` 的**可执行指引**（告警正文 / 设备页提示共用）。
+///
+/// 以前只写「请重启本体算法服务」，现场没人知道该在哪台机器上动什么：
+/// 真正该先做的是 `.1`（RK3588 运控机）上的 `robot-launch restart dog_task`
+/// （不动 `motion_control`，腿不掉力），无效再停栈清 `/dev/shm`。
+/// 遥控器那一种就没必要重启算法服务——关电源 / 退出第三方 App 就够了。
+pub(crate) async fn ctrl_preempt_guidance(db: &SqlitePool, device_id: &str) -> String {
+    if recent_capability_busy(db, device_id).await {
+        "处置顺序：① 官方 App / 遥控器上取消未结束的任务；② 平台「本体重连」（只重建设备客户端\
+         到本体的链路）；③ 到运控机 .1 执行 `robot-launch restart dog_task`（不动 motion_control，\
+         腿不掉力，会一并清掉卡死的急停）；④ 仍无效按 deploy/robodog-body.md §4.5 停栈、\
+         清 /dev/shm 再起。本体还在走的话先在平台点「急停」再操作"
+            .to_string()
+    } else {
+        "处置：关闭遥控器电源或按「释放控制」，退出第三方 App；确认遥控器已断电后可在设备抽屉\
+         点「强制接管」（只跳过这一条门禁，急停 / 离线 / SDK 节点 / 姿态照旧拦）。\
+         若遥控器已断电、状态仍是 3，按本体残留任务处理：官方 App 取消任务 → .1 上 \
+         `robot-launch restart dog_task`"
+            .to_string()
+    }
+}
+
 /// 控制源（1315 `ctrl_source`）：写库 + **只在变化时**留痕。
 ///
 /// 心跳是 1Hz，每帧都写告警会把告警中心刷爆，所以先比旧值。
@@ -1008,6 +1030,7 @@ pub(crate) async fn open_control_preempt_alert(
         chrono::Local::now().format("%Y%m%d%H%M%S%3f")
     );
     let reason = ctrl_preempt_reason(db, device_id).await;
+    let guidance = ctrl_preempt_guidance(db, device_id).await;
     let _ = sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
             occurred_at, created_at, dedup_key)
@@ -1019,8 +1042,7 @@ pub(crate) async fn open_control_preempt_alert(
     .bind(&alert_code)
     .bind(format!(
         "设备 {device_id} 上报 1315 ctrl_source=3（控制权不在平台）：{reason}。\
-         平台摇杆与任务下发已暂停：请关闭遥控器电源 / 退出第三方程序，\
-         并在本体上取消残留任务或重启本体算法服务；确认遥控器已断电后可「强制接管」"
+         平台摇杆与任务下发已暂停。{guidance}"
     ))
     .bind(device_id)
     .bind(timestamp)

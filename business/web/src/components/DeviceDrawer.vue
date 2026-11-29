@@ -96,6 +96,9 @@ const canReconnect = computed(
     props.device?.runMode !== "sim"
 );
 
+/** 重启算法服务：设备客户端在线就能点（本体卡死正是它的用途） */
+const canRestartBody = computed(() => online.value && props.device?.runMode !== "sim");
+
 /** 恢复类动作不要求接管、也不受急停/控制权门禁限制（与后端一致） */
 const RECOVERY_ACTIONS = ["clear_emergency_stop", "avoid_on", "avoid_off"];
 function actionDisabled(code: string) {
@@ -235,7 +238,20 @@ async function takeOver() {
   busy.value = true;
   try {
     const res = await deviceApi.takeOver(props.device.id, force);
-    if (res.forced) {
+    // 强制接管是「一键」的，但结果要说清：本体到底交没交出 1204 控制权。
+    // （以前只有 wsDelivered，页面说「已强制接管」、摇杆却不动）
+    if (res.bodyControl && !res.bodyControl.ok) {
+      ElMessage.warning(
+        `接管记录已建立，但本体没交出控制权：${res.bodyControl.message}。` +
+          "请在官方 App 取消残留任务，或到运控机 .1 执行 robot-launch restart dog_task；" +
+          "确认遥控器已断电而状态仍是 3 时按上述本体残留任务处理"
+      );
+    } else if (res.bodyControl?.ok && res.stoppedFirst) {
+      ElMessage.warning(
+        "已强制接管，但本体之前正在移动，平台已先下发急停：摇杆前请先点「解除急停」。" +
+          "若本体卡在残留任务，请到 .1 执行 robot-launch restart dog_task（会一并清掉急停）"
+      );
+    } else if (res.forced) {
       ElMessage.warning(
         res.wsDelivered
           ? "已强制接管（本体仍报 ctrl_source=3）：摇杆无效说明外部控制还在，请确认遥控器已断电"
@@ -249,6 +265,90 @@ async function takeOver() {
     emit("changed");
   } catch (error) {
     ElMessage.error((error as Error).message || "接管失败");
+  } finally {
+    busy.value = false;
+  }
+}
+
+/**
+ * 重启算法服务：在运控机 .1 上执行 `robot-launch restart dog_task`。
+ *
+ * 只在「强制接管也拿不回控制权（ctrl_source=3 + 13897 capability busy）」
+ * 或「急停点了解除但 20 秒回读仍是 true」时用；有任务在跑要二次确认。
+ */
+function reportRestartResult(res: {
+  bodyRestart: { ok: boolean; message: string } | null;
+  bodyRestartError: string | null;
+}) {
+  if (res.bodyRestart?.ok) {
+    ElMessage.success(res.bodyRestart.message || "已重启算法服务，约 10~20 秒生效");
+  } else if (res.bodyRestart) {
+    ElMessage.error(`重启算法服务失败：${res.bodyRestart.message}`);
+  } else {
+    ElMessage.warning(
+      res.bodyRestartError || "已下发，但设备没有回报结果：请到「设备事件」查看客户端日志"
+    );
+  }
+}
+
+async function restartBodyService() {
+  if (!props.device || busy.value) return;
+  const device = props.device;
+  const running = device.status === "执行任务";
+  try {
+    await ElMessageBox.confirm(
+      "将在运控机 .1 上执行 robot-launch restart dog_task" +
+        "（不动 motion_control，腿不掉力，会一并清掉卡死的急停）。" +
+        "重启约 10~20 秒，期间 sdk_node / estop / ctrl_source 会短暂抖动。" +
+        (running ? "⚠️ 设备正在执行任务，重启会打断它。" : "") +
+        "只在「强制接管也拿不回控制权」或「解除急停一直不生效」时使用。",
+      "重启算法服务",
+      {
+        type: "warning",
+        confirmButtonText: "确认重启",
+        cancelButtonText: "取消"
+      }
+    );
+    if (running) {
+      await ElMessageBox.confirm(
+        "设备正在执行任务：重启会立即打断本轮巡检（任务会被判异常）。确认继续？",
+        "再次确认",
+        { type: "warning", confirmButtonText: "仍然重启", cancelButtonText: "取消" }
+      );
+    }
+  } catch {
+    return;
+  }
+  busy.value = true;
+  try {
+    let res;
+    try {
+      res = await deviceApi.restartBodyService(device.id, running);
+    } catch (error) {
+      const message = (error as Error).message || "重启算法服务失败";
+      // 设备状态在这几秒内变成「执行任务」（服务端要求二次确认）：确认后带 force 重试
+      if (running || !message.includes("force")) {
+        ElMessage.error(message);
+        return;
+      }
+      try {
+        await ElMessageBox.confirm(message, "设备正在执行任务", {
+          type: "warning",
+          confirmButtonText: "仍然重启",
+          cancelButtonText: "取消"
+        });
+      } catch {
+        return;
+      }
+      try {
+        res = await deviceApi.restartBodyService(device.id, true);
+      } catch (retryError) {
+        ElMessage.error((retryError as Error).message || "重启算法服务失败");
+        return;
+      }
+    }
+    reportRestartResult(res);
+    emit("changed");
   } finally {
     busy.value = false;
   }
@@ -494,8 +594,10 @@ async function emergencyStop() {
           <AppIcon name="warn" />
           <span>
             本体健康检查未通过：<b>{{ healthIssue || controlIssue }}</b>，遥控与任务下发已暂停。
-            请先等待 SDK 节点就绪 / 解除急停；控制源为 3 时先确认遥控器已断电，
-            并在本体取消残留任务或重启本体算法服务。
+            请先等待 SDK 节点就绪 / 解除急停；控制源为 3 时先确认遥控器已断电；
+            若是本体内残留任务占着导航能力，到运控机 .1 执行
+            <code>robot-launch restart dog_task</code>（不动 motion_control，腿不掉力，
+            会一并清掉卡死的急停）。
           </span>
         </div>
 
@@ -667,8 +769,9 @@ async function emergencyStop() {
                 <AppIcon name="warn" />
                 本体控制权不在平台（ctrl_source=3）：可能是物理遥控器 / 第三方 App，
                 也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。
-                请关遥控器电源、在本体取消残留任务或重启算法服务；确认遥控器已断电而状态还没
-                刷新时，可直接点「强制接管」。
+                请关遥控器电源；残留任务就在官方 App 取消，或到运控机 .1 执行
+                <code>robot-launch restart dog_task</code>（不动 motion_control，腿不掉力）。
+                确认遥控器已断电而状态还没刷新时，可直接点「强制接管」。
               </p>
               <p v-else-if="holding && !gaitReady" class="diag-tip">
                 <AppIcon name="warn" />
@@ -687,6 +790,14 @@ async function emergencyStop() {
               </span>
               <button class="btn sm" :disabled="!canReconnect || busy" @click="reconnectBody">
                 <AppIcon name="refresh" />重连本体链路
+              </button>
+              <button
+                class="btn sm"
+                :disabled="!canRestartBody || busy"
+                title="强制接管也拿不回控制权时的最后一步：在运控机 .1 上重启 dog_task（不动 motion_control，腿不掉力）"
+                @click="restartBodyService"
+              >
+                <AppIcon name="cpu" />重启算法服务
               </button>
             </div>
 

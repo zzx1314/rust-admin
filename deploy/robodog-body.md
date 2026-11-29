@@ -299,7 +299,7 @@ journalctl -u robodog-device-client --since "-5 min" | grep -E 'sdk_node|急停|
 | `estop_software` 一直是 true，点「解除急停」也无效 | 先看 `sdk_node` / `body_online` | 有一个是 false → 1302 根本发不到本体 | 按本节第 1~2 行修链路 |
 | 同上，但 `sdk_node=1` / `body_online=1`，`robot_mode`/`motion_status` 都是 `unknown` | `.1` `dog_task.stdout` | 当天有过 `bad_alloc` / `could not deserialize ROS message on /navigation_state` → `exit code -6` | `.1` `robot-launch restart dog_task`（不动运控，腿不掉力）；无效再按 §4.5 停栈清 `/dev/shm`。详见 §10 |
 | 任务第 1 个点秒失败，报 `navigation aborted: robot reported Failed` | `task_events` 里同一秒的 `设备事件: fault` | `13446 全局规划失败，起点被障碍物占据` / `13377 无有效绕障轨迹` / `13120` `13136` 定位 | **先查起点净空与定位，不是航点**，判读与算法见 §10.8 |
-| `ctrl_source=3` | 平台告警文案 | 伴随 13897/13440 → 本体残留任务；否则 → 遥控器/第三方 App | 前者：官方 App 取消任务 / 重启算法服务；后者：关遥控器电源，必要时「强制接管」 |
+| `ctrl_source=3` | 平台告警文案 | 伴随 13897/13440 → 本体残留任务；否则 → 遥控器/第三方 App | 前者：官方 App 取消任务 → `.1` `robot-launch restart dog_task`（§10.5）；后者：关遥控器电源，必要时「强制接管」 |
 | 任务回 `13897 capability busy` | `.1` `dog_task` / `robot-launch list` | 本体内是否还有未结束任务 | 官方 App 取消任务；或重启本体栈（§4.5，会清掉所有本体任务） |
 | 一直报 `12608 相机无图 / 13382 障碍物检测延迟` | `.234` `robot-launch list` | `perception` egg 是 `stopped`（`perception-seg` 在跑） | 需要视觉避障时再 `robot-launch start perception`，先确认模型路径 |
 | `13504 内部节点异常` | 先修 `sdk_node` 链路 | 常为上下游连带 | 链路恢复后观察是否消失 |
@@ -612,6 +612,9 @@ ssh firefly@192.168.234.1
 ### 10.5 解法（从轻到重）
 
 ```bash
+# ⓪ 平台按钮（2026-11-27 起，优先）：业务控制台 → 设备抽屉 → 链路工具 →「重启算法服务」
+#    设备客户端用 [body]（ssh_host/ssh_user/ssh_password）密码 ssh 到 .1 执行同一句，
+#    回执里带 ssh 退出码 / 输出；有任务在跑会二次确认。密码 = §1.1 的 firefly / firefly。
 # ① 轻：只重启 dog_task（不动 motion_control，腿不会掉力；狗站着也能做）
 ssh firefly@192.168.234.1 'robot-launch restart dog_task'
 #   10~20 秒后平台应看到 estop_software=0、robot_mode=remote
@@ -652,8 +655,12 @@ ssh firefly@192.168.234.1 '
    fault 明细解不出来，平台只能看到 `2 fault(s)` 这种笼统数字。
 3. `Battery error=0x0000020F`（bit0~3 + bit9）**换电池后依然常驻**，需厂商给出位定义；
    它有可能就是急停被反复置上的来源。
-4. 平台文案可以更准：`AL-ESTOP-*` / 「本体动作未生效」现在只说「重启本体算法服务或整机重启」，
-   建议改成「先在 `.1` 执行 `robot-launch restart dog_task`，无效再停栈清 `/dev/shm` 或整机重启」。
+4. 平台文案已改准（2026-11-27）：`AL-ESTOP-*` / 「本体动作未生效」现在直接写
+   「先在 `.1` 执行 `robot-launch restart dog_task`（不动 `motion_control`，腿不掉力），
+   无效再按 §4.5 停栈清 `/dev/shm` 或整机重启」；`ctrl_source=3` 且近 5 分钟有
+   `13897/13440` 时的告警也按同一顺序给指引（官方 App 取消任务 → 本体重连 →
+   `.1` restart `dog_task` → §4.5）。最后一步现在有平台按钮：
+   业务控制台设备抽屉「重启算法服务」（密码 ssh 到 `.1`，配置在客户端 `[body]`）。
 
 ### 10.8 附：为什么「任务第 1 个点秒失败」多半不是航点问题
 

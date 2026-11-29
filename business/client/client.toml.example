@@ -82,6 +82,16 @@ once = false
 # （等价 --map-sync-interval / --no-map-sync；upload = false 时强制为 0）
 sync_interval_secs = 600
 
+[body]
+# 平台「重启算法服务」：强制接管也拿不回控制权时，平台按钮会让客户端在运控机上
+# 执行 robot-launch restart dog_task（不动 motion_control，腿不掉力，会一并清掉急停）。
+# 运控机（RK3588）只开密码登录，所以这里必须能配密码；密码建议走环境变量
+# ROBODOG_BODY_SSH_PASSWORD（写在这里时 --print-config 只打掩码）。
+ssh_host = "192.168.234.1"
+ssh_user = "firefly"
+ssh_password = "firefly"          # 板端出厂默认；现场改过密码必须覆盖
+restart_cmd = "robot-launch restart dog_task"
+
 [simulation]
 # 未接本体（或本体指标缺失）时的模拟值
 battery = 86

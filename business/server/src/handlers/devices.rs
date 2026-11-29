@@ -11,6 +11,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use serde_json::{Value, json};
 use sqlx::{QueryBuilder, SqlitePool};
+use std::time::Duration;
 use tracing::info;
 
 pub(crate) const DEVICE_SELECT: &str = "SELECT d.id, d.device_id, d.model, d.park_id, p.park_name,
@@ -506,6 +507,11 @@ pub async fn send_command(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let device = fetch_device(&state, id).await?;
     auth::ensure_device_access(&state, &claims, &device.device_id).await?;
+    // 「重启算法服务」要等设备的真实回执（ssh 退出码 / 输出），不像其它指令只回
+    // 「已下发」。它也不该过本体健康门禁——本体正是不健康才点它。
+    if payload.command == "重启算法服务" {
+        return restart_body_service(&state, &device, payload.params, &claims.username).await;
+    }
     let result = push_command(
         &state,
         &device,
@@ -515,6 +521,128 @@ pub async fn send_command(
     )
     .await?;
     Ok(ApiResponse::ok(result))
+}
+
+/// 等设备回报「重启算法服务」结果的上限。
+///
+/// 客户端 ssh 自己最多等 45s（`body_restart::RESTART_TIMEOUT`），这里多留 15s
+/// 给 4G / WS 抖动；浏览器侧用 90s 超时（`ops.ts::restartBodyService`）。
+const RESTART_BODY_RESULT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// 「重启算法服务」的请求号（与「接管」同一套 `command_results` 等待表）
+static RESTART_BODY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn restart_body_request_id(device_code: &str) -> String {
+    format!(
+        "body-restart-{device_code}-{}-{}",
+        chrono::Local::now().timestamp_millis(),
+        RESTART_BODY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    )
+}
+
+/// 平台「重启算法服务」：在运控机 `.1` 上 `robot-launch restart dog_task`。
+///
+/// 这是「强制接管也拿不回控制权」时的最后一步（`ctrl_source=3` + `13897 capability
+/// busy` = 本体里残留任务 / `dog_task` 卡死）。与普通指令的区别：
+///
+/// - **不过本体健康门禁**：本体正是不健康才点它（但设备客户端本身必须在线）；
+/// - **有任务在跑时默认拒绝**，必须 `{"force": true}`（控制台二次确认后才会带）；
+/// - **等真实回执**：客户端用密码 ssh 到 `.1` 执行固定命令，把 ssh 退出码 / 输出
+///   带回来（`bodyRestart`），而不是只回一句「已下发」。
+async fn restart_body_service(
+    state: &AppState,
+    device: &Device,
+    params: Option<Value>,
+    operator: &str,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    if device.run_mode.as_deref() == Some("sim") {
+        return Err(AppError::BadRequest(
+            "设备客户端处于模拟模式（未接本体），没有可重启的算法服务".to_string(),
+        ));
+    }
+    if !gateway::is_device_connected(&state.device_connections, &device.device_id).await {
+        return Err(AppError::BadRequest(format!(
+            "设备客户端 {} 未连接，无法下发「重启算法服务」",
+            device.device_id
+        )));
+    }
+    let force = params
+        .as_ref()
+        .and_then(|params| params.get("force"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if device.status == "执行任务" && !force {
+        return Err(AppError::BadRequest(format!(
+            "设备 {} 正在执行任务：重启算法服务会打断它。确认要重启请二次确认（force=true）",
+            device.device_id
+        )));
+    }
+
+    let request_id = restart_body_request_id(&device.device_id);
+    let result_rx = gateway::expect_command_result(&state.command_results, &request_id).await;
+    let dispatched = match push_command(
+        state,
+        device,
+        "重启算法服务",
+        Some(json!({ "force": force, "requestId": request_id })),
+        Some(operator),
+    )
+    .await
+    {
+        Ok(dispatched) => dispatched,
+        Err(error) => {
+            // 没下发成功就别留等待表（否则 60s 后会多打一条「未回报」日志）
+            gateway::cancel_command_result(&state.command_results, &request_id).await;
+            return Err(error);
+        }
+    };
+    if dispatched.get("wsDelivered").and_then(Value::as_bool) != Some(true) {
+        gateway::cancel_command_result(&state.command_results, &request_id).await;
+        return Err(AppError::BadRequest(format!(
+            "「重启算法服务」指令未送达设备 {}，请确认设备客户端在线",
+            device.device_id
+        )));
+    }
+
+    let (body_restart, body_restart_error) = match gateway::wait_command_result(
+        &state.command_results,
+        &request_id,
+        result_rx,
+        RESTART_BODY_RESULT_TIMEOUT,
+    )
+    .await
+    {
+        Ok(result) => {
+            if !result.ok {
+                tracing::warn!(
+                    "device {} 重启算法服务失败: {}",
+                    device.device_id,
+                    result.message
+                );
+            }
+            (
+                Some(json!({ "ok": result.ok, "message": result.message })),
+                None,
+            )
+        }
+        Err(error) => {
+            tracing::warn!(
+                "device {} 重启算法服务未回报结果: {error}",
+                device.device_id
+            );
+            (None, Some(error))
+        }
+    };
+
+    Ok(ApiResponse::ok(json!({
+        "deviceId": device.device_id,
+        "command": "重启算法服务",
+        "dispatchedAt": now(),
+        "wsDelivered": true,
+        "requestId": request_id,
+        "bodyRestart": body_restart,
+        "bodyRestartError": body_restart_error,
+    })))
 }
 
 /// 重新定位：载图并重定位（`4030 op=1`），用于「机器狗不在图上」的恢复。

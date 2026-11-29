@@ -21,10 +21,37 @@ use crate::models::{Device, TeleopRequest};
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::json;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// 接管超时（秒）。超过这个时间没有任何遥控指令，接管自动失效。
 const TELEOP_IDLE_TIMEOUT_SECS: i64 = 120;
+
+/// 强制接管时等待客户端回报 `1204` 结果的上限。
+///
+/// 客户端自己最多等 3s（`take_control` 20 × 150ms），留 3s 给 WS 往返 / 4G 抖动。
+/// 老客户端不回 `command_result` 时也只会多等这一下，不会把 HTTP 请求拖死。
+const TAKEOVER_RESULT_TIMEOUT: Duration = Duration::from_secs(6);
+
+/// 接管请求号：`requestId` 是「设备回执」与「这次接管」唯一的关联键。
+static TAKEOVER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn takeover_request_id(device_id: &str) -> String {
+    format!(
+        "teleop-{device_id}-{}-{}",
+        chrono::Local::now().timestamp_millis(),
+        TAKEOVER_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// 本体是否正在移动（`1315 motion_status`：`walk` / `crawl` / `crawl_walk`）。
+///
+/// 只在「正在走」时给强制接管补急停：抢 RoamerX owner 的瞬间狗还按上一帧速度走，
+/// 是最危险的情况（残留任务 / 遥控器正压着时常见）。
+fn is_moving(motion_status: Option<&str>) -> bool {
+    matches!(motion_status, Some("walk" | "crawl" | "crawl_walk"))
+}
 
 /// 本体动作指令（走智航 1302）
 ///
@@ -55,7 +82,7 @@ const BODY_ACTIONS: [(&str, &str); 11] = [
 ];
 
 /// 允许通过 `/command` 下发的业务指令
-const BUSINESS_COMMANDS: [&str; 14] = [
+const BUSINESS_COMMANDS: [&str; 15] = [
     "开始巡检",
     "暂停任务",
     "继续任务",
@@ -69,6 +96,9 @@ const BUSINESS_COMMANDS: [&str; 14] = [
     // 「本体重连」：让设备客户端退出并由 systemd 重建到本体的连接。
     // 它是运维手段（链路/会话半死时用），不改本体任何状态。
     "本体重连",
+    // 「重启算法服务」：在运控机 `.1` 上 `robot-launch restart dog_task`。
+    // 「强制接管也拿不回控制权」时的最后一步（密码 ssh，见 body_restart）。
+    "重启算法服务",
     // 「同步媒体」：把板端 `/media/media-data/picture` 里的航点 AI 存证图
     // 逐张回传中台「媒体资源」（见 handlers::media::ingest_media）。
     // 参数（`pictureDir` / `frames`）由中台按「参数配置」页组装，这里原样透传给客户端。
@@ -140,7 +170,8 @@ fn ensure_ready_with(device: &Device, allow_ctrl_preempt: bool) -> Result<(), Ap
         return Err(invalid(
             "本体控制权不在平台（1315 ctrl_source=3）：可能是物理遥控器 / 第三方 App，\
              也可能是本体内部残留任务占着导航能力。确认遥控器已断电后可用「强制接管」\
-             只放行摇杆；任务/导航类指令请先在本体取消残留任务或重启本体算法服务",
+             只放行摇杆；若是本体残留任务，任务/导航类指令请先在官方 App 取消任务，\
+             或到运控机 .1 执行 robot-launch restart dog_task（不动 motion_control，腿不掉力）",
         ));
     }
     Ok(())
@@ -249,6 +280,15 @@ async fn log_event(
 ///
 /// 可选 body `{"force": true}`：遥控器断电后本体仍报 `ctrl_source = 3` 时，
 /// 运维二次确认后可强制接管（落库 `teleop_force`，并告知客户端跳过这条门禁）。
+///
+/// 强制接管是「一键」的，但要能说清到底成没成：
+///
+/// 1. 本体还在走（`motion_status = walk/crawl_walk`）时先补一脚急停——
+///    否则抢控制权的瞬间狗会按上一帧速度继续跑。急停是**锁定**的，
+///    停着的时候不发（不然接管完还得先点「解除急停」）；
+/// 2. 下发带 `requestId` 的「远程接管」，等客户端回报 `1204` 的真实结果：
+///    `bodyControl.ok=false` + `owner` 就是「本体没把控制权交出来」，
+///    比只回一个 `wsDelivered=true` 有用得多。
 pub async fn take_over(
     State(state): State<AppState>,
     Path(id): Path<i64>,
@@ -276,6 +316,31 @@ pub async fn take_over(
     // 只在真的越过了 `ctrl_source = 3` 时才保留强制标记；常规路径必须清零，
     // 否则一次强制接管会让这台设备以后永久免疫遥控器抢占检测。
     let force = force && device.ctrl_source == 3;
+
+    // 强制接管的安全前置：本体在走就先急停。
+    let stop_first = force && is_moving(device.motion_status.as_deref());
+    if stop_first {
+        let stopped = gateway::send_command_to_device(
+            &state.device_connections,
+            &device.device_id,
+            "急停",
+            Some(json!({ "action": "emergency_stop" })),
+        )
+        .await;
+        log_event(
+            &state,
+            &device,
+            "强制接管前自动急停".to_string(),
+            format!(
+                "本体 motion_status={} 仍在移动，已先下发急停（1302 cmd=0，wsDelivered={stopped}）。\
+                 急停在固件上是锁定的：摇杆前请先「解除急停」；若本体卡在残留任务，\
+                 按告警指引在 .1 执行 robot-launch restart dog_task 重启算法服务（会一并清掉急停）",
+                device.motion_status.as_deref().unwrap_or("unknown")
+            ),
+        )
+        .await?;
+    }
+
     write_teleop(&state, id, Some(&operator), force).await?;
     log_event(
         &state,
@@ -294,16 +359,86 @@ pub async fn take_over(
 
     // 通知客户端让本体交出控制权；`force` 让客户端也跳过 ctrl_source 门禁，
     // 否则 1304 摇杆会被客户端的门禁拦下（服务端放行也没用）。
+    //
+    // `requestId` 必须登记在发送**之前**：客户端的回执可能比登记先到。
+    let request_id = takeover_request_id(&device.device_id);
+    let result_rx = gateway::expect_command_result(&state.command_results, &request_id).await;
     let delivered = gateway::send_command_to_device(
         &state.device_connections,
         &device.device_id,
         "远程接管",
-        Some(json!({ "operator": operator, "force": force })),
+        Some(json!({
+            "operator": operator,
+            "force": force,
+            "requestId": request_id,
+        })),
     )
     .await;
+    if !delivered {
+        gateway::cancel_command_result(&state.command_results, &request_id).await;
+    }
+
+    // 只有真送进设备连接才等回执；设备离线时 `wsDelivered=false` 已经说明问题。
+    let (body_control, body_control_error) = if delivered {
+        match gateway::wait_command_result(
+            &state.command_results,
+            &request_id,
+            result_rx,
+            TAKEOVER_RESULT_TIMEOUT,
+        )
+        .await
+        {
+            Ok(result) => {
+                let control = result
+                    .data
+                    .as_ref()
+                    .and_then(|data| data.get("bodyControl"));
+                if !result.ok {
+                    warn!(
+                        "device {} 远程接管未取得本体控制权: {}",
+                        device.device_id, result.message
+                    );
+                    log_event(
+                        &state,
+                        &device,
+                        "远程接管未取得本体控制权".to_string(),
+                        format!(
+                            "{}{}。若本体仍报 ctrl_source=3 / 13897 capability busy，\
+                             请先取消本体残留任务或到 .1 执行 robot-launch restart dog_task",
+                            result.message,
+                            control
+                                .and_then(|control| control.get("owner"))
+                                .map(|owner| format!("（当前 owner={owner}）"))
+                                .unwrap_or_default()
+                        ),
+                    )
+                    .await?;
+                }
+                (
+                    Some(json!({
+                        "ok": result.ok,
+                        "message": result.message,
+                        "owner": control.and_then(|control| control.get("owner")).cloned(),
+                        "status": control.and_then(|control| control.get("status")).cloned(),
+                    })),
+                    None,
+                )
+            }
+            Err(error) => {
+                warn!(
+                    "device {} 远程接管未回报 1204 结果: {error}",
+                    device.device_id
+                );
+                (None, Some(error))
+            }
+        }
+    } else {
+        (None, None)
+    };
 
     info!(
-        "device {} teleop taken over by {} (force={force})",
+        "device {} teleop taken over by {} (force={force}, stopFirst={stop_first}, \
+         bodyControl={body_control:?})",
         device.device_id, operator
     );
     Ok(ApiResponse::ok(json!({
@@ -313,6 +448,10 @@ pub async fn take_over(
         "wsDelivered": delivered,
         "forced": force,
         "ctrlSource": device.ctrl_source,
+        "stoppedFirst": stop_first,
+        // `null` 表示设备没有回报（老客户端 / 超时），看 `bodyControlError`
+        "bodyControl": body_control,
+        "bodyControlError": body_control_error,
     })))
 }
 
@@ -484,7 +623,10 @@ fn spawn_estop_readback_check(
                     let content = format!(
                         "设备 {device_code}「{label}」已送达设备连接，但 {ESTOP_VERIFY_TIMEOUT_SECS} 秒内\
                          本体回读没有变成 estop.software={expect}（仍为 {}）：1302 没有被执行。\
-                         请重启本体算法服务或整机重启后再试",
+                         急停位锁在 .1 的 dog_task 里：请先到运控机 .1 执行 \
+                         `robot-launch restart dog_task`（不动 motion_control，腿不掉力；\
+                         现场 2026-11-14 实测 20 秒内恢复）；无效再按 deploy/robodog-body.md §4.5 \
+                         停栈、清 /dev/shm 重起，或整机重启",
                         value != 0
                     );
                     let _ = sqlx::query(
@@ -737,6 +879,30 @@ mod tests {
         let mut no_sdk = device.clone();
         no_sdk.sdk_node_available = Some(false);
         assert!(ensure_holding(&no_sdk, "operator@RD-001").is_err());
+    }
+
+    /// 只有「本体正在走」才补急停：`1315 motion_status` 的移动态。
+    ///
+    /// 急停在固件上是锁定的（`estop.software=true`，要 1302 cmd=1 才解除），
+    /// 停着的时候自动发会把「本来能动的接管」变成「还得先点解除急停」。
+    #[test]
+    fn only_moving_bodies_need_a_safety_stop() {
+        for moving in ["walk", "crawl", "crawl_walk"] {
+            assert!(is_moving(Some(moving)), "{moving} 应算移动");
+        }
+        for still in ["stand_up", "balance_stand", "lie_down", "unknown"] {
+            assert!(!is_moving(Some(still)), "{still} 不该自动急停");
+        }
+        assert!(!is_moving(None), "没上报运动状态时也不要自动急停");
+    }
+
+    /// 接管请求号必须唯一：同一台设备连续两次强制接管不能共用一个 `requestId`
+    #[test]
+    fn takeover_request_ids_are_unique() {
+        let first = takeover_request_id("RD-001");
+        let second = takeover_request_id("RD-001");
+        assert_ne!(first, second);
+        assert!(first.starts_with("teleop-RD-001-"));
     }
 
     #[test]

@@ -703,6 +703,9 @@ pub struct SettingItem {
 #[serde(rename_all = "camelCase")]
 pub struct CommandRequest {
     pub command: String,
+    /// 指令附加参数（目前只有「重启算法服务」用：`{"force": true}` 二次确认）
+    #[serde(default)]
+    pub params: Option<serde_json::Value>,
 }
 
 /// 任务详情页的「呼叫」（人工喊话）。

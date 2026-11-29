@@ -10,7 +10,10 @@ use tokio::sync::mpsc;
 // ─── 业务服务协议（与 server/src/gateway_types.rs 一致） ────────
 
 /// WebSocket 消息信封
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// `Clone` 是给「后台执行的慢指令」用的（如「重启算法服务」要 ssh 45s）：
+/// 主循环不能等它，得把消息 move 进 `tokio::spawn` 再按 requestId 回执。
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct WsMessage {
     pub(crate) msg_type: String,

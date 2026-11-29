@@ -110,6 +110,23 @@ pub const ENV_PHOTO_ENABLED: &str = "ROBODOG_PHOTO_ENABLED";
 /// 航点 AI 识别：板端存证根目录（`detect_jobs`），命中帧在这里，检出告警靠它发证据图
 pub const ENV_AI_JOBS_DIR: &str = "ROBODOG_AI_JOBS_DIR";
 
+/// 「重启算法服务」的 ssh 目标：RK3588 运控机 `.1`（`deploy/robodog-body.md` §1.1）。
+///
+/// `.234` / `.1` **只开密码登录**，平台「强制接管」也拿不回控制权时，最后一步是
+/// 在 `.1` 上 `robot-launch restart dog_task`（不动 motion_control，腿不掉力，
+/// 会一并清掉卡死的急停）。设备客户端跑在 `.246`，正好是能连到 `.1` 的跳板机。
+pub const DEFAULT_BODY_SSH_HOST: &str = "192.168.234.1";
+pub const DEFAULT_BODY_SSH_USER: &str = "firefly";
+/// 运控机出厂默认密码（现场已记录在 `deploy/robodog-body.md` §1.1）。
+/// 现场改过密码的，用 `[body] ssh_password` / `ROBODOG_BODY_SSH_PASSWORD` 覆盖。
+pub const DEFAULT_BODY_SSH_PASSWORD: &str = "firefly";
+/// 只重启 `dog_task`：急停位 / SDK / 1315 状态都由它维护；不动 `motion_control`。
+pub const DEFAULT_BODY_RESTART_CMD: &str = "robot-launch restart dog_task";
+pub const ENV_BODY_SSH_HOST: &str = "ROBODOG_BODY_SSH_HOST";
+pub const ENV_BODY_SSH_USER: &str = "ROBODOG_BODY_SSH_USER";
+pub const ENV_BODY_SSH_PASSWORD: &str = "ROBODOG_BODY_SSH_PASSWORD";
+pub const ENV_BODY_RESTART_CMD: &str = "ROBODOG_BODY_RESTART_CMD";
+
 // ─── 错误类型 ──────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -226,7 +243,25 @@ pub struct FileConfig {
     pub mapping: MappingSection,
     pub simulation: SimulationSection,
     pub ai: AiSection,
+    pub body: BodySection,
     pub log: LogSection,
+}
+
+/// 本体运维通道（平台「重启算法服务」用）。
+///
+/// 密码登录是现场 `.234` / `.1` 的现状，所以这里必须能配密码；`--print-config`
+/// 只打掩码，日志里也绝不出现明文（见 `body_restart`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BodySection {
+    /// 运控机地址，默认 `192.168.234.1`
+    pub ssh_host: Option<String>,
+    /// 登录账号，默认 `firefly`
+    pub ssh_user: Option<String>,
+    /// 登录密码；不推荐写在文件里，优先 `ROBODOG_BODY_SSH_PASSWORD`
+    pub ssh_password: Option<String>,
+    /// 重启命令（固定模板，不接受平台传参），默认 `robot-launch restart dog_task`
+    pub restart_cmd: Option<String>,
 }
 
 /// 航点 AI 识别（板端 Agent）
@@ -641,6 +676,12 @@ pub struct Config {
     /// 航点拍照总开关（`--no-photo` / `ROBODOG_PHOTO_ENABLED=0`）：
     /// 关掉后不再调板端 `/api/photo*`，也不会回传照片。
     pub photo_enabled: bool,
+    /// 运控机 `.1` 的 ssh 目标与重启命令（平台「重启算法服务」用）
+    pub body_ssh_host: String,
+    pub body_ssh_user: String,
+    /// 密码只在 `body_restart` 里用，`redacted_report` 只打掩码
+    pub body_ssh_password: String,
+    pub body_restart_cmd: String,
     /// 业务服务 REST 基地址（默认由 server_url 推导）
     pub api_base: Option<String>,
     /// 业务服务登录账号
@@ -903,6 +944,58 @@ impl Config {
         ])
         .map(|value| value.trim_end_matches('/').to_string());
 
+        // 本体运维通道：平台「重启算法服务」走 .246 → .1 的密码 ssh
+        let body_ssh_host =
+            pick_string([env.get(ENV_BODY_SSH_HOST), file.body.ssh_host.as_deref()])
+                .unwrap_or(DEFAULT_BODY_SSH_HOST)
+                .trim()
+                .to_string();
+        let body_ssh_user =
+            pick_string([env.get(ENV_BODY_SSH_USER), file.body.ssh_user.as_deref()])
+                .unwrap_or(DEFAULT_BODY_SSH_USER)
+                .trim()
+                .to_string();
+        let body_ssh_password = pick_string([
+            env.get(ENV_BODY_SSH_PASSWORD),
+            file.body.ssh_password.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_BODY_SSH_PASSWORD)
+        .to_string();
+        let body_restart_cmd = pick_string([
+            env.get(ENV_BODY_RESTART_CMD),
+            file.body.restart_cmd.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_BODY_RESTART_CMD)
+        .trim()
+        .to_string();
+        // 目标机 / 账号不能有空白（会被拼进 `user@host`）；重启命令是 shell 串，
+        // 本来就含空格（`robot-launch restart dog_task`），只要求非空、单行。
+        for (label, value) in [
+            ("body.ssh_host", body_ssh_host.as_str()),
+            ("body.ssh_user", body_ssh_user.as_str()),
+        ] {
+            if value.is_empty() || value.chars().any(char::is_whitespace) {
+                return Err(ConfigError::Invalid(format!(
+                    "{label} 不能为空 / 不能含空白（收到 {value:?}）"
+                )));
+            }
+        }
+        if body_restart_cmd.is_empty()
+            || body_restart_cmd
+                .chars()
+                .any(|ch| ch == '\n' || ch == '\r' || ch == '\0')
+        {
+            return Err(ConfigError::Invalid(
+                "body.restart_cmd 不能为空 / 不能含换行（只接受单条固定命令）".to_string(),
+            ));
+        }
+        if body_ssh_password.is_empty() {
+            return Err(ConfigError::Invalid(
+                "body.ssh_password 为空：用 ROBODOG_BODY_SSH_PASSWORD 或 [body] ssh_password 配置"
+                    .to_string(),
+            ));
+        }
+
         let api_username = pick_string([
             cli.api_username.as_deref(),
             env.get(ENV_API_USERNAME),
@@ -952,6 +1045,10 @@ impl Config {
             record_enabled,
             speak_enabled,
             photo_enabled,
+            body_ssh_host,
+            body_ssh_user,
+            body_ssh_password,
+            body_restart_cmd,
             api_base,
             api_username,
             api_password,
@@ -1013,6 +1110,10 @@ ai.enabled              = {ai_enabled}
 record.enabled          = {record_enabled}
 speak.enabled           = {speak_enabled}
 photo.enabled           = {photo_enabled}
+body.ssh_host           = {body_ssh_host}
+body.ssh_user           = {body_ssh_user}
+body.ssh_password       = {body_ssh_password}
+body.restart_cmd        = {body_restart_cmd}
 api.base                = {api_base}
 api.username            = {api_username}
 api.password            = {api_password}
@@ -1055,6 +1156,10 @@ log.filter              = {log_filter}",
             record_enabled = self.record_enabled,
             speak_enabled = self.speak_enabled,
             photo_enabled = self.photo_enabled,
+            body_ssh_host = self.body_ssh_host,
+            body_ssh_user = self.body_ssh_user,
+            body_ssh_password = mask(&self.body_ssh_password),
+            body_restart_cmd = self.body_restart_cmd,
             api_base = self.api_base.as_deref().unwrap_or("（按 server.url 推导）"),
             api_username = self.api_username,
             api_password = mask(&self.api_password),

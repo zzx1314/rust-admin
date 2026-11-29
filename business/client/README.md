@@ -268,6 +268,10 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 - 默认读取工作目录下的 `client.toml`；可用 `--config <path>` 或 `ROBODOG_CLIENT_CONFIG` 指定。
 - 默认路径不存在时静默使用默认值；**显式指定**的路径不存在则启动失败。
 - 密钥推荐走环境变量：`server.secret_env` / `api.password_env` 填写变量名，不要写明文。
+- 平台「重启算法服务」的目标机与密码在 `[body]`（`ssh_host` / `ssh_user` /
+  `ssh_password` / `restart_cmd`，默认 `.1` / `firefly` / 出厂密码 /
+  `robot-launch restart dog_task`）；密码优先用 `ROBODOG_BODY_SSH_PASSWORD`，
+  `--print-config` 只打掩码。
 - 未知字段会直接报错（防止 `secrect` 这类拼写错误被忽略），`--print-config` 可核对生效值与来源。
 
 完整字段、默认值与 systemd 示例见
@@ -972,6 +976,7 @@ ssh root@192.168.41.246 'mv /tmp/rdc.new /opt/robodog/client/robodog-device-clie
 | `下发地图` | 从业务平台拉最新地图包 → 写本体文件服务 `map.pgm` / `map.yaml` → 4030 重新载图 |
 | `重新定位` | 4030 载图 + 定位，等 `loc_state` 收敛到 100 |
 | `本体重连` | 原地重建 control/bulkdata（**不退出进程**，平台连接保持），接管、任务、建图进行中会拒绝；120s 内仍连不上才退出交给 systemd |
+| `重启算法服务` | **密码 ssh 到运控机 .1** 执行 `robot-launch restart dog_task`（不动 `motion_control`，腿不掉力，会一并清掉卡死的急停）。「强制接管也拿不回控制权」时的最后一步；本地有巡检在跑时必须带 `force=true`（平台二次确认后才会带）。目标 / 密码 / 固定命令见 `[body]` |
 
 本体动作（`payload.params.action`）除站立/卧倒/急停/灯光外，新增 1302 的三种模式：
 `generic_mode`(60 通用，1304 的 lx/ly 才生效) / `in_place_mode`(61) / `navigation_mode`(62)。
@@ -1024,10 +1029,15 @@ ssh root@192.168.41.246 'mv /tmp/rdc.new /opt/robodog/client/robodog-device-clie
 | 环节 | 行为 |
 | --- | --- |
 | 控制台 | 按钮变成「强制接管」，二次确认「遥控器已关闭」后 `POST /teleop/take {"force": true}` |
-| 服务端 | 落库 `devices.teleop_force = 1`，只跳过 `ctrl_source` 这一条门禁；下发 `command: 远程接管` 时带 `payload.force = true` |
+| 服务端 | 落库 `devices.teleop_force = 1`，只跳过 `ctrl_source` 这一条门禁；本体还在走（`motion_status` = walk/crawl_walk）时先补 `1302 cmd=0` 急停，然后下发 `command: 远程接管`（带 `payload.force = true` 与 `requestId`） |
 | 客户端 | 收到 `force` 后置 `RobotState.teleop_force`，`motion_block_reason_with` 只放行 `ctrl_source`，其余门禁（离线 / `sdk_node` / 急停 / 卧倒）照旧 |
+| 1204 回报 | `command_result.data.bodyControl = { ok, status, message, owner }`（`1205` 原文）；服务端最多等 6s，把结果放进接管响应的 `bodyControl`（`ok=false` + `owner` = 本体没交出控制权），并落一条「远程接管未取得本体控制权」事件 |
 | 心跳 | `heartbeat_ack.teleopForce` 每轮同步，客户端重启后不会再被自己拦下 |
 | 释放 / 超时 / 掉线 | 标记清零，恢复遥控器抢占检测 |
+
+> ⚠️ 自动急停只在「本体确实在走」时发：急停在固件上是**锁定**的（`estop.software=true`，
+> 要 `1302 cmd=1` 才解除）。停着的时候自动发会把「本来能动的接管」变成「还得先点解除急停」。
+> 因此接管响应里有 `stoppedFirst`，控制台据此提示先「解除急停」。
 
 默认（不带 `force`）行为不变：`ctrl_source = 3` 一律拒绝，避免遥控器还在使用时两边抢控制。
 

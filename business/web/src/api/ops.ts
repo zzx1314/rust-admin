@@ -114,6 +114,29 @@ export const deviceApi = {
     }>(`/devices/${id}/command`, { command }),
 
   /**
+   * 重启算法服务：在运控机 .1 上 `robot-launch restart dog_task`
+   * （不动 motion_control，腿不掉力，会一并清掉卡死的急停）。
+   *
+   * 「强制接管也拿不回控制权」时的最后一步：设备客户端用密码 ssh 执行，
+   * 服务端等设备的真实回执（ssh 退出码 / 输出），所以超时给到 90s。
+   * 有任务在跑时必须 `force=true`（页面已二次确认）。
+   */
+  restartBodyService: (id: number, force = false) =>
+    post<{
+      deviceId: string;
+      command: string;
+      dispatchedAt: string;
+      wsDelivered: boolean;
+      requestId: string;
+      bodyRestart: { ok: boolean; message: string } | null;
+      bodyRestartError: string | null;
+    }>(
+      `/devices/${id}/command`,
+      { command: "重启算法服务", params: { force } },
+      90000
+    ),
+
+  /**
    * 重新定位（载图 + 定位，4030）。
    *
    * 不传位姿 = 用上次位姿文件做完整重定位（设备没被搬动时的常规恢复）；
@@ -141,6 +164,16 @@ export const deviceApi = {
       wsDelivered: boolean;
       forced: boolean;
       ctrlSource: number;
+      /** 强制接管时本体正在移动 → 平台已先补发急停（锁定，摇杆前需解除） */
+      stoppedFirst: boolean;
+      /** 1204 的真实结果；`null` = 设备没回报（老客户端 / 超时） */
+      bodyControl: {
+        ok: boolean;
+        message: string;
+        owner?: number | null;
+        status?: number | null;
+      } | null;
+      bodyControlError: string | null;
     }>(`/devices/${id}/teleop/take`, { force }),
   release: (id: number) =>
     post<{ deviceId: string; released: boolean; wsDelivered: boolean }>(

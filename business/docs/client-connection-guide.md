@@ -423,6 +423,10 @@ cargo run -- --print-config      # 查看脱敏后的生效配置
 | `mapping.once` | — | `--map-only` | `false` |
 | `mapping.sync_interval_secs` | `ROBODOG_MAP_SYNC_INTERVAL` | `--map-sync-interval` / `--no-map-sync` | `600`（地图定时**增量**同步：只补平台没有的图；`0` = 关闭；`mapping.upload = false` 时强制关闭） |
 | `simulation.battery` / `position` / `firmware` | — | `--battery` / `--position` / `--firmware` | `86` / `0.0, 0.0` / `Hermes_M_v0.3.2` |
+| `body.ssh_host` | `ROBODOG_BODY_SSH_HOST` | — | `192.168.234.1`（运控机；平台「重启算法服务」用） |
+| `body.ssh_user` | `ROBODOG_BODY_SSH_USER` | — | `firefly` |
+| `body.ssh_password` | `ROBODOG_BODY_SSH_PASSWORD` | — | `firefly`（板端出厂默认，现场改过密码必须覆盖；`--print-config` 打码） |
+| `body.restart_cmd` | `ROBODOG_BODY_RESTART_CMD` | — | `robot-launch restart dog_task`（固定模板，不接受平台传参） |
 | `log.filter` | `RUST_LOG`（优先） | — | `robodog_device_client=info` |
 | 帧落盘（不在 toml 里） | `ROBODOG_FRAME_DUMP` | — | 空（不落盘）；设成文件路径时每帧一行 JSONL |
 

@@ -861,6 +861,25 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 结论是重启 `.1` 的 `dog_task`，不是重启 `.234`）。2026-11-14 那批问题的完整复盘
 （含 `.234`/`.1` 的 `robots_dog_msgs` 版本不一致导致 `dog_task` 崩溃、
 以及**用官方 APK 可以正常执行任务的临时方案**）见 `deploy/robodog-issues-2026-11-14.md`。
+**控制权抢不回来（平台和遥控器都拿不到）先分清是谁占着**：看 `ctrl_source` 与近 5 分钟
+有没有 `13897/13440`——有就是本体残留任务 / 算法节点占着导航能力，不是遥控器。平台
+「强制接管」（`POST /api/devices/{id}/teleop/take {"force":true}`）只跳过 `ctrl_source`
+这一条门禁，不重启本体：本体还在走（`motion_status` = `walk`/`crawl_walk`）时服务端先补
+`1302 cmd=0` 急停（**急停是锁定的**，摇杆前要先「解除急停」；停着时绝不自动发），再等客户端
+回报 `1204` 的真实结果 `bodyControl{ok,status,owner}`（最多 6s）。`ok=false` = 本体没交出
+控制权，平台侧已到极限：**业务控制台设备抽屉「重启算法服务」**
+（`POST /api/devices/{id}/command {"command":"重启算法服务","params":{"force":…}}`
+→ 客户端密码 ssh 到 `.1` 执行 `robot-launch restart dog_task`，不动 `motion_control`、
+腿不掉力、会一并清掉卡死的急停；有任务在跑要 `force`，接口等设备真实回执
+`bodyRestart{ok,message}`，服务端 60s / 浏览器 90s）。目标机与密码在客户端 `[body]`
+（`ssh_host`/`ssh_user`/`ssh_password`/`restart_cmd`，密码优先
+`ROBODOG_BODY_SSH_PASSWORD`，`--print-config` 打码，固定命令不接受平台传参）。
+无效再按 `deploy/robodog-body.md` §4.5 停栈清 `/dev/shm`。
+回归：`business/server/tests/control_source.rs`、
+`business/client/src/zhpro/client.rs::describe_control_failure`、
+`business/client/src/body_restart.rs`（askpass 转义 / 目标校验 / ssh 回执）、
+`business/server/src/handlers/teleop.rs::only_moving_bodies_need_a_safety_stop`。
+
 部署与现场发布流程见 `deploy/README.md`。
 背包机 `.246` 本身（8 个 unit、`/opt/backpack-relay`、`/opt/robodog/client`、
 `/opt/xjpt/backpack_dashboard`、mediamtx 的 7 条 path、`dispatcher.d` 路由脚本、

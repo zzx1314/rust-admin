@@ -53,6 +53,7 @@
 mod agent_relay;
 mod ai_patrol;
 mod body;
+mod body_restart;
 mod dispatch;
 mod handlers;
 mod lights;

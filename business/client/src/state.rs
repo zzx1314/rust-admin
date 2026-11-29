@@ -179,7 +179,10 @@ impl RobotState {
         if self.ctrl_source == Some(3) && !allow_ctrl_preempt {
             return Some(
                 "本体控制权不在平台（ctrl_source=3）：可能是物理遥控器 / 第三方 App，\
-                 也可能是本体内部残留任务占着导航能力；请先结束外部控制或重启本体算法服务"
+                 也可能是本体内部残留任务占着导航能力。先关闭遥控器电源 / 退出第三方 App；\
+                 若是本体残留任务，在官方 App 取消任务，或到运控机（.1）执行 \
+                 `robot-launch restart dog_task`（不动 motion_control，腿不掉力）；\
+                 确认外部控制已断开后可点「强制接管」只放行摇杆"
                     .to_string(),
             );
         }

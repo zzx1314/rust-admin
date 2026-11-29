@@ -1488,7 +1488,8 @@ pub async fn release_nav_capability(client: &ZhProClient, task_id: &str, task_st
     if !wait_body_idle(client, IDLE_WAIT).await {
         warn!(
             "终态任务 {task_id} 补 5002 后 {}s 内本体仍未回到 idle：下一条任务很可能被 \
-             13897 拒；需要在本体取消残留任务或重启本体算法节点",
+             13897 拒；需要在本体取消残留任务，或到运控机 .1 执行 \
+             robot-launch restart dog_task（不动 motion_control，腿不掉力）",
             IDLE_WAIT.as_secs()
         );
     }

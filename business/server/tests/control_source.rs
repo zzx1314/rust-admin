@@ -10,6 +10,8 @@
 //! 4. 控制权回到 APP / SDK 时自动把告警结掉。
 
 use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
 use robodog_ops_server::config::Config;
@@ -22,6 +24,7 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
+use tower::ServiceExt;
 
 const DEVICE_CODE: &str = "RD-002";
 
@@ -449,4 +452,378 @@ async fn body_offline_clears_stale_health_fields() {
     assert_eq!(estop, None, "本体掉线后 estop 应回到未知");
     assert_eq!(motion, None, "本体掉线后运动状态应回到未知");
     assert_eq!(ctrl_source_of(&state).await, 0, "本体掉线后控制源回到未知");
+}
+
+async fn json_body(response: axum::response::Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("读取响应体失败");
+    serde_json::from_slice(&bytes).expect("响应不是合法 JSON")
+}
+
+async fn login(app: &axum::Router) -> String {
+    let request = Request::post("/api/auth/login")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK, "默认账号应能登录");
+    json_body(response).await["data"]["token"]
+        .as_str()
+        .expect("登录响应缺少 token")
+        .to_string()
+}
+
+/// 设备收到的 `command`（服务端把 `remote_command` 归一到 `command`）
+async fn next_command(ws: &mut DeviceWs) -> Value {
+    let deadline = Duration::from_secs(5);
+    tokio::time::timeout(deadline, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
+                    if value["msgType"] == "command" {
+                        return value["payload"].clone();
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => panic!("设备连接异常: {error}"),
+                None => panic!("设备连接已关闭"),
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{deadline:?} 内没有收到 command"))
+}
+
+async fn device_pk(state: &AppState) -> i64 {
+    sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("设备应在台账里")
+}
+
+/// 强制接管是「一键」的，但要能说清到底成没成：
+///
+/// 1. 本体还在走（`motion_status=walk`）时先补急停，避免抢控制权的瞬间狗继续跑；
+/// 2. 等客户端回报 `1204` 的真实结果，把 `bodyControl` 带回中台
+///    （而不是只回一个 `wsDelivered=true`，让运维自己猜为什么摇杆不动）。
+#[tokio::test]
+async fn forced_takeover_stops_first_and_reports_body_control() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    heartbeat_with_payload(
+        &mut ws,
+        json!({
+            "battery": 80,
+            "bodyOnline": true,
+            "mode": "robot",
+            "ctrlSource": 3,
+            "robotMode": "remote",
+            "motionStatus": "walk",
+            "estopSoftware": false,
+            "sdkNodeAvailable": true,
+        }),
+    )
+    .await;
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let id = device_pk(&state).await;
+    let request = Request::post(format!("/api/devices/{id}/teleop/take"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(r#"{"force":true}"#))
+        .unwrap();
+    // 接管接口要等设备回执，先把请求丢到后台再扮演设备
+    let pending = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+
+    let stop = next_command(&mut ws).await;
+    assert_eq!(stop["command"], "急停", "本体在走时应先补急停: {stop}");
+    assert_eq!(stop["params"]["action"], "emergency_stop");
+
+    let takeover = next_command(&mut ws).await;
+    assert_eq!(takeover["command"], "远程接管", "{takeover}");
+    assert_eq!(takeover["params"]["force"], true);
+    let request_id = takeover["params"]["requestId"]
+        .as_str()
+        .expect("远程接管必须带 requestId（平台据此等 1204 结果）")
+        .to_string();
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "command_result",
+            "ts": "2026-01-01 00:00:00",
+            "payload": {
+                "requestId": request_id,
+                "command": "远程接管",
+                "ok": true,
+                "message": "已完全接管（控制权 + 通用模式）",
+                "data": {
+                    "forced": true,
+                    "bodyControl": { "ok": true, "status": 0, "message": "ok", "owner": 17 },
+                },
+            },
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送回执失败");
+
+    let response = pending.await.expect("接管请求任务失败");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["data"]["forced"], true);
+    assert_eq!(body["data"]["stoppedFirst"], true);
+    assert_eq!(body["data"]["bodyControl"]["ok"], true);
+    assert_eq!(body["data"]["bodyControl"]["owner"], 17);
+    assert_eq!(body["data"]["bodyControl"]["status"], 0);
+    assert_eq!(
+        body["data"]["bodyControl"]["message"],
+        "已完全接管（控制权 + 通用模式）"
+    );
+
+    // 事件流要能看出「先急停再接管」，现场复盘才有据可查
+    let titles: Vec<String> = sqlx::query_scalar(
+        "SELECT title FROM task_events WHERE device_id = ?1 AND event_type = 'teleop'
+          ORDER BY id",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(
+        titles.first().map(String::as_str),
+        Some("强制接管前自动急停"),
+        "{titles:?}"
+    );
+}
+
+/// 本体拒绝交出控制权时，回执里的 `bodyControl.ok=false` 与 owner 要带回中台，
+/// 并留一条事件——否则页面只能显示「已强制接管」，运维以为能遥控了。
+#[tokio::test]
+async fn forced_takeover_surfaces_a_rejected_body_control() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    heartbeat_with_payload(
+        &mut ws,
+        json!({
+            "battery": 80,
+            "bodyOnline": true,
+            "mode": "robot",
+            "ctrlSource": 3,
+            "robotMode": "remote",
+            "motionStatus": "stand_up",
+            "estopSoftware": false,
+            "sdkNodeAvailable": true,
+        }),
+    )
+    .await;
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let id = device_pk(&state).await;
+    let request = Request::post(format!("/api/devices/{id}/teleop/take"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(r#"{"force":true}"#))
+        .unwrap();
+    let pending = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+
+    let takeover = next_command(&mut ws).await;
+    assert_eq!(takeover["command"], "远程接管", "{takeover}");
+    assert!(
+        takeover["params"]["requestId"].as_str().is_some(),
+        "远程接管必须带 requestId"
+    );
+    let request_id = takeover["params"]["requestId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "command_result",
+            "ts": "2026-01-01 00:00:00",
+            "payload": {
+                "requestId": request_id,
+                "command": "远程接管",
+                "ok": false,
+                "message": "本体拒绝交出 RoamerX 控制权（status_code=3：capability busy）",
+                "data": {
+                    "forced": true,
+                    "bodyControl": { "ok": false, "status": 3, "message": "capability busy", "owner": 18 },
+                },
+            },
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送回执失败");
+
+    let response = pending.await.expect("接管请求任务失败");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "接管记录仍要建立（便于重试）"
+    );
+    let body = json_body(response).await;
+    assert_eq!(body["data"]["stoppedFirst"], false, "站着的时候不自动急停");
+    assert_eq!(body["data"]["bodyControl"]["ok"], false);
+    assert_eq!(body["data"]["bodyControl"]["owner"], 18);
+    assert!(
+        body["data"]["bodyControl"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("capability busy")
+    );
+
+    let event: Option<String> = sqlx::query_scalar(
+        "SELECT description FROM task_events
+          WHERE device_id = ?1 AND title = '远程接管未取得本体控制权' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap();
+    let event = event.expect("拒绝接管要在事件流留痕");
+    assert!(event.contains("owner=18"), "{event}");
+    assert!(event.contains("robot-launch restart dog_task"), "{event}");
+}
+
+/// 「重启算法服务」= 强制接管也拿不回控制权时的最后一步：
+/// 平台下发后**等设备的真实回执**（客户端在 .1 上 ssh 执行固定命令），
+/// 而不是像普通指令只回「已下发」。
+#[tokio::test]
+async fn restart_body_service_waits_for_the_device_result() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    heartbeat_with_payload(
+        &mut ws,
+        json!({
+            "battery": 80,
+            "bodyOnline": true,
+            "mode": "robot",
+            "ctrlSource": 3,
+            "robotMode": "remote",
+            "motionStatus": "stand_up",
+            "sdkNodeAvailable": true,
+        }),
+    )
+    .await;
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let id = device_pk(&state).await;
+    let request = Request::post(format!("/api/devices/{id}/command"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::from(
+            r#"{"command":"重启算法服务","params":{"force":false}}"#,
+        ))
+        .unwrap();
+    let pending = tokio::spawn(async move { app.oneshot(request).await.unwrap() });
+
+    let command = next_command(&mut ws).await;
+    assert_eq!(command["command"], "重启算法服务", "{command}");
+    // `push_command` 把附加参数再包一层：`payload.params.params`
+    let request_id = command["params"]["params"]["requestId"]
+        .as_str()
+        .unwrap_or_else(|| panic!("重启指令必须带 requestId（平台据此等 ssh 结果）: {command}"))
+        .to_string();
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "command_result",
+            "ts": "2026-01-01 00:00:00",
+            "payload": {
+                "requestId": request_id,
+                "command": "重启算法服务",
+                "ok": true,
+                "message": "已在 firefly@192.168.234.1 执行 `robot-launch restart dog_task`",
+            },
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送回执失败");
+
+    let response = pending.await.expect("重启请求任务失败");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["data"]["wsDelivered"], true);
+    assert_eq!(body["data"]["bodyRestart"]["ok"], true);
+    assert!(
+        body["data"]["bodyRestart"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("robot-launch restart dog_task")
+    );
+}
+
+/// 有任务在跑时默认拒绝（重启会打断本轮巡检），必须带 `force` 二次确认。
+#[tokio::test]
+async fn restart_body_service_needs_force_while_a_task_runs() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    heartbeat(&mut ws, 1).await;
+
+    let id = device_pk(&state).await;
+    sqlx::query("UPDATE devices SET status = '执行任务' WHERE id = ?1")
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/devices/{id}/command"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::from(
+                    r#"{"command":"重启算法服务","params":{"force":false}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST, "有任务时应拒绝");
+    let body = json_body(denied).await;
+    assert!(
+        body["msg"].as_str().unwrap_or_default().contains("force"),
+        "{body}"
+    );
+
+    // 设备客户端不在线时，即使 force 也不能假装「已下发」
+    let (offline_state, _offline_db) = test_state().await;
+    let offline_id = device_pk(&offline_state).await;
+    let offline_app = build_router(offline_state.clone());
+    let offline_token = login(&offline_app).await;
+    let offline = offline_app
+        .oneshot(
+            Request::post(format!("/api/devices/{offline_id}/command"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {offline_token}"))
+                .body(Body::from(
+                    r#"{"command":"重启算法服务","params":{"force":true}}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(offline.status(), StatusCode::BAD_REQUEST);
+    let body = json_body(offline).await;
+    assert!(
+        body["msg"].as_str().unwrap_or_default().contains("未连接"),
+        "{body}"
+    );
 }

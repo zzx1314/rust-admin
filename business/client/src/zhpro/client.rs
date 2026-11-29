@@ -206,6 +206,23 @@ impl SessionInfo {
     }
 }
 
+/// `1205` / `1523` 控制权通知里值得回报给平台的字段。
+///
+/// 平台「强制接管」要能说清 **本体到底有没有把 RoamerX 控制权交出来**：
+/// `ok=false` + `status_code` / `owner` 就是「本体回 1205 拒绝了，owner 还在 18 手里」。
+/// 以前只有一句「获取 RoamerX 控制权超时」，运维看不出是遥控器压着还是本体内部卡住。
+#[derive(Debug, Clone, Default)]
+pub struct ControlNotice {
+    /// 本端当前是否持有 RoamerX 控制权
+    pub owned: bool,
+    /// `1205.status_code`（0 成功；1523 无该字段时按成功处理）
+    pub status_code: u64,
+    /// `1205.message`（失败原因是本体给的原文）
+    pub message: String,
+    /// 通知里的 owner `client_id`（`u32::MAX` = 无人持有）
+    pub owner: Option<u32>,
+}
+
 /// 智航本体客户端：一条 control + 一条 bulkdata
 ///
 /// `bulkdata_tx` / `bulk_bound` 只在 `is_bulk_bound` / `send_bulk` 中使用；
@@ -223,6 +240,8 @@ pub struct ZhProClient {
     bulk_bound: Arc<Mutex<bool>>,
     /// RoamerX 控制权是否持有（4000~5999 白名单外的消息需要）
     control_owned: Arc<Mutex<bool>>,
+    /// 最近一条 1205 / 1523 的原文（`take_control` 失败时回报给平台）
+    last_control_notice: Arc<Mutex<Option<ControlNotice>>>,
     request_timeout: Duration,
     /// 本体链路是否已断（control / bulkdata 任一读循环结束即置 true）
     link_down: watch::Receiver<bool>,
@@ -391,6 +410,7 @@ impl ZhProClient {
             session,
             bulk_bound,
             control_owned: Arc::new(Mutex::new(false)),
+            last_control_notice: Arc::new(Mutex::new(None)),
             request_timeout: REQUEST_TIMEOUT,
             link_down: link_rx,
             #[cfg(test)]
@@ -445,6 +465,7 @@ impl ZhProClient {
     fn spawn_status_watch(&self) {
         let mut rx = self.pushes.subscribe();
         let control_owned = self.control_owned.clone();
+        let last_control_notice = self.last_control_notice.clone();
         let session = self.session.clone();
         tokio::spawn(async move {
             let mut last_modules: Option<String> = None;
@@ -476,11 +497,25 @@ impl ZhProClient {
                         // 1205 在「成功切换 owner」时是**广播**给所有 control 通道客户端的，
                         // 广播里的 client_id 是新的 owner。不比对 client_id 就会把别人的接管
                         // 当成本端拿到控制权，后续 1304/4030/5000 全都没有 owner 被网关丢弃。
-                        apply_control_owner(&env.data, 1, &session, &control_owned).await;
+                        apply_control_owner(
+                            &env.data,
+                            1,
+                            &session,
+                            &control_owned,
+                            &last_control_notice,
+                        )
+                        .await;
                     }
                     T_ROAMER_CONTROL_NOTIFY => {
                         // 1523 是控制权变更推送（无 status_code），同样只看 client_id
-                        apply_control_owner(&env.data, 0, &session, &control_owned).await;
+                        apply_control_owner(
+                            &env.data,
+                            0,
+                            &session,
+                            &control_owned,
+                            &last_control_notice,
+                        )
+                        .await;
                     }
                     T_GATEWAY_ERROR => {
                         error!("网关传输层错误: {}", str_field(&env.data, "message"));
@@ -751,6 +786,8 @@ impl ZhProClient {
         if *self.control_owned.lock().await {
             return Ok(());
         }
+        // 清掉上一轮的 1205 原文：否则这次超时会把「上一次的失败原因」报给平台
+        *self.last_control_notice.lock().await = None;
         let msg_id = self.next_msg_id();
         let env = Envelope::request(T_TAKE_CONTROL, msg_id, empty());
         let text = env.to_text();
@@ -767,7 +804,43 @@ impl ZhProClient {
             }
         }
         *self.control_owned.lock().await = false;
-        Err("获取 RoamerX 控制权超时".to_string())
+        Err(describe_control_failure(
+            self.last_control_notice.lock().await.clone().as_ref(),
+        ))
+    }
+
+    /// 最近一条 1205 / 1523 控制权通知（平台「强制接管」据此展示真实结果）。
+    pub async fn control_notice(&self) -> Option<ControlNotice> {
+        self.last_control_notice.lock().await.clone()
+    }
+}
+
+/// 1204 没拿到控制权时的可读原因。
+///
+/// 本体回 1205 拒绝（`status_code != 0`）时把本体原文与当前 owner 带出来，
+/// 平台才能区分「遥控器/别的客户端压着」与「本体内部卡住什么都不给」。
+fn describe_control_failure(notice: Option<&ControlNotice>) -> String {
+    match notice {
+        Some(notice) if notice.status_code != 0 => {
+            let owner = notice
+                .owner
+                .map(|owner| format!("，当前 owner client_id={owner}"))
+                .unwrap_or_default();
+            format!(
+                "本体拒绝交出 RoamerX 控制权（status_code={}：{}）{owner}",
+                notice.status_code,
+                if notice.message.trim().is_empty() {
+                    "无附加说明"
+                } else {
+                    notice.message.trim()
+                }
+            )
+        }
+        Some(notice) if !notice.owned => notice
+            .owner
+            .map(|owner| format!("获取 RoamerX 控制权超时：控制权仍在 client_id={owner} 手里"))
+            .unwrap_or_else(|| "获取 RoamerX 控制权超时（本体未回 1205）".to_string()),
+        _ => "获取 RoamerX 控制权超时（本体未回 1205）".to_string(),
     }
 }
 
@@ -778,44 +851,61 @@ impl ZhProClient {
 /// 1304/4030/5000 全都没有 owner 被网关丢弃——现场就是「接管成功但不动」。
 ///
 /// `default_status` 用于没有 `status_code` 字段的消息（`1523` 按成功处理）。
+///
+/// `last_notice` 记下原文：`take_control` 超时后要靠它告诉平台「本体拒绝了，owner 是谁」。
 async fn apply_control_owner(
     data: &Value,
     default_status: u64,
     session: &Arc<Mutex<SessionInfo>>,
     control_owned: &Arc<Mutex<bool>>,
+    last_notice: &Arc<Mutex<Option<ControlNotice>>>,
 ) {
     let status = data
         .get("status_code")
         .and_then(Value::as_u64)
         .unwrap_or(default_status);
-    if status != 0 {
-        *control_owned.lock().await = false;
-        warn!("获取 RoamerX 控制权失败: {}", str_field(data, "message"));
-        return;
-    }
-
     let owner = data
         .get("client_id")
         .and_then(Value::as_u64)
         .map(|value| value as u32);
+    let message = str_field(data, "message");
+    let record = |owned: bool| ControlNotice {
+        owned,
+        status_code: status,
+        message: message.clone(),
+        owner,
+    };
+    if status != 0 {
+        *last_notice.lock().await = Some(record(false));
+        *control_owned.lock().await = false;
+        warn!("获取 RoamerX 控制权失败: {message}");
+        return;
+    }
+
     let me = session.lock().await.client_id;
     match owner {
         // 缺字段（老固件）：保持原语义，按「申请者拿到了」处理
         None => {
+            // 先写原文再置 owned：`take_control` 一看到 owned=true 就返回，
+            // 调用方紧接着读 `control_notice()`，顺序反了会读到 None。
+            *last_notice.lock().await = Some(record(true));
             *control_owned.lock().await = true;
             info!("收到控制权通知但无 client_id，按本端取得处理");
         }
         Some(owner) if owner == u32::MAX => {
+            *last_notice.lock().await = Some(record(false));
             *control_owned.lock().await = false;
             warn!("RoamerX 控制权已释放（无 owner），下次操作会重新发 1204");
         }
         // 握手还没落地（client_id 未知）时不误判：宁可当成本端，
         // 否则首次接管会被自己的通知清掉标记而空等 3s
         Some(owner) if me == 0 || owner == me => {
+            *last_notice.lock().await = Some(record(true));
             *control_owned.lock().await = true;
             info!("已取得 RoamerX 控制权: client_id={owner}（本端 {me}）");
         }
         Some(owner) => {
+            *last_notice.lock().await = Some(record(false));
             *control_owned.lock().await = false;
             warn!("RoamerX 控制权已切换到其他客户端: client_id={owner}（本端 {me}）");
         }
@@ -1033,20 +1123,25 @@ mod tests {
     async fn control_notify_only_trusts_own_client_id() {
         let session = session_of(17);
         let owned = Arc::new(Mutex::new(false));
+        let notice = Arc::new(Mutex::new(None));
 
         let own = json!({ "status_code": 0, "client_id": 17 });
-        apply_control_owner(&own, 1, &session, &owned).await;
+        apply_control_owner(&own, 1, &session, &owned, &notice).await;
         assert!(*owned.lock().await);
 
         // 别的客户端（官方 APP / 另一个平台）把控制权抢走
         let other = json!({ "status_code": 0, "client_id": 18 });
-        apply_control_owner(&other, 1, &session, &owned).await;
+        apply_control_owner(&other, 1, &session, &owned, &notice).await;
         assert!(!*owned.lock().await);
 
         // 1205 明确失败
-        let failed = json!({ "status_code": 3, "client_id": 17 });
-        apply_control_owner(&failed, 1, &session, &owned).await;
+        let failed = json!({ "status_code": 3, "client_id": 17, "message": "sdk busy" });
+        apply_control_owner(&failed, 1, &session, &owned, &notice).await;
         assert!(!*owned.lock().await);
+        let recorded = notice.lock().await.clone().expect("失败也要留原文");
+        assert_eq!(recorded.status_code, 3);
+        assert_eq!(recorded.owner, Some(17));
+        assert_eq!(recorded.message, "sdk busy");
     }
 
     /// 1523 没有 status_code，owner 为 UINT32_MAX 表示无人持权（按释放处理）
@@ -1054,13 +1149,33 @@ mod tests {
     async fn control_change_notify_handles_release() {
         let session = session_of(17);
         let owned = Arc::new(Mutex::new(true));
+        let notice = Arc::new(Mutex::new(None));
 
         let own = json!({ "client_id": 17 });
-        apply_control_owner(&own, 0, &session, &owned).await;
+        apply_control_owner(&own, 0, &session, &owned, &notice).await;
         assert!(*owned.lock().await);
 
         let released = json!({ "client_id": u32::MAX });
-        apply_control_owner(&released, 0, &session, &owned).await;
+        apply_control_owner(&released, 0, &session, &owned, &notice).await;
         assert!(!*owned.lock().await);
+    }
+
+    /// 1204 被拒时要把本体的 status/message 与当前 owner 带回平台，
+    /// 不能只报一句「超时」（分不清是遥控器压着还是本体内部卡住）。
+    #[test]
+    fn control_failure_carries_status_and_owner() {
+        let rejected = ControlNotice {
+            owned: false,
+            status_code: 3,
+            message: "capability busy".to_string(),
+            owner: Some(18),
+        };
+        let text = describe_control_failure(Some(&rejected));
+        assert!(text.contains("status_code=3"), "{text}");
+        assert!(text.contains("capability busy"), "{text}");
+        assert!(text.contains("client_id=18"), "{text}");
+
+        let no_notice = describe_control_failure(None);
+        assert!(no_notice.contains("超时"), "{no_notice}");
     }
 }

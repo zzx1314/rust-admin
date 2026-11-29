@@ -7,7 +7,8 @@
 
 use robodog_device_client::config::{
     CliArgs, Config, ConfigError, DEFAULT_API_PASSWORD, DEFAULT_MAP_ROOT, DEFAULT_ROBOT_HOST,
-    DEFAULT_SERVER_URL, ENV_ROAD_NETWORK, ENV_SN_PATH, EnvConfig, FileConfig,
+    DEFAULT_SERVER_URL, ENV_BODY_SSH_PASSWORD, ENV_ROAD_NETWORK, ENV_SN_PATH, EnvConfig,
+    FileConfig,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -645,4 +646,39 @@ fn map_sync_interval_defaults_and_overrides() {
         config.map_sync_interval_secs, 0,
         "upload_map=false 时定时同步必须一并关闭"
     );
+}
+
+/// 平台「重启算法服务」的 ssh 目标：`[body]` + 环境变量覆盖，密码只打掩码
+#[test]
+fn body_restart_target_resolves_and_password_is_masked() {
+    let path = write_config(
+        r#"
+[body]
+ssh_host = "10.0.0.9"
+ssh_user = "ops"
+ssh_password = "s3cret"
+restart_cmd = "robot-launch restart dog_task"
+"#,
+    );
+
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert_eq!(config.body_ssh_host, "10.0.0.9");
+    assert_eq!(config.body_ssh_user, "ops");
+    assert_eq!(config.body_ssh_password, "s3cret");
+    assert_eq!(config.body_restart_cmd, "robot-launch restart dog_task");
+
+    let report = config.redacted_report();
+    assert!(
+        !report.contains("s3cret"),
+        "生效配置不能打出明文密码：{report}"
+    );
+    assert!(report.contains("body.ssh_host"), "{report}");
+
+    // 环境变量优先于文件（现场改密码不用改 client.toml）
+    let config = load_file(
+        &path,
+        EnvConfig::default().with(ENV_BODY_SSH_PASSWORD, "from-env"),
+        CliArgs::default(),
+    );
+    assert_eq!(config.body_ssh_password, "from-env");
 }

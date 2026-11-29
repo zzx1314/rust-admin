@@ -974,7 +974,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 （由场景 + 类别自动生成，存库仍是 `param`），读不到目录时才让人手填关键词。改完**原地覆盖那一条**，不重排顺序、不产生重复记录，撤销栈里只留
 一条快照。要换类型或删掉重配也行，改完记得点「保存」把草稿写回路线。
 
-### 到点朝向：默认「朝向下一个航点」自动算（`headingMode`，2026-11-28）
+### 到点朝向：默认「朝向下一个航点」自动算（`headingMode`，2026-11-27）
 
 `points[].heading` 是**到点后整只狗要转到的偏航角**（度，0° = 地图 +X，逆时针为正；
 下发为本体路径点的 `orientation` 四元数，不是云台）。问题在于这个 0° 是**建图出发时的
@@ -1537,6 +1537,20 @@ POST /api/devices/{id}/teleop/take
 客户端侧同样带 `force`（`command` 的 `payload.force`），否则客户端自己的门禁会把
 1304 摇杆拦下——服务端放行也没用。
 
+**强制接管是「一键」的，但要能说清到底成没成**（2026-11-27 起）：
+
+1. **本体在走就先急停**：`motion_status ∈ {walk, crawl, crawl_walk}` 时，服务端先补
+   `1302 cmd=0`，避免抢 RoamerX owner 的瞬间狗按上一帧速度继续跑。**停着的时候绝不自动发**
+   ——急停在固件上是锁定的（`estop.software=true`，要 `cmd=1` 才解除），本来能动的接管会
+   变成「还得先点解除急停」。响应里 `stoppedFirst` 说明这一步有没有发生。
+2. **等 1204 的真实结果**：下发的「远程接管」带 `requestId`，客户端回报
+   `command_result.data.bodyControl = { ok, status, message, owner }`（`1205` 原文），
+   服务端最多等 6s，响应里回 `bodyControl`。`ok=false` + `owner=18` 就是「本体没交出控制权，
+   还在别的 client 手里」，同时落一条「远程接管未取得本体控制权」事件；
+   超时 / 老客户端不回执则 `bodyControl=null` + `bodyControlError`。
+3. 控制台据此分支提示：`ok=false` → 指向本体残留任务（官方 App 取消任务 / `.1`
+   `robot-launch restart dog_task`）；`stoppedFirst` → 提醒先点「解除急停」。
+
 #### 控制权不在平台（`ctrl_source = 3`）的提示
 
 `ctrl_source` 由 1/2 变成 3 时（心跳里带，1Hz），服务端做两件事，不需要客户端配合：
@@ -1551,8 +1565,12 @@ POST /api/devices/{id}/teleop/take
 固件这时也报 3。判据是**近 5 分钟内是否出现过 `13897 capability busy` /
 `13440 导航指令非法`**（落在 `task_events`）：
 
-- 有 → 告警与门禁文案指向「本体内残留任务 / 算法节点占用」，提示去本体取消任务或重启算法服务；
-- 没有 → 才提示「可能是物理遥控器 / 第三方 App」，并给出「强制接管」这条路。
+- 有 → 告警与门禁文案指向「本体内残留任务 / 算法节点占用」，并给出可执行顺序：
+  官方 App 取消任务 → 平台「本体重连」→ **运控机 `.1` 上 `robot-launch restart dog_task`**
+  （不动 `motion_control`，腿不掉力，会一并清掉卡死的急停）→ 仍无效按
+  `deploy/robodog-body.md` §4.5 停栈清 `/dev/shm` 再起；
+- 没有 → 才提示「可能是物理遥控器 / 第三方 App」，并给出「关遥控器电源 / 退出第三方 App
+  → 强制接管」这条路。
 
 不这么分，现场就会变成「每次下发任务都弹遥控器被接管，运维去关一个本来就关着的遥控器」。
 
@@ -1575,7 +1593,9 @@ POST /api/devices/{id}/teleop/take
    控制台据此提示「已下发，20 秒内自动校验本体回读」而不是直报成功；
 2. 后台每秒回读一次 `devices.estop_software`，20 秒内没变成期望值就落一条
    `AL-ESTOP-<设备号>-<时间戳>` 告警 + 一条「本体动作未生效」设备事件，
-   文案直接给结论：`1302` 没被执行，请重启本体算法服务或整机重启；
+   文案直接给结论：`1302` 没被执行，先在运控机 `.1` 执行 `robot-launch restart dog_task`
+   （不动 `motion_control`，腿不掉力；2026-11-14 现场实测 20 秒内恢复），无效再停栈清
+   `/dev/shm` 或整机重启；
 3. 急停真的解除（下一次心跳 `estop.software=false`）时，未处理的 `AL-ESTOP-*` 自动结案。
 
 **回读没生效时先分清是哪一侧**（2026-11-14 现场）：
@@ -1585,8 +1605,9 @@ POST /api/devices/{id}/teleop/take
 | `sdk_node=false` 或 `body_online=false` | 1302 根本没到本体（链路断） | 本体运维手册 §4 |
 | `sdk_node=1`、1315 一直刷，但 `estop_software` 恒为 true、`robot_mode`/`motion_status` 都是 `unknown` | 急停位锁在 `.1` 的 `dog_task` 状态机里（当日多次 `bad_alloc` / `/navigation_state` 反序列化崩溃） | `.1` `robot-launch restart dog_task`，详见本体运维手册 §10 |
 
-两种都是**本体侧**问题，平台只需按告警/事件如实报导；“重启算法服务”并不总是正解
-（重启 `.234` 清不了 `dog_task` 里锁住的急停位）。
+两种都是**本体侧**问题，平台只需按告警/事件如实报导。注意「重启算法服务」指的是
+**`.1` 上的 `dog_task`**（`robot-launch restart dog_task`）——重启 `.234` 的算法机
+清不了 `dog_task` 里锁住的急停位（见本体运维手册 §10）。
 
 #### 重连本体链路（运维手段）
 
@@ -1600,6 +1621,25 @@ POST /api/devices/{id}/teleop/take
 - 因此服务端在「有任务执行 / 接管中 / 模拟模式 / 客户端离线」时直接 400，
   客户端收到后还会再自检一次（任务 / 建图 / 接管）才执行；
 - 客户端执行前会补一帧零摇杆、清接管态，然后上报一条 `warn` 事件再退出。
+
+#### 重启算法服务（强制接管也拿不回控制权时的最后一步）
+
+`POST /api/devices/{id}/command` 的 `{"command": "重启算法服务", "params": {"force": false}}`：
+设备客户端在**运控机 `.1`** 上执行 `robot-launch restart dog_task`（不动
+`motion_control`，腿不掉力，会一并清掉卡死的急停）。设备抽屉「链路工具」里的
+**重启算法服务**按钮就是这个入口，二次确认后下发。
+
+- **不设本体健康门禁**：`ctrl_source=3` + `13897 capability busy` / 急停卡死正是它的用途；
+  但设备客户端本身必须在线（否则 400「未连接」）；
+- **有任务在跑默认拒绝**，必须 `force=true`（页面会二次确认「会打断本轮巡检」）；
+- **等设备的真实回执**：客户端用**密码 ssh**（现场 `.234`/`.1` 只开密码登录）执行固定命令，
+  把 ssh 退出码 / 输出经 `command_result` 带回来，接口回
+  `bodyRestart: {ok, message}`（超时 / 老客户端不回执则 `bodyRestart=null` +
+  `bodyRestartError`）。服务端等 60s、浏览器 90s；
+- 目标机 / 账号 / 密码 / 命令在设备客户端 `[body]`（`ssh_host` 默认 `192.168.234.1`、
+  `ssh_user` 默认 `firefly`、`ssh_password` 默认出厂值、`restart_cmd` 固定模板），
+  密码优先 `ROBODOG_BODY_SSH_PASSWORD`；`--print-config` 只打掩码，明文不进日志；
+- 远端命令是**固定模板**（不接受平台传参），密码写进 `0700` 临时脚本、执行完即删。
 
 `5000` 的 `params.map_type` / `goal_type` 由客户端按 `--road-network` 决定：
 默认 **`1`（2D 栅格）**，与协议文档的导航任务示例一致；`auto` 时服务端判这张图有路网

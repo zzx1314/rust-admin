@@ -111,6 +111,61 @@ pub(crate) async fn handle(
         return;
     }
 
+    // 「重启算法服务」：强制接管也拿不回控制权时的最后一步——在运控机 .1 上执行
+    // `robot-launch restart dog_task`（不动 motion_control，腿不掉力，会一并清掉
+    // 卡死的急停）。放在本体门禁之前：本体卡死时 `zhpro` 可能还连着，但状态不可信。
+    // 有本地巡检在跑时必须显式 `force`（平台二次确认后才会带），否则会打断任务。
+    if command == "重启算法服务" {
+        // 服务端 `push_command` 会把附加参数再包一层（`params.params`），
+        // 直接 `teleop/take` 那种平铺写法也要兼容。
+        let force = msg.payload["force"]
+            .as_bool()
+            .or_else(|| msg.payload["params"]["params"]["force"].as_bool())
+            .or_else(|| msg.payload["params"]["force"].as_bool())
+            .unwrap_or(false);
+        let busy = local_runner.lock().await.is_some();
+        if busy && !force {
+            finish_command(
+                out_tx,
+                &msg,
+                command,
+                Err(
+                    "本地有巡检任务在跑：重启算法服务会打断它；确认要重启请带 force=true"
+                        .to_string(),
+                ),
+            )
+            .await;
+            return;
+        }
+        warn!(
+            "收到「重启算法服务」：在 {}@{} 执行 `{}`（force={force}），后台执行中",
+            config.body_ssh_host, config.body_ssh_user, config.body_restart_cmd
+        );
+        // ssh 最长 45s：**不能**在主循环里等——期间还要能处理急停 / 摇杆 / 心跳。
+        let job = crate::body_restart::RestartJob::from_config(config);
+        let result_msg = msg.clone();
+        let result_tx = out_tx.clone();
+        tokio::spawn(async move {
+            let result = job.restart().await;
+            if let Ok(note) = &result {
+                // 成功也留一条事件：设备事件流要能查到「什么时候重启过算法服务」
+                let event = DeviceEventPayload {
+                    event_type: "info".to_string(),
+                    message: note.clone(),
+                    data: None,
+                };
+                send(
+                    &result_tx,
+                    "event",
+                    serde_json::to_value(event).unwrap_or_default(),
+                )
+                .await;
+            }
+            finish_command(&result_tx, &result_msg, "重启算法服务", result).await;
+        });
+        return;
+    }
+
     // 「呼叫」/「停止呼叫」：任务详情页的人工喊话。只跟同机的板端 Agent 说话
     // （`127.0.0.1:8000`），不碰本体，所以放在本体门禁之前 —— 本体没连（关机 /
     // 断链）时现场依然要能喊话。失败只回 command_result，绝不抛错打断主循环。
@@ -610,7 +665,33 @@ pub(crate) async fn handle(
         },
     };
     // 先把真实结果回报给业务平台（按 requestId 关联），再落本地日志/事件。
-    send_command_result(out_tx, &msg, command, &result).await;
+    //
+    // 「远程接管」额外带上 1204 的原文：平台要能区分「拿到控制权（owner=17）」与
+    // 「本体拒绝了（status_code + 当前 owner）」，而不是只看到一句超时。
+    let extra = match command {
+        "远程接管" => {
+            let forced = msg.payload["force"]
+                .as_bool()
+                .or_else(|| msg.payload["params"]["force"].as_bool())
+                .unwrap_or(false);
+            let notice = client.control_notice().await;
+            // 放在 `data` 里：服务端等待表只看 `data`（`CommandResultPayload.data`），
+            // 平铺在顶层的字段会掉进 `extra`，调用方拿不到。
+            json!({
+                "data": {
+                    "forced": forced,
+                    "bodyControl": notice.map(|notice| json!({
+                        "ok": notice.owned,
+                        "status": notice.status_code,
+                        "message": notice.message,
+                        "owner": notice.owner,
+                    })),
+                },
+            })
+        }
+        _ => json!({}),
+    };
+    send_command_result_with(out_tx, &msg, command, &result, extra).await;
     match result {
         Ok(note) => info!("指令 {command} 执行: {note}"),
         Err(e) => {
