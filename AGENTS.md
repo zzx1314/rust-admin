@@ -435,6 +435,28 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `park_baseline_requires_a_published_map` /
 `import_backend_map_requires_a_published_map`。
 
+**中台「派生新版本」发布后自动对齐业务库（2026-11-27 起）**：派生（`dog/newVersion` /
+`save_upload` 新建版本）**只在中台 `dog_map` 加一行**，而业务库的地图行只能由设备回传
+（`ingest_map`）创建、`sync_map_statuses` 又只 `UPDATE`——于是「中台派出 v1.1 并发布」
+的正确表现是：父图被归档、业务库里那张图**根本不存在**（2026-11-27
+`2026_11_27_09_54_17_1` 现场，连着「下发到狗体」一起 400：「中台地图 #x 还没有导入
+业务平台」）。现在两条路自动收口：
+
+1. **发布即通知**：`dog/map/handlers.rs::publish_map_handler` 成功后异步调
+   `dog/map/business_sync.rs` → 反向控制信道（`kind = map-publish`）→ 业务平台
+   `handlers/maps/align.rs::apply_align_map`（HTTP 兜底 `POST /api/zentai/maps/align`）。
+2. **状态同步自愈**：`sync_map_statuses`（启动 + `schedule::sweep` 30s + 拉列表时）
+   顺手跑 `align::heal_published_versions`，把「中台已发布、业务库没有对应行」的补上
+   ——通知丢了、功能上线前的存量数据（含 `2026_11_27_09_54_17_1`）都靠它。
+
+对齐口径是**沿用同一张本体图的业务行**（同 `device_code` + 同 `map_name`，优先园区基线 /
+路线正在用的那行）**原地更新** `source_id` / 版本 / 状态 / 包元数据：地图 id 不变，
+所以路线、园区基线、任务引用**全都不用重绑**。认不回来（中台手工上传的图）才新建一行，
+且只在园区还没有基线时才绑（不抢运维选的图）。两条硬约束：**发布不因通知失败而失败**
+（独立任务 + 只记日志），**自愈只做认得回的那一半**（不凭空造图，那种仍走
+`import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
+`dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
+
 **⛔ `use_preconfigured_tls` 只能收裸的 `rustls::ClientConfig`**（2026-11-27 事故）：
 `business/client/src/tls.rs` 以前写成 `use_preconfigured_tls(Some(config))`，reqwest 内部
 自己会包一层 `Option`，再包一次 downcast 打不中 → `build()` 报 `Unknown TLS backend`；

@@ -487,3 +487,49 @@ async fn status_sync_does_not_invent_business_rows() {
         .unwrap();
     assert_eq!(rows, 0, "自愈只做认得回的那一半，不新建地图");
 }
+
+/// 父图是从「backend 地图库」导入的那行（`ROS-MAP-<id>`、`device_code` 为空）时，
+/// 靠本体目录名（`source_ref`）也要认得回来 —— 否则每次派生都会多出一张同名地图。
+#[tokio::test]
+async fn alignment_recognises_an_imported_parent_row_by_its_body_directory() {
+    let (state, _db) = test_state().await;
+    // 导入行：名字是 ROS-MAP-<id>、没有 device_code，但 source_ref 指向本体目录
+    sqlx::query(
+        "INSERT INTO map_versions (id, park_id, map_name, version, status, created_at, source,
+            source_id, file_name, source_ref)
+         VALUES ('ROS-MAP-100@v1.0', 1, 'ROS-MAP-100', 'v1.0', '已归档', '2026-11-27 09:56:00',
+            'backend', '100', '2026_11_27_09_54_17_1.zip',
+            '/ota/alg_data/map/history_map/2026_11_27_09_54_17_1')",
+    )
+    .execute(&state.db)
+    .await
+    .expect("插入导入行失败");
+
+    let zentai = fake_zentai(&state).await;
+    insert_zentai_map(
+        &zentai,
+        200,
+        "2026_11_27_09_54_17_1",
+        "v1.1",
+        "已发布",
+        "RD-SOMEONE-ELSE",
+        "PK-001",
+        "hash-200",
+    )
+    .await;
+    zentai.close().await;
+
+    let data = apply_align_map(&state, &align(200)).await.expect("应对齐");
+    assert_eq!(
+        data["mapId"].as_str(),
+        Some("ROS-MAP-100@v1.0"),
+        "按本体目录名认回导入行，不新建"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM map_versions WHERE source_ref LIKE '%2026_11_27_09_54_17_1%'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(rows, 1, "同一张本体图只能有一行");
+}

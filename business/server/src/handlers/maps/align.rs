@@ -121,8 +121,13 @@ pub async fn apply_align_map(
     };
 
     // 2) 认回同一张本体图的业务行：原地换链接，路线 / 基线 / 任务引用不变
-    if let Some(map_id) =
-        find_same_body_row(state, source.device_code.as_deref(), &source.map_name).await?
+    if let Some(map_id) = find_same_body_row(
+        state,
+        source.device_code.as_deref(),
+        &source.map_name,
+        source.file_name.as_deref(),
+    )
+    .await?
     {
         published.write_onto(state, &map_id).await?;
         tracing::info!(
@@ -374,8 +379,13 @@ async fn heal_one(state: &AppState, backend: &SqlitePool, id: i64) -> Result<boo
     let Some(source) = fetch_backend_map(backend, id).await? else {
         return Ok(false);
     };
-    let Some(map_id) =
-        find_same_body_row(state, source.device_code.as_deref(), &source.map_name).await?
+    let Some(map_id) = find_same_body_row(
+        state,
+        source.device_code.as_deref(),
+        &source.map_name,
+        source.file_name.as_deref(),
+    )
+    .await?
     else {
         return Ok(false);
     };
@@ -429,22 +439,28 @@ async fn park_label(state: &AppState, park_id: Option<i64>) -> Result<String, Ap
 /// 4. 最新的行。
 ///
 /// 派生版本沿用父图的 `map_name` 与 `device_code`（中台 `new_version` 就是这么复制的），
-/// 所以这两列足以认回它——除非运营在中台把图改过名（那时只能走新建一行）。
+/// 所以这两列足以认回它；本体目录名（`source_ref`）再兜一层——`import-backend` 导入的行
+/// 叫 `ROS-MAP-<id>`、`device_code` 也是空的，但它的 `source_ref` 指向同一个本体目录，
+/// 那就是同一张图。都没有才走新建（运营在中台改过名 + 也没导过）。
 async fn find_same_body_row(
     state: &AppState,
     device_code: Option<&str>,
     map_name: &str,
+    file_name: Option<&str>,
 ) -> Result<Option<String>, AppError> {
     let device_code = device_code
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let Some(device_code) = device_code else {
+    // 包名 → 本体目录名（`<目录名>.zip`；`model.zip` 这类 ROS 通用名会返回 None）
+    let dir = file_name.and_then(crate::mapdir::dir_from_file_name);
+    if device_code.is_none() && dir.is_none() {
         return Ok(None);
-    };
+    }
     let found: Option<String> = sqlx::query_scalar(
         "SELECT id FROM map_versions
-         WHERE device_code = ?1 AND map_name = ?2
+         WHERE (device_code = ?1 AND map_name = ?2)
+            OR (?3 IS NOT NULL AND (source_ref = ?3 OR source_ref LIKE '%/' || ?3))
          ORDER BY
            CASE WHEN id IN (SELECT map_version_id FROM parks WHERE map_version_id IS NOT NULL)
                 THEN 0 ELSE 1 END,
@@ -454,8 +470,9 @@ async fn find_same_body_row(
            created_at DESC, id DESC
          LIMIT 1",
     )
-    .bind(&device_code)
+    .bind(device_code)
     .bind(map_name)
+    .bind(dir)
     .fetch_optional(&state.db)
     .await?;
     Ok(found)
