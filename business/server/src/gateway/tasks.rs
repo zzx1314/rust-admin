@@ -704,7 +704,7 @@ async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) 
         );
         return;
     }
-    maybe_auto_retry_waypoint(state, &payload.task_code).await;
+    maybe_auto_retry_waypoint(state, &payload.task_code, payload.stage.as_deref()).await;
 }
 
 /// 航点「异常策略」（`routeData.points[].onFail`）的自动处理。
@@ -719,12 +719,21 @@ async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) 
 /// 到点作业失败 → 就是那个点；前往下一个点时失败 → 下一个点），但**不能早于本轮起点**
 /// `waypoint_round_start`——否则「跳过」会被同一轮的第二条异常上报算回原处，原地打转。
 ///
+/// **没有断点不等于返程**：5009 失败帧常常不带 `point`（`detail_index` 为空），
+/// 客户端就不上报 `waypointIndex`，而下发时 `last_waypoint_index` 被清成 NULL → 
+/// `resume_index` 也是 NULL。真的在返程（所有航点都到过 / 阶段是 `patrol.returning*`）
+/// 时重跑整条路线只会再烧一遍电，不套策略；但「前往第一个航点的路上就失败」时
+/// 失败点就是本轮起点，策略必须照常生效——以前一律当返程直接返回，现场表现是
+/// 「P1 配了跳过继续，狗在去 P1 的路上报 navigation aborted，任务停在异常」
+/// （2026-11-29 `TK-1129-23`）。
+///
 /// 每次动作都先写 `task_events` 再重派，现场从时间线就能看出「为什么狗又跑起来了」。
-async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str) {
+async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Option<&str>) {
     #[derive(sqlx::FromRow)]
     struct Row {
         id: i64,
         route_id: Option<i64>,
+        last_waypoint_index: Option<i64>,
         resume_index: Option<i64>,
         waypoint_round_start: i64,
         waypoint_retry_point: Option<i64>,
@@ -732,8 +741,8 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str) {
     }
 
     let row = sqlx::query_as::<_, Row>(
-        "SELECT id, route_id, resume_index, waypoint_round_start, waypoint_retry_point,
-                waypoint_retry_count
+        "SELECT id, route_id, last_waypoint_index, resume_index, waypoint_round_start,
+                waypoint_retry_point, waypoint_retry_count
            FROM tasks WHERE task_code = ?1",
     )
     .bind(task_code)
@@ -751,12 +760,18 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str) {
     let Some(points) = crate::waypoint::route_points(&state.db, route_id).await else {
         return;
     };
-    // 没有断点 = 失败发生在返程（所有航点都到过）：没有可重试 / 可跳过的点
-    let Some(resume) = row.resume_index.filter(|index| *index >= 0) else {
-        debug!("任务 {task_code} 的异常发生在返程（没有断点），不套航点策略");
-        return;
+    // 失败点：有断点就用断点（不早于本轮起点）；没有断点只在「这一轮还没走到任何航点」
+    // 时认本轮起点，真的在返程（返程阶段 / 已经到过航点）就不接管。
+    let target = match row.resume_index.filter(|index| *index >= 0) {
+        Some(resume) => resume.max(row.waypoint_round_start),
+        None => {
+            if row.last_waypoint_index.is_some() || crate::waypoint::is_return_stage(stage) {
+                debug!("任务 {task_code} 的异常发生在返程（没有断点），不套航点策略");
+                return;
+            }
+            row.waypoint_round_start
+        }
     };
-    let target = resume.max(row.waypoint_round_start);
     let Ok(index) = usize::try_from(target) else {
         return;
     };
@@ -1003,11 +1018,14 @@ pub(crate) async fn dispatch_pending_tasks(
     // 重新下发等于换一条本体任务，旧的 robot_task_id / stage 必须清掉。
     let timestamp = now();
     // 与 `push_task_dispatch` 一致：清掉上一轮的「已到达航点」，否则这一轮在起步阶段
-    // 卡住时看门狗会拿上一轮的点当断点（跳过中间航段）。
+    // 卡住时看门狗会拿上一轮的点当断点（跳过中间航段）；`waypoint_round_start` 也
+    // 必须跟着这次的起点走，否则断点续跑的那一轮会被当成从起点开始（航点异常策略
+    // 的「跳过」会算回原处）。
     sqlx::query(
         "UPDATE tasks SET task_status = '执行中', progress = 0, progress_updated_at = ?1,
             robot_task_id = NULL, robot_stage = NULL, robot_updated_at = NULL,
             last_waypoint_index = CASE WHEN resume_index > 0 THEN resume_index - 1 ELSE NULL END,
+            waypoint_round_start = COALESCE(resume_index, 0),
             updated_at = ?1
          WHERE id = ?2",
     )

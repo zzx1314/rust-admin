@@ -505,6 +505,17 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 （`waypoint::is_untouchable_failure`）；③ 最后一个航点配了「跳过继续」也不能跳（后面没有点），
 只写一行说明。重试预算在同一个点上累加、换点归零，人工下发 / 拖回待执行 / 已完成清零；用完只留
 「重试已用完」不再重派。回归 `cargo test --test task_waypoint_strategy`、`cargo test --lib waypoint`。
+⚠️ **「没有断点」不等于「在返程」**（2026-11-29 `TK-1129-23` 现场：P1 配了「跳过继续」，
+狗在**去 P1 的路上**报 `[step AwaitArrival] navigation aborted`，任务停在异常、后面的点全不跑）：
+5009 的失败帧常常是 `point=None`（`detail_index` 缺失）→ 客户端不上报 `waypointIndex`，
+而下发时 `last_waypoint_index` 又被清成 NULL → 平台算出的 `resume_index` 也是 NULL。
+以前一律当「返程失败」直接返回，策略永远不生效。现在 `maybe_auto_retry_waypoint`
+按 `waypoint::is_return_stage` + `last_waypoint_index` 分开判：真在返程（`patrol.returning*` /
+已经到过航点）不动；**这一轮一个点都没走到时失败点就是 `waypoint_round_start`**，
+照常按那个点的策略重派（回归 `failure_while_heading_to_the_first_waypoint_still_honours_the_policy` /
+`return_trip_failure_does_not_rerun_the_route`）。`waypoint_round_start` 现在两条下发路径
+（`push_task_dispatch` 与设备上线补发 `dispatch_pending_tasks`）都写，漏一条会让续跑那一轮的
+「跳过」算回原处。
 ⚠️ 老路线里存的 `跳过继续`（2026-11-26 之前编辑器给的默认值）**从本次起真的会跳过**——这是字段
 第一次有消费方，升级后行为会变（`终止任务` 与「没配」保持原样）。
 

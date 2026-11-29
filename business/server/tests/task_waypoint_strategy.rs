@@ -562,3 +562,154 @@ async fn last_waypoint_and_untouchable_failures_are_not_redispatched() {
     );
     assert_eq!(task_row(&state).await.0, "异常");
 }
+
+/// 只跑「前往 P1 的路上」就失败的路线：P1 跳过继续 / P2 终止任务。
+async fn insert_two_point_route(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
+    let data = json!({
+        "schemaVersion": 3,
+        "coordFrame": "map",
+        "loop": "闭环",
+        "points": [
+            {"name": "P1", "x": -10.0, "y": -10.0, "dwell": 5, "heading": 0,
+             "onFail": "跳过继续", "actions": []},
+            {"name": "P2", "x": -5.0, "y": -5.0, "dwell": 0, "heading": 0,
+             "onFail": "终止任务", "actions": []},
+        ],
+        "legs": [{"mode": "沿道路", "speed": 1.0, "avoid": "标准", "actions": []}],
+        "returnLeg": {"actions": [], "speed": 1.5}
+    });
+    sqlx::query(
+        "INSERT INTO routes (route_code, route_name, park_id, status, version, loop_mode,
+            default_speed, route_data, point_count, distance_m, duration_s, battery_pct,
+            map_version_id, created_at, updated_at, created_by)
+         VALUES (?1, '前往首个航点失败', 1, '已发布', 'v1.0', '闭环', 1.0, ?2, 2, 30.0,
+            40, 0, ?3, '2026-11-29 00:00:00', '2026-11-29 00:00:00', 1)",
+    )
+    .bind(ROUTE_CODE)
+    .bind(data.to_string())
+    .bind(map_id)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn last_waypoint(state: &AppState) -> Option<i64> {
+    sqlx::query_scalar("SELECT last_waypoint_index FROM tasks WHERE task_code = ?1")
+        .bind(TASK_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("任务应存在")
+}
+
+/// 「前往第一个航点的路上」失败也要套异常策略（现场 2026-11-29 `TK-1129-23`）。
+///
+/// 5009 这条失败帧的 `point=None`（`detail_index` 缺失）→ 客户端不上报 `waypointIndex`；
+/// 而下发时 `last_waypoint_index` 被清成 NULL → 平台算出 `resume_index = NULL`，
+/// 以前一律当「返程失败」直接返回，配置的「跳过继续」永远不生效：
+/// 现场表现为狗在去 P1 的路上报 `navigation aborted`，任务停在异常、后面的点全不跑。
+///
+/// 断点落在**本轮起点**（`waypoint_round_start`）：这一轮一个点都没走到，失败的点就是它。
+#[tokio::test]
+async fn failure_while_heading_to_the_first_waypoint_still_honours_the_policy() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_two_point_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    let frame = next_msg_type(&mut ws, "task_dispatch").await;
+    assert!(
+        frame["payload"].get("startIndex").is_none(),
+        "从起点跑时不下发 startIndex：{frame}"
+    );
+    assert_eq!(task_row(&state).await.2, 0, "本轮起点 = 0");
+    assert!(last_waypoint(&state).await.is_none(), "下发时清掉上一轮到点");
+
+    // 前往 P1 的途中（5009 只有 stage，没有 point）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 0,
+            "stage": "patrol.navigating", "message": "前往航点",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 0,
+            "stage": "patrol.retrying",
+            "message": "[step AwaitArrival] navigation aborted: robot reported Failed",
+        }),
+    )
+    .await;
+
+    let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("P1 配了「跳过继续」，失败后应自动从 P2 重派");
+    assert_eq!(
+        frame["payload"]["startIndex"],
+        json!(1),
+        "跳过 P1，从 P2（下标 1）继续：{frame}"
+    );
+    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    assert_eq!(status, "执行中");
+    assert_eq!(resume, Some(1));
+    assert_eq!(round_start, 1, "本轮起点跟着前进，否则跳过会原地打转");
+    assert_eq!(retry_count, 0);
+    let note = latest_event_title(&state, id, "%已跳过%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("第 1 个航点") && text.contains("P2")),
+        "时间线要写清跳过的是「去 P1 的路上」失败的那个点：{note:?}"
+    );
+}
+
+/// 真的在返程失败（所有航点都到过）时**不能**按策略重跑：那等于白跑一整轮。
+#[tokio::test]
+async fn return_trip_failure_does_not_rerun_the_route() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_two_point_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 两个点都到过了
+    for index in 0..2 {
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+                "pointIndex": index + 1, "waypointIndex": index,
+                "stage": "patrol.point_completed", "message": "航点作业完成",
+            }),
+        )
+        .await;
+    }
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 90,
+            "stage": "patrol.returning",
+            "message": "返航失败: 本体报 13377 无有效绕障轨迹",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "返程失败重跑整条路线只会再烧一遍电"
+    );
+    assert_eq!(task_row(&state).await.0, "异常");
+}

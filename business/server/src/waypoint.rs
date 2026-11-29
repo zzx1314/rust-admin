@@ -26,6 +26,11 @@
 //! 断点就是这个点；前往下一个点时失败 → 断点是下一个点。再叠加
 //! `tasks.waypoint_round_start`（本轮起点）兜住「同一轮里第二次异常上报把断点算回去」
 //! 的循环风险。
+//!
+//! `resume_index` 为空的两种情形必须分开（[`is_return_stage`] 与
+//! `tasks.last_waypoint_index`）：真的在返程（不套策略）vs「这一轮一个航点都还没走到」
+//! （失败点就是本轮起点，策略照常生效）。后者见
+//! `gateway::tasks::maybe_auto_retry_waypoint`。
 
 use serde_json::Value;
 use sqlx::SqlitePool;
@@ -142,10 +147,28 @@ pub fn is_untouchable_failure(message: Option<&str>) -> bool {
     BLOCKERS.iter().any(|word| message.contains(word))
 }
 
+/// 任务此刻是不是已经在返程（`patrol.returning*`）。
+///
+/// 只用来区分「没有断点时」的两种失败：返程失败（所有航点都到过，再跑一遍没意义）
+/// 与「前往第一个航点的路上就失败」（失败点就是本轮起点，策略要照常生效）。
+/// 认前缀而不是精确值：`patrol.returning` / `patrol.returning_to_charge` 都要算上。
+pub fn is_return_stage(stage: Option<&str>) -> bool {
+    stage.is_some_and(|stage| stage.starts_with("patrol.returning"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn recognises_the_return_trip_stages() {
+        assert!(is_return_stage(Some("patrol.returning")));
+        assert!(is_return_stage(Some("patrol.returning_to_charge")));
+        assert!(!is_return_stage(Some("patrol.navigating")));
+        assert!(!is_return_stage(Some("patrol.retrying")));
+        assert!(!is_return_stage(None));
+    }
 
     #[test]
     fn parses_the_three_canonical_modes() {
