@@ -2332,8 +2332,6 @@ onBeforeUnmount(() => {
             <div class="rt-canvas-tag">
               <AppIcon name="info" />
               {{ mode === "add" ? "点击画布新增航点 · 拖拽航点调整位置" : "点选航点或航段编辑属性" }}
-              · 滚轮缩放 · Shift / 中键拖动平移 · 双击航点定位
-              · 方向键微调 {{ NUDGE_METERS }} m（Shift ×10）
               · {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
               · 航点存地图米制坐标
             </div>
