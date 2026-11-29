@@ -568,6 +568,16 @@ button{cursor:pointer}
 .map-raster-head b{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text)}
 .map-raster-head .ic{width:13px;height:13px;color:var(--brand)}
 .map-raster-preview img{display:block;width:100%;max-height:360px;object-fit:contain;background:#0b1220}
+/* 中台标注点位：底图用「按比例缩放、盒子=图片」的方式排，标注按百分比定位才不会偏
+   （原来 img 是 width:100% + object-fit:contain，纵向超 360px 时会 letterbox → 点位对不上） */
+.map-raster-canvas{display:flex;justify-content:center;background:#0b1220;padding:6px 0}
+.map-raster-holder{position:relative;display:inline-block;line-height:0;max-width:100%}
+.map-raster-holder img{display:block;width:auto;height:auto;max-width:100%;max-height:360px;background:#0b1220}
+.map-marker-dot{position:absolute;transform:translate(-50%,-50%);width:16px;height:16px;border-radius:50%;border:1.5px solid #fff;box-sizing:border-box;display:grid;place-items:center;font-size:9px;font-weight:700;line-height:1;color:#fff;box-shadow:0 1px 3px rgba(15,23,42,.4)}
+.map-marker-dot.trash{background:#16a34a}
+.map-marker-dot.hydrant{background:#2563eb}
+.map-marker-dot.extinguisher{background:#dc2626}
+.map-marker-dot.other{background:#7a3e9d}
 .map-baseline .kv{margin-top:7px}
 .policy-flow{display:grid;gap:12px}
 .policy-step{display:flex;gap:12px;padding:12px 14px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}

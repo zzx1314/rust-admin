@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import { mapApi } from "@/api/ops";
-import type { MapRaster, MapRefs } from "@/api/types";
+import type { MapMarker, MapRaster, MapRefs } from "@/api/types";
 import AppIcon from "@/components/AppIcon.vue";
 import MapChip from "@/components/MapChip.vue";
 import { zentaiMapId } from "@/utils/zentai";
@@ -15,6 +15,27 @@ const emit = defineEmits<{ "update:modelValue": [value: boolean] }>();
 const loading = ref(false);
 const refsData = ref<MapRefs | null>(null);
 const raster = ref<MapRaster | null>(null);
+/// 中台「标注」点位（只读透传）：画在栅格预览上，点位置 = 栅格像素比例
+const markers = ref<MapMarker[]>([]);
+
+/** 标注图标（与中台编辑器同一套单字，不依赖图片资源） */
+const MARKER_GLYPH: Record<string, { glyph: string; label: string }> = {
+  trash: { glyph: "桶", label: "垃圾桶" },
+  hydrant: { glyph: "栓", label: "消防栓" },
+  extinguisher: { glyph: "灭", label: "灭火器" },
+  other: { glyph: "标", label: "标注" }
+};
+
+function markerGlyph(type: string) {
+  return (MARKER_GLYPH[type] ?? MARKER_GLYPH.other).glyph;
+}
+
+function markerTitle(marker: MapMarker) {
+  const meta = MARKER_GLYPH[marker.markerType] ?? MARKER_GLYPH.other;
+  return [`中台标注：${meta.label}`, marker.markerName, marker.remarks]
+    .filter(Boolean)
+    .join(" · ");
+}
 
 const map = computed(() => refsData.value?.map ?? null);
 const routes = computed(() => refsData.value?.routes ?? []);
@@ -108,10 +129,12 @@ async function load() {
   if (!props.mapId) {
     refsData.value = null;
     raster.value = null;
+    markers.value = [];
     return;
   }
   loading.value = true;
   raster.value = null;
+  markers.value = [];
   try {
     refsData.value = await mapApi.refs(props.mapId);
     const item = refsData.value.map;
@@ -122,6 +145,12 @@ async function load() {
       } catch {
         raster.value = null;
       }
+    }
+    // 中台标注点位：中台不可达 / 老中台没有标注表时静默为空（不影响基线详情）
+    try {
+      markers.value = await mapApi.markers(item.id);
+    } catch {
+      markers.value = [];
     }
   } catch {
     refsData.value = null;
@@ -186,7 +215,24 @@ watch(
               {{ raster.origin }}
             </span>
           </div>
-          <img :src="raster.image" alt="ROS model.pgm 栅格地图" />
+          <div class="map-raster-canvas">
+            <div class="map-raster-holder">
+              <img :src="raster.image" alt="ROS model.pgm 栅格地图" />
+              <!-- 中台标注点位：按栅格像素比例定位（与中台编辑器同一坐标） -->
+              <span
+                v-for="marker in markers"
+                :key="`marker-${marker.id}`"
+                class="map-marker-dot"
+                :class="marker.markerType"
+                :style="{
+                  left: `${(marker.x / raster.width) * 100}%`,
+                  top: `${(marker.y / raster.height) * 100}%`
+                }"
+                :title="markerTitle(marker)"
+                >{{ markerGlyph(marker.markerType) }}</span
+              >
+            </div>
+          </div>
         </div>
 
         <div v-if="idHint" class="rt-hint" style="margin-top: 12px">

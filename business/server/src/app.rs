@@ -163,6 +163,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tasks/{id}/photos", get(crate::photos::list_task_photos))
         .route("/map-versions/{id}", get(maps::get_map))
         .route("/map-versions/{id}/raster", get(maps::map_raster))
+        // 中台「标注」点位（垃圾桶 / 消防栓 / 灭火器 / 其他）：只读透传，不落业务库
+        .route("/map-versions/{id}/markers", get(maps::list_map_markers))
         .route("/map-versions/{id}/refs", get(maps::map_refs))
         // 地图包原文（设备客户端「下发地图」拉最新包）
         .route("/map-versions/{id}/package", get(maps::map_package))

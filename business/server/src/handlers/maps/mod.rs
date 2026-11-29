@@ -27,6 +27,7 @@ mod align;
 mod backend;
 mod clearance;
 mod import;
+mod markers;
 mod package;
 mod push;
 mod raster;
@@ -43,6 +44,7 @@ pub(crate) use clearance::{
     point_clearances,
 };
 pub use import::import_backend_map;
+pub use markers::list_map_markers;
 pub use package::map_package;
 pub use push::{PushMapRequest, apply_push_map};
 pub use raster::map_raster;

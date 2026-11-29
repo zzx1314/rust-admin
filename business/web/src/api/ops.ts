@@ -8,6 +8,7 @@ import type {
   DeviceCommandResult,
   LoginResponse,
   MapRaster,
+  MapMarker,
   NotificationRecord,
   NotifyTestResult,
   NotifyWebhookStatus,
@@ -62,6 +63,9 @@ export const mapApi = {
   get: (id: string) => get<MapVersion>(`/map-versions/${encodeURIComponent(id)}`),
   raster: (id: string) =>
     get<MapRaster>(`/map-versions/${encodeURIComponent(id)}/raster`),
+  /** 中台「标注」点位（只读透传，不落业务库） */
+  markers: (id: string) =>
+    get<MapMarker[]>(`/map-versions/${encodeURIComponent(id)}/markers`),
   refs: (id: string) =>
     get<MapRefs>(`/map-versions/${encodeURIComponent(id)}/refs`),
   publish: (id: string) =>

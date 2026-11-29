@@ -468,6 +468,19 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
 `dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
 
+**中台「标注」点位在业务平台只读展示（2026-11-29 起）**：地图编辑器里的「标注」
+（垃圾桶 / 消防栓 / 灭火器 / 其他）是**中台独有**的数据——存 `dog_map_marker`、
+不写进地图包、也不随「下发到狗体」到本体（见中台迁移 `37_add_map_markers.sql`）。
+业务平台以前压根没这个概念，现场在中台标了 3 个点、路线上什么都看不到。现在按
+`GET /api/map-versions/{id}/markers`（`handlers/maps/markers.rs`）**只读透传**：拿
+`map_versions.source_id` 去中台库查 `dog_map_marker`，坐标与中台一致是**栅格像素**
+（左上角原点、y 向下），前端按底图同一个比例画到画布上（路线编辑器 `mapMarkerLayer`、
+园区基线详情 `MapBaselineDialog` 的栅格预览）。三条边界：**不落业务库**（标注随时可改，
+复制一份必然对不上，也没有离线读的需求）；**没有中台链接 / 中台库不可达 / 老中台没有
+标注表一律返回空数组**（标注是锦上添花，不能让路线编辑页挂掉）；**markers 层
+`pointer-events: none`**（添加模式下点画布是加航点，别被图标吃掉）。回归：
+`tests/map_markers.rs`。
+
 **⛔ `use_preconfigured_tls` 只能收裸的 `rustls::ClientConfig`**（2026-11-27 事故）：
 `business/client/src/tls.rs` 以前写成 `use_preconfigured_tls(Some(config))`，reqwest 内部
 自己会包一层 `Option`，再包一次 downcast 打不中 → `build()` 报 `Unknown TLS backend`；

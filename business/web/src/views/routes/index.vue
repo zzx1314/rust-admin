@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from "element-plus";
 import { parkApi, mapApi, routeApi, zoneApi } from "@/api/ops";
 import type {
   AiCheckType,
+  MapMarker,
   MapRaster,
   MapVersion,
   Park,
@@ -532,6 +533,7 @@ const rasterRect = computed(() => {
 
 async function loadRaster(mapId: string | null) {
   raster.value = null;
+  void loadMarkers(mapId);
   if (!mapId) return;
   const cached = rasterCache.get(mapId);
   if (cached) {
@@ -548,6 +550,70 @@ async function loadRaster(mapId: string | null) {
     raster.value = null;
   }
 }
+
+// ─── 中台「标注」点位 ────────────────────────────────────────────────
+//
+// 标注（垃圾桶 / 消防栓 / 灭火器 / 其他）是**中台独有**的数据：存在中台
+// `dog_map_marker`，不在地图包里、也不下发本体。业务平台以前完全没这个概念，
+// 现场在中台图上标了三个点、路线上什么都看不到（2026-11-29）。
+//
+// 这里按 `map-versions/{id}/markers` **只读**取来画在底图上（不落业务库、不加
+// 同步），坐标与中台一致是栅格像素（左上角原点、y 向下），按底图的同一个
+// `rasterRect` 比例映射到画布，所以放大 / 缩放后位置不会偏。
+
+const mapMarkers = ref<MapMarker[]>([]);
+const markersVisible = ref(true);
+const markerCache = new Map<string, MapMarker[]>();
+
+/** 标注样式：与中台编辑器同一套图标 + 颜色（圆底 + 单字，不依赖图片资源） */
+const MARKER_STYLE: Record<string, { glyph: string; color: string; label: string }> = {
+  trash: { glyph: "桶", color: "#16a34a", label: "垃圾桶" },
+  hydrant: { glyph: "栓", color: "#2563eb", label: "消防栓" },
+  extinguisher: { glyph: "灭", color: "#dc2626", label: "灭火器" },
+  other: { glyph: "标", color: "#7a3e9d", label: "标注" }
+};
+
+function markerMeta(type: string) {
+  return MARKER_STYLE[type] ?? MARKER_STYLE.other;
+}
+
+/** 标注悬停/图例文案：类型 + 备注名 + 说明 */
+function markerLabel(marker: MapMarker) {
+  const meta = markerMeta(marker.markerType);
+  return [meta.label, marker.markerName, marker.remarks]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+async function loadMarkers(mapId: string | null) {
+  mapMarkers.value = [];
+  if (!mapId) return;
+  const cached = markerCache.get(mapId);
+  if (cached) {
+    mapMarkers.value = cached;
+    return;
+  }
+  try {
+    const list = await mapApi.markers(mapId);
+    markerCache.set(mapId, list);
+    mapMarkers.value = list;
+  } catch {
+    // 中台不可达 / 老中台没有标注表：当作没有标注，路线编辑照常用
+    mapMarkers.value = [];
+  }
+}
+
+/** 标注点位在画布上的坐标（与底图同一个 `rasterRect` 比例） */
+const markerPoints = computed(() => {
+  const rect = rasterRect.value;
+  const item = raster.value;
+  if (!rect || !item?.width || !item?.height) return [];
+  return mapMarkers.value.map(marker => ({
+    ...marker,
+    cx: rect.x + (marker.x / item.width) * rect.width,
+    cy: rect.y + (marker.y / item.height) * rect.height
+  }));
+});
 
 /**
  * 园区可用的地图基线：归属本园区的 + 园区当前基线。
@@ -2350,6 +2416,16 @@ onBeforeUnmount(() => {
             >
               <AppIcon name="layers" />真实地图
             </button>
+            <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他） -->
+            <button
+              v-if="rasterVisible && mapMarkers.length"
+              class="rt-tool ink"
+              :class="{ on: markersVisible }"
+              :title="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）`"
+              @click="markersVisible = !markersVisible"
+            >
+              <AppIcon name="pin" />标注 {{ mapMarkers.length }}
+            </button>
             <div class="rt-tool-sep" />
             <button class="rt-tool" @click="undo"><AppIcon name="undo" />撤销</button>
             <button class="rt-tool" @click="optimizeRoute"><AppIcon name="shuffle" />顺序优化</button>
@@ -2405,6 +2481,28 @@ onBeforeUnmount(() => {
                     preserveAspectRatio="none"
                   />
                 </template>
+                <!-- 中台「标注」点位：栅格像素 → 画布坐标（与底图同一个 rasterRect 比例）。
+                     尺寸走 markerScale 反向缩放 ≈ 屏幕上恒定大小，放大后不会变成大圆盖住航段；
+                     pointer-events 关掉：添加模式下点画布是加航点，别被图标吃掉。 -->
+                <g v-if="rasterVisible && markersVisible" id="mapMarkerLayer" pointer-events="none">
+                  <g
+                    v-for="marker in markerPoints"
+                    :key="`map-marker-${marker.id}`"
+                    :transform="`translate(${marker.cx},${marker.cy}) scale(${markerScale})`"
+                  >
+                    <title>{{ markerLabel(marker) }}</title>
+                    <circle r="7.5" fill="#fff" :stroke="markerMeta(marker.markerType).color" stroke-width="1.6" />
+                    <text
+                      y="2.6"
+                      font-size="8"
+                      text-anchor="middle"
+                      font-weight="700"
+                      :fill="markerMeta(marker.markerType).color"
+                    >
+                      {{ markerMeta(marker.markerType).glyph }}
+                    </text>
+                  </g>
+                </g>
                 <g id="routeLayer">
                   <template v-for="(leg, index) in draft.data.legs" :key="`leg-${index}`">
                     <template v-if="draft.data.points[index] && draft.data.points[index + 1]">

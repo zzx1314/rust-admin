@@ -627,6 +627,22 @@ export interface MapRaster {
   height: number;
 }
 
+/**
+ * 中台地图上的「标注」点位（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+ *
+ * 只存在中台（`dog_map_marker`），不在地图包里、也不下发本体；业务平台按
+ * `map-versions/{id}/markers` 只读取来画在路线上。`x` / `y` 是**栅格像素坐标**
+ * （左上角原点、y 向下），与中台编辑器一致。
+ */
+export interface MapMarker {
+  id: number;
+  markerType: string;
+  markerName: string | null;
+  x: number;
+  y: number;
+  remarks: string | null;
+}
+
 export interface Alert {
   id: number;
   alertCode: string;
