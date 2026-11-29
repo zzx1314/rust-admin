@@ -54,6 +54,7 @@ import {
   computeRouteMetrics,
   formatDuration,
   headingOf,
+  insertPointInLeg,
   isAutoHeading,
   newLeg,
   newPoint,
@@ -1053,9 +1054,96 @@ function onCanvasClick(event: MouseEvent) {
     return;
   }
   if (mode.value !== "add" || !draft.value) return;
+  const click = svgCoords(event);
+  const hit = legAt(click);
+  if (!hit) {
+    appendPointAt(click);
+    return;
+  }
+  if (hit.onReturn) {
+    ElMessage.warning("返程段由本体自动规划，不能中间插点；请在前一段插入");
+    return;
+  }
+  // 贴着已有航点：那是想选中它，不是想在这里插一个零长度航段
+  const near = nearestPointIndex(event, 12);
+  if (near !== null) {
+    selectPoint(near);
+    ElMessage.info(`这里已有航点 P${near + 1}，已选中它（要插点请点航段中间）`);
+    return;
+  }
+  // 普通点击投到线段上（手抖不会让航线凭空拐个弯）；Alt 保留点击位置（绕障用）
+  const position = snapPoint(event.altKey ? click : { x: hit.x, y: hit.y });
+  const target = canvasToMap(mapFrame.value, position.x, position.y);
+  insertPointAt(hit.index, round3(target.x), round3(target.y));
+}
+
+/* ---------------- 航段中间插入航点 ----------------
+ * 老实现只有「追加到末尾」：在一条航段中间点一下，点确实落在鼠标位置，但序号排在
+ * 最后 —— 画出来的航线与点序完全对不上（中间那个点变成绕路）。现在按**屏幕像素**
+ * 判定：落点贴着某条航段就插进这条段（原航段的段任务留在前半段），否则仍是末尾追加。
+ */
+/** 「算点在段上」的判定半径：**屏幕**像素，缩放后手感一致 */
+const INSERT_LEG_PX = 12;
+/** 光标贴着航段时的落点提示（只影响显示，不落库） */
+const insertPreview = ref<{ index: number; x: number; y: number; onReturn: boolean } | null>(
+  null
+);
+
+/** 画布上一段（两点直连）的投影：线段上的最近点 + **屏幕**垂直距离 */
+function projectOnSegment(
+  a: { cx: number; cy: number } | undefined,
+  b: { cx: number; cy: number } | undefined,
+  position: { x: number; y: number }
+) {
+  if (!a || !b) return null;
+  const dx = b.cx - a.cx;
+  const dy = b.cy - a.cy;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq < 1e-9) return null;
+  const t = Math.max(
+    0,
+    Math.min(1, ((position.x - a.cx) * dx + (position.y - a.cy) * dy) / lengthSq)
+  );
+  const x = a.cx + dx * t;
+  const y = a.cy + dy * t;
+  // 内容坐标 → 屏幕像素要乘 zoom（与 screenGap 同一套口径）
+  return { x, y, screenDistance: Math.hypot(position.x - x, position.y - y) * zoom.value };
+}
+
+/**
+ * 位置命中的航段。
+ *
+ * 用几何判定，不用 `.leg-hit` 的命中带：那条 `<line>` 的 `stroke-width: 18` 是
+ * **内容像素**，放大到 800% 就是 ±72 屏幕像素，拿它判「点在段上」会把「想追加航点」
+ * 统统变成「插到段中间」。闭环返航段（最后一点 → 起点）也会命中，但只用于提示
+ * （`onReturn`）：它只参与画布显示与里程估算，真正返航由本体按 `endTaskMode` 规划。
+ */
+function legAt(position: { x: number; y: number }, limit = INSERT_LEG_PX) {
+  const data = draft.value?.data;
+  const points = canvasPoints.value;
+  if (!data || points.length < 2) return null;
+  let best: { index: number; x: number; y: number; onReturn: boolean } | null = null;
+  let bestDistance = limit;
+  for (let index = 0; index < data.legs.length; index += 1) {
+    const hit = projectOnSegment(points[index], points[index + 1], position);
+    if (!hit || hit.screenDistance > bestDistance) continue;
+    bestDistance = hit.screenDistance;
+    best = { index, x: hit.x, y: hit.y, onReturn: false };
+  }
+  if (data.loop === "闭环" && points.length > 2) {
+    const hit = projectOnSegment(points[points.length - 1], points[0], position);
+    if (hit && hit.screenDistance <= bestDistance) {
+      best = { index: data.legs.length, x: hit.x, y: hit.y, onReturn: true };
+    }
+  }
+  return best;
+}
+
+/** 末尾追加航点（落库的始终是地图米制坐标） */
+function appendPointAt(raw: { x: number; y: number }) {
+  if (!draft.value) return;
   snapshot();
-  const position = snapPoint(svgCoords(event));
-  // 画布像素 → 地图米：落库的始终是米制坐标
+  const position = snapPoint(raw);
   const target = canvasToMap(mapFrame.value, position.x, position.y);
   const newIndex = draft.value.data.points.length + 1;
   draft.value.data.points.push(newPoint(newIndex, round3(target.x), round3(target.y)));
@@ -1065,10 +1153,96 @@ function onCanvasClick(event: MouseEvent) {
   selType.value = "point";
   activeTab.value = "point";
   selIdx.value = draft.value.data.points.length - 1;
+  insertPreview.value = null;
   // 新增航点 / 航段都只建壳：采集动作（拍照 / 录像 / AI 识别 / 播报 …）由操作员
   // 在右侧「添加航点动作 / 添加行进任务」里自己配，平台不再预置
   ElMessage.success(`已添加航点 P${selIdx.value + 1}，并自动生成行进航段；点动作 / 段任务请手动添加`);
 }
+
+/**
+ * 在 `legIndex` 段中间插入一个途经航点（坐标是**地图米**）。
+ *
+ * 口径（与 `utils/format.ts::insertPointInLeg` 一起看）：**原航段的段任务留在前半段** ——
+ * AI 窗口 / 录像 / 播报都是从起点航点起步的，复制到两半会变成两段窗口、两份录像、
+ * 播报重头再念一遍，数量核对还会各判一次。要覆盖整条原路线，在右侧「航段任务」里
+ * 用「复制上一段任务」补一次。
+ */
+function insertPointAt(legIndex: number, x: number, y: number) {
+  const route = draft.value;
+  if (!route) return;
+  const kept = route.data.legs[legIndex]?.actions.length ?? 0;
+  snapshot();
+  const index = insertPointInLeg(route.data, legIndex, x, y, route.defaultSpeed);
+  if (index === null) {
+    // 快照没被消费：丢掉，别让「撤销」白退一步
+    history.value.pop();
+    ElMessage.error("插入失败：这条航段不存在");
+    return;
+  }
+  selType.value = "point";
+  activeTab.value = "point";
+  selIdx.value = index;
+  // 落点提示是「点之前」的预览：已经插完就别再挂着，否则停留鼠标会看到一个错位的虚圆
+  insertPreview.value = null;
+  const span = `P${legIndex + 1}→P${index + 2}`;
+  ElMessage.success(
+    kept
+      ? `已在 ${span} 中间插入 P${index + 1}：原航段 ${kept} 项任务留在前半段（P${legIndex + 1}→P${index + 1}），后半段为空 —— 右侧「航段任务」可一键复制`
+      : `已在 ${span} 中间插入 P${index + 1}（途经点，停留 0 s）`
+  );
+}
+
+/** 工具栏「中间插点」：在选中航段的**正中**插一个途经点（窄路线缩得很小时只能靠它） */
+function insertPointAtSelectedLegCenter() {
+  const route = draft.value;
+  if (!route) return;
+  if (selType.value !== "leg") {
+    ElMessage.warning("请先在画布上点选一条航段");
+    return;
+  }
+  if (isReturnLeg.value) {
+    ElMessage.warning("返程段由本体自动规划，不能中间插点；请选前一段");
+    return;
+  }
+  const legIndex = selIdx.value;
+  const a = route.data.points[legIndex];
+  const b = route.data.points[legIndex + 1];
+  if (!a || !b) {
+    ElMessage.error("航段不完整，无法插入航点");
+    return;
+  }
+  // 直接取地图米的中点：不经过画布像素，缩放 / 平移都不影响落点
+  insertPointAt(legIndex, round3((a.x + b.x) / 2), round3((a.y + b.y) / 2));
+}
+
+/**
+ * 把**上一段**的段任务整份复制到当前段。
+ *
+ * 用途：段的动作跟着「起点航点」走，中间插一个途经点后原任务留在前半段，后半段是空的
+ * （见 [`insertPointAt`]）。要让它覆盖整条原路线，就在这里补一次。
+ * **深拷贝**：直接引用会让「改一段等于改两段」。
+ */
+function copyPreviousLegActions() {
+  const route = draft.value;
+  if (!route || selType.value !== "leg" || isReturnLeg.value) return;
+  const legIndex = selIdx.value;
+  const previous = route.data.legs[legIndex - 1];
+  const current = route.data.legs[legIndex];
+  if (!previous || !current) return;
+  if (!previous.actions.length) {
+    ElMessage.info("上一段没有段任务可复制");
+    return;
+  }
+  snapshot();
+  current.actions = JSON.parse(JSON.stringify(previous.actions)) as typeof current.actions;
+  autoSave("复制上一段航段任务");
+  ElMessage.success(`已把上一段的 ${current.actions.length} 项任务复制到本段`);
+}
+
+// 切回「选择」模式时把落点提示清掉，否则残影会留在画布上
+watch(mode, () => {
+  insertPreview.value = null;
+});
 
 function onPointDown(event: PointerEvent, index: number) {
   if (!draft.value) return;
@@ -1078,6 +1252,8 @@ function onPointDown(event: PointerEvent, index: number) {
   // 抓最近的那个点（见 nearestPointIndex）：窄路线上按 DOM 顺序抓永远抓错
   dragIndex.value = nearestPointIndex(event) ?? index;
   justDragged.value = false;
+  // 开始拖航点就别再显示「插点」落点提示
+  insertPreview.value = null;
   (event.currentTarget as Element).setPointerCapture?.(event.pointerId);
 }
 
@@ -1102,7 +1278,14 @@ function onCanvasMove(event: PointerEvent) {
     applyView(zoom.value, panOrigin.panX + dx, panOrigin.panY + dy);
     return;
   }
-  if (dragIndex.value === null || !draft.value) return;
+  if (dragIndex.value === null) {
+    // 添加模式：光标贴着航段时提示「点这里会插在这」（与点击同一份屏幕像素判定）；
+    // 悬停在已有航点上时不提示 —— 那一下点的是「选中」不是「插入」
+    insertPreview.value =
+      mode.value === "add" && hoverIdx.value === null ? legAt(svgCoords(event)) : null;
+    return;
+  }
+  if (!draft.value) return;
   const position = snapPoint(svgCoords(event));
   const point = draft.value.data.points[dragIndex.value];
   if (!point) return;
@@ -2166,6 +2349,14 @@ onBeforeUnmount(() => {
             <button class="rt-tool" @click="optimizeRoute"><AppIcon name="shuffle" />顺序优化</button>
             <button class="rt-tool danger" @click="deletePoint"><AppIcon name="trash" />删除航点</button>
             <button
+              class="rt-tool"
+              :disabled="selType !== 'leg' || isReturnLeg"
+              title="在选中航段的中间插入一个途经航点（原航段的段任务不动，可在右侧复制到后半段）"
+              @click="insertPointAtSelectedLegCenter"
+            >
+              <AppIcon name="waypoint" />中间插点
+            </button>
+            <button
               class="rt-tool save"
               title="保存任务规划（动作 / 属性的改动都会自动保存）"
               @click="saveRoute"
@@ -2191,6 +2382,7 @@ onBeforeUnmount(() => {
               @pointermove="onCanvasMove"
               @pointerup="onCanvasUp"
               @pointercancel="onCanvasUp"
+              @pointerleave="insertPreview = null"
               @wheel.prevent="onWheel"
             >
               <!-- 缩放 / 平移只作用在这层：内部一律是 800×460 的内容坐标 -->
@@ -2216,9 +2408,21 @@ onBeforeUnmount(() => {
                         :x2="canvasPoints[index + 1].cx"
                         :y2="canvasPoints[index + 1].cy"
                         :stroke="selType === 'leg' && selIdx === index ? '#f59e0b' : '#0284c7'"
-                        :stroke-width="selType === 'leg' && selIdx === index ? 5 : 3"
+                        :stroke-width="
+                          selType === 'leg' && selIdx === index
+                            ? 5
+                            : insertPreview?.index === index
+                              ? 4
+                              : 3
+                        "
                         stroke-dasharray="9 7"
-                        :opacity="selType === 'leg' && selIdx === index ? 1 : 0.85"
+                        :opacity="
+                          selType === 'leg' && selIdx === index
+                            ? 1
+                            : insertPreview?.index === index
+                              ? 1
+                              : 0.85
+                        "
                         vector-effect="non-scaling-stroke"
                       />
                       <!-- 箭头单独画：marker 会跟着画布放大，这里按屏幕尺寸反向缩放 -->
@@ -2233,7 +2437,11 @@ onBeforeUnmount(() => {
                         vector-effect="non-scaling-stroke"
                         pointer-events="none"
                       />
+                      <!-- 命中带只在「选择」模式存在：添加模式下点线段是**插入航点**
+                           （几何判定见 `legAt`），留着这条 18 内容像素宽的透明带会把
+                           远处的点击也吃掉，而且它跟着缩放变宽 -->
                       <line
+                        v-if="mode === 'select'"
                         class="leg-hit"
                         :x1="canvasPoints[index].cx"
                         :y1="canvasPoints[index].cy"
@@ -2288,6 +2496,7 @@ onBeforeUnmount(() => {
                       opacity=".85"
                     />
                     <line
+                      v-if="mode === 'select'"
                       class="leg-hit"
                       :x1="canvasPoints[draft.data.points.length - 1].cx"
                       :y1="canvasPoints[draft.data.points.length - 1].cy"
@@ -2327,6 +2536,28 @@ onBeforeUnmount(() => {
                       </text>
                     </g>
                   </template>
+
+                  <!-- 添加模式：光标贴着航段时提示「点这里会插在这」。只影响显示，不落库；
+                       半径按屏幕像素（markerScale 反向缩放），放大后不会变成大圆盖住航段 -->
+                  <g
+                    v-if="insertPreview && !insertPreview.onReturn"
+                    pointer-events="none"
+                    :transform="`translate(${insertPreview.x},${insertPreview.y}) scale(${markerScale})`"
+                  >
+                    <circle
+                      r="10"
+                      fill="#fff"
+                      stroke="#0ea5e9"
+                      stroke-width="2"
+                      stroke-dasharray="4 3"
+                    />
+                    <path
+                      d="M-4.5 0H4.5M0-4.5V4.5"
+                      stroke="#0ea5e9"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                    />
+                  </g>
 
                   <!-- 航点标记：半径按**屏幕像素**取值（外层 markerScale 反向缩放）。
                        放大只拉开间距，圆点不跟着变成 40px 的大圆盖住相邻点；名称牌按
@@ -2427,7 +2658,11 @@ onBeforeUnmount(() => {
             </svg>
             <div class="rt-canvas-tag">
               <AppIcon name="info" />
-              {{ mode === "add" ? "点击画布新增航点 · 拖拽航点调整位置" : "点选航点或航段编辑属性" }}
+              {{
+                mode === "add"
+                  ? "点画布=末尾追加航点 · 点航段=中间插入（Alt+点=按点击位置插入）· 拖拽航点调整位置"
+                  : "点选航点或航段编辑属性"
+              }}
               · {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
               · 航点存地图米制坐标
             </div>
@@ -2743,9 +2978,20 @@ onBeforeUnmount(() => {
                 <button class="act-add" @click="openActionDialog('leg')">
                   <AppIcon name="plus" />添加行进任务
                 </button>
+                <button
+                  v-if="!isReturnLeg && selIdx > 0 && (draft.data.legs[selIdx - 1]?.actions.length ?? 0) > 0"
+                  class="act-add"
+                  style="margin-top: 8px; border-style: solid"
+                  title="把上一段的段任务（AI 识别 / 录像采集 / 语音播报 / 补光）整份复制到本段"
+                  @click="copyPreviousLegActions"
+                >
+                  <AppIcon name="file" />复制上一段任务（{{ draft.data.legs[selIdx - 1].actions.length }} 项）
+                </button>
                 <div class="rt-hint">
                   段任务在两点之间移动期间持续执行（如 AI 识别、录像采集、语音播报），与航点瞬时动作互补。
                   <b>AI 识别</b>在起步（离开起点航点）时开始、到达下一个航点停止；数量核对 / 未检出的结论在窗口关闭时给出。
+                  在航段中间插入途经点后，<b>原段任务留在前半段</b>（它跟着起点航点走），
+                  要让后半段也跑同一套任务，用上面的「复制上一段任务」。
                 </div>
               </template>
               <div v-else class="empty-box">请在画布中点选一段航段</div>

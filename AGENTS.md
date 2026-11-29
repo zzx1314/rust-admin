@@ -268,6 +268,18 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 `python3 business/backpack_dashboard/backend/tools/record_selftest.py`、
 `client record::tests`、`cargo test --test recordings`。
 
+**路线编辑器「航段中间插点」**（`business/web/src/views/routes/index.vue`）：添加模式下
+**点航段 = 在那条段中间插入一个途经航点**（点空白处仍是末尾追加），判定按**屏幕像素**
+（±12 px，`legAt`）——别改用 `.leg-hit` 的 `stroke-width: 18`，那是内容像素，800% 放大下
+等于 ±72 px，会把「追加」全变成「插中间」。落点默认投影到线段上（`Alt+点` 保留点击位置，
+绕障用），贴着已有航点（12 px）时改成选中它。数据层拆段在
+`utils/format.ts::insertPointInLeg`：**原航段的段任务留在前半段**（动作跟着起点航点走；
+复制到两半会变两段 AI 窗口 / 两份录像 / 播报重念一遍 / 数量各判一次），新段**继承原段速度**，
+新点是途经点 `dwell = 0`（否则本体在这里白停 5 s）。后半段要跑同一套任务时用航段面板的
+「复制上一段任务」（深拷贝）。闭环返航段（最后一点 → 起点）**不给插点**：它只参与画布显示
+与里程估算，真正返航由本体按 `endTaskMode` 规划。工具栏「中间插点」按地图米取段中点
+（窄路线缩得很小时只能靠它）。
+
 **航点拍照（航点动作「可见光拍照」）**：字段 `photoCamera`（`dogcam` 机器狗前置 /
 `cam0`~`cam3` 背包四路 / `dog-ipcam` 红外，默认 `dogcam`）+ `photoFrames`（1~5，默认 1，
 多帧按 2fps 拉开）。到点由**设备客户端**调板端 `POST /api/photo`（`client/src/photo.rs`

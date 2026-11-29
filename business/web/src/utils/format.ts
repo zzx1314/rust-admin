@@ -363,6 +363,41 @@ export function newLeg(speed: number): RouteLeg {
   };
 }
 
+/**
+ * 在 `legs[legIndex]`（即 P(legIndex+1) → P(legIndex+2)）中间插入一个**途经航点**。
+ *
+ * 三条口径（编辑器入口见 `views/routes/index.vue::insertPointAt`）：
+ *
+ * - **原航段的段任务留在前半段**：动作挂在「起点航点」上，插进来的点只是让这一段变短。
+ *   复制到两半会变成两段 AI 窗口 / 两份录像 / 播报重头再念一遍、数量核对各判一次
+ *   （段级语义见 `business/docs/official-app-parity.md` §5.7）。
+ * - **新段继承原段的速度**，不是路线默认速度 —— 否则 S3 配的 0.6 m/s 会被悄悄改回 1.2。
+ * - 新点是**途经点**：`dwell = 0`（默认 5 s 会让本体在这里白停 + 转头）。
+ *
+ * 返回新航点下标；这条航段在 `points` 里不存在时返回 `null`（调用方负责回滚撤销快照）。
+ */
+export function insertPointInLeg(
+  data: RouteData,
+  legIndex: number,
+  x: number,
+  y: number,
+  fallbackSpeed = 1.2
+): number | null {
+  if (!data.points[legIndex] || !data.points[legIndex + 1]) return null;
+  const index = legIndex + 1;
+  const point = newPoint(index + 1, x, y);
+  point.dwell = 0;
+  // 历史路线可能只存了前几段：先补齐到 [legIndex] 再插，否则 splice 会跳到末尾、
+  // 「S3 的段任务」会错挂到别的段上
+  while (data.legs.length <= legIndex) {
+    data.legs.push(newLeg(Number(fallbackSpeed) || 1.2));
+  }
+  const speed = Number(data.legs[legIndex]?.speed ?? fallbackSpeed) || fallbackSpeed;
+  data.points.splice(index, 0, point);
+  data.legs.splice(index, 0, newLeg(speed));
+  return index;
+}
+
 export function downloadCsv(filename: string, rows: Array<Array<unknown>>): void {
   const content = rows
     .map(row =>
