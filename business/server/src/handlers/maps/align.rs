@@ -276,23 +276,27 @@ impl PublishedVersion<'_> {
     ///
     /// 引用这张图的路线（`routes.map_version_id`）、园区基线和任务全部不用动——
     /// 这就是不走「新增一行 + 重指引用」的原因。
+    ///
+    /// `map_name` 也跟着中台走：中台才是地图名的权威源（现场「派生/改名后业务平台
+    /// 按名字找不到图」就是名字没跟着变的后果），业务库只在这张图的本体身份上打链接。
     async fn write_onto(&self, state: &AppState, map_id: &str) -> Result<(), AppError> {
         let source = self.source;
         sqlx::query(
             "UPDATE map_versions SET
-                source_id = ?1, version = ?2, status = '已发布',
-                file_path = COALESCE(?3, file_path), file_name = COALESCE(?4, file_name),
-                file_size = COALESCE(?5, file_size), map_hash = COALESCE(?6, map_hash),
-                map_width = COALESCE(?7, map_width), map_height = COALESCE(?8, map_height),
-                origin = COALESCE(?9, origin), resolution = COALESCE(?10, resolution),
-                frame_id = COALESCE(?11, frame_id), crs = COALESCE(?12, crs),
-                floors = COALESCE(?13, floors), road_count = COALESCE(?14, road_count),
-                no_go_count = COALESCE(?15, no_go_count),
-                published_at = COALESCE(?16, published_at),
-                park_id = COALESCE(park_id, ?17),
-                note = ?18
-             WHERE id = ?19",
+                map_name = ?1, source_id = ?2, version = ?3, status = '已发布',
+                file_path = COALESCE(?4, file_path), file_name = COALESCE(?5, file_name),
+                file_size = COALESCE(?6, file_size), map_hash = COALESCE(?7, map_hash),
+                map_width = COALESCE(?8, map_width), map_height = COALESCE(?9, map_height),
+                origin = COALESCE(?10, origin), resolution = COALESCE(?11, resolution),
+                frame_id = COALESCE(?12, frame_id), crs = COALESCE(?13, crs),
+                floors = COALESCE(?14, floors), road_count = COALESCE(?15, road_count),
+                no_go_count = COALESCE(?16, no_go_count),
+                published_at = COALESCE(?17, published_at),
+                park_id = COALESCE(park_id, ?18),
+                note = ?19
+             WHERE id = ?20",
         )
+        .bind(&source.map_name)
         .bind(self.source_id)
         .bind(self.version)
         .bind(self.file_path)
@@ -326,12 +330,20 @@ impl PublishedVersion<'_> {
 /// 业务库完全没有这张图时不在这里新建——那种要向人确认园区，是 `import-backend`
 /// 与 [`apply_align_map`] 分支 3 的语义。
 ///
+/// ⚠️ **同一张本体图可能有多条「已发布」的中台记录**（中台按「名字 + 设备」认图，
+/// 改名上传就成了另一条：现场 `2026_11_27_09_54_17` 与 `2026_11_27_09_54_17_1`
+/// 都停在已发布）。所以两条约束不能松：
+/// 1. 候选按**发布时间倒序**处理，最新那一版先占住业务行；
+/// 2. 业务行已经指向**任何一条仍已发布**的中台记录时就不再改它——
+///    否则每 30s 在两版之间来回翻转（2026-11-29 现场实测）。
+///
 /// 返回修掉的行数；任何失败只记日志，不影响地图列表本身。
 pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePool) -> usize {
     let candidates: Vec<(i64,)> = match sqlx::query_as(
         "SELECT id FROM dog_map
          WHERE is_deleted = 0 AND map_status = '已发布'
-           AND device_code IS NOT NULL AND TRIM(device_code) <> ''",
+           AND device_code IS NOT NULL AND TRIM(device_code) <> ''
+         ORDER BY COALESCE(publish_time, '') DESC, id DESC",
     )
     .fetch_all(backend)
     .await
@@ -345,6 +357,8 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
     if candidates.is_empty() {
         return 0;
     }
+    let published: std::collections::HashSet<String> =
+        candidates.iter().map(|(id,)| id.to_string()).collect();
     let known: Vec<(String,)> = match sqlx::query_as(
         "SELECT source_id FROM map_versions
          WHERE source_id IS NOT NULL AND TRIM(source_id) <> ''",
@@ -365,7 +379,7 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
         if known.contains(&id.to_string()) {
             continue;
         }
-        match heal_one(state, backend, id).await {
+        match heal_one(state, backend, id, &published).await {
             Ok(true) => healed += 1,
             Ok(false) => {}
             Err(error) => tracing::warn!("补对齐中台地图 #{id} 失败: {error}"),
@@ -375,7 +389,16 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
 }
 
 /// 单张地图的补对齐：中台这一版 → 认回同一张本体图的业务行（没有就放弃）。
-async fn heal_one(state: &AppState, backend: &SqlitePool, id: i64) -> Result<bool, AppError> {
+///
+/// `published`：中台当前**已发布**的全部地图 id。业务行已指向其中一条时直接放弃，
+/// 不跟它抢——同一张本体图多版已发布时（见函数 `heal_published_versions` 的说明），
+/// 抢来抢去就会每轮扫描翻一次。
+async fn heal_one(
+    state: &AppState,
+    backend: &SqlitePool,
+    id: i64,
+    published: &std::collections::HashSet<String>,
+) -> Result<bool, AppError> {
     let Some(source) = fetch_backend_map(backend, id).await? else {
         return Ok(false);
     };
@@ -389,6 +412,16 @@ async fn heal_one(state: &AppState, backend: &SqlitePool, id: i64) -> Result<boo
     else {
         return Ok(false);
     };
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("SELECT source_id FROM map_versions WHERE id = ?1")
+            .bind(&map_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let current = current.flatten().unwrap_or_default();
+    if published.contains(current.trim()) {
+        // 这一行已经指向一条仍然有效的已发布版本：不动它，避免两版已发布时来回翻
+        return Ok(false);
+    }
     let version = source
         .map_version
         .as_deref()

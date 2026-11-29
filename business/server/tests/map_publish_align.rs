@@ -533,3 +533,108 @@ async fn alignment_recognises_an_imported_parent_row_by_its_body_directory() {
     .unwrap();
     assert_eq!(rows, 1, "同一张本体图只能有一行");
 }
+
+/// 地图名也跟着中台走：现场「中台 `..._17_1` 已发布、业务平台按名字找不到」就是因为
+/// 业务行还留着旧名字。id 不变，只把 `map_name` / 版本 / 状态刷成中台的。
+#[tokio::test]
+async fn alignment_follows_the_zentai_map_name() {
+    let (state, _db) = test_state().await;
+    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+    let zentai = fake_zentai(&state).await;
+    insert_zentai_map(
+        &zentai,
+        200,
+        "2026_11_27_09_54_17_1",
+        "v1.1",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-200",
+    )
+    .await;
+    zentai.close().await;
+
+    apply_align_map(&state, &align(200)).await.expect("应对齐");
+    let name: String =
+        sqlx::query_scalar("SELECT map_name FROM map_versions WHERE id = 'ROS-MAP-100@v1.0'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        name, "2026_11_27_09_54_17_1",
+        "业务平台要能按中台的图名找到它"
+    );
+}
+
+/// 同一张本体图有**两条都已发布**的中台记录（中台按「名字 + 设备」认图，改名上传就成了
+/// 另一条：现场 `2026_11_27_09_54_17` v1.0 与 `2026_11_27_09_54_17_1` v1.1 都停在已发布）。
+/// 自愈必须收敛到**最新发布**的那一版，并且**不能每 30s 在两版之间翻来翻去**
+/// （2026-11-29 上线后现场实测到的抖动）。
+#[tokio::test]
+async fn two_published_versions_do_not_flap_the_business_row() {
+    let (state, _db) = test_state().await;
+    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+
+    let zentai = fake_zentai(&state).await;
+    // v1.0：老名字，先发布
+    insert_zentai_map(
+        &zentai,
+        810,
+        "2026_11_27_09_54_17",
+        "v1.0",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-810",
+    )
+    .await;
+    sqlx::query("UPDATE dog_map SET publish_time = '2026-11-29 14:47:18' WHERE id = 810")
+        .execute(&zentai)
+        .await
+        .unwrap();
+    // v1.1：改名成 ..._1，后发布
+    insert_zentai_map(
+        &zentai,
+        820,
+        "2026_11_27_09_54_17_1",
+        "v1.1",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-820",
+    )
+    .await;
+    sqlite_query(
+        &zentai,
+        "UPDATE dog_map SET publish_time = '2026-11-29 15:27:38' WHERE id = 820",
+    )
+    .await;
+    zentai.close().await;
+
+    // 连扫三次：第一次收敛到最新发布的 v1.1，之后不能再变
+    for round in 0..3 {
+        robodog_ops_server::handlers::maps::sync_map_statuses(&state)
+            .await
+            .expect("状态同步不应失败");
+        let row: (String, String) = sqlx::query_as(
+            "SELECT source_id, version FROM map_versions WHERE id = 'ROS-MAP-100@v1.0'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(row.0, "820", "第 {round} 轮应停在最新发布的 v1.1: {row:?}");
+        assert_eq!(row.1, "v1.1");
+    }
+
+    // 两条中台记录都在，但业务库里同一张本体图仍然只有一行
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM map_versions WHERE device_code = 'RD-TEST-1'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 1);
+}
+
+async fn sqlite_query(pool: &sqlx::SqlitePool, sql: &str) {
+    sqlx::query(sql).execute(pool).await.expect("执行 SQL 失败");
+}
