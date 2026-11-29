@@ -1980,6 +1980,10 @@ AI 可对除红外外的五路开启，画框方式二选一：
   图被拒的都等不到它。所以任务终态 / 取消时客户端调 `AiPatrol::finish_plan` 把
   `detect_jobs/<计划ID>/` 整个删掉（窗口还在收尾就先记账等它跑完；同计划号重跑会撤销），
   启动时 `AiPatrol::sweep_stale_plans` 再清一把超过 3 天没动过的残留。
+  **排查时要把图留住**：客户端配置 `[ai] keep_evidence = true`（或
+  `ROBODOG_AI_KEEP_EVIDENCE=1`）打开后，上面三条自动清理**一条都不跑**，
+  `detect_jobs/` 原样留在板子上（告警判断错了 / 想知道当时拍到了什么），排查完
+  改成关并手动清目录。默认关，`--print-config` 里能看到 `ai.keep_evidence`。
 - **航点灯光（背包板补光灯 / LED）**：路线编辑器的航点动作多两个开关——
   `lightFill`（开补光灯，板端 GPIO 46）与 `lightLed`（开 LED 灯带，板端拉起厂商
   `test_rgbrun`，行为是循环闪烁）。客户端在 `patrol.point_arrived` / `patrol.waiting`

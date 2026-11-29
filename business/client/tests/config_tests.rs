@@ -682,3 +682,40 @@ restart_cmd = "robot-launch restart dog_task"
     );
     assert_eq!(config.body_ssh_password, "from-env");
 }
+
+/// 保留板端 AI 存证（排查用）：默认关（推完图 / 任务结束就删），
+/// `[ai] keep_evidence` 或 `ROBODOG_AI_KEEP_EVIDENCE` 打开，`--print-config` 要能看到。
+#[test]
+fn ai_keep_evidence_defaults_to_off_and_can_be_turned_on() {
+    use robodog_device_client::config::ENV_AI_KEEP_EVIDENCE;
+
+    let path = write_config("");
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(
+        !config.ai_keep_evidence,
+        "默认必须保持「推完图就删」，否则板子上的 detect_jobs 只增不减"
+    );
+
+    // 配置文件打开
+    let path = write_config(
+        r#"
+[ai]
+keep_evidence = true
+"#,
+    );
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(config.ai_keep_evidence);
+    assert!(
+        config.redacted_report().contains("ai.keep_evidence"),
+        "生效配置要打出来，现场好确认开关真的开了"
+    );
+
+    // 环境变量优先（现场改完重启客户端即可，不用改 client.toml）
+    let path = write_config("[ai]\nkeep_evidence = false\n");
+    let config = load_file(
+        &path,
+        EnvConfig::default().with(ENV_AI_KEEP_EVIDENCE, "1"),
+        CliArgs::default(),
+    );
+    assert!(config.ai_keep_evidence, "环境变量要压过配置文件");
+}

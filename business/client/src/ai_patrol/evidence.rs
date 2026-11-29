@@ -68,6 +68,12 @@ impl AiPatrol {
 
     /// 真删 `<存证根>/<计划>/pt<n>/`（图和 `result.json` 都在这一层）。
     pub(crate) async fn remove_point_dir(&self, plan_id: &str, point_index: i64, reason: &str) {
+        if self.keep_evidence {
+            info!(
+                "航点 AI 识别：已开启存证保留（[ai] keep_evidence），不清理 {plan_id}/pt{point_index}（{reason}）"
+            );
+            return;
+        }
         let Some(root) = self.jobs_root().await else {
             debug!("航点 AI 识别：找不到存证根目录，跳过清理 {plan_id}/pt{point_index}");
             return;
@@ -170,6 +176,12 @@ impl AiPatrol {
         if !safe_plan_id(plan_id) {
             return;
         }
+        if self.keep_evidence {
+            info!(
+                "航点 AI 识别：已开启存证保留（[ai] keep_evidence），不清理计划存证 {plan_id}（{reason}）"
+            );
+            return;
+        }
         let Some(root) = self.jobs_root().await else {
             debug!("航点 AI 识别：找不到存证根目录，跳过清理计划 {plan_id}");
             return;
@@ -202,6 +214,10 @@ impl AiPatrol {
 
     /// 按年龄清残留（`age` 只是给单测用的入口）
     pub(crate) async fn sweep_plans_older_than(&self, age: Duration) -> usize {
+        if self.keep_evidence {
+            info!("航点 AI 识别：已开启存证保留（[ai] keep_evidence），启动兜底清理跳过");
+            return 0;
+        }
         let Some(root) = self.jobs_root().await else {
             return 0;
         };

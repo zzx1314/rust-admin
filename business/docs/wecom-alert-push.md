@@ -517,6 +517,14 @@ notify::evidence_image()（校验）→ Notice.image
   3. **启动兜底清扫**（`AiPatrol::sweep_stale_plans`，`STALE_PLAN_AGE` = 3 天）：收尾没跑到
      （客户端被 kill / 断电 / 老版本）的残留，超过 3 天没动过才删，正在跑的不碰。
   板端 `evidence.cleanup_old(days)` 仍然**不自动调用**（那是另一个进程，判断不了「计划跑完没」）。
+- **排查时把存证留住**（`[ai] keep_evidence` / `ROBODOG_AI_KEEP_EVIDENCE=1`，默认关）：
+  打开后上面三条清理（`ai_cleanup` / `finish_plan` / `sweep_stale_plans`）**一条都不跑**，
+  板端 `detect_jobs/` 原样留着给人看「告警判断对不对 / 当时到底拍到了什么」。
+  关闸做在三个真删的地方（`evidence.rs::remove_point_dir` / `remove_plan_dir` /
+  `sweep_plans_older_than`），所以以后新加的清理路径也绕不过去；`--print-config` 里
+  `ai.keep_evidence` 能确认是否生效。代价是板子存储只增不减——排查完改回 `false` 并手动清
+  `detect_jobs/`。回归：`client ai_patrol::agent_flow::keep_evidence_skips_every_cleanup_path`、
+  `tests/config_tests.rs::ai_keep_evidence_defaults_to_off_and_can_be_turned_on`。
 - **图片发失败不影响正文**：卡片已入群，图片只打一行 WARN（`wecom: 证据图推送失败（正文已发送）`）。
 - **服务端直连板端 Agent 的模式（`ROBODOG_BACKPACK_URL`）没有图**：服务端读不到板端
   磁盘，隧道白名单也没取文件接口，只能发卡片（现场以客户端代调为主，不受影响）。

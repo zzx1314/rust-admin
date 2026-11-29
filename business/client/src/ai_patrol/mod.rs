@@ -443,6 +443,14 @@ pub struct AiPatrol {
     /// 把整个计划目录删掉（见 [`AiPatrol::finish_plan`]）；新一轮同名计划开始时把它
     /// 从这份名单里摘掉，别把新跑出来的存证顺手删了。
     ending_plans: Mutex<Vec<String>>,
+    /// 保留板端存证（`[ai] keep_evidence` / `ROBODOG_AI_KEEP_EVIDENCE=1`）。
+    ///
+    /// 为真时**一条自动清理都不跑**：推完图的 `ai_cleanup`、任务终态的
+    /// [`AiPatrol::finish_plan`]、启动时的 [`AiPatrol::sweep_stale_plans`] 全部跳过，
+    /// 命中帧 + `result.json` 留在板端给人看（现场排查「AI 判错了 / 当时拍到了什么」）。
+    /// 关闸放在 [`AiPatrol::remove_point_dir`] / [`AiPatrol::remove_plan_dir`] /
+    /// `sweep_plans_older_than` 三个真删的地方，新加的清理路径也绕不过去。
+    keep_evidence: bool,
 }
 
 impl AiPatrol {
@@ -492,7 +500,16 @@ impl AiPatrol {
             jobs_dir: Mutex::new(jobs_dir),
             pending_cleanup: Mutex::new(Vec::new()),
             ending_plans: Mutex::new(Vec::new()),
+            keep_evidence: false,
         }
+    }
+
+    /// 保留板端存证、不做任何自动清理（`[ai] keep_evidence`，排查用）。
+    ///
+    /// 构造后链式调用：`AiPatrol::with_jobs_dir(…).with_keep_evidence(cfg)`。
+    pub fn with_keep_evidence(mut self, keep: bool) -> Self {
+        self.keep_evidence = keep;
+        self
     }
 
     pub fn agent(&self) -> &str {

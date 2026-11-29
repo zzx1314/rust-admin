@@ -771,6 +771,14 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 `notify::tests::evidence_cleanup_parses_only_ai_keys`、
 `client ai_patrol::tests::ai_cleanup_removes_the_point_dir_after_the_image_is_pushed` /
 `ai_cleanup_while_the_window_is_open_is_deferred` / `evidence_paths_refuse_unsafe_plan_ids`。
+⚠️ **排查时要能留住证据**：三条自动清理（推完图的 `ai_cleanup`、任务终态的 `finish_plan`、
+启动兜底的 `sweep_stale_plans`）都受客户端配置 `[ai] keep_evidence` /
+`ROBODOG_AI_KEEP_EVIDENCE=1` 管，打开后一条都不跑，`detect_jobs/` 原样留在板子上给人看
+（「AI 判错了 / 当时到底拍到了什么」）——关闸做在真删的三个地方
+（`evidence.rs::remove_point_dir` / `remove_plan_dir` / `sweep_plans_older_than`），
+新加的清理路径也绕不过去；默认仍是关（板子存储只增不减，排查完要手动清）。
+回归 `client ai_patrol::agent_flow::keep_evidence_skips_every_cleanup_path`、
+`tests/config_tests.rs::ai_keep_evidence_defaults_to_off_and_can_be_turned_on`。
 
 **计划跑完就删整个计划目录**（2026-11-21 起）：`ai_cleanup` 只覆盖「推过图的那个航点」，
 数量任务的检出、一个都没命中的航点、图被拒 / 设备当时不在线的都等不到它，
@@ -778,7 +786,8 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 `AiPatrol::finish_plan`（本地 `RouteRunner` 收尾同样调），整个删 `detect_jobs/<计划>/`：
 窗口还在收尾就记账（`AiPatrol::ending_plans`）等它跑完再删；新一轮同名计划开始就把标记撤销
 （`AiPatrol::start`），别删新存证；客户端启动时 `AiPatrol::sweep_stale_plans` 再兜一把
-「收尾没跑到」的残留（`STALE_PLAN_AGE` = 3 天没动过才删）。回归用例：
+「收尾没跑到」的残留（`STALE_PLAN_AGE` = 3 天没动过才删）。这三条都被 `[ai] keep_evidence`
+统一管住（见上一段），打开后一律不删。回归用例：
 `client ai_patrol::agent_flow::finish_plan_removes_the_whole_plan_dir` /
 `finish_plan_while_the_window_is_open_defers_to_the_reaper` /
 `sweep_removes_only_stale_plan_dirs`。

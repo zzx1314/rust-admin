@@ -109,6 +109,8 @@ pub const ENV_SPEAK_ENABLED: &str = "ROBODOG_SPEAK_ENABLED";
 pub const ENV_PHOTO_ENABLED: &str = "ROBODOG_PHOTO_ENABLED";
 /// 航点 AI 识别：板端存证根目录（`detect_jobs`），命中帧在这里，检出告警靠它发证据图
 pub const ENV_AI_JOBS_DIR: &str = "ROBODOG_AI_JOBS_DIR";
+/// 航点 AI 识别：保留板端存证、不做任何自动清理（排查用，`1` / `true` 打开）
+pub const ENV_AI_KEEP_EVIDENCE: &str = "ROBODOG_AI_KEEP_EVIDENCE";
 
 /// 「重启算法服务」的 ssh 目标：RK3588 运控机 `.1`（`deploy/robodog-body.md` §1.1）。
 ///
@@ -279,6 +281,12 @@ pub struct AiSection {
     /// 且会从板端 `plan_hit.evidence` 自动学到真实路径。板子路径与其他部署不同时
     /// 才需要显式配（`[ai] jobs_dir` / `ROBODOG_AI_JOBS_DIR`）。
     pub jobs_dir: Option<String>,
+    /// 保留板端存证、**不做任何自动清理**（默认关 = 推完图 / 任务结束就删）。
+    ///
+    /// 打开后 `ai_cleanup`（图进了企业微信群）和任务终态删计划目录都不再执行，
+    /// 命中帧 + `result.json` 留在板端给人排查（告警判断错了 / 想知道当时拍到什么）。
+    /// 代价是板子存储只增不减，排查完记得手动清 `detect_jobs/`。
+    pub keep_evidence: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -664,6 +672,8 @@ pub struct Config {
     pub ai_agent_url: String,
     /// 板端存证根目录（`detect_jobs`）：显式配置优先，留空由 `ai_patrol` 自己探/学
     pub ai_jobs_dir: Option<String>,
+    /// 保留板端 AI 存证（排查用）：为真时推完图 / 任务结束都不删 `detect_jobs/`
+    pub ai_keep_evidence: bool,
     /// 板端 Agent 代调总开关（`--no-ai` 关闭）：关掉后既不注册航点 AI 窗口，
     /// 也不向平台发 `agent_hello`（背包页就只剩现场入口能用）
     pub ai_enabled: bool,
@@ -936,6 +946,13 @@ impl Config {
         let env_jobs_dir = env.get_string(ENV_AI_JOBS_DIR);
         let ai_jobs_dir =
             pick_string([env_jobs_dir.as_deref(), file.ai.jobs_dir.as_deref()]).map(str::to_string);
+        // 存证保留：现场排查「AI 判断错了 / 当时到底拍到了什么」时打开，
+        // 默认关——不然板子上的 `detect_jobs` 只增不减，迟早把盘写满。
+        let ai_keep_evidence = env
+            .get(ENV_AI_KEEP_EVIDENCE)
+            .map(parse_bool)
+            .or(file.ai.keep_evidence)
+            .unwrap_or(false);
 
         let api_base = pick_string([
             cli.api_base.as_deref(),
@@ -1041,6 +1058,7 @@ impl Config {
             ingest_map_name,
             ai_agent_url,
             ai_jobs_dir,
+            ai_keep_evidence,
             ai_enabled,
             record_enabled,
             speak_enabled,
@@ -1106,6 +1124,7 @@ task.patrol_path_prefix = {patrol_path_prefix}
 task.min_recharge_batt  = {min_recharge_battery}
 ai.agent_url            = {ai_agent_url}
 ai.jobs_dir             = {ai_jobs_dir}
+ai.keep_evidence        = {ai_keep_evidence}
 ai.enabled              = {ai_enabled}
 record.enabled          = {record_enabled}
 speak.enabled           = {speak_enabled}
@@ -1152,6 +1171,11 @@ log.filter              = {log_filter}",
                 .ai_jobs_dir
                 .as_deref()
                 .unwrap_or("（未配置，自动探测板端 detect_jobs）"),
+            ai_keep_evidence = if self.ai_keep_evidence {
+                "开启（推完图 / 任务结束都不删存证，排查完请手动清理）"
+            } else {
+                "关闭（推完图 / 任务结束就删）"
+            },
             ai_enabled = self.ai_enabled,
             record_enabled = self.record_enabled,
             speak_enabled = self.speak_enabled,

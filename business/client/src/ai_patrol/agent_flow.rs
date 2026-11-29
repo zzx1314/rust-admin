@@ -1024,6 +1024,43 @@ async fn sweep_removes_only_stale_plan_dirs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// 排查用开关：`[ai] keep_evidence` 打开后，三条清理路径（推完图 `ai_cleanup`、
+/// 任务终态删计划、启动兜底）**一条都不许**动板端存证——现场就是靠这些图判断
+/// 「AI 当时到底拍到了什么 / 判断错在哪」。
+#[tokio::test]
+async fn keep_evidence_skips_every_cleanup_path() {
+    let root = temp_jobs_dir("keep-evidence");
+    let pt0 = root.join("TK-1").join("pt0");
+    let pt1 = root.join("TK-1").join("pt1");
+    for dir in [&pt0, &pt1] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("dogcam_1.jpg"), [0xFF_u8, 0xD8, 0xFF]).unwrap();
+        std::fs::write(dir.join("result.json"), b"{}").unwrap();
+    }
+    let ai = Arc::new(
+        AiPatrol::with_jobs_dir(
+            "http://127.0.0.1:9",
+            true,
+            Some(root.to_string_lossy().to_string()),
+        )
+        .with_keep_evidence(true),
+    );
+
+    // ① 平台推完证据图（`ai_cleanup`）
+    ai.cleanup_evidence("TK-1", 0, "单测").await;
+    assert!(pt0.exists(), "开了保留，推完图也不能删");
+
+    // ② 任务终态 / 取消
+    ai.finish_plan("TK-1", "单测").await;
+    assert!(pt1.exists(), "开了保留，任务结束也不能删整个计划目录");
+
+    // ③ 启动兜底（`age` 给 0 平时会把 detect_jobs 清空）
+    assert_eq!(ai.sweep_plans_older_than(Duration::ZERO).await, 0);
+    assert!(pt0.exists() && pt1.exists(), "开了保留，启动兜底也不能删");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 fn temp_jobs_dir(tag: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "robodog-jobs-{tag}-{}-{}",

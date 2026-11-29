@@ -218,16 +218,25 @@ pub(crate) async fn run_client(
 
     // 航点 AI 识别：板端 Agent 与客户端同机（127.0.0.1 一定通），
     // 业务平台在公网够不到板端，所以由客户端本地代调 Agent（见 `ai_patrol` 模块）
-    let ai = Arc::new(AiPatrol::with_jobs_dir(
-        config.ai_agent_url.clone(),
-        config.ai_enabled,
-        config.ai_jobs_dir.clone(),
-    ));
+    let ai = Arc::new(
+        AiPatrol::with_jobs_dir(
+            config.ai_agent_url.clone(),
+            config.ai_enabled,
+            config.ai_jobs_dir.clone(),
+        )
+        .with_keep_evidence(config.ai_keep_evidence),
+    );
     if config.ai_enabled {
         info!(
             "航点 AI 识别已启用：板端 Agent = {}（到点且有「AI 识别」动作时本地开识别）",
             ai.agent()
         );
+        if config.ai_keep_evidence {
+            info!(
+                "板端 AI 存证保留已开启（[ai] keep_evidence / ROBODOG_AI_KEEP_EVIDENCE=1）：\
+                 推完图、任务结束都不删 detect_jobs，排查完记得手动清理"
+            );
+        }
     } else {
         info!("航点 AI 识别已关闭（--no-ai / ROBODOG_AI_ENABLED=0）");
     }
