@@ -338,6 +338,10 @@ pub async fn delete_map_handler(
 }
 
 /// `POST /api/dogMap/{id}/publish` — 发布为园区当前生效基线，旧版本自动归档。
+///
+/// 发布成功后还要**通知业务平台把这一版对齐进业务库**（见 `business_sync`）：
+/// 派生版本只在中台加一行，业务库不会自动出现——不通知就会出现「中台已发布、
+/// 业务平台没有这张图」。通知是异步的，失败不影响发布结果。
 pub async fn publish_map_handler(
     State(state): State<AppState>,
     Extension(user): Extension<RequestUser>,
@@ -345,6 +349,12 @@ pub async fn publish_map_handler(
 ) -> Result<Json<ApiResponse<MapVO>>, AppError> {
     let scope = user.data_scope();
     let map = state.dog_map_service.publish(params.id, &scope).await?;
+    crate::business::dog::map::business_sync::spawn_publish_notify(
+        &state,
+        &map,
+        user.user_id,
+        user.is_admin,
+    );
     let vo = state.dog_map_service.to_vo(map).await?;
     Ok(Json(ApiResponse::ok(vo)))
 }

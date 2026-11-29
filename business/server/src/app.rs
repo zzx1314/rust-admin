@@ -364,6 +364,9 @@ pub fn build_router(state: AppState) -> Router {
             "/zentai/devices/{device_id}/sync-maps",
             post(service::sync_device_maps),
         )
+        // 中台「发布」（含派生版本）后把这一版对齐进业务库：派生只为中台加一行，
+        // 业务库不会自动出现，靠这条通知把地图接回它那张本体图的业务行
+        .route("/zentai/maps/align", post(service::align_map))
         // 控制面：中台发起，业务平台在既有设备连接上下发
         .route(
             "/zentai/devices/{device_id}/command",

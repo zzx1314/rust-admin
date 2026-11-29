@@ -23,6 +23,7 @@ use std::fs::File;
 use std::hash::{Hash, Hasher};
 use std::io::Read;
 use std::str::FromStr;
+mod align;
 mod backend;
 mod clearance;
 mod import;
@@ -33,6 +34,7 @@ mod raster;
 mod tests;
 
 // 路由（`app.rs`）与其它模块用的入口
+pub use align::{AlignMapRequest, apply_align_map};
 pub use backend::{list_backend_maps, list_synced_sources};
 // 净空 / 航段穿越：路线校验、发布守卫与任务下发共用（见 `clearance.rs` 模块头）
 pub(crate) use clearance::{
@@ -48,7 +50,7 @@ pub use raster::map_raster;
 // 子模块之间共享（crate 内）：
 pub(crate) use backend::{
     backend_pool, dog_map_has_park_columns, dog_map_has_share_table, dog_map_select_columns,
-    map_shared_to_user, read_ros_map_meta,
+    fetch_backend_map, map_shared_to_user, read_ros_map_meta,
 };
 pub(crate) use package::resolve_package_path;
 
@@ -184,6 +186,9 @@ pub async fn list_park_maps(
 /// 由后台扫描（`schedule::sweep`，30s）与启动时各调一次；失败只记日志，
 /// 中台库读不到不影响业务平台其他功能。
 ///
+/// 除了同步状态，还会顺手补对齐「中台已发布、业务库没有对应行」的版本
+/// （派生版本发布时通知丢了 / 本功能上线前的存量数据），见 `align::heal_published_versions`。
+///
 /// 只同步状态，不动 `park_id` / `owner_user_id`：中台那边改园区归属也不应该
 /// 把地图从园区基线里抢走（园区可以共用同一张图）。
 pub async fn sync_map_statuses(state: &AppState) -> Result<usize, AppError> {
@@ -198,7 +203,12 @@ pub async fn sync_map_statuses(state: &AppState) -> Result<usize, AppError> {
     )
     .fetch_all(&backend)
     .await?;
+    // 补对齐要在关连接之前做（共用同一个只读连接池）
+    let healed = align::heal_published_versions(state, &backend).await;
     backend.close().await;
+    if healed > 0 {
+        tracing::info!("已补对齐 {healed} 张中台已发布地图（派生版本 / 通知丢失）");
+    }
 
     let mut changed = 0u64;
     for (source_id, status) in rows {

@@ -214,6 +214,13 @@ async fn handle_request(state: &AppState, payload: &Value) -> Result<Value, AppE
                     .map_err(|error| AppError::BadRequest(format!("地图下发载荷无效: {error}")))?;
             crate::handlers::maps::apply_push_map(state, device_code, &body).await
         }
+        // 中台「发布」（含派生版本）→ 把这一版对齐进业务库
+        "map-publish" => {
+            let body: crate::handlers::maps::AlignMapRequest =
+                serde_json::from_value(payload["body"].clone())
+                    .map_err(|error| AppError::BadRequest(format!("地图发布载荷无效: {error}")))?;
+            crate::handlers::maps::apply_align_map(state, &body).await
+        }
         other => Err(AppError::BadRequest(format!("不支持的控制类型: {other}"))),
     }
 }

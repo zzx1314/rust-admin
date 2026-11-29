@@ -650,6 +650,8 @@ pub struct BackendMap {
     pub park_code: Option<String>,
     /// 归属园区名称（中台冗列存储）
     pub park_name: Option<String>,
+    /// 上报设备编号：中台「发布」后业务平台靠它认回「同一张本体图」的业务行
+    pub device_code: Option<String>,
     pub file_name: Option<String>,
     pub file_path: Option<String>,
     pub file_format: Option<String>,

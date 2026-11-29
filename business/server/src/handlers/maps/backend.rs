@@ -101,10 +101,35 @@ pub(crate) fn zentai_id(source_id: Option<&str>) -> Option<i64> {
 /// 退化成 NULL，避免整个地图列表接口因缺少一列而 500。
 pub(crate) fn dog_map_select_columns(has_park: bool) -> &'static str {
     if has_park {
-        "d.park_code, d.park_name, d.user_id, u.username AS owner_username"
+        "d.park_code, d.park_name, d.device_code, d.user_id, u.username AS owner_username"
     } else {
-        "NULL AS park_code, NULL AS park_name, d.user_id, u.username AS owner_username"
+        "NULL AS park_code, NULL AS park_name, d.device_code, d.user_id, u.username AS owner_username"
     }
+}
+
+/// 读一条中台 `dog_map`（`is_deleted = 0`）。
+///
+/// 列清单与 [`list_backend_maps`] 同一份：`import-backend`、`下发地图`（`push.rs`）
+/// 与「发布后自动对齐」（`align.rs`）都靠它，别各写一份 SELECT。
+pub(crate) async fn fetch_backend_map(
+    pool: &SqlitePool,
+    id: i64,
+) -> Result<Option<BackendMap>, AppError> {
+    let has_park = dog_map_has_park_columns(pool).await?;
+    let sql = format!(
+        "SELECT d.id, d.map_name, {}, d.file_name, d.file_path, d.file_format,
+            d.file_size, d.remarks, d.map_version, d.frame_id, d.crs, d.map_origin, d.resolution,
+            d.floors, d.road_count, d.nogo_count, d.map_status, d.map_hash, d.publish_time,
+            d.map_width, d.map_height, d.create_time
+         FROM dog_map d
+         LEFT JOIN p_sys_user u ON u.id = d.user_id
+         WHERE d.id = ?1 AND d.is_deleted = 0",
+        dog_map_select_columns(has_park)
+    );
+    Ok(sqlx::query_as::<_, BackendMap>(&sql)
+        .bind(id)
+        .fetch_optional(pool)
+        .await?)
 }
 
 /// 判断根库 `dog_map` 是否已经具备园区列

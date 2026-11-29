@@ -562,6 +562,21 @@ pub async fn push_map(
     Ok(ApiResponse::ok(data))
 }
 
+/// `POST /api/zentai/maps/align` — 中台「发布」后把这一版对齐进业务库（HTTP 链路）。
+///
+/// 中台地图派生（`newVersion`）只在中台加一行，业务库的地图行只能由设备回传创建，
+/// 于是「中台已发布、业务平台没有」；这个接口把派生版本原地接回它那张本体图的业务行
+/// （地图 id 不变，路线 / 园区基线 / 任务引用不用改），认不回来时才新建一行。
+pub async fn align_map(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(payload): Json<maps::AlignMapRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    authorize(&state, &headers)?;
+    let data = maps::apply_align_map(&state, &payload).await?;
+    Ok(ApiResponse::ok(data))
+}
+
 /// `POST /api/zentai/devices/{device_id}/command` — HTTP 链路（同网部署）。
 pub async fn device_command(
     State(state): State<AppState>,

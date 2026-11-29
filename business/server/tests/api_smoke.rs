@@ -993,7 +993,8 @@ async fn import_backend_map_requires_a_published_map() {
     sqlx::query(
         "CREATE TABLE dog_map (
             id INTEGER PRIMARY KEY, map_name TEXT, park_code TEXT, park_name TEXT,
-            user_id INTEGER, file_name TEXT, file_path TEXT, file_format TEXT, file_size INTEGER,
+            device_code TEXT, user_id INTEGER, file_name TEXT, file_path TEXT,
+            file_format TEXT, file_size INTEGER,
             remarks TEXT, map_version TEXT, frame_id TEXT, crs TEXT, map_origin TEXT,
             resolution TEXT, floors TEXT, road_count INTEGER, nogo_count INTEGER,
             map_status TEXT, map_hash TEXT, publish_time TEXT, map_width INTEGER,
