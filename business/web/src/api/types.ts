@@ -31,7 +31,10 @@ export interface Park {
   parkType: string | null;
   status: string;
   color: string;
+  /** 默认地图基线（路线未指定地图时用它）；绑定多张时这是其中一张 */
   mapVersionId: string | null;
+  /** 园区**绑定**的地图（可多张，第一张是默认图，见 `park_map_bindings`） */
+  mapVersionIds: string[];
   mapStatus: string;
   createdAt: string;
   updatedAt: string;

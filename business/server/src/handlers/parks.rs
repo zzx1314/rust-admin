@@ -48,10 +48,11 @@ pub async fn list_parks(
     }
     builder.push(" ORDER BY p.id ASC");
 
-    let parks = builder
+    let mut parks = builder
         .build_query_as::<Park>()
         .fetch_all(&state.db)
         .await?;
+    hydrate_bindings(&state, &mut parks).await?;
     Ok(ApiResponse::ok(parks))
 }
 
@@ -106,6 +107,7 @@ pub async fn create_park(
         .await?;
     // 建档时选的地图基线：地图跟着设备走，设备地图默认 `park_id IS NULL`，
     // 这里把它认领到新园区，园区才会真正拿到「当前生效基线」。
+    let mut default_map: Option<String> = None;
     if let Some((map_version_id, map_status)) =
         resolve_park_map(&state, id, payload.map_version_id, &claims, None).await?
         && map_version_id.is_some()
@@ -119,7 +121,17 @@ pub async fn create_park(
         .bind(id)
         .execute(&state.db)
         .await?;
+        default_map = map_version_id;
     }
+    // 建档时可以一次绑多张（默认图之外的那些），每张都要过「已发布 + 有使用权」的校验
+    let bindings = payload.map_version_ids.unwrap_or_default();
+    for map_id in &bindings {
+        if Some(map_id) == default_map.as_ref() {
+            continue;
+        }
+        resolve_park_map(&state, id, Some(map_id.clone()), &claims, None).await?;
+    }
+    replace_bindings(&state, id, &bindings, default_map.as_deref()).await?;
     Ok(ApiResponse::ok(fetch_park(&state, id).await?))
 }
 
@@ -138,6 +150,7 @@ pub async fn update_park(
     {
         return Err(AppError::NotFound("园区不存在".to_string()));
     }
+    let requested_bindings = payload.map_version_ids;
     let (map_version_id, map_status) = resolve_park_map(
         &state,
         id,
@@ -165,12 +178,28 @@ pub async fn update_park(
     .bind(payload.park_type.or(existing.park_type))
     .bind(payload.status.unwrap_or(existing.status))
     .bind(payload.color.unwrap_or(existing.color))
-    .bind(map_version_id)
+    .bind(&map_version_id)
     .bind(map_status)
     .bind(now())
     .bind(id)
     .execute(&state.db)
     .await?;
+
+    // 绑定的地图：请求里给了就整表替换，没给就不动。
+    // 新加进来的那几张要过一遍「已发布 + 有使用权」（已经绑着的保持现状：
+    // 中台后来把某张图归档了，也不该把编辑园区这件事整个卡住）。
+    let current_bindings = park_map_ids(&state, id).await?;
+    let bindings = requested_bindings.unwrap_or_else(|| current_bindings.clone());
+    for map_id in &bindings {
+        if current_bindings.iter().any(|known| known == map_id) {
+            continue;
+        }
+        if Some(map_id) == map_version_id.as_ref() {
+            continue;
+        }
+        resolve_park_map(&state, id, Some(map_id.clone()), &claims, None).await?;
+    }
+    replace_bindings(&state, id, &bindings, map_version_id.as_deref()).await?;
     Ok(ApiResponse::ok(fetch_park(&state, id).await?))
 }
 
@@ -197,6 +226,10 @@ pub async fn delete_park(
     .execute(&mut *transaction)
     .await?;
     sqlx::query("UPDATE tasks SET park_id = NULL, zone_id = NULL WHERE park_id = ?1")
+        .bind(id)
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("DELETE FROM park_map_bindings WHERE park_id = ?1")
         .bind(id)
         .execute(&mut *transaction)
         .await?;
@@ -233,11 +266,105 @@ impl OwnerCheck for Park {
 
 async fn fetch_park(state: &AppState, id: i64) -> Result<Park, AppError> {
     let sql = format!("{PARK_SELECT} WHERE p.id = ?1");
-    sqlx::query_as::<_, Park>(&sql)
+    let mut park = sqlx::query_as::<_, Park>(&sql)
         .bind(id)
         .fetch_optional(&state.db)
         .await?
-        .ok_or_else(|| AppError::NotFound("园区不存在".to_string()))
+        .ok_or_else(|| AppError::NotFound("园区不存在".to_string()))?;
+    let mut list = [park.clone()];
+    hydrate_bindings(state, &mut list).await?;
+    park.map_version_ids = list[0].map_version_ids.clone();
+    Ok(park)
+}
+
+/// 园区绑定的地图 id（顺序：默认图在前，其余按绑定顺序）。
+pub(crate) async fn park_map_ids(state: &AppState, park_id: i64) -> Result<Vec<String>, AppError> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT map_version_id FROM park_map_bindings WHERE park_id = ?1
+         ORDER BY is_default DESC, sort_order ASC, created_at ASC",
+    )
+    .bind(park_id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(rows.into_iter().map(|(id,)| id).collect())
+}
+
+/// 批量补 `Park.map_version_ids`（列表接口一次查完，不做 N+1）。
+///
+/// 迁移 042 之前的老库 / 老园区没有绑定行：退回「`map_version_id` 这一条」，
+/// 别让园区页突然显示成「没有绑定任何地图」。
+async fn hydrate_bindings(state: &AppState, parks: &mut [Park]) -> Result<(), AppError> {
+    if parks.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT park_id, map_version_id FROM park_map_bindings
+         ORDER BY is_default DESC, sort_order ASC, created_at ASC",
+    )
+    .fetch_all(&state.db)
+    .await?;
+    let mut grouped: std::collections::HashMap<i64, Vec<String>> = std::collections::HashMap::new();
+    for (park_id, map_id) in rows {
+        grouped.entry(park_id).or_default().push(map_id);
+    }
+    for park in parks.iter_mut() {
+        park.map_version_ids = match grouped.remove(&park.id) {
+            Some(list) => list,
+            None => park.map_version_id.clone().into_iter().collect(),
+        };
+    }
+    Ok(())
+}
+
+/// 整表替换园区绑定的地图，返回最终顺序（默认图在前）。
+///
+/// `default` 会被强制包含进来并标成默认——园区基线只有一个，但它必须是绑定集合的一员，
+/// 否则会出现「默认图不在绑定里」这种自相矛盾的状态。
+async fn replace_bindings(
+    state: &AppState,
+    park_id: i64,
+    map_ids: &[String],
+    default: Option<&str>,
+) -> Result<Vec<String>, AppError> {
+    let timestamp = now();
+    let default_id = default
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let mut ordered: Vec<String> = Vec::new();
+    if let Some(default) = default_id.as_deref() {
+        ordered.push(default.to_string());
+    }
+    for map_id in map_ids {
+        let map_id = map_id.trim();
+        if map_id.is_empty() || ordered.iter().any(|known| known == map_id) {
+            continue;
+        }
+        ordered.push(map_id.to_string());
+    }
+
+    let mut transaction = state.db.begin().await?;
+    sqlx::query("DELETE FROM park_map_bindings WHERE park_id = ?1")
+        .bind(park_id)
+        .execute(&mut *transaction)
+        .await?;
+    for (index, map_id) in ordered.iter().enumerate() {
+        let is_default = i64::from(default_id.as_deref() == Some(map_id.as_str()));
+        sqlx::query(
+            "INSERT INTO park_map_bindings
+                (park_id, map_version_id, is_default, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )
+        .bind(park_id)
+        .bind(map_id)
+        .bind(is_default)
+        .bind(index as i64)
+        .bind(&timestamp)
+        .execute(&mut *transaction)
+        .await?;
+    }
+    transaction.commit().await?;
+    Ok(ordered)
 }
 
 /// 解析园区表单提交的地图基线绑定。

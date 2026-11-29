@@ -642,17 +642,25 @@ const markerPoints = computed(() => {
  */
 function mapsOfPark(parkId: number | null) {
   if (!parkId) return [];
-  const baselineId = parks.value.find(park => park.id === parkId)?.mapVersionId ?? null;
+  const park = parks.value.find(item => item.id === parkId) ?? null;
+  const baselineId = park?.mapVersionId ?? null;
   const baseline = baselineId
     ? (maps.value.find(map => map.id === baselineId && map.status !== "已归档") ?? null)
     : null;
+  // 园区**绑定**的地图（可多张，见 `park_map_bindings`）：可能是别的园区的图（共用），
+  // 只按 `parkId === parkId` 筛会把它们漏掉，路线就选不到园区绑定的那几张。
+  const bound = (park?.mapVersionIds ?? [])
+    .filter(id => id !== baseline?.id)
+    .map(id => maps.value.find(map => map.id === id && map.status !== "已归档"))
+    .filter((map): map is MapVersion => Boolean(map));
   const own = maps.value.filter(
     item =>
       item.parkId === parkId &&
       item.status !== "已归档" &&
-      item.id !== baseline?.id
+      item.id !== baseline?.id &&
+      !bound.some(map => map.id === item.id)
   );
-  return baseline ? [baseline, ...own] : own;
+  return [...(baseline ? [baseline] : []), ...bound, ...own];
 }
 
 /** 有可用地图基线（且至少有一张未归档地图）的园区，空状态下用来给出可行引导 */

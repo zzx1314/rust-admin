@@ -28,6 +28,10 @@ pub struct Park {
     pub created_at: String,
     pub updated_at: String,
     pub map_version_id: Option<String>,
+    /// 这个园区**绑定**的地图（可多张，第一张是默认；`map_version_id` 就是默认那张）。
+    /// 不落在 `parks` 上，由 `handlers/parks.rs` 从 `park_map_bindings` 补进来。
+    #[sqlx(skip)]
+    pub map_version_ids: Vec<String>,
     pub map_status: String,
     pub zone_count: i64,
     pub device_count: i64,
@@ -509,6 +513,10 @@ pub struct ParkRequest {
     pub status: Option<String>,
     pub color: Option<String>,
     pub map_version_id: Option<String>,
+    /// 园区**绑定**的地图（可多张）：整表替换；缺省 = 不改动已有绑定。
+    /// 默认图（`map_version_id`）总会被包含进来。
+    #[serde(default)]
+    pub map_version_ids: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]

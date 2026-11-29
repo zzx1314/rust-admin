@@ -35,7 +35,9 @@ const parkForm = reactive({
   parkType: "生产制造",
   status: "运行中",
   color: "#0284c7",
-  mapVersionId: ""
+  mapVersionId: "",
+  /** 绑定的地图（可多张）：默认图也在里面，保存时整表提交 */
+  mapVersionIds: [] as string[]
 });
 
 const baselineDialog = ref(false);
@@ -137,6 +139,34 @@ function isCurrentBaseline(parkId: number | null, mapId: string) {
 function pickBaseline(map: MapVersion) {
   if (map.status !== "已发布" && map.id !== parkForm.mapVersionId) return;
   parkForm.mapVersionId = map.id;
+  // 默认图必须也是绑定的一员（后端会补，这里同步一下表单省得看起来矛盾）
+  if (!parkForm.mapVersionIds.includes(map.id)) {
+    parkForm.mapVersionIds = [map.id, ...parkForm.mapVersionIds];
+  }
+}
+
+/**
+ * 一个园区可以绑定**多张**地图（多区域 / 多层）。
+ *
+ * 默认基线仍然只有一个（`parks.map_version_id`，路线没指定地图时兜底）；
+ * 这里维护的是整批绑定（`park_map_bindings`），路线创建时都能选到。
+ */
+function isBound(mapId: string) {
+  return parkForm.mapVersionIds.includes(mapId);
+}
+
+function toggleBinding(map: MapVersion) {
+  if (isBound(map.id)) {
+    parkForm.mapVersionIds = parkForm.mapVersionIds.filter(id => id !== map.id);
+    // 取消绑定时如果它正是默认图，默认图顺延到剩下的第一张
+    if (parkForm.mapVersionId === map.id) {
+      parkForm.mapVersionId = parkForm.mapVersionIds[0] ?? "";
+    }
+    return;
+  }
+  if (map.status !== "已发布") return; // 后端同样拒；这里先不给勾
+  parkForm.mapVersionIds = [...parkForm.mapVersionIds, map.id];
+  if (!parkForm.mapVersionId) parkForm.mapVersionId = map.id;
 }
 
 /**
@@ -165,7 +195,37 @@ function selectableBaseline(item: MapVersion) {
  * 园区名下**绑定的地图**：归属本园区的（`map_versions.park_id`，可含多个版本）+ 当前基线。
  * 只用于「这个园区有哪些图」的展示与基线候选，**不再扩成下拉里的可选值**。
  */
-const editParkMaps = computed(() => mapsBoundToPark(editingPark.value?.id));
+const editParkMaps = computed(() => {
+  const base = mapsBoundToPark(editingPark.value?.id);
+  // 表单里刚勾上、还没保存的绑定也要看得见（否则「勾了却不在本园区地图里」很迷惑）
+  const extra = parkForm.mapVersionIds
+    .map(id => maps.value.find(map => map.id === id))
+    .filter((map): map is MapVersion => Boolean(map));
+  const merged = [...base];
+  for (const map of extra) {
+    if (!merged.some(item => item.id === map.id)) merged.push(map);
+  }
+  return merged;
+});
+
+/**
+ * 可勾选绑定 / 作默认的地图：本园区可用 + 未归属园区的设备图 + 其他园区在用的图。
+ * 去重后按「已发布优先、最新在前」排，未发布的只在已绑定 / 当前基线时出现。
+ */
+const bindingCandidates = computed<MapVersion[]>(() => {
+  const seen = new Set<string>();
+  const list: MapVersion[] = [];
+  for (const map of [
+    ...editParkMaps.value,
+    ...deviceMapOptions.value,
+    ...otherParkMapOptions.value
+  ]) {
+    if (seen.has(map.id)) continue;
+    seen.add(map.id);
+    list.push(map);
+  }
+  return list;
+});
 
 /**
  * 能当园区基线的地图：**只有中台「已发布」的**（后端 `resolve_park_map` 同样只收这个），
@@ -256,7 +316,8 @@ function openCreatePark() {
     parkType: "生产制造",
     status: "运行中",
     color: "#0284c7",
-    mapVersionId: ""
+    mapVersionId: "",
+    mapVersionIds: []
   });
   parkDialog.value = true;
 }
@@ -273,7 +334,15 @@ function openEditPark(park: Park) {
     parkType: park.parkType ?? "生产制造",
     status: park.status,
     color: park.color,
-    mapVersionId: park.mapVersionId ?? ""
+    mapVersionId: park.mapVersionId ?? "",
+    // 老数据（迁移 042 之前）没有绑定列表：退回「基线这一张」
+    mapVersionIds: [
+      ...(park.mapVersionIds?.length
+        ? park.mapVersionIds
+        : park.mapVersionId
+          ? [park.mapVersionId]
+          : [])
+    ]
   });
   parkDialog.value = true;
 }
@@ -285,7 +354,15 @@ async function savePark() {
   }
   // 基线只能是业务库里已有的地图（设备回传 / 中台下发），且必须中台已发布：
   // 不再提供「backend 地图库导入」，见 `resolve_park_map`。
-  const payload = { ...parkForm, area: Number(parkForm.area) };
+  const mapVersionIds = [...parkForm.mapVersionIds];
+  if (parkForm.mapVersionId && !mapVersionIds.includes(parkForm.mapVersionId)) {
+    mapVersionIds.unshift(parkForm.mapVersionId);
+  }
+  const payload = {
+    ...parkForm,
+    area: Number(parkForm.area),
+    mapVersionIds
+  };
   if (editingPark.value) {
     await parkApi.update(editingPark.value.id, payload);
     ElMessage.success("园区信息已更新");
@@ -738,6 +815,60 @@ onMounted(load);
               </option>
             </optgroup>
           </select>
+
+          <!-- 一个园区可以绑定多张地图（多区域 / 多层）：默认基线只有一张，见上面下拉 -->
+          <div class="bound-maps">
+            <div class="bm-head">
+              <b>同时绑定到本园区（可多张）</b>
+              <span class="tag blue">{{ parkForm.mapVersionIds.length }} 张</span>
+              <span class="bm-hint">
+                绑定只是把图挂到这个园区下（建路线时都能选）；默认基线只有一张，
+                路线没指定地图时用它
+              </span>
+            </div>
+            <div v-if="bindingCandidates.length" class="bm-list">
+              <label
+                v-for="map in bindingCandidates"
+                :key="`bind-${map.id}`"
+                class="bm-row"
+                :class="{ on: isBound(map.id) }"
+              >
+                <input
+                  type="checkbox"
+                  :checked="isBound(map.id)"
+                  :disabled="!isBound(map.id) && map.status !== '已发布'"
+                  :title="
+                    map.status !== '已发布' && !isBound(map.id)
+                      ? '只有中台「已发布」的地图能绑定'
+                      : '勾选 = 绑定到本园区'
+                  "
+                  @change="toggleBinding(map)"
+                />
+                <div class="bm-name">
+                  <b>{{ map.mapName }}</b>
+                  <span class="bm-id">{{ map.id }}</span>
+                </div>
+                <span class="bm-meta">{{ map.version }}</span>
+                <StatusBadge :status="map.status" />
+                <span class="bm-meta">{{
+                  map.deviceCode ? `设备 ${map.deviceCode}` : "设备未登记"
+                }}</span>
+                <span v-if="parkForm.mapVersionId === map.id" class="tag teal">默认基线</span>
+                <span v-else-if="map.parkId !== editingPark?.id" class="tag orange">共用</span>
+                <button
+                  v-if="isBound(map.id) && parkForm.mapVersionId !== map.id"
+                  class="btn sm ghost"
+                  title="设为默认基线（保存后生效）"
+                  @click.prevent="pickBaseline(map)"
+                >
+                  设为默认
+                </button>
+              </label>
+            </div>
+            <div v-else class="rt-hint" style="margin-top: 8px">
+              还没有可选的地图：先在「设备管理」同步地图，并等中台「发布」。
+            </div>
+          </div>
 
           <!-- 园区名下可以有多张地图（多个建图版本）：只给一个基线下拉看不出家底 -->
           <div v-if="editingPark" class="bound-maps">
