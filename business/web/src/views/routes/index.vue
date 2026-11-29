@@ -585,6 +585,16 @@ function markerLabel(marker: MapMarker) {
     .join(" · ");
 }
 
+/** 标注开关：打开时顺带把真实地图打开（标注画在底图上） */
+function toggleMarkers() {
+  if (rasterVisible.value && markersVisible.value) {
+    markersVisible.value = false;
+    return;
+  }
+  markersVisible.value = true;
+  if (!rasterVisible.value && raster.value) rasterVisible.value = true;
+}
+
 async function loadMarkers(mapId: string | null) {
   mapMarkers.value = [];
   if (!mapId) return;
@@ -603,15 +613,24 @@ async function loadMarkers(mapId: string | null) {
   }
 }
 
-/** 标注点位在画布上的坐标（与底图同一个 `rasterRect` 比例） */
+/**
+ * 标注点位在画布上的坐标。
+ *
+ * ⚠️ 分母必须是**地图自身的原始栅格尺寸** `mapFrame.width/height`（= `map_versions.mapWidth`，
+ * 与中台 `dog_map.map_width` 一致），**不是** `/raster` 返回的 `width/height`：
+ * 后端会 `downscale_raster(_, 1600)` 把栅格缩到最长边 1600px（这张图 3947×5973 →
+ * 1057×1600），拿缩放后的尺寸当分母会把标注放到 3.7 倍远、直接落到画布外
+ * （2026-11-29 现场「标了 3 个点，业务平台上怎么都看不到」就是这个）。
+ * 缩放不改变宽高比，所以用 `rasterRect`（按缩放后的宽高比排版）做比例映射仍然对。
+ */
 const markerPoints = computed(() => {
   const rect = rasterRect.value;
-  const item = raster.value;
-  if (!rect || !item?.width || !item?.height) return [];
+  const frame = mapFrame.value;
+  if (!rect || frame.schematic || !frame.width || !frame.height) return [];
   return mapMarkers.value.map(marker => ({
     ...marker,
-    cx: rect.x + (marker.x / item.width) * rect.width,
-    cy: rect.y + (marker.y / item.height) * rect.height
+    cx: rect.x + (marker.x / frame.width) * rect.width,
+    cy: rect.y + (marker.y / frame.height) * rect.height
   }));
 });
 
@@ -2416,13 +2435,15 @@ onBeforeUnmount(() => {
             >
               <AppIcon name="layers" />真实地图
             </button>
-            <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他） -->
+            <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+                 按钮不藏在「真实地图」开关后面：标了点的图一进来就能看到有 N 个标注，
+                 点一下同时把底图打开（标注是画在底图上的，光有点没有图没意义）。 -->
             <button
-              v-if="rasterVisible && mapMarkers.length"
+              v-if="raster && mapMarkers.length"
               class="rt-tool ink"
-              :class="{ on: markersVisible }"
-              :title="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）`"
-              @click="markersVisible = !markersVisible"
+              :class="{ on: rasterVisible && markersVisible }"
+              :title="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）：点击显示 / 隐藏，会同时打开真实地图`"
+              @click="toggleMarkers"
             >
               <AppIcon name="pin" />标注 {{ mapMarkers.length }}
             </button>

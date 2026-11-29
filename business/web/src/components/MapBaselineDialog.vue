@@ -38,6 +38,17 @@ function markerTitle(marker: MapMarker) {
 }
 
 const map = computed(() => refsData.value?.map ?? null);
+
+/**
+ * 标注定位用的**原始栅格尺寸**：中台标注是原始栅格像素，而 `/raster` 会把图缩到最长边
+ * 1600px（3947×5973 → 1057×1600）。拿缩放后的宽高当分母，点位会偏到 3.7 倍远
+ * （2026-11-29 现场）。优先 `mapWidth/mapHeight`，缺了才退回栅格尺寸（未缩放时等价）。
+ */
+const markerSpace = computed(() => {
+  const width = map.value?.mapWidth || raster.value?.width || 0;
+  const height = map.value?.mapHeight || raster.value?.height || 0;
+  return width > 0 && height > 0 ? { width, height } : null;
+});
 const routes = computed(() => refsData.value?.routes ?? []);
 
 /** 中台地图编号：业务库 `source_id` → 中台 `dog_map.id` */
@@ -220,13 +231,13 @@ watch(
               <img :src="raster.image" alt="ROS model.pgm 栅格地图" />
               <!-- 中台标注点位：按栅格像素比例定位（与中台编辑器同一坐标） -->
               <span
-                v-for="marker in markers"
+                v-for="marker in markerSpace ? markers : []"
                 :key="`marker-${marker.id}`"
                 class="map-marker-dot"
                 :class="marker.markerType"
                 :style="{
-                  left: `${(marker.x / raster.width) * 100}%`,
-                  top: `${(marker.y / raster.height) * 100}%`
+                  left: `${(marker.x / markerSpace!.width) * 100}%`,
+                  top: `${(marker.y / markerSpace!.height) * 100}%`
                 }"
                 :title="markerTitle(marker)"
                 >{{ markerGlyph(marker.markerType) }}</span

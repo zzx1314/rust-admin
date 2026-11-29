@@ -478,8 +478,12 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 园区基线详情 `MapBaselineDialog` 的栅格预览）。三条边界：**不落业务库**（标注随时可改，
 复制一份必然对不上，也没有离线读的需求）；**没有中台链接 / 中台库不可达 / 老中台没有
 标注表一律返回空数组**（标注是锦上添花，不能让路线编辑页挂掉）；**markers 层
-`pointer-events: none`**（添加模式下点画布是加航点，别被图标吃掉）。回归：
-`tests/map_markers.rs`。
+`pointer-events: none`**（添加模式下点画布是加航点，别被图标吃掉）；**定位分母必须是
+`map_versions.mapWidth/mapHeight`（原始栅格像素），不能是 `/raster` 返回的 `width/height`**
+——`map_raster` 会 `downscale_raster(_, 1600)` 把栅格缩到最长边 1600（3947×5973 → 1057×1600），
+拿缩放后的尺寸当分母，标注会偏到 3.7 倍远、直接落到画布外（2026-11-29 现场「标了 3 个点、
+业务平台看不到」，正是这个）。缩放不改宽高比，所以用 `rasterRect` 做比例映射仍然对。
+回归：`tests/map_markers.rs`。
 
 **⛔ `use_preconfigured_tls` 只能收裸的 `rustls::ClientConfig`**（2026-11-27 事故）：
 `business/client/src/tls.rs` 以前写成 `use_preconfigured_tls(Some(config))`，reqwest 内部
