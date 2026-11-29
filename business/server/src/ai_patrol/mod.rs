@@ -179,7 +179,8 @@ pub(crate) struct Window {
     /// 实际下发的识别类别（空 = 该场景全部类别），排查「勾了类别还是报了别的目标」用
     labels: Vec<String>,
     threshold: f64,
-    cam: String,
+    /// 本窗口用哪一路识别：`None` = 没指定（板端用它自己那一路，见 [`resolve_camera`]）
+    cam: Option<String>,
     started_at: String,
     /// 窗口开出来的时刻：判「狗在这个点上看够了没有」用（见 [`settle_no_hit`]）
     started: Instant,
@@ -331,6 +332,8 @@ impl AiPatrol {
                     "scene": window.scene,
                     "labels": window.labels,
                     "threshold": window.threshold,
+                    // 没指定相机时为 null（不是 "dogcam"）：板端当前那一路可能已经被
+                    // 操作员在「实时视频」里换掉了，快照不该报个假的
                     "cam": window.cam,
                     "startedAt": window.started_at,
                     "windowSecs": window.cfg.secs,
@@ -574,6 +577,7 @@ impl AiPatrol {
             check_type: action.check_type.clone(),
             alert_when_missing: action.alert_when_missing,
             notify_when_count_ok: action.notify_when_count_ok,
+            camera: action.ai_camera.clone(),
             secs,
             dwell,
         };
@@ -594,7 +598,7 @@ impl AiPatrol {
                 scene: action.hint.clone(),
                 labels: Vec::new(),
                 threshold,
-                cam: String::new(),
+                cam: None,
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),

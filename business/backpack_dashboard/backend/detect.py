@@ -1608,6 +1608,10 @@ class DetectManager:
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],
                 "cams": list(self.cfg["cams"]),
+                # `cams` = **真正在跑**的那几路（可能是操作员在网页上手动选的）；
+                # 下面这个 `default_cam` 只是环境变量里的默认值，**不要拿它当当前路**
+                # （平台/客户端曾经按它下发 cams，每次开窗把操作员切到的背包相机改回
+                # dogcam —— 挡住机器狗前置时 AI 就是一直黑画面）。
                 "fps": self.cfg["fps"],
                 "model": dict(self.model),
                 "warnings": list(self.warnings),
@@ -1623,6 +1627,8 @@ class DetectManager:
                 "single_cam": bool(config.DETECT_SINGLE_CAM),
                 "multi_cam": not config.DETECT_SINGLE_CAM,
                 "allowed_cams": list(config.DETECT_ALLOWED_CAMS),
+                # 默认路（`DETECT_DEFAULT_CAM`）：只在请求里根本不带 `cams` 时兜底。
+                # 航点 / 航段的「用哪一路」由路线动作 `aiCamera` 决定，见 config.py。
                 "default_cam": config.DETECT_DEFAULT_CAM,
                 "preview_stream": config.OSD_STREAM,
                 "osd": osd.status(),

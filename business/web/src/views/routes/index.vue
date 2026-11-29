@@ -28,6 +28,8 @@ const MapBaselineDialog = defineAsyncComponent(
 );
 import {
   ACTION_LIB,
+  AI_CAMERAS,
+  aiCameraLabel,
   PHOTO_CAMERAS,
   PHOTO_MAX_FRAMES,
   RECORD_CAMERAS,
@@ -175,6 +177,14 @@ const actionForm = reactive({
    * 只发企业微信群回执，不落告警、不建工单；默认关（数量任务只报不一致）。
    */
   notifyWhenCountOk: false,
+  /**
+   * AI 识别用哪一路相机（`aiCamera`）：`dogcam` 机器狗前置 / `cam0`~`cam3` 背包四路，
+   * 空 = 不指定（板端用当前那一路）。
+   *
+   * 现场用途：机器狗前置被遮挡 / 朝墙时，只有换到背包相机才看得见目标
+   * （2026-12-01 现场：挡住前置后 AI 全黑，怎么配都没用）。
+   */
+  aiCamera: "",
   /**
    * 到点开补光灯（背包板 GPIO，走板端 Agent `/api/lights`）。
    * 离开航点 / 任务结束时自动关；计划勾了「仅夜间自动开灯」时只在夜间开。
@@ -444,6 +454,15 @@ function actionCheckTypeLabel(action: {
   }
   // 存在性任务里「找不到也告警」是另一种语义，卡片上必须能看出来，否则现场会以为配错
   return action.alertWhenMissing ? "是否存在（找不到也告警）" : "是否存在";
+}
+
+/** 动作卡片上的识别相机文案：没配返回空串（不占一行）
+ *
+ * 空 = 不指定：板端用它当前那一路（`DETECT_CAMS` / 操作员在实时视频里手动切的）。
+ */
+function actionAiCameraLabel(action: { aiCamera?: string | null }) {
+  const label = aiCameraLabel(action.aiCamera);
+  return label ? label : "";
 }
 
 /** 动作卡片上的灯光文案：没配灯返回空串（不占一行）
@@ -1937,6 +1956,10 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       expectCount: existing.expectCount ?? null,
       alertWhenMissing: existing.alertWhenMissing === true,
       notifyWhenCountOk: existing.notifyWhenCountOk === true,
+      // 老数据没有 aiCamera：留空 = 板端当前那一路（历史路线行为不变）
+      aiCamera: AI_CAMERAS.some(item => item.value === existing.aiCamera)
+        ? existing.aiCamera
+        : "",
       lightFill: existing.lightFill === true,
       lightLed: existing.lightLed === true,
       recordSeconds: Number(existing.recordSeconds) || 15,
@@ -1974,6 +1997,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     expectCount: null,
     alertWhenMissing: false,
     notifyWhenCountOk: false,
+    aiCamera: "",
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -2001,6 +2025,7 @@ function syncActionDefaults() {
   actionForm.expectCount = null;
   actionForm.alertWhenMissing = false;
   actionForm.notifyWhenCountOk = false;
+  actionForm.aiCamera = "";
   actionForm.lightFill = false;
   actionForm.lightLed = false;
   actionForm.recordSeconds = 15;
@@ -2141,6 +2166,8 @@ function saveAction() {
     ...(countTask && actionForm.notifyWhenCountOk ? { notifyWhenCountOk: true } : {}),
     // 「未检出也告警」只对存在性任务有意义（数量任务自带「0 ≠ N」告警）
     ...(ai && !countTask && actionForm.alertWhenMissing ? { alertWhenMissing: true } : {}),
+    // 识别相机：空 = 不写字段（平台不下发 cams，板端保持当前那一路）
+    ...(ai && actionForm.aiCamera ? { aiCamera: actionForm.aiCamera } : {}),
     // 灯光：航点动作 = 到点开 / 离开航点关；航段动作 = 起步开（离开起点航点）/ 走完这一段关
     // （客户端的灯怎么收口见 `client/src/lights.rs` 的 `leave_point` / `keep_alive`）
     ...(actionForm.lightFill ? { lightFill: true } : {}),
@@ -3058,6 +3085,9 @@ onBeforeUnmount(() => {
                     <div v-if="isAiActionOf(action)">
                       检测类型：<b>{{ actionCheckTypeLabel(action) }}</b>
                     </div>
+                    <div v-if="actionAiCameraLabel(action)">
+                      识别相机：<b>{{ actionAiCameraLabel(action) }}</b>
+                    </div>
                     <div v-if="actionLightLabel(action)">
                       灯光：<b>{{ actionLightLabel(action) }}</b>
                     </div>
@@ -3126,6 +3156,9 @@ onBeforeUnmount(() => {
                     <div>类型：<b>行进过程中持续执行</b></div>
                     <div v-if="isAiActionOf(action)">
                       识别：<b>整段识别 · {{ actionCheckTypeLabel(action) }}</b>
+                    </div>
+                    <div v-if="actionAiCameraLabel(action)">
+                      识别相机：<b>{{ actionAiCameraLabel(action) }}</b>
                     </div>
                     <div v-if="isRecordActionOf(action)">
                       录像：<b>{{ actionRecordLabel(action, "leg") }}</b>
@@ -3335,6 +3368,18 @@ onBeforeUnmount(() => {
               readonly
               title="由上方「置信度阈值」滑杆决定"
             />
+          </div>
+          <div class="field">
+            <label>识别相机</label>
+            <select v-model="actionForm.aiCamera" class="select">
+              <option v-for="camera in AI_CAMERAS" :key="camera.value" :value="camera.value">
+                {{ camera.label }}
+              </option>
+            </select>
+            <div class="rt-hint" style="margin: 4px 0 0">
+              板端 NPU 单路推理。机器狗前置被遮挡 / 朝墙时换到背包相机；
+              <b>不指定</b> = 用板端当前那一路（不会覆盖操作员在实时视频里手动切的）。
+            </div>
           </div>
           <div class="field">
             <label>检测类型</label>

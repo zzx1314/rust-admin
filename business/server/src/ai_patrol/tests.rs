@@ -31,6 +31,48 @@ fn expect_count_parsing_is_lenient_but_never_zero() {
     assert_eq!(action.expect_count, Some(2));
 }
 
+/// 识别用哪一路相机：路线动作 `aiCamera` 优先，客户端上报兜底；两级都没有就
+/// **不指定**（`None`）——板端用它自己当前那一路，平台不替它决定（见 `resolve_camera`）。
+#[test]
+fn ai_camera_is_only_used_when_someone_configured_it() {
+    assert_eq!(
+        resolve_camera(Some("cam2"), Some("dogcam")),
+        Some("cam2".to_string()),
+        "路线动作优先于客户端上报的板端默认"
+    );
+    assert_eq!(
+        resolve_camera(None, Some(" cam1 ")),
+        Some("cam1".to_string())
+    );
+    assert_eq!(resolve_camera(Some("  "), Some(" ")), None);
+    assert_eq!(resolve_camera(None, None), None);
+
+    // 日志 / 状态里没指定相机写「板端默认」，不能写 dogcam（那会骗人）
+    assert_eq!(cam_label(None), "板端默认");
+    assert_eq!(cam_label(Some("cam0")), "cam0");
+}
+
+/// 路线动作字段 `aiCamera`：正常值去掉空白；空串 / 缺字段 = 没配（历史数据）。
+#[test]
+fn ai_camera_is_parsed_from_the_action() {
+    let point = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "aiCamera": " cam3 "})],
+    };
+    assert_eq!(
+        point.find_ai_action().unwrap().ai_camera.as_deref(),
+        Some("cam3")
+    );
+
+    let legacy = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "aiCamera": "  "})],
+    };
+    assert!(legacy.find_ai_action().unwrap().ai_camera.is_none());
+}
+
 #[test]
 fn check_type_is_explicit_or_inferred() {
     // 显式字段优先：存在性任务即使写了数量也不判数量
@@ -100,6 +142,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         check_type: check_type.to_string(),
         alert_when_missing: false,
         notify_when_count_ok: notify,
+        camera: None,
         secs: 20,
         dwell: 10,
     };

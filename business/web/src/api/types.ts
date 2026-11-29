@@ -308,6 +308,18 @@ export interface RoutePointAction {
    */
   notifyWhenCountOk?: boolean;
   /**
+   * 「AI 识别」专用：用哪一路相机识别。
+   *
+   * - `dogcam` = 机器狗前置可见光（板端默认，走当前分辨率档位）；
+   * - `cam0`~`cam3` = 背包四路 USB（左前 / 右前 / 右后 / 左后）；
+   * - 红外 `dog-ipcam` 不参与 AI（板端 `DETECT_ALLOWED_CAMS` 里没有它）。
+   *
+   * **不配（空）/ 老数据 = 不指定**：服务端不下发 `cams`，板端用它当前那一路
+   * （`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——平台不会把操作员切好的
+   * 那一路每次都改回前置。前置被遮挡 / 朝墙时，靠这个字段把识别换到背包相机。
+   */
+  aiCamera?: string;
+  /**
    * 开**补光灯**（背包板 GPIO，经板端 Agent `/api/lights`）。
    *
    * 与 AI 识别无关：不配 AI 动作也能只开灯。**开关灯时机看挂在哪儿**：

@@ -247,7 +247,9 @@ python backend/tools/gen_cjk_font.py
 若整个 `cjk_font.py` 没同步，会自动降级回旧英文字库（汉字显示 `?`）并在状态栏告警。
 部署时 `backend/cjk_font.py` 必须与 `osd.py` 一起拷过去。
 
-相关配置：`DETECT_DEFAULT_CAM`（默认 `dogcam`）、`DETECT_ALLOWED_CAMS`（五路）、
+相关配置：`DETECT_DEFAULT_CAM`（默认 `dogcam`，**只是请求里不带 `cams` 时的兜底**：
+航点 / 航段用哪一路由路线动作 `aiCamera` 决定，见 `business/docs/official-app-parity.md`
+§5.6；`/api/detect/status.cams` 才是当前真正在跑的那一路）、`DETECT_ALLOWED_CAMS`（五路）、
 `DETECT_OSD_ENABLED`（设 `0` 强制回退浏览器画框，便于两种方案对照测试）、
 `DETECT_FPS`（默认 `6`，每秒推理次数）、
 `OSD_STREAM`（默认 `preview`）、`OSD_W` / `OSD_H` / `OSD_FPS`（视频 30fps）、

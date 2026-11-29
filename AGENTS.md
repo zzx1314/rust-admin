@@ -170,6 +170,23 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 `client pump::tests::leg_ai_opens_on_departure_not_on_arrival`、`client ai_patrol::tests::ai_legs_read_from_route_data`。
 详见 `business/docs/official-app-parity.md` §5.7。
 
+**「用哪一路识别」是航点 / 航段动作的字段（`aiCamera`，2026-12-01 起）**：可选
+`dogcam`（机器狗前置）/ `cam0`~`cam3`（背包四路 USB，`dog-ipcam` 红外不参与 AI），
+**空 = 不指定**。链路 `路线动作 aiCamera → ai_point（客户端上报）→ ai_start.cam →
+client AiStart.cam → /api/detect/start|config 的 cams`；板端 `detect.py::configure`
+本来就支持运行中热切换（`cams` 变了重启抓帧 + 重起 OSD），不用改板端。
+⚠️ **没配就一律不下发 `cams`**（`ai_patrol::resolve_camera` 返回 `None` 时连字段都不带）：
+以前平台拿 `/api/detect/status.default_cam`（环境变量 `DETECT_DEFAULT_CAM` = `dogcam`，
+**不是**正在跑的那一路）当默认值下发，每次航点开窗都把操作员在「实时视频」里手动切到
+背包相机的选择改回前置 —— 机器狗前置被遮挡 / 朝墙时，AI 就是全程黑画面零检出。
+现在 `status.cams` 才是「真的在跑」（`default_cam` 只是兜底默认），平台只在路线动作
+明确配了相机时才覆盖。回归 `ai_patrol::tests::ai_camera_is_only_used_when_someone_configured_it` /
+`ai_camera_is_parsed_from_the_action`、
+`ai_client_mode::point_ai_camera_switches_the_ai_to_the_backpack_lens`（没配时 `ai_start`
+不带 `cam`，见 `client_relayed_point_ai_starts_window_and_records_hits`）、
+`client ai_patrol::agent_flow::point_reports_the_configured_ai_camera` /
+`ai_start_without_a_camera_leaves_the_board_on_its_own_stream`。
+
 **关窗不等于立刻下结论**：平台收到「已离开航点」时只下发 `ai_stop`、把窗口标成 `closing`
 留在 `active` 里，等客户端把本点的 `ai_detect` / `ai_alert` / `ai_end` 说完（最多
 `CLOSE_GRACE` = 12 s）。客户端收尾天然比关窗晚（停识别 → 板端 `_plan_flush` 落盘 →

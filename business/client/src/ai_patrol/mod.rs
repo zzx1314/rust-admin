@@ -172,6 +172,11 @@ pub struct AiPoint {
     /// 只影响「要不要把板端的 `plan_hit.count_ok=true` 转成 `ai_count`」；
     /// 平台收到后**只推群消息，不落告警、不建工单**（见 `server/src/notify.rs`）。
     pub notify_when_count_ok: bool,
+    /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）
+    ///
+    /// `None` = 没配（历史路线）：随 `ai_point` 不带 `aiCamera`，平台也就不下发 `cams`，
+    /// 板端用它自己那一路。挡住机器狗前置的现场靠它把 AI 换到背包相机。
+    pub camera: Option<String>,
 }
 
 /// 解析 `routeData`（`{"points":[...]}`）里所有带 AI 识别动作的航点。
@@ -311,6 +316,14 @@ fn ai_point_from_action(
             .get("notifyWhenCountOk")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        // 识别用哪一路：板端 `DETECT_ALLOWED_CAMS` 之外的名字由板端 `_norm_cams` 兜底，
+        // 客户端**不再抄一份白名单**（多一个地方要同步）。
+        camera: action
+            .get("aiCamera")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
     }
 }
 
@@ -380,7 +393,11 @@ pub struct AiStart {
     pub notify_when_count_ok: bool,
     pub labels: Vec<String>,
     pub conf: f64,
-    pub cam: String,
+    /// 用哪一路识别（`dogcam` / `cam0`~`cam3`）。
+    ///
+    /// `None` = 平台没指定（路线动作没配 `aiCamera`）：**不下发 `cams`**，板端用它当前
+    /// 那一路——操作员在「实时视频」里手动切到背包相机的选择就不会被每次开窗改回 dogcam。
+    pub cam: Option<String>,
     pub fps: u32,
     pub secs: u64,
     /// 板端媒体目录（中台参数配置 `media_picture_dir`，经业务平台下发）。
@@ -464,8 +481,9 @@ impl AiStart {
             cam: value
                 .get("cam")
                 .and_then(Value::as_str)
-                .unwrap_or("dogcam")
-                .to_string(),
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
             fps: value.get("fps").and_then(Value::as_u64).unwrap_or(3) as u32,
             media_dir: value
                 .get("mediaDir")
@@ -776,20 +794,32 @@ impl AiPatrol {
             .and_then(|value| value.get("running"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // 板端**当前在跑**的那一路：`cams[0]` 才是真的（`default_cam` 只是配置默认值，
+        // 操作员可能在「实时视频」里手动换过）。只用于日志 / 上报信息，平台不会再拿它
+        // 覆盖路线动作里配的 `aiCamera`。
         let cam = status
             .as_ref()
-            .and_then(|value| value.get("default_cam"))
+            .and_then(|value| value.get("cams"))
+            .and_then(Value::as_array)
+            .and_then(|cams| cams.first())
             .and_then(Value::as_str)
+            .or_else(|| {
+                status
+                    .as_ref()
+                    .and_then(|value| value.get("default_cam"))
+                    .and_then(Value::as_str)
+            })
             .unwrap_or("dogcam")
             .to_string();
 
         info!(
-            "航点 AI 识别：请求开窗 任务 {task_code} {} {}「{}」场景={:?} 类别={:?} 板端在跑={running} 相机={cam}",
+            "航点 AI 识别：请求开窗 任务 {task_code} {} {}「{}」场景={:?} 类别={:?} 板端在跑={running} 板端相机={cam} 动作相机={}",
             point.scope.label(),
             point.index,
             point.name,
             point.scene,
-            point.labels
+            point.labels,
+            point.camera.as_deref().unwrap_or("板端默认")
         );
         send(
             out_tx,
@@ -815,6 +845,9 @@ impl AiPatrol {
                 "tasks": tasks,
                 "agentRunning": running,
                 "agentCam": cam,
+                // 路线动作配的识别相机（`aiCamera`）：平台以路线数据为准，
+                // 这里带上便于平台读不到路线时也能用上（老平台不认就不管）
+                "aiCamera": point.camera,
             }),
         )
         .await;

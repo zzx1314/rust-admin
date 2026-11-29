@@ -25,19 +25,21 @@ impl AiPatrol {
         cancel: Arc<Notify>,
     ) {
         // 第一段：识别参数（场景 / 类别 / 阈值 / 相机 / 帧率），**不带计划**
-        let preheat = json!({
+        //
+        // 相机只在平台明确下发 `cam` 时带上：没带就不传 `cams`，板端用它当前那一路
+        // （`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——以前这里回退成
+        // `dogcam`，每次开窗都把背包相机改回机器狗前置（挡住前置时 AI 全是黑画面）。
+        let mut preheat = json!({
             "task": start.task,
             "labels": if start.labels.is_empty() { Value::Null } else { json!(start.labels) },
             "conf": start.conf,
-            "cams": [start.cam],
             "fps": start.fps,
         });
         // 第二段：停稳后补下去的计划参数（存证目录 / 数量核对 / 自动采集开关）
-        let plan = json!({
+        let mut plan = json!({
             "task": start.task,
             "labels": if start.labels.is_empty() { Value::Null } else { json!(start.labels) },
             "conf": start.conf,
-            "cams": [start.cam],
             "fps": start.fps,
             // 航点计划：板端据此把证据图 + result.json 落到
             // detect_jobs/<plan_id>/pt<航点下标>/，并按 expect_count 核对数量
@@ -52,6 +54,12 @@ impl AiPatrol {
             // 老平台没下发时不传，板端按老行为——即「开」）
             "capture_enabled": start.media_capture,
         });
+        // 平台配了相机才覆盖（`ai_start.cam`），否则两边都不传 `cams`
+        if let Some(cam) = &start.cam {
+            preheat["cams"] = json!([cam]);
+            plan["cams"] = json!([cam]);
+        }
+        let cam_label = start.cam.as_deref().unwrap_or("板端默认");
         let path = if start.action == "config" {
             "/api/detect/config"
         } else {
@@ -70,7 +78,7 @@ impl AiPatrol {
                         start.labels.join("/")
                     },
                     start.conf,
-                    start.cam,
+                    cam_label,
                     start.secs
                 ),
                 Err(error) => {
@@ -122,7 +130,7 @@ impl AiPatrol {
                     start.labels.join("/")
                 },
                 start.conf,
-                start.cam,
+                cam_label,
                 start.secs
             ),
             Err(error) => {

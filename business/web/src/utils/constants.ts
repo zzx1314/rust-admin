@@ -142,6 +142,32 @@ export const PHOTO_CAMERAS = [
 export const PHOTO_MAX_FRAMES = 5;
 
 /**
+ * AI 识别用哪一路相机（航点 / 航段动作的 `aiCamera`）。
+ *
+ * 范围与板端 `backend/config.py::DETECT_ALLOWED_CAMS` 一致：机器狗前置 + 背包四路 USB，
+ * **红外不参与 AI**（`dog-ipcam` 不在板端允许清单里）。空 = 不指定：板端用自己当前那一路
+ * （`DETECT_CAMS`，或操作员在「实时视频」里手动切的），平台不下发也不覆盖。
+ *
+ * 现场意义：机器狗前置被遮挡 / 朝墙时，把识别换到背包相机是唯一能看到目标的办法
+ * （2026-12-01 现场：挡住前置后 AI 全是黑画面）。
+ */
+export const AI_CAMERAS = [
+  { value: "", label: "不指定（跟随板端当前那一路）" },
+  { value: "dogcam", label: "机器狗前置（可见光）" },
+  { value: "cam0", label: "背包相机 · 左前" },
+  { value: "cam1", label: "背包相机 · 右前" },
+  { value: "cam2", label: "背包相机 · 右后" },
+  { value: "cam3", label: "背包相机 · 左后" }
+];
+
+/** 动作卡片上显示相机名（`aiCamera` 为空时返回空串，不占一行） */
+export function aiCameraLabel(value?: string | null) {
+  const camera = String(value ?? "").trim();
+  if (!camera) return "";
+  return AI_CAMERAS.find(item => item.value === camera)?.label || camera;
+}
+
+/**
  * 录像源相机（航点 / 航段「录像采集」→ 路线动作 `recordCameras`）。
  *
  * **可多选**：选几路板端就起几个 ffmpeg（各自一个 mp4），回传到任务详情后按相机

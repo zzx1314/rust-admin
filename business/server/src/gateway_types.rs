@@ -191,9 +191,19 @@ pub struct AiPointPayload {
     /// 板端当前是否已在识别（操作员手动开的）：决定 `start` 还是 `config`
     #[serde(default)]
     pub agent_running: Option<bool>,
-    /// 板端默认相机（`default_cam`）
+    /// 板端默认相机（`/api/detect/status` 的 `default_cam`）
+    ///
+    /// **仅作运维线索**：它是板端的**配置默认值**，不是正在跑的那一路，所以不能拿它
+    /// 当「这台机器该用哪一路识别」。相机只认路线动作 `ai_camera`（见 [`Self::ai_camera`]）。
     #[serde(default)]
     pub agent_cam: Option<String>,
+    /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）。
+    ///
+    /// **空 = 不指定**：平台不下发 `cams`，板端就用自己当前那一路（操作员在「实时视频」
+    /// 手动切的也保得住）。只有路线动作里明确配了某一路才覆盖，见
+    /// [`crate::ai_patrol::resolve_camera`] 与 `business/docs/official-app-parity.md` §5.6。
+    #[serde(default)]
+    pub ai_camera: Option<String>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）

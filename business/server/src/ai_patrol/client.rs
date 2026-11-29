@@ -57,13 +57,11 @@ impl AiPatrol {
             .as_ref()
             .map(|item| item.task.clone())
             .unwrap_or_else(|| payload.hint.clone());
-        let cam = payload
-            .agent_cam
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("dogcam")
-            .to_string();
+        // 用哪一路：动作 `aiCamera` 优先（客户端从路线数据里带上来），两级都没有就
+        // **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）顶上：那是配置默认值，
+        // 不是正在跑的那一路，每次开窗都写回 dogcam 会让操作员在「实时视频」里手动切到
+        // 背包相机的动作白做（挡住机器狗前置时 AI 就只能看黑画面）。见 [`resolve_camera`]。
+        let client_cam = payload.ai_camera.clone();
         // 航段窗口：起步就开、到达下一个航点关，没有「停留时长」可用——
         // 时长只做客户端掉线时的兜底（[`LEG_WINDOW_SECS`] = 30 min），
         // 不能套 `dwell + 8`（那会默认 12 s，一段路还没走完窗口就到期了）。
@@ -122,6 +120,8 @@ impl AiPatrol {
             },
             _ => None,
         };
+        // 动作 `aiCamera`：路线数据是唯一真源（旧版客户端不带这个字段）
+        let mut route_cam: Option<String> = None;
         if let Some(point) = route_action
             && let Some(action) = point.find_ai_action()
         {
@@ -129,7 +129,9 @@ impl AiPatrol {
             check_type = action.check_type.clone();
             alert_when_missing = action.alert_when_missing;
             notify_when_count_ok = action.notify_when_count_ok;
+            route_cam = action.ai_camera.clone();
         }
+        let camera = resolve_camera(route_cam.as_deref(), client_cam.as_deref());
 
         let cfg = WindowConfig {
             device_code: device_code.to_string(),
@@ -148,6 +150,7 @@ impl AiPatrol {
             check_type,
             alert_when_missing,
             notify_when_count_ok,
+            camera: camera.clone(),
             secs,
             dwell,
         };
@@ -167,7 +170,7 @@ impl AiPatrol {
                 scene: task_name.clone(),
                 labels: labels.clone(),
                 threshold,
-                cam: cam.clone(),
+                cam: camera.clone(),
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),
@@ -198,7 +201,7 @@ impl AiPatrol {
         // 客户端原样转给板端 Agent 决定「存哪、存几张」，「同步媒体」按同一目录回传。
         let media =
             crate::zentai::media_capture_config(&state.config, &state.caches.media_config).await;
-        let body = json!({
+        let mut body = json!({
             "windowId": window_id,
             "action": if was_running { "config" } else { "start" },
             "task": task_name,
@@ -214,7 +217,6 @@ impl AiPatrol {
             "notifyWhenCountOk": cfg.notify_when_count_ok,
             "labels": labels,
             "conf": threshold,
-            "cam": cam,
             "fps": DETECT_FPS,
             "secs": secs,
             "wasRunning": was_running,
@@ -224,6 +226,11 @@ impl AiPatrol {
             // 关时板端只写告警证据图，不再往媒体归档目录攒训练图。
             "captureEnabled": media.enabled,
         });
+        // 相机只在路线动作里明确配了才下发 `cam`：没配时客户端原样不带这个字段，
+        // 板端就用它当前那一路（`DETECT_CAMS` / 操作员手动切的），不会被改回 dogcam。
+        if let Some(cam) = &camera {
+            body["cam"] = json!(cam);
+        }
         if !crate::gateway::send_message_to_device(
             &state.device_connections,
             device_code,
@@ -250,7 +257,7 @@ impl AiPatrol {
             return;
         }
         info!(
-            "航点 AI 识别（客户端代调）开始：任务 {} {} {}「{point_name}」场景={} 类别={} 阈值={threshold:.2} 相机={cam} 窗口={secs}s 模式={}",
+            "航点 AI 识别（客户端代调）开始：任务 {} {} {}「{point_name}」场景={} 类别={} 阈值={threshold:.2} 相机={} 窗口={secs}s 模式={}",
             payload.task_code,
             if scope == SCOPE_LEG {
                 "航段"
@@ -264,6 +271,7 @@ impl AiPatrol {
             } else {
                 labels.join("/")
             },
+            cam_label(camera.as_deref()),
             if was_running {
                 "config（复用已开的识别）"
             } else {

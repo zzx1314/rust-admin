@@ -158,6 +158,7 @@ fn point() -> AiPoint {
         check_type: "count".to_string(),
         alert_when_missing: false,
         notify_when_count_ok: false,
+        camera: None,
     }
 }
 
@@ -337,6 +338,8 @@ async fn point_arrived_reports_agent_catalog_to_platform() {
     assert_eq!(msg.payload["checkType"], "count", "任务类型要一起报给平台");
     assert_eq!(msg.payload["agentRunning"], false);
     assert_eq!(msg.payload["agentCam"], "dogcam");
+    // 路线动作没配 `aiCamera`：不带字段（平台也就不下发 `cam`，板端用它自己那一路）
+    assert_eq!(msg.payload["aiCamera"], Value::Null);
     assert_eq!(
         msg.payload["tasks"]["tasks"][0]["task"], "firextinguisher",
         "必须把板端模型目录原样带上去，否则服务端算不出场景"
@@ -350,6 +353,69 @@ async fn point_arrived_reports_agent_catalog_to_platform() {
             .is_err(),
         "同一个点只能请求一次"
     );
+}
+
+/// 路线动作配了 `aiCamera`（背包相机）→ 随 `ai_point` 报给平台，
+/// 平台再把它当成 `ai_start.cam` 下发回来（挡住机器狗前置的现场靠它换路）。
+#[tokio::test]
+async fn point_reports_the_configured_ai_camera() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(8);
+
+    let mut configured = point();
+    configured.camera = Some("cam1".to_string());
+    ai.point_arrived(&tx, "TK-1", &configured).await;
+    let msg = rx.recv().await.expect("应上报 ai_point");
+    assert_eq!(msg.payload["aiCamera"], "cam1");
+}
+
+/// 平台下发 `ai_start` 时**没带** `cam` → 包里不出现 `cams`：板端保持它当前那一路。
+///
+/// 以前客户端把缺省值补成 `dogcam`，每次开窗都会把操作员在「实时视频」里手动切到
+/// 背包相机的选择改回机器狗前置（前置被挡住时 AI 只剩黑画面）；带了相机才覆盖。
+#[tokio::test]
+async fn ai_start_without_a_camera_leaves_the_board_on_its_own_stream() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls.clone()).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+
+    let mut unspecified = exist_start_payload_secs(1);
+    unspecified.cam = None;
+    ai.start(&tx, unspecified).await;
+    let _ = drain_until_end(&mut rx, Duration::from_secs(5)).await;
+
+    let bodies = calls.lock().await.clone();
+    assert!(!bodies.is_empty(), "应至少调用一次 /api/detect/*");
+    for (kind, body) in &bodies {
+        assert!(
+            body.get("cams").is_none(),
+            "{kind} 没配相机就不该下发 cams（板端用它自己那一路）: {body}"
+        );
+    }
+
+    // 配了相机：两段都原样带上，板端热切换 / 起流到那一路
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls.clone()).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+    let mut configured = exist_start_payload_secs(1);
+    configured.cam = Some("cam1".to_string());
+    ai.start(&tx, configured).await;
+    let _ = drain_until_end(&mut rx, Duration::from_secs(5)).await;
+
+    let bodies = calls.lock().await.clone();
+    let started = bodies
+        .iter()
+        .find(|(kind, _)| kind == "start")
+        .map(|(_, body)| body.clone())
+        .expect("应调用 /api/detect/start");
+    assert_eq!(started["cams"], json!(["cam1"]), "{started}");
+    if let Some((_, registered)) = bodies.iter().find(|(kind, _)| kind == "config") {
+        assert_eq!(registered["cams"], json!(["cam1"]), "{registered}");
+    }
 }
 
 #[tokio::test]
@@ -1091,6 +1157,7 @@ fn leg() -> AiPoint {
         check_type: "exist".to_string(),
         alert_when_missing: false,
         notify_when_count_ok: false,
+        camera: None,
     }
 }
 

@@ -176,6 +176,12 @@ DETECT_LABEL_UNIT = os.getenv("DETECT_LABEL_UNIT", "处")        # 改字后需�
 # ---- AI 识别摄像头范围（版本 3：恢复多路分时）----
 # 红外 dog-ipcam 不参与 AI。任务下发可指定用其中哪几路；NPU 单模型串行，
 # 多路是分时轮询而非真并发：每路实际帧率 ≈ DETECT_FPS / 路数。
+#
+# ⚠️ `DETECT_CAMS` / `DETECT_DEFAULT_CAM` 只是**板端默认**（请求里不带 `cams` 时用）：
+# 航点 / 航段的具体某一路由路线动作 `aiCamera` 决定，经
+# `ai_start` → `client/src/ai_patrol` → `/api/detect/start|config` 的 `cams` 下发，
+# 平台**不再**拿 `status.default_cam` 顶上去（那会把操作员在网页上手动切的路改回默认，
+# 前置被遮挡时 AI 就一直是黑画面）。没配 `aiCamera` 时平台不下发 `cams`，板端保持现状。
 DETECT_ALLOWED_CAMS = ["cam0", "cam1", "cam2", "cam3", "dogcam"]
 DETECT_DEFAULT_CAM = os.getenv("DETECT_DEFAULT_CAM", "dogcam")
 # 前端是否允许一次选多路（true=复选，false=单选）。保留配置便于回退到演示版单路口径。

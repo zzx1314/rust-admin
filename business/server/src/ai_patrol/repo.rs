@@ -37,6 +37,10 @@ pub(crate) struct AiAction {
     pub(crate) alert_when_missing: bool,
     /// 动作 `notifyWhenCountOk`：`count` 任务数量一致时也推企业微信（不建单）
     pub(crate) notify_when_count_ok: bool,
+    /// 动作 `aiCamera`：识别用哪一路（`dogcam` = 机器狗前置 / `cam0`~`cam3` = 背包四路）
+    ///
+    /// `None` = 没配（历史数据）：不下发 `cams`，板端用自己那一路。
+    pub(crate) ai_camera: Option<String>,
 }
 
 impl PointRow {
@@ -70,6 +74,12 @@ impl PointRow {
                     .get("notifyWhenCountOk")
                     .and_then(Value::as_bool)
                     .unwrap_or(false),
+                ai_camera: action
+                    .get("aiCamera")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
                 scene: action
                     .get("scene")
                     .and_then(Value::as_str)
