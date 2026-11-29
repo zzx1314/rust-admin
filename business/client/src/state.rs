@@ -459,6 +459,9 @@ pub(crate) struct ActiveTask {
     pub(crate) start_index: i64,
     /// 本条路线里带「AI 识别」动作的航点（到点时按 `detail_index` 查）
     pub(crate) ai_points: Vec<AiPoint>,
+    /// 本条路线里带「AI 识别」动作的**航段**（`legs[]` / `returnLeg`）。
+    /// 下标 = 起点航点下标：起步（离开这个航点）才开窗，到达下一个航点 / 终态收口。
+    pub(crate) ai_legs: Vec<AiPoint>,
     /// 本条路线里带「开补光灯 / 开 LED」动作的航点**和航段**（与 `ai_points` 分开：
     /// 有点只开灯不识别）。航段灯用起点航点下标 + `LightScope::Leg`，
     /// 同一个下标两处都配时航点动作优先（见 `lights::light_point_at`）
@@ -493,6 +496,11 @@ impl ActiveTask {
     /// 是不是按计划开灯（全程开、不跟航点动作）
     pub(crate) fn plan_lighting(&self) -> bool {
         self.plan_lights.is_some()
+    }
+
+    /// 从这个航点出发那一段的 AI 识别动作（`legs[index]` / 返航段）
+    pub(crate) fn ai_leg_at(&self, index: i64) -> Option<&AiPoint> {
+        crate::ai_patrol::ai_leg_at(&self.ai_legs, index)
     }
 }
 

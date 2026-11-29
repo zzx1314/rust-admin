@@ -497,6 +497,8 @@ pub struct CountMatched<'a> {
     pub task_name: &'a str,
     pub point_index: i64,
     pub point_name: &'a str,
+    /// 位置名（`航点` / `航段`）：航段窗口的 `point_name` 是 `航段 1→2`
+    pub scope_label: &'static str,
     /// 动作里的「检查目标数量」
     pub expect: i64,
     /// 板端 AI 实际检出的目标数（一致时等于 `expect`）
@@ -543,8 +545,8 @@ pub async fn count_matched(ctx: &NotifyCtx, matched: CountMatched<'_>) {
         ref_id: None,
         // 一轮巡检就是一条回执：同一窗口重复上报合并 1 分钟，下一轮照发
         dedupe_key: format!(
-            "count-ok:{}:{}:{}",
-            matched.device_code, matched.task_code, matched.point_index
+            "count-ok:{}:{}:{}:{}",
+            matched.device_code, matched.task_code, matched.scope_label, matched.point_index
         ),
         dedupe_window: Some(AI_HIT_DEDUPE_WINDOW),
         title: "AI 数量核对一致".to_string(),
@@ -555,7 +557,7 @@ pub async fn count_matched(ctx: &NotifyCtx, matched: CountMatched<'_>) {
                 "计划",
                 format!("{}（{}）", matched.task_name, matched.task_code),
             ),
-            ("航点", matched.point_name.to_string()),
+            (matched.scope_label, matched.point_name.to_string()),
             (
                 "核对",
                 format!(

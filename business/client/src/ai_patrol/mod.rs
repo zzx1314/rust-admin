@@ -97,12 +97,59 @@ const SSE_BUF_LIMIT: usize = 64 * 1024;
 /// 另有一条更早的放行：本体阶段越过到点（`photographing` / `point_completed`）。
 const WAITING_GRACE: Duration = Duration::from_secs(5);
 
-/// 路线里一个航点的「AI 识别」动作（来自 `task_dispatch.routeData.points[]`）
+/// 识别窗口挂在哪儿：决定**开窗 / 关窗时机**（与 `lights::LightScope` 同一套写法）。
+///
+/// - [`AiScope::Point`]：航点动作（`points[].actions[]`）——到点开、**离开航点就关**；
+/// - [`AiScope::Leg`]：航段动作（`legs[].actions[]` / `returnLeg.actions[]`）——
+///   **离开起点航点（起步）才开**、走完这一段（到达下一个航点）才关。
+///   到点那一刻不开：那时狗还要跑航点的作业（拍照 / 停留），而窗口要跟着「这一路」走。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AiScope {
+    /// 航点动作
+    #[default]
+    Point,
+    /// 航段动作
+    Leg,
+}
+
+impl AiScope {
+    /// 载荷 / 日志里的英文名（与服务端 `ai_point.scope` 一致）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            AiScope::Point => "point",
+            AiScope::Leg => "leg",
+        }
+    }
+
+    /// 中文名（日志 / 告警文案）
+    pub fn label(self) -> &'static str {
+        match self {
+            AiScope::Point => "航点",
+            AiScope::Leg => "航段",
+        }
+    }
+
+    /// 解析载荷 / 配置里的 scope：`leg` 之外一律当航点（老平台 / 老客户端没有这个字段）
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            Some(text) if text.eq_ignore_ascii_case("leg") => AiScope::Leg,
+            Some(text) if text.eq_ignore_ascii_case("point") => AiScope::Point,
+            _ => AiScope::Point,
+        }
+    }
+}
+
+/// 路线里一个航点 / 航段的「AI 识别」动作
+/// （航点来自 `routeData.points[]`，航段来自 `routeData.legs[]` / `returnLeg`）。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiPoint {
-    /// 航点下标（0-based，与 `routeData.points` 一致）
+    /// 下标（0-based）：航点动作 = 航点下标；航段动作 = **起点航点下标**
+    /// （`legs[i]` 从 P{i+1} 出发）
     pub index: i64,
+    /// 挂在航点上还是航段上（决定开窗 / 关窗时机）
+    pub scope: AiScope,
     pub name: String,
+    /// 航点停留时长：**航段动作恒为 0**（段级窗口不按停留时长算）
     pub dwell: i64,
     /// 动作 `param`：历史数据 / 手填的中文提示（「灭火器 · 灭火器」）
     pub hint: String,
@@ -143,59 +190,134 @@ pub fn parse_ai_points(route_data: &Value) -> Vec<AiPoint> {
         else {
             continue;
         };
-        out.push(AiPoint {
-            index: index as i64,
-            name: point
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("航点")
-                .to_string(),
-            dwell: point.get("dwell").and_then(Value::as_i64).unwrap_or(0),
-            hint: action
-                .get("param")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            scene: action
-                .get("scene")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-            labels: action
-                .get("labels")
-                .and_then(Value::as_array)
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                })
-                .unwrap_or_default(),
-            threshold: action
-                .get("threshold")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
-            expect_count: parse_expect_count(action.get("expectCount")),
-            check_type: normalize_check_type(
-                action.get("checkType").and_then(Value::as_str),
-                parse_expect_count(action.get("expectCount")),
-            ),
-            alert_when_missing: action
-                .get("alertWhenMissing")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            notify_when_count_ok: action
-                .get("notifyWhenCountOk")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        });
+        out.push(ai_point_from_action(
+            index as i64,
+            AiScope::Point,
+            point.get("name").and_then(Value::as_str).unwrap_or("航点"),
+            point.get("dwell").and_then(Value::as_i64).unwrap_or(0),
+            action,
+        ));
     }
     out
+}
+
+/// 解析 `routeData` 里所有带 AI 识别动作的**航段**。
+///
+/// - `legs[].actions[]` → 从 P{i+1} 出发那一段，下标用**起点航点下标**；
+/// - `returnLeg.actions` → 返航段，起点是最后一个航点（闭环路线）。
+///
+/// 语义与航段录像 / 航段播报 / 航段灯一致：**起步（离开起点航点）才开窗，
+/// 到达下一个航点（这一段走完）/ 任务终态 / 取消时关**。
+/// 没有 AI 动作的航段不进结果。
+pub fn parse_ai_legs(route_data: &Value) -> Vec<AiPoint> {
+    let mut out = Vec::new();
+    let point_count = route_data
+        .get("points")
+        .and_then(Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(0);
+    if let Some(legs) = route_data.get("legs").and_then(Value::as_array) {
+        for (index, leg) in legs.iter().enumerate() {
+            let Some(action) = leg
+                .get("actions")
+                .and_then(Value::as_array)
+                .and_then(|actions| actions.iter().find(|action| is_ai_action(action)))
+            else {
+                continue;
+            };
+            out.push(ai_point_from_action(
+                index as i64,
+                AiScope::Leg,
+                &format!("航段 {}→{}", index + 1, index + 2),
+                0,
+                action,
+            ));
+        }
+    }
+    // 返航段算在最后一个航点上：正常数据里 `legs` 只有 n-1 段，不会撞号；撞号只可能是
+    // 脏数据，撞了就**出发段优先**（与 `record::parse_record_plan` 同一套规则）。
+    if let (Some(return_leg), Some(index)) = (
+        route_data.get("returnLeg"),
+        point_count.checked_sub(1).map(|index| index as i64),
+    ) && let Some(action) = return_leg
+        .get("actions")
+        .and_then(Value::as_array)
+        .and_then(|actions| actions.iter().find(|action| is_ai_action(action)))
+        && !out.iter().any(|leg| leg.index == index)
+    {
+        out.push(ai_point_from_action(
+            index,
+            AiScope::Leg,
+            "返航段",
+            0,
+            action,
+        ));
+    }
+    out
+}
+
+/// 一条 AI 动作 → [`AiPoint`]（航点 / 航段共用同一份字段解析）
+fn ai_point_from_action(
+    index: i64,
+    scope: AiScope,
+    name: &str,
+    dwell: i64,
+    action: &Value,
+) -> AiPoint {
+    AiPoint {
+        index,
+        scope,
+        name: name.to_string(),
+        dwell,
+        hint: action
+            .get("param")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        scene: action
+            .get("scene")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        labels: action
+            .get("labels")
+            .and_then(Value::as_array)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default(),
+        threshold: action
+            .get("threshold")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string(),
+        expect_count: parse_expect_count(action.get("expectCount")),
+        check_type: normalize_check_type(
+            action.get("checkType").and_then(Value::as_str),
+            parse_expect_count(action.get("expectCount")),
+        ),
+        alert_when_missing: action
+            .get("alertWhenMissing")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        notify_when_count_ok: action
+            .get("notifyWhenCountOk")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }
+}
+
+/// 从 `ai_legs` 里取「从 `index` 这个航点出发」的 AI 动作
+pub fn ai_leg_at(legs: &[AiPoint], index: i64) -> Option<&AiPoint> {
+    legs.iter()
+        .find(|leg| leg.index == index && leg.scope == AiScope::Leg)
 }
 
 /// 动作类型是不是「AI 识别」：与业务平台 `ai_patrol::is_ai_action` 同一规则
@@ -242,6 +364,8 @@ pub struct AiStart {
     pub window_id: String,
     /// `start` = 新开识别；`config` = 已有识别在跑，只热更新参数
     pub action: String,
+    /// 窗口挂在航点还是航段（决定要不要等本体停稳：航段不需要）
+    pub scope: AiScope,
     pub task: String,
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,
@@ -285,6 +409,7 @@ impl AiStart {
                 .and_then(Value::as_str)
                 .unwrap_or("start")
                 .to_string(),
+            scope: AiScope::parse(value.get("scope").and_then(Value::as_str)),
             task: value
                 .get("task")
                 .and_then(Value::as_str)
@@ -386,6 +511,8 @@ struct Window {
     /// 老平台不下发 `planId` 时等于 `task_code`（见 [`AiStart::from_value`]）。
     plan_id: String,
     point_index: i64,
+    /// 航点 / 航段（去重、日志、收尾时机都看它）
+    scope: AiScope,
     /// 停止信号：`notify_one` 留 permit，窗口任务即使在 `chunk().await` 里也能立刻醒
     cancel: Arc<Notify>,
 }
@@ -408,9 +535,9 @@ pub struct AiPatrol {
     action: reqwest::Client,
     stream: reqwest::Client,
     window: Mutex<Option<Window>>,
-    /// 已经为哪个 (任务, 航点) 发过 `ai_point`：5009 每 500ms 一帧，
+    /// 已经为哪个 (任务, 下标, 航点/航段) 发过 `ai_point`：5009 每 500ms 一帧，
     /// 没有这个去重就会把同一个点请求几十次。窗口建立或换点/结束时清掉。
-    requested: Mutex<Option<(String, i64)>>,
+    requested: Mutex<Option<(String, i64, AiScope)>>,
     /// 本体已经在这个点停稳过（`patrol.waiting` / 阶段越过到点）：
     ///
     /// 窗口在到点就开了（板端提前预热），但计数/上报要等停稳 —— 见
@@ -584,33 +711,61 @@ impl AiPatrol {
         task_code: &str,
         point: &AiPoint,
     ) {
+        self.request_window(out_tx, task_code, point).await;
+    }
+
+    /// 起步：离开起点航点（真正开始走这一段）→ 上报 `ai_point`（scope=leg）开窗。
+    ///
+    /// 与航段录像 / 播报 / 灯光同一个时机：**到点不开**（那时狗还在跑这个航点的作业，
+    /// 窗口会白白消耗到点后的停留）；到达下一个航点 / 任务终态 / 取消时由主循环收口。
+    pub async fn leg_started(
+        self: &Arc<Self>,
+        out_tx: &mpsc::Sender<WsMessage>,
+        task_code: &str,
+        leg: &AiPoint,
+    ) {
+        debug_assert_eq!(leg.scope, AiScope::Leg, "航段 AI 动作的 scope 必须是 Leg");
+        self.request_window(out_tx, task_code, leg).await;
+    }
+
+    /// 探测 Agent 后上报 `ai_point`（航点 / 航段共用同一份载荷）
+    async fn request_window(
+        self: &Arc<Self>,
+        out_tx: &mpsc::Sender<WsMessage>,
+        task_code: &str,
+        point: &AiPoint,
+    ) {
         if !self.enabled {
             return;
         }
         {
-            // 窗口已经在这个点上（或请求已发出）：5009 每 500ms 一帧，不能反复开窗
+            // 窗口已经在这个点 / 这一段上（或请求已发出）：5009 每 500ms 一帧，不能反复开窗
             let current = self.window.lock().await;
             if let Some(window) = current.as_ref()
                 && window.task_code == task_code
                 && window.point_index == point.index
+                && window.scope == point.scope
             {
                 return;
             }
             let mut guard = self.requested.lock().await;
-            if guard.as_ref() == Some(&(task_code.to_string(), point.index)) {
+            if guard.as_ref() == Some(&(task_code.to_string(), point.index, point.scope)) {
                 return;
             }
-            *guard = Some((task_code.to_string(), point.index));
+            *guard = Some((task_code.to_string(), point.index, point.scope));
         }
 
         let tasks = match self.fetch_json("/api/detect/tasks").await {
             Ok(value) => value,
             Err(error) => {
                 warn!(
-                    "航点 AI 识别：连不上板端 Agent（{}）：{error}；跳过航点 {}「{}」",
-                    self.agent, point.index, point.name
+                    "航点 AI 识别：连不上板端 Agent（{}）：{error}；跳过{} {}「{}」",
+                    self.agent,
+                    point.scope.label(),
+                    point.index,
+                    point.name
                 );
-                // 允许下一个点到点再试（Agent 可能只是刚重启）
+                // 允许下一个点 / 下一段再试（Agent 可能只是刚重启）
                 *self.requested.lock().await = None;
                 return;
             }
@@ -629,14 +784,21 @@ impl AiPatrol {
             .to_string();
 
         info!(
-            "航点 AI 识别：请求开窗 任务 {task_code} 航点 {}「{}」场景={:?} 类别={:?} 板端在跑={running} 相机={cam}",
-            point.index, point.name, point.scene, point.labels
+            "航点 AI 识别：请求开窗 任务 {task_code} {} {}「{}」场景={:?} 类别={:?} 板端在跑={running} 相机={cam}",
+            point.scope.label(),
+            point.index,
+            point.name,
+            point.scene,
+            point.labels
         );
         send(
             out_tx,
             "ai_point",
             json!({
                 "taskCode": task_code,
+                // 服务端靠它区分「航点到点窗口」与「航段行进窗口」：
+                // 航段窗口不会被「已离开航点」关掉，而是等下一个航点到点 / 终态
+                "scope": point.scope.as_str(),
                 "pointIndex": point.index,
                 "pointName": point.name,
                 "dwell": point.dwell,
@@ -681,6 +843,7 @@ impl AiPatrol {
                 task_code: start.task_code.clone(),
                 plan_id: start.plan_id.clone(),
                 point_index: start.point_index,
+                scope: start.scope,
                 cancel: cancel.clone(),
             });
         }
@@ -692,13 +855,53 @@ impl AiPatrol {
         });
     }
 
+    /// 离开航点（5009 阶段不再是 `patrol.point_*`）：**只收航点窗口**。
+    ///
+    /// 航段窗口正是从这一刻开始的，不能跟着一起停；也**不能**清掉航段的
+    /// 「已请求」记录——5009 每 500ms 一帧，清一次就会把同一个航段重报一次
+    /// （现场表现是 Agent 每 0.5s 收到一次 `ai_point`，窗口反复重建）。
+    pub async fn leave_point(&self, reason: &str) {
+        let point_window = {
+            let mut guard = self.window.lock().await;
+            if guard
+                .as_ref()
+                .is_some_and(|window| window.scope == AiScope::Point)
+            {
+                guard.take()
+            } else {
+                None
+            }
+        };
+        if let Some(window) = point_window {
+            info!(
+                "航点 AI 识别窗口关闭（{reason}）：航点 {}，窗口 {}",
+                window.point_index, window.id
+            );
+            window.cancel.notify_one();
+        }
+        // 停稳标记只对航点窗口有意义（航段不等停稳）
+        self.settled.lock().await.take();
+        let mut requested = self.requested.lock().await;
+        if requested
+            .as_ref()
+            .is_some_and(|(_, _, scope)| *scope == AiScope::Point)
+        {
+            *requested = None;
+        }
+    }
+
     /// 停掉当前窗口（任务终态 / 暂停 / 取消时由主循环调用）
     pub async fn stop(&self, reason: &str) {
         // 停稳标记只是「计数器放行」用的，窗口关了就没意义（下个点会重新写）
         self.settled.lock().await.take();
         let taken = self.window.lock().await.take();
         if let Some(window) = taken {
-            info!("航点 AI 识别窗口关闭（{reason}）：窗口 {}", window.id);
+            info!(
+                "航点 AI 识别窗口关闭（{reason}）：{} {}，窗口 {}",
+                window.scope.label(),
+                window.point_index,
+                window.id
+            );
             window.cancel.notify_one();
         }
         *self.requested.lock().await = None;

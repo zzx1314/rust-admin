@@ -64,16 +64,33 @@ impl AiPatrol {
             .filter(|value| !value.is_empty())
             .unwrap_or("dogcam")
             .to_string();
-        let secs = window_secs(payload.dwell.unwrap_or(0), state.config.ai_window_max_secs);
+        // 航段窗口：起步就开、到达下一个航点关，没有「停留时长」可用——
+        // 时长只做客户端掉线时的兜底（[`LEG_WINDOW_SECS`] = 30 min），
+        // 不能套 `dwell + 8`（那会默认 12 s，一段路还没走完窗口就到期了）。
+        let scope = normalize_scope(payload.scope.as_deref());
+        let (secs, dwell) = if scope == SCOPE_LEG {
+            (LEG_WINDOW_SECS, 0)
+        } else {
+            (
+                window_secs(payload.dwell.unwrap_or(0), state.config.ai_window_max_secs),
+                payload.dwell.unwrap_or(0).max(0) as u64,
+            )
+        };
         let was_running = payload.agent_running.unwrap_or(false);
         let point_name = payload
             .point_name
             .clone()
             .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "航点".to_string());
+            .unwrap_or_else(|| {
+                if scope == SCOPE_LEG {
+                    "航段".to_string()
+                } else {
+                    "航点".to_string()
+                }
+            });
         let seq = WINDOW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let window_id = format!(
-            "AIW-{device_code}-{}-{}-{seq}",
+            "AIW-{device_code}-{}-{scope}-{}-{seq}",
             payload.task_code, payload.point_index
         );
         // 「检查目标数量」以路线数据为准（旧版客户端不会带 `expectCount`）；
@@ -85,8 +102,27 @@ impl AiPatrol {
         let mut alert_when_missing = payload.alert_when_missing.unwrap_or(false);
         // 「数量一致也通知」同理：新平台随 `ai_point` 带上，老平台没有就用路线数据
         let mut notify_when_count_ok = payload.notify_when_count_ok.unwrap_or(false);
-        if let Some(route_id) = task.route_id
-            && let Ok(Some(point)) = load_point(&state.db, route_id, payload.point_index).await
+        let route_action = match (task.route_id, scope) {
+            (Some(route_id), SCOPE_LEG) => {
+                match load_leg(&state.db, route_id, payload.point_index).await {
+                    Ok(point) => point,
+                    Err(error) => {
+                        warn!("航段 AI 识别：读路线 {route_id} 航段失败: {error}");
+                        None
+                    }
+                }
+            }
+            (Some(route_id), _) => match load_point(&state.db, route_id, payload.point_index).await
+            {
+                Ok(point) => point,
+                Err(error) => {
+                    warn!("航点 AI 识别：读路线 {route_id} 航点失败: {error}");
+                    None
+                }
+            },
+            _ => None,
+        };
+        if let Some(point) = route_action
             && let Some(action) = point.find_ai_action()
         {
             expect_count = action.expect_count.or(expect_count);
@@ -103,6 +139,7 @@ impl AiPatrol {
             task_name: task.name.clone(),
             point_index: payload.point_index,
             point_name: point_name.clone(),
+            scope,
             hint: payload.hint.clone(),
             scene: payload.scene.clone(),
             labels: payload.labels.clone(),
@@ -112,7 +149,7 @@ impl AiPatrol {
             alert_when_missing,
             notify_when_count_ok,
             secs,
-            dwell: payload.dwell.unwrap_or(0).max(0) as u64,
+            dwell,
         };
         let stop = Arc::new(Notify::new());
         let hits = Arc::new(Mutex::new(Vec::new()));
@@ -126,6 +163,7 @@ impl AiPatrol {
                 task_code: payload.task_code.clone(),
                 point_index: payload.point_index,
                 point_name: point_name.clone(),
+                scope,
                 scene: task_name.clone(),
                 labels: labels.clone(),
                 threshold,
@@ -142,9 +180,15 @@ impl AiPatrol {
         };
         if let Some(previous) = previous {
             previous.stop.notify_one();
-            if previous.closing.is_some() {
-                // 上一个点还在收尾宽限里（新航点已经到点，客户端来不及回结论）：
-                // 先把它结算掉，不能因为被顶替就把「有/没找到」吞掉。
+            // 被顶替时要看上一窗的结论有没有说完：
+            // - `closing`：上一个点还在收尾宽限里（新航点已经到点，客户端来不及回结论）；
+            // - `leg`：航段窗口没有「已离开航点」这个收口点——它的终点正是**下一个航点
+            //   到点**，而那一刻新窗口已经建起来了。不结算就永远等不到 `ai_end`
+            //   （那时窗口已被顶替，客户端回报会被当成失效丢掉），数量核对 / 未检出
+            //   这类「看满了才下结论」的告警就永远不报。
+            // 先把它结算掉，不能因为被顶替就把「有/没找到」吞掉；
+            // `alerted` 是每窗一份的，重复结算也不会多报一条。
+            if previous.closing.is_some() || previous.scope == SCOPE_LEG {
                 self.settle_and_remember(state, previous).await;
             }
         }
@@ -159,6 +203,7 @@ impl AiPatrol {
             "action": if was_running { "config" } else { "start" },
             "task": task_name,
             "taskCode": payload.task_code,
+            "scope": scope,
             "pointIndex": payload.point_index,
             "pointName": point_name,
             "planId": payload.task_code,
@@ -188,15 +233,30 @@ impl AiPatrol {
         .await
         {
             warn!(
-                "航点 AI 识别：设备 {device_code} 不在线，航点 {}「{point_name}」跳过",
-                payload.point_index
+                "航点 AI 识别：设备 {device_code} 不在线，{} {}{}「{point_name}」跳过",
+                if scope == SCOPE_LEG {
+                    "航段"
+                } else {
+                    "航点"
+                },
+                payload.point_index,
+                if scope == SCOPE_LEG {
+                    "（起点航点下标）"
+                } else {
+                    ""
+                }
             );
             stop_if_current(state, &stop).await;
             return;
         }
         info!(
-            "航点 AI 识别（客户端代调）开始：任务 {} 航点 {}「{point_name}」场景={} 类别={} 阈值={threshold:.2} 相机={cam} 窗口={secs}s 模式={}",
+            "航点 AI 识别（客户端代调）开始：任务 {} {} {}「{point_name}」场景={} 类别={} 阈值={threshold:.2} 相机={cam} 窗口={secs}s 模式={}",
             payload.task_code,
+            if scope == SCOPE_LEG {
+                "航段"
+            } else {
+                "航点"
+            },
             payload.point_index,
             scene_name,
             if labels.is_empty() {

@@ -317,9 +317,7 @@ function actionPhotoLabel(action: {
 
 /** 背包 AI 模型目录（场景 + 类别）：仅在配「AI 识别」动作时按需加载 */
 const aiCatalog = useAiCatalog();
-const isAiAction = computed(
-  () => actionForm.type === "AI 识别" && actionKind.value === "point"
-);
+const isAiAction = computed(() => actionForm.type === "AI 识别");
 /** 目录里选中了场景时，执行参数由场景 + 类别自动生成，不用手填 */
 const aiParamAuto = computed(
   () => isAiAction.value && !!aiCatalog.taskOf(actionForm.scene)
@@ -653,9 +651,9 @@ function actionMeta(type: string) {
 /**
  * 新建动作时的默认类型。
  *
- * **不能拿 `actionOptions(kind)[0]`**：「语音播报」「录像采集」都是 `both`（两侧都能挂），
- * 按对象插入顺序它们会排在航段列表最前面，新建行进任务就默认变成播报 / 录像 ——
- * 现场想要的默认是「这一路录下来」，也就是段级「录像采集」。
+ * **不能拿 `actionOptions(kind)[0]`**：「AI 识别」「语音播报」「录像采集」都是 `both`
+ * （两侧都能挂），按对象插入顺序它们会排在航段列表最前面，新建行进任务就默认变成
+ * 「AI 识别」——现场想要的默认是「这一路录下来」，也就是段级「录像采集」。
  */
 const DEFAULT_ACTION: Record<"point" | "leg", string> = {
   point: "可见光拍照",
@@ -1649,7 +1647,8 @@ watch(
 watch(
   () => actionForm.type,
   type => {
-    if (type === "AI 识别" && actionKind.value === "point") void aiCatalog.load();
+    // 航点 / 航段都用同一份模型目录（航段是「行进中识别」，目录完全一样）
+    if (type === "AI 识别") void aiCatalog.load();
   }
 );
 
@@ -1730,10 +1729,16 @@ function saveAction() {
           // 触发时机固定：客户端收到 5009 到点就按序执行（表单已不再提供选择，
           // 原来那四项「到达即执行 / 停留后执行 / 条件触发 / 定时执行」没人读）
           trigger: "到达即执行",
+          retry: Number(actionForm.retry) || 1
+        }
+      : {}),
+    // 阈值：AI 识别两边都要（航段窗口在起步开窗时把置信度一起下发），
+    // 其它动作只有航点动作才存（与历史数据一致）
+    ...(ai || actionKind.value === "point"
+      ? {
           threshold: ai
             ? `置信度 ≥ ${(Number(actionForm.aiConf) || 0.35).toFixed(2)}`
-            : actionForm.threshold,
-          retry: Number(actionForm.retry) || 1
+            : actionForm.threshold
         }
       : {}),
     ...(ai && actionForm.scene ? { scene: actionForm.scene } : {}),
@@ -2595,6 +2600,9 @@ onBeforeUnmount(() => {
                   <div class="act-kv">
                     <div>参数：<b>{{ action.param || "—" }}</b></div>
                     <div>类型：<b>行进过程中持续执行</b></div>
+                    <div v-if="isAiActionOf(action)">
+                      识别：<b>整段识别 · {{ actionCheckTypeLabel(action) }}</b>
+                    </div>
                     <div v-if="isRecordActionOf(action)">
                       录像：<b>{{ actionRecordLabel(action, "leg") }}</b>
                     </div>
@@ -2613,7 +2621,8 @@ onBeforeUnmount(() => {
                   <AppIcon name="plus" />添加行进任务
                 </button>
                 <div class="rt-hint">
-                  段任务在两点之间移动期间持续执行（如录像采集、连续测温、语音播报），与航点瞬时动作互补。
+                  段任务在两点之间移动期间持续执行（如 AI 识别、录像采集、语音播报），与航点瞬时动作互补。
+                  <b>AI 识别</b>在起步（离开起点航点）时开始、到达下一个航点停止；数量核对 / 未检出的结论在窗口关闭时给出。
                 </div>
               </template>
               <div v-else class="empty-box">请在画布中点选一段航段</div>
@@ -2773,6 +2782,72 @@ onBeforeUnmount(() => {
           />
         </div>
 
+        <!--
+          AI 识别（航点 / 航段共用）：场景 / 类别 / 置信度在上面那个选择器里，
+          这里只放「两类任务」与阈值摘要。时机不同：
+          航点 = 到点开窗、离开航点关；航段 = 起步开窗、到达下一个航点关。
+        -->
+        <template v-if="isAiAction">
+          <div class="field">
+            <label>告警阈值</label>
+            <input
+              class="input mono"
+              :value="`置信度 ≥ ${(Number(actionForm.aiConf) || 0.35).toFixed(2)}`"
+              readonly
+              title="由上方「置信度阈值」滑杆决定"
+            />
+          </div>
+          <div class="field">
+            <label>检测类型</label>
+            <select
+              v-model="actionForm.checkType"
+              class="select"
+              :title="`决定${actionKind === 'leg' ? '整段识别期间' : '到点停留期间'}是只判「能否找到目标」，还是要核对数量`"
+            >
+              <option value="exist">检测是否存在</option>
+              <option value="count">检测数量是否正确</option>
+            </select>
+          </div>
+          <!-- 检查目标数量：只有数量任务需要，且必填 -->
+          <div v-if="actionForm.checkType === 'count'" class="field">
+            <label>检查目标数量 <em>*</em></label>
+            <input
+              v-model.number="actionForm.expectCount"
+              class="input mono"
+              type="number"
+              min="1"
+              max="999"
+              placeholder="如 3"
+              title="板端把 AI 检出的目标数与它比对，不一致（含一个都没找到）上报数量告警"
+            />
+            <label
+              class="chk"
+              title="勾上后：核对一致也发一条企业微信群消息作为巡检回执，但不落告警、不建工单"
+            >
+              <input v-model="actionForm.notifyWhenCountOk" type="checkbox" />
+              数量一致也通知
+            </label>
+          </div>
+          <!-- 存在性任务的另一半语义：“应该有却没有”也要告警 -->
+          <div v-else class="field">
+            <label>未检出时</label>
+            <label class="chk" title="勾上后：窗口结束（航点看满停留 / 航段走完这一段）却一个目标都没找到，也上报告警（含自动派单）">
+              <input v-model="actionForm.alertWhenMissing" type="checkbox" />
+              未找到目标也告警
+            </label>
+          </div>
+          <div class="rt-hint" style="grid-column: 1 / -1; margin: 0">
+            <template v-if="actionKind === 'leg'">
+              <b>整段识别</b>：狗离开起点航点（航点任务跑完、真正起步）才开识别，
+              到达下一个航点（这一段走完）/ 任务终态 / 取消时停；数量核对与「未检出」
+              的结论在窗口关闭时给出（走不到 4 秒的极短航段不判「没找到」）。
+            </template>
+            <template v-else>
+              <b>到点识别</b>：到达该航点就开始识别（本体转身那几秒只预热、不算结论），
+              离开航点即停；数量核对与「未检出」看停留时长够不够。
+            </template>
+          </div>
+        </template>
         <div v-if="!isSpeakAction" class="field" style="grid-column: 1 / -1">
           <!--
             执行参数 = 配置结果的摘要，只读（与写进动作 `param` 的同一份文案）。
@@ -2817,51 +2892,6 @@ onBeforeUnmount(() => {
           <div v-if="!isAiAction && showThresholdField" class="field">
             <label>告警阈值</label>
             <input v-model="actionForm.threshold" class="input" />
-          </div>
-          <div v-else-if="isAiAction" class="field">
-            <label>告警阈值</label>
-            <input
-              class="input mono"
-              :value="`置信度 ≥ ${(Number(actionForm.aiConf) || 0.35).toFixed(2)}`"
-              readonly
-              title="由上方「置信度阈值」滑杆决定"
-            />
-          </div>
-          <!-- AI 识别：两类任务（只判「有没有」/ 判「数量对不对」） -->
-          <div v-if="isAiAction" class="field">
-            <label>检测类型</label>
-            <select v-model="actionForm.checkType" class="select" title="决定到点是只判「能否找到目标」，还是要核对数量">
-              <option value="exist">检测是否存在</option>
-              <option value="count">检测数量是否正确</option>
-            </select>
-          </div>
-          <!-- 检查目标数量：只有数量任务需要，且必填 -->
-          <div v-if="isAiAction && actionForm.checkType === 'count'" class="field">
-            <label>检查目标数量 <em>*</em></label>
-            <input
-              v-model.number="actionForm.expectCount"
-              class="input mono"
-              type="number"
-              min="1"
-              max="999"
-              placeholder="如 3"
-              title="板端把 AI 检出的目标数与它比对，不一致（含一个都没找到）上报数量告警"
-            />
-            <label
-              class="chk"
-              title="勾上后：核对一致也发一条企业微信群消息作为巡检回执，但不落告警、不建工单"
-            >
-              <input v-model="actionForm.notifyWhenCountOk" type="checkbox" />
-              数量一致也通知
-            </label>
-          </div>
-          <!-- 存在性任务的另一半语义：“应该有却没有”也要告警 -->
-          <div v-if="isAiAction && actionForm.checkType === 'exist'" class="field">
-            <label>未检出时</label>
-            <label class="chk" title="勾上后：窗口正常到期却一个目标都没找到，也上报告警（含自动派单）">
-              <input v-model="actionForm.alertWhenMissing" type="checkbox" />
-              未找到目标也告警
-            </label>
           </div>
           <!-- 录像：航点录多久 / 航段切多长（板端 ffmpeg，客户端到点 / 起步起停） -->
           <div v-if="isRecordAction && actionKind === 'point'" class="field">

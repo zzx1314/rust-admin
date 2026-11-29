@@ -110,6 +110,24 @@ pub(crate) const WINDOW_MIN_SECS: u64 = 10;
 pub const DEFAULT_WINDOW_MAX_SECS: u64 = 300;
 /// 推理帧率：巡检到点停留才几秒，3 fps 足够抓目标，又不会占满板端算力。
 pub(crate) const DETECT_FPS: u32 = 3;
+/// 识别窗口挂在哪儿：`point` = 航点动作（到点开、离开关），
+/// `leg` = 航段动作（**起步开、到达下一个航点关**）。与客户端 `AiScope`、
+/// `lights::LightScope` 同一套命名，载荷字段就是 `ai_point.scope`。
+pub(crate) const SCOPE_POINT: &str = "point";
+pub(crate) const SCOPE_LEG: &str = "leg";
+/// 航段窗口的时长上限（秒）：段级窗口由「到达下一个航点 / 终态 / 取消」收口，
+/// 这只是客户端掉线时的兜底。一整段按 30 分钟算（巡检航段远到不了），
+/// **不能**复用 `ai_window_max_secs`（那是航点停留上限，默认 300 s）:
+/// 一段 181 m 的直线按 0.4 m/s 就要 450 s，用 300 会半路把窗口掐掉。
+pub(crate) const LEG_WINDOW_SECS: u64 = 1800;
+
+/// 载荷里的 `scope` 归一化：只认 `leg`，其余（含老客户端不发这个字段）都是航点。
+pub(crate) fn normalize_scope(value: Option<&str>) -> &'static str {
+    match value.map(str::trim) {
+        Some(text) if text.eq_ignore_ascii_case(SCOPE_LEG) => SCOPE_LEG,
+        _ => SCOPE_POINT,
+    }
+}
 /// 单条 SSE 缓冲上限：Agent 事件每条几十字节，超过说明流里没有 `\n\n`，直接丢弃重来。
 pub(crate) const SSE_BUF_LIMIT: usize = 64 * 1024;
 /// 客户端代调模式的窗口序号：同一个航点可能被开多次（长停留 / 重试），
@@ -152,8 +170,11 @@ pub(crate) struct Window {
     window_id: String,
     device_code: String,
     task_code: String,
+    /// 航点下标 / 航段的**起点航点下标**
     point_index: i64,
     point_name: String,
+    /// 挂在航点还是航段（[`SCOPE_POINT`] / [`SCOPE_LEG`]）：决定收口时机
+    scope: &'static str,
     scene: String,
     /// 实际下发的识别类别（空 = 该场景全部类别），排查「勾了类别还是报了别的目标」用
     labels: Vec<String>,
@@ -304,6 +325,7 @@ impl AiPatrol {
                     "source": if window.window_id.is_empty() { "server" } else { "client" },
                     "deviceCode": window.device_code,
                     "taskCode": window.task_code,
+                    "scope": window.scope,
                     "pointIndex": window.point_index,
                     "pointName": window.point_name,
                     "scene": window.scene,
@@ -353,7 +375,25 @@ impl AiPatrol {
         }
         let stage = payload.stage.as_deref().unwrap_or_default();
         if !is_point_stage(stage) {
-            // 已经离开航点（前往下一点 / 返航 / 别的任务阶段）：窗口没有继续的意义
+            // 已经离开航点（前往下一点 / 返航 / 别的任务阶段）。
+            //
+            // **航段窗口**（`scope=leg`）正好是在这里开始、也是在「走这一路」期间活着的，
+            // 不能被「已离开航点」关掉：真正的收口是到达下一个航点（客户端会停窗 / 换窗）
+            // 和任务终态（上面那条分支）。见 [`SCOPE_LEG`]。
+            if self.active_leg_for(device_code, &payload.task_code).await {
+                return;
+            }
+            if is_travel_stage(stage) && source_for(&state.config) == PointAiSource::Server {
+                // 服务端直连模式没有 `ai_point` 上报：航段窗口由这里按「离开哪个航点」开。
+                // 客户端代调模式由客户端在起步那一帧上报，服务端不重复开。
+                self.server_start_leg(state, device_code, payload, stage)
+                    .await;
+                if self.active_leg_for(device_code, &payload.task_code).await {
+                    return;
+                }
+                // 这一段没配 AI 动作：照旧把上一个航点的窗口关掉
+            }
+            // 航点窗口没有继续的意义
             self.close(state, device_code, "已离开航点").await;
             return;
         }
@@ -411,8 +451,109 @@ impl AiPatrol {
             return;
         }
 
-        let threshold = parse_conf(&action.threshold).unwrap_or(0.0);
         let window_secs = window_secs(point.dwell, state.config.ai_window_max_secs);
+        self.open_server_window(
+            state,
+            device_code,
+            &task,
+            &payload.task_code,
+            point_index,
+            &point.name,
+            &action,
+            window_secs,
+            point.dwell.max(0) as u64,
+            SCOPE_POINT,
+        )
+        .await;
+    }
+
+    /// 服务端直连模式的航段窗口：**起步（离开起点航点）时开**，
+    /// 到达下一个航点 / 任务终态 / 取消时关（见 [`AiPatrol::on_progress`]）。
+    ///
+    /// 与航点窗口同一个引擎（`run_window`），只有两个差别：
+    /// - 时长用 [`LEG_WINDOW_SECS`]（30 min 兜底），不跟 `dwell` 走；
+    /// - `dwell = 0`：段级没有「停留够没够」这回事，只要走过这一段（≥4 s）就算看过。
+    async fn server_start_leg(
+        &self,
+        state: &AppState,
+        device_code: &str,
+        payload: &TaskProgressPayload,
+        stage: &str,
+    ) {
+        let Some(index) = payload.waypoint_index.or(payload.point_index) else {
+            return;
+        };
+        let task = match load_task(&state.db, &payload.task_code).await {
+            Ok(Some(task)) => task,
+            Ok(None) => return,
+            Err(error) => {
+                warn!("AI 识别：查任务 {} 失败: {error}", payload.task_code);
+                return;
+            }
+        };
+        let Some(route_id) = task.route_id else {
+            return;
+        };
+        let leg = match load_leg(&state.db, route_id, index).await {
+            Ok(Some(leg)) => leg,
+            Ok(None) => return,
+            Err(error) => {
+                warn!("AI 识别：读路线 {route_id} 航段 {index} 失败: {error}");
+                return;
+            }
+        };
+        let Some(action) = leg.find_ai_action() else {
+            return;
+        };
+        self.open_server_window(
+            state,
+            device_code,
+            &task,
+            &payload.task_code,
+            index,
+            &leg.name,
+            &action,
+            LEG_WINDOW_SECS,
+            0,
+            SCOPE_LEG,
+        )
+        .await;
+        debug!(
+            "AI 识别：任务 {} 从 P{} 起步（{stage}），开航段窗口「{}」{}s",
+            payload.task_code,
+            index + 1,
+            leg.name,
+            LEG_WINDOW_SECS
+        );
+    }
+
+    /// 当前窗口是不是「这条任务、这台设备的航段窗口」。
+    ///
+    /// 航段窗口活着的时候会一路收到 `patrol.navigating`，那不是「该关窗」的信号。
+    async fn active_leg_for(&self, device_code: &str, task_code: &str) -> bool {
+        self.active.lock().await.as_ref().is_some_and(|window| {
+            window.scope == SCOPE_LEG
+                && window.device_code == device_code
+                && window.task_code == task_code
+        })
+    }
+
+    /// 服务端直连模式：按算好的参数开窗（航点 / 航段共用）。
+    #[allow(clippy::too_many_arguments)]
+    async fn open_server_window(
+        &self,
+        state: &AppState,
+        device_code: &str,
+        task: &TaskRow,
+        task_code: &str,
+        point_index: i64,
+        point_name: &str,
+        action: &AiAction,
+        secs: u64,
+        dwell: u64,
+        scope: &'static str,
+    ) {
+        let threshold = parse_conf(&action.threshold).unwrap_or(0.0);
         let stop = Arc::new(Notify::new());
         let hits = Arc::new(Mutex::new(Vec::new()));
         let alerted = Arc::new(AtomicBool::new(false));
@@ -420,10 +561,11 @@ impl AiPatrol {
             device_code: device_code.to_string(),
             device_id: task.device_id,
             park_id: task.park_id,
-            task_code: payload.task_code.clone(),
+            task_code: task_code.to_string(),
             task_name: task.name.clone(),
             point_index,
-            point_name: point.name.clone(),
+            point_name: point_name.to_string(),
+            scope,
             hint: action.hint.clone(),
             scene: action.scene.clone(),
             labels: action.labels.clone(),
@@ -432,8 +574,8 @@ impl AiPatrol {
             check_type: action.check_type.clone(),
             alert_when_missing: action.alert_when_missing,
             notify_when_count_ok: action.notify_when_count_ok,
-            secs: window_secs,
-            dwell: point.dwell.max(0) as u64,
+            secs,
+            dwell,
         };
 
         // 抢占：Agent 单路，先关旧窗口再开新窗口
@@ -445,9 +587,10 @@ impl AiPatrol {
             *guard = Some(Window {
                 window_id: String::new(),
                 device_code: device_code.to_string(),
-                task_code: payload.task_code.clone(),
+                task_code: task_code.to_string(),
                 point_index,
-                point_name: point.name.clone(),
+                point_name: point_name.to_string(),
+                scope,
                 scene: action.hint.clone(),
                 labels: Vec::new(),
                 threshold,

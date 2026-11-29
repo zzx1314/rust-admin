@@ -156,6 +156,20 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 `pointIndex` 是「已完成航点数」，混用会让 AI 窗口每 5s 被当成「到达下一个点」关掉**
 （2026-11-17 现场事故，回归测试 `tests/ai_patrol.rs::interval_summary_does_not_kill_the_window`）。
 
+**「AI 识别」航点 / 航段都能配**（2026-11-27 起，动作库 `kind: "both"`）：航段上的语义与
+航段录像 / 播报 / 灯一致——**起步（离开起点航点、`pending_task` 不算）才开窗，
+到达下一个航点 / 终态 / 取消时收口**，到点不开（那时狗还要跑这个点的作业）。链路复用
+§5.6，只多一个 `ai_point.scope`（`point` / `leg`，老客户端不发 = 航点）：平台**不能**再用
+「已离开航点」关 `scope=leg` 的窗口（那正是它开始的时刻），段级窗口时长用
+`LEG_WINDOW_SECS`=1800 s 兜底（不套 `dwell+8`）；窗口被下一个航点的新窗口顶替时要
+**当场结算**（`settle_and_remember`），否则数量核对 / 未检出结论永远等不到 `ai_end`；
+去重键多一段 `leg:`，且客户端「离开航点」只收航点窗口（`AiPatrol::leave_point`，
+不能用 `stop()`，否则 5009 每 500 ms 一帧会把刚开的段窗掐掉、还反复重报）。回归
+`ai_client_mode::leg_window_survives_travel_and_settles_at_the_next_point` /
+`replacing_a_leg_window_settles_its_count_conclusion`、
+`client pump::tests::leg_ai_opens_on_departure_not_on_arrival`、`client ai_patrol::tests::ai_legs_read_from_route_data`。
+详见 `business/docs/official-app-parity.md` §5.7。
+
 **关窗不等于立刻下结论**：平台收到「已离开航点」时只下发 `ai_stop`、把窗口标成 `closing`
 留在 `active` 里，等客户端把本点的 `ai_detect` / `ai_alert` / `ai_end` 说完（最多
 `CLOSE_GRACE` = 12 s）。客户端收尾天然比关窗晚（停识别 → 板端 `_plan_flush` 落盘 →

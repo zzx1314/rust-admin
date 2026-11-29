@@ -2405,3 +2405,252 @@ async fn rejected_evidence_image_keeps_the_board_evidence() {
 
     state.ai_patrol.stop("用例结束").await;
 }
+
+/// 插一条「航段带 AI 识别动作」的路线 + 一条引用它的任务。
+///
+/// 航段动作挂在 `legs[0]`（从 P1 出发那一段），任务类型 `count` + 检查 2 个：
+/// 「到达下一个航点」时窗口关闭，结论（0 ≠ 2）必须还能落下来。
+async fn seed_leg_ai_route(state: &AppState) -> String {
+    let device: (i64, Option<i64>) = sqlx::query_as("SELECT id, park_id FROM devices LIMIT 1")
+        .fetch_one(&state.db)
+        .await
+        .expect("播种数据里应至少有一台设备");
+    let route_data = json!({
+        "schemaVersion": 3,
+        "loop": "闭环",
+        "coordFrame": "map",
+        "points": [
+            {"name": "新航点 1", "x": 0.0, "y": 0.0, "dwell": 5, "actions": []},
+            {"name": "新航点 2", "x": 5.0, "y": 0.0, "dwell": 5, "actions": []}
+        ],
+        "legs": [{
+            "speed": 1.2,
+            "actions": [{
+                "type": "AI 识别",
+                "param": "通道占用 · 全部类别",
+                "scene": "firextinguisher",
+                "labels": ["extinguisher"],
+                "threshold": "置信度 ≥ 0.35",
+                "checkType": "count",
+                "expectCount": 2
+            }]
+        }]
+    });
+    let timestamp = "2026-11-27 10:00:00";
+    sqlx::query(
+        "INSERT INTO routes (route_code, route_name, park_id, status, loop_mode, default_speed,
+            route_data, point_count, created_at, updated_at)
+         VALUES ('RT-AI-LEG', '航段 AI 测试路线', ?1, '已发布', '闭环', 1.2, ?2, 2, ?3, ?3)",
+    )
+    .bind(device.1)
+    .bind(route_data.to_string())
+    .bind(timestamp)
+    .execute(&state.db)
+    .await
+    .expect("插入路线失败");
+    let route_id: i64 = sqlx::query_scalar("SELECT id FROM routes WHERE route_code = 'RT-AI-LEG'")
+        .fetch_one(&state.db)
+        .await
+        .expect("读路线 id 失败");
+    sqlx::query(
+        "INSERT INTO tasks (task_code, task_name, task_type, device_id, park_id, route_id,
+            task_status, progress, created_at, updated_at)
+         VALUES ('TK-AI-LEG', '航段 AI 测试任务', '定时巡检', ?1, ?2, ?3, '执行中', 0, ?4, ?4)",
+    )
+    .bind(device.0)
+    .bind(device.1)
+    .bind(route_id)
+    .bind(timestamp)
+    .execute(&state.db)
+    .await
+    .expect("插入任务失败");
+    "TK-AI-LEG".to_string()
+}
+
+/// 客户端在**起步**（离开起点航点）时上报的航段开窗请求
+fn ai_point_leg(task_code: &str) -> Value {
+    json!({
+        "msgType": "ai_point",
+        "ts": "2026-11-27 10:00:01",
+        "payload": {
+            "taskCode": task_code,
+            "scope": "leg",
+            "pointIndex": 0,
+            "pointName": "航段 1→2",
+            // 段级窗口没有停留时长
+            "dwell": 0,
+            "hint": "通道占用 · 全部类别",
+            "scene": "firextinguisher",
+            "labels": ["extinguisher"],
+            "threshold": "置信度 ≥ 0.35",
+            // 客户端报的是「存在性」，路线里配的是「数量 2」：以路线为准
+            "checkType": "exist",
+            "tasks": serde_json::from_str::<Value>(TASKS).unwrap(),
+            "agentRunning": false,
+            "agentCam": "dogcam"
+        }
+    })
+}
+
+/// 航段 AI 识别：起步开窗 → 行进中**不许**被「已离开航点」关掉 → 到达下一个航点才收口，
+/// 而且收口时「走完这一段、一个目标都没有」必须落成数量核对告警（0 ≠ 2）。
+#[tokio::test]
+async fn leg_window_survives_travel_and_settles_at_the_next_point() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
+        .await
+        .expect("发送航段 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    assert_eq!(start["payload"]["scope"], "leg", "{start}");
+    assert_eq!(start["payload"]["pointIndex"], 0, "航段用起点航点下标");
+    assert_eq!(start["payload"]["pointName"], "航段 1→2");
+    assert_eq!(start["payload"]["secs"], 1800, "段级窗口用 30 分钟兜底");
+    assert_eq!(
+        start["payload"]["checkType"], "count",
+        "任务类型以路线数据为准（客户端报 exist 不算）"
+    );
+    assert_eq!(start["payload"]["expectCount"], 2);
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
+
+    // 行进中（5009 每 500ms 一帧）：航段窗口就活在这一段，不能被「已离开航点」关掉
+    for _ in 0..3 {
+        ws.send(Message::Text(
+            json!({
+                "msgType": "task_progress",
+                "ts": "2026-11-27 10:00:10",
+                "payload": {
+                    "taskCode": task_code,
+                    "status": "执行中",
+                    "progress": 30,
+                    "pointIndex": 0,
+                    "waypointIndex": 0,
+                    "stage": "patrol.navigating",
+                    "totalPoints": 2
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .expect("发送导航阶段失败");
+    }
+    assert_no_msg(&mut ws, "ai_stop", Duration::from_millis(400)).await;
+    let status = state.ai_patrol.status().await;
+    assert_eq!(status["active"], true, "{status}");
+    assert_eq!(status["scope"], "leg");
+    assert_eq!(
+        status["closing"],
+        Value::Null,
+        "行进中不该进入收尾: {status}"
+    );
+
+    // 走到下一个航点（P2 没有 AI 动作）：现在才收口
+    ws.send(Message::Text(
+        json!({
+            "msgType": "task_progress",
+            "ts": "2026-11-27 10:01:00",
+            "payload": {
+                "taskCode": task_code,
+                "status": "执行中",
+                "progress": 60,
+                "pointIndex": 1,
+                "waypointIndex": 1,
+                "stage": "patrol.point_arrived",
+                "totalPoints": 2
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送到点阶段失败");
+    let stop = next_msg(&mut ws, "ai_stop").await;
+    assert!(
+        stop["payload"]["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("无 AI"),
+        "到达无 AI 动作的航点才收口: {stop}"
+    );
+
+    // 客户端回报「窗口正常到期、一个都没找到」→ 数量核对 0 ≠ 2
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-27 10:01:05",
+            "payload": {"windowId": window_id, "reason": "到达下一个航点", "hits": 0, "expired": true}
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let contents = alert_contents(&state).await;
+        if contents
+            .iter()
+            .any(|text| text.contains("检查 2 个，实际检出 0 个"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "航段窗口收口时要落数量核对结论: {contents:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(state.ai_patrol.status().await["active"], false);
+}
+
+/// 航段后面紧跟一个**也配了 AI 的航点**：新窗口一建起来，上一段就必须当场结算。
+///
+/// 航段没有「已离开航点」这个收口点（那正是它开始的时刻），它的终点是下一个航点到点——
+/// 而那一刻新窗口已经顶替了旧窗口。不在顶替时结算，`ai_end` 回来时窗口已经不在了
+/// （被当成失效上报丢掉），「走完这一段、一个都没找到」就永远报不出来。
+#[tokio::test]
+async fn replacing_a_leg_window_settles_its_count_conclusion() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
+        .await
+        .expect("发送航段 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    assert_eq!(start["payload"]["scope"], "leg");
+
+    // 段级窗口的「看够了没有」= 至少 4 s（没有停留时长可采用）
+    tokio::time::sleep(Duration::from_millis(4_200)).await;
+
+    // 下一个航点也有 AI 动作：客户端到点直接开新窗，旧（航段）窗口被顶替
+    let mut point = ai_point(&task_code, false);
+    point["payload"]["pointIndex"] = json!(1);
+    point["payload"]["pointName"] = json!("新航点 2");
+    point["payload"]["scope"] = json!("point");
+    ws.send(Message::Text(point.to_string()))
+        .await
+        .expect("发送航点 ai_point 失败");
+    let next = next_msg(&mut ws, "ai_start").await;
+    assert_eq!(next["payload"]["scope"], "point");
+    assert_eq!(next["payload"]["pointIndex"], 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let contents = alert_contents(&state).await;
+        if contents
+            .iter()
+            .any(|text| text.contains("检查 2 个，实际检出 0 个"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "航段窗口被顶替时要结算「没找到」: {contents:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    state.ai_patrol.stop("用例结束").await;
+}

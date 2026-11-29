@@ -40,10 +40,13 @@ export const ACTION_LIB: Record<string, ActionMeta> = {
   "AI 识别": {
     icon: "scan",
     tone: "purple",
+    // 场景 / 类别 / 阈值由动作上的 `scene` / `labels` / `threshold` 决定（见 AiActionPicker）
     param: "烟火 / 人员 / 仪表读数",
     trigger: "到达即执行",
     threshold: "置信度 > 0.85",
-    kind: "point"
+    // 航点 = 到点开窗、离开航点关；航段 = **起步（离开起点航点）开、到达下一个航点关**
+    // （段级识别，见 business/docs/official-app-parity.md §5.7）
+    kind: "both"
   },
   二维码扫码: {
     icon: "scan",

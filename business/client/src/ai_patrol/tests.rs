@@ -415,3 +415,62 @@ fn sse_blocks_are_split_and_partial_stays() {
     buffer.push_str("ial\":3}\n\n");
     assert_eq!(take_sse_events(&mut buffer), vec!["{\"partial\":3}"]);
 }
+
+/// 航段 AI 动作：下标 = **起点航点下标**，`dwell` 恒为 0（段级没有停留时长），
+/// 返航段算在最后一个航点上（`legs` 里已有同下标时出发段优先）。
+#[test]
+fn ai_legs_read_from_route_data() {
+    let legs_route = json!({
+        "points": [
+            {"name": "P1"}, {"name": "P2"}, {"name": "P3"}
+        ],
+        "legs": [
+            {"actions": [{"type": "AI 识别", "param": "通道占用", "scene": "fire",
+                          "labels": ["flame"], "threshold": "置信度 ≥ 0.40",
+                          "checkType": "count", "expectCount": 2}]},
+            {"actions": [{"type": "录像采集", "recordSegmentSeconds": 300}]}
+        ],
+        "returnLeg": {"actions": [{"type": "AI 识别", "param": "返航识别"}]}
+    });
+    let legs = parse_ai_legs(&legs_route);
+    assert_eq!(legs.len(), 2, "{legs:?}");
+    assert_eq!(legs[0].index, 0, "legs[0] 从 P1 出发");
+    assert_eq!(legs[0].scope, AiScope::Leg);
+    assert_eq!(legs[0].name, "航段 1→2");
+    assert_eq!(legs[0].dwell, 0);
+    assert_eq!(legs[0].scene.as_deref(), Some("fire"));
+    assert_eq!(legs[0].check_type, "count");
+    assert_eq!(legs[0].expect_count, Some(2));
+    assert_eq!(legs[0].threshold, "置信度 ≥ 0.40");
+    // 返航段 = 最后一个航点（下标 2）出发
+    assert_eq!(legs[1].index, 2);
+    assert_eq!(legs[1].name, "返航段");
+
+    // 出发段和返航段撞了同一个起点（脏数据）：出发段优先
+    let dirty = json!({
+        "points": [{"name": "P1"}, {"name": "P2"}],
+        "legs": [{"actions": [{"type": "AI 识别", "param": "出发段"}]},
+                 {"actions": [{"type": "AI 识别", "param": "返航段"}]}],
+        "returnLeg": {"actions": [{"type": "AI 识别", "param": "返航段"}]}
+    });
+    let legs = parse_ai_legs(&dirty);
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[1].index, 1);
+    assert_eq!(legs[1].hint, "返航段", "最后一点没有出发段，返航段才生效");
+
+    // 只有航点动作时，航段列表是空的（两侧互不串）
+    assert!(parse_ai_legs(&route()).is_empty());
+}
+
+/// 开窗指令的 `scope`：老平台不发 = 航点（行为不变），`leg` 才会跳过「等本体停稳」。
+#[test]
+fn ai_start_reads_scope() {
+    let legacy = AiStart::from_value(&json!({"windowId": "AIW-1-point-0-1"})).unwrap();
+    assert_eq!(legacy.scope, AiScope::Point);
+    let leg = AiStart::from_value(&json!({
+        "windowId": "AIW-1-leg-0-2", "scope": "leg", "secs": 1800
+    }))
+    .unwrap();
+    assert_eq!(leg.scope, AiScope::Leg);
+    assert_eq!(leg.secs, 1800);
+}

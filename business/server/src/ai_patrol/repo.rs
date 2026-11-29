@@ -153,6 +153,63 @@ pub(crate) async fn load_point(
     }))
 }
 
+/// 读路线里「从 `index` 这个航点出发」那一段的动作（航段窗口用）。
+///
+/// - `legs[index]`（`legs[i]` 从 P{i+1} 出发）优先；
+/// - 没有就用 `returnLeg`（闭环返航段，起点是最后一个航点）；
+/// - 都没有 = 这一段没配动作，返回 `None`。
+///
+/// `dwell` 恒为 0：航段没有「停留时长」，窗口跟着「走了多远」走，
+/// 「看够了没有」由 `watched_enough` 的最低 4 s 兜底（见 `ai_patrol::watched_enough`）。
+pub(crate) async fn load_leg(
+    db: &sqlx::SqlitePool,
+    route_id: i64,
+    index: i64,
+) -> Result<Option<PointRow>, sqlx::Error> {
+    let raw: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT route_data FROM routes WHERE id = ?1")
+            .bind(route_id)
+            .fetch_optional(db)
+            .await?;
+    let Some((Some(text),)) = raw else {
+        return Ok(None);
+    };
+    let Ok(data) = serde_json::from_str::<Value>(&text) else {
+        return Ok(None);
+    };
+    let leg = data
+        .get("legs")
+        .and_then(Value::as_array)
+        .and_then(|legs| legs.get(index as usize));
+    let (name, node) = match leg {
+        Some(leg) => (format!("航段 {}→{}", index + 1, index + 2), leg),
+        None => {
+            // 返航段：只有「最后一个航点」出发的那一段是 returnLeg
+            let last = data
+                .get("points")
+                .and_then(Value::as_array)
+                .map_or(0, Vec::len)
+                .saturating_sub(1) as i64;
+            let Some(return_leg) = data.get("returnLeg").filter(|value| !value.is_null()) else {
+                return Ok(None);
+            };
+            if index != last {
+                return Ok(None);
+            }
+            ("返航段".to_string(), return_leg)
+        }
+    };
+    Ok(Some(PointRow {
+        name,
+        dwell: 0,
+        actions: node
+            .get("actions")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default(),
+    }))
+}
+
 /// 返回写入的 `alert_code`，供企业微信推送按码回查（见 `notify::alert_created`）。
 ///
 /// `dedup_key` 是这个航点上的「同一个问题」的结构化标识（见
@@ -183,14 +240,25 @@ pub(crate) async fn insert_alert(
     Ok(alert_code)
 }
 
-/// 航点 AI 告警的结构化去重键：`ai:<device>:<taskCode>:<point>:<what>`
+/// 航点 / 航段 AI 告警的结构化去重键：`ai:<device>:<taskCode>:<point>:<what>`
 ///
-/// `what` 区分同一航点上的三件事：`<label>` 检出 / `count` 数量不一致 /
+/// `what` 区分同一位置上的三件事：`<label>` 检出 / `count` 数量不一致 /
 /// `missing` 未检出。同一轮与跨轮的同一件事都能靠它命中同一张在办工单。
+///
+/// 航段窗口（[`SCOPE_LEG`]）在 `what` 前面多一段 `leg:`：
+/// `ai:<device>:<taskCode>:<起点下标>:leg:<what>`。这样「P3 的航点动作」与
+/// 「从 P3 出发的航段动作」不会互相顶掉（否则 24h 内在办的工单会被复用）。
+/// `notify::evidence_cleanup` 只读前三段（设备 / 计划 / 下标），多这一段不影响
+/// 「推完即删板端存证」——两处存证都落在 `<计划>/pt<起点下标>/`。
 pub(crate) fn ai_dedup_key(config: &WindowConfig, what: &str) -> String {
+    let scope = if config.scope == SCOPE_LEG {
+        "leg:"
+    } else {
+        ""
+    };
     format!(
-        "ai:{}:{}:{}:{}",
-        config.device_code, config.task_code, config.point_index, what
+        "ai:{}:{}:{}:{}{}",
+        config.device_code, config.task_code, config.point_index, scope, what
     )
 }
 
@@ -205,7 +273,11 @@ pub(crate) async fn insert_task_event(
          VALUES ('ai', ?1, ?2, ?3,
                  (SELECT id FROM tasks WHERE task_code = ?4), ?5)",
     )
-    .bind(format!("AI 识别 · 航点「{}」", config.point_name))
+    .bind(format!(
+        "AI 识别 · {}「{}」",
+        scope_label(config),
+        config.point_name
+    ))
     .bind(content)
     .bind(config.device_id)
     .bind(&config.task_code)

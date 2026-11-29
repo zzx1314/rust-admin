@@ -46,6 +46,17 @@ pub(crate) fn is_point_stage(stage: &str) -> bool {
     )
 }
 
+/// 5009 阶段是不是「正在走某一段」（航段窗口该活着的时候）。
+///
+/// 只认巡检的行进 / 返航阶段：`navigation.navigating`（导航 / 建图任务）、
+/// `recharge.*` 这些不是路线航段，不能拿来开航段窗口。
+pub(crate) fn is_travel_stage(stage: &str) -> bool {
+    matches!(
+        stage,
+        "patrol.navigating" | "patrol.returning" | "patrol.returning_to_charge"
+    )
+}
+
 /// 置信度：`0.85` / `> 0.85` / `85%` 都认；`65℃` 这种温度阈值不算（>1 又会误判成 65 → 0.65）。
 ///
 /// 规则：取第一个数字；`0 < x <= 1` 直接用，`1 < x <= 100` 且原文带 `%` 或整数时才 /100；

@@ -91,8 +91,12 @@ pub(crate) struct WindowConfig {
     pub(crate) park_id: Option<i64>,
     pub(crate) task_code: String,
     pub(crate) task_name: String,
+    /// 航点下标 / 航段起点下标
     pub(crate) point_index: i64,
+    /// 航点名 / 航段名（`航段 1→2` / `返航段`）
     pub(crate) point_name: String,
+    /// 挂在航点还是航段（[`SCOPE_POINT`] / [`SCOPE_LEG`]）：决定去重键与文案
+    pub(crate) scope: &'static str,
     /// 动作 `param` 里的场景提示，如「烟火 / 人员 / 仪表读数」
     pub(crate) hint: String,
     /// 动作 `scene`：编辑器从实时视频模型目录里选的模型包（优先于 `hint` 猜词）
@@ -134,8 +138,9 @@ pub(crate) async fn run_window(
         // 的部署里，服务端根本连不到 Agent，航点 AI 永远起不来；现场只看得到「没告警」，
         // 必须让这条原因出现在日志里。
         warn!(
-            "AI 识别：本部署的服务端访问不到背包 Agent，跳过航点「{}」。\
+            "AI 识别：本部署的服务端访问不到背包 Agent，跳过{}「{}」。\
              需要服务端与板端同网段并配置 ROBODOG_BACKPACK_URL（浏览器直连模式不够）",
+            scope_label(&config),
             config.point_name
         );
         // 没接背包时不要把窗口留在状态里（否则 `/backpack/ai-window` 会一直说「在识别」）
@@ -209,7 +214,8 @@ pub(crate) async fn run_window(
     });
     if let Err(error) = start_detect(&client, &base, &body, was_running).await {
         warn!(
-            "AI 识别：启动失败（航点「{}」场景 {task_name}）: {error}",
+            "AI 识别：启动失败（{}「{}」场景 {task_name}）: {error}",
+            scope_label(&config),
             config.point_name
         );
         stop_if_current(&state, &stop).await;
@@ -388,8 +394,12 @@ pub(crate) async fn record_hit(
     let at = now();
     let key = ai_dedup_key(config, label);
     let mut content = format!(
-        "AI 识别：任务「{}」航点「{}」检出 {}（置信度 {:.2}）",
-        config.task_name, config.point_name, label, conf
+        "AI 识别：任务「{}」{}「{}」检出 {}（置信度 {:.2}）",
+        config.task_name,
+        scope_label(config),
+        config.point_name,
+        label,
+        conf
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -449,8 +459,12 @@ pub(crate) async fn record_count_alert(
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对不一致：任务「{}」航点「{}」检查 {} 个，实际检出 {} 个",
-        config.task_name, config.point_name, expect, found
+        "AI 识别数量核对不一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个",
+        config.task_name,
+        scope_label(config),
+        config.point_name,
+        expect,
+        found
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -488,8 +502,12 @@ pub(crate) async fn record_count_ok(
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对一致：任务「{}」航点「{}」检查 {} 个，实际检出 {} 个",
-        config.task_name, config.point_name, expect, found
+        "AI 识别数量核对一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个",
+        config.task_name,
+        scope_label(config),
+        config.point_name,
+        expect,
+        found
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -504,6 +522,7 @@ pub(crate) async fn record_count_ok(
             task_name: &config.task_name,
             point_index: config.point_index,
             point_name: &config.point_name,
+            scope_label: scope_label(config),
             expect,
             found,
             content: &content,
@@ -530,8 +549,9 @@ pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig
         config.labels.join("/")
     };
     let content = format!(
-        "AI 识别未检出：任务「{}」航点「{}」窗口 {}s 内没找到 {}（场景 {}）",
+        "AI 识别未检出：任务「{}」{}「{}」窗口 {}s 内没找到 {}（场景 {}）",
         config.task_name,
+        scope_label(config),
         config.point_name,
         config.secs,
         if targets.trim().is_empty() {
@@ -593,6 +613,18 @@ pub(crate) async fn settle_no_hit(
         && !alerted.swap(true, Ordering::Relaxed)
     {
         record_missing_alert(state, config).await;
+    }
+}
+
+/// 告警文案里的位置名：航点窗口写「航点」、航段窗口写「航段」。
+///
+/// 段级窗口的 `point_name` 是 `航段 1→2` / `返航段`，前面再接「航点」会让人以为
+/// 平台把航段当成航点处理了（现场排查时很难一眼对上）。
+pub(crate) fn scope_label(config: &WindowConfig) -> &'static str {
+    if config.scope == SCOPE_LEG {
+        "航段"
+    } else {
+        "航点"
     }
 }
 

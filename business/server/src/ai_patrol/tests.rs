@@ -91,6 +91,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         task_name: "巡检".to_string(),
         point_index: 0,
         point_name: "P1".to_string(),
+        scope: SCOPE_POINT,
         hint: String::new(),
         scene: None,
         labels: vec![],

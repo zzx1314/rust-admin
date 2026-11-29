@@ -15,6 +15,9 @@ impl AiPatrol {
     /// 所以第一段不带计划（`plan_id` 不传：板端不计数量、不写存证），停稳后再用
     /// `/api/detect/config` 把计划热更新下去，才开始读 SSE。老本体不报 `waiting` 时
     /// 由 [`WAITING_GRACE`] 兜底（退回“到点就开始算”）。
+    ///
+    /// **航段窗口（`start.scope == Leg`）走另一条路**：起步时狗已经在走这一段，没有
+    /// 转身阶段，直接带计划开识别、立刻开始读 SSE（不预热、不等停稳）。
     pub(crate) async fn run_window(
         self: Arc<Self>,
         out_tx: mpsc::Sender<WsMessage>,
@@ -54,6 +57,61 @@ impl AiPatrol {
         } else {
             "/api/detect/start"
         };
+        // 航段窗口与航点相反：**起步即开始算**（狗已经在走这一段，没有「转身」阶段），
+        // 不需要预热 / 等停稳，直接带计划开起来。
+        if start.scope == AiScope::Leg {
+            match self.post_json(path, &plan).await {
+                Ok(_) => info!(
+                    "航段 AI 识别开始：场景={} 类别={} 阈值={:.2} 相机={} 窗口上限={}s（到达下一个航点停）",
+                    start.task,
+                    if start.labels.is_empty() {
+                        "全部".to_string()
+                    } else {
+                        start.labels.join("/")
+                    },
+                    start.conf,
+                    start.cam,
+                    start.secs
+                ),
+                Err(error) => {
+                    warn!(
+                        "航段 AI 识别：启动失败（场景 {}，{path}）: {error}",
+                        start.task
+                    );
+                    // 启动就失败：窗口没真正开起来，别让「未命中」被算成数量不一致
+                    self.finish(
+                        &out_tx,
+                        &start,
+                        &format!("启动失败: {error}"),
+                        0,
+                        false,
+                        Leftover::default(),
+                        SystemTime::now() - EVIDENCE_MTIME_SLACK,
+                    )
+                    .await;
+                    return;
+                }
+            }
+            let since = SystemTime::now() - EVIDENCE_MTIME_SLACK;
+            let (hits, stopped_early, leftover) =
+                self.consume(&out_tx, &start, &cancel, since).await;
+            let reason = if stopped_early {
+                "到达下一个航点 / 任务结束".to_string()
+            } else {
+                format!("窗口到期（{}s）", start.secs)
+            };
+            self.finish(
+                &out_tx,
+                &start,
+                &reason,
+                hits,
+                !stopped_early,
+                leftover,
+                since,
+            )
+            .await;
+            return;
+        }
         match self.post_json(path, &preheat).await {
             Ok(_) => info!(
                 "航点 AI 识别预热：场景={} 类别={} 阈值={:.2} 相机={} 窗口={}s（等本体停稳再计数）",
@@ -391,7 +449,9 @@ impl AiPatrol {
             }
         }
         info!(
-            "航点 AI 识别结束：场景={} {reason}，上报 {hits} 类目标",
+            "航点 AI 识别结束：{} {} 场景={} {reason}，上报 {hits} 类目标",
+            start.scope.label(),
+            start.point_index,
             start.task
         );
 

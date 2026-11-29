@@ -1,6 +1,7 @@
 //! 任务下发：按 `task_dispatch` 载荷建图 / 巡检 / 回充。
 
 use crate::ai_patrol::AiPatrol;
+use crate::ai_patrol::parse_ai_legs;
 use crate::ai_patrol::parse_ai_points;
 use crate::dispatch;
 use crate::lights;
@@ -163,6 +164,19 @@ pub(crate) async fn dispatch(
                 .collect::<Vec<_>>()
         );
     }
+    // 航段「AI 识别」：起步（离开起点航点）开窗、到达下一个航点 / 终态收口。
+    // 与航点 AI 同一套字段（场景 / 类别 / 阈值 / 数量核对），只是时机跟着「这一段」走。
+    let ai_legs = parse_ai_legs(&msg.payload["routeData"]);
+    if !ai_legs.is_empty() {
+        info!(
+            "任务 {task_code} 含 {} 个 AI 识别航段: {:?}",
+            ai_legs.len(),
+            ai_legs
+                .iter()
+                .map(|leg| (leg.index, leg.name.as_str()))
+                .collect::<Vec<_>>()
+        );
+    }
     // 灯光（与 AI 动作分开：有点只开灯不识别）+ 计划级「自动开灯 / 仅夜间」。
     // 同一份列表里有航点灯（scope=Point，离开航点关）和航段灯（scope=Leg，亮完整段），
     // 用起点航点下标索引，详见 `lights::parse_light_points`。
@@ -254,6 +268,7 @@ pub(crate) async fn dispatch(
         point_index: None,
         start_index,
         ai_points,
+        ai_legs,
         light_points,
         light_night_only,
         plan_lights,

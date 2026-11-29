@@ -725,7 +725,9 @@ pub(crate) async fn handle_status_frame(
         } else if !is_point_stage(&task.stage) {
             // 狗已经离开航点（前往下一点 / 返航 / 别的任务阶段）：窗口时长跟着停留时间走，
             // 收口交给这里，别让相机把路过的东西当成这个点的目标
-            ai.stop("已离开航点").await;
+            // 只收航点窗口：航段窗口就是在这一帧开始的（`leg_started`），
+            // 用 `stop` 会把它一起掐掉、并清掉「已请求」让下一帧重复上报。
+            ai.leave_point("已离开航点").await;
             // 语音播报同样排在最前面（与到点分支同一个理由）：停掉本点的航点播报、
             // 起步的航段播报开始。它只是本机一两次 HTTP POST，而下面的
             // `recorder.leave_point`（板端 `/api/record/stop` 要等 ffmpeg 写完 moov，
@@ -775,6 +777,22 @@ pub(crate) async fn handle_status_frame(
                     .map(|task| task.task_code.clone())
             {
                 recorder.leg_started(&task_code).await;
+            }
+            // 航段「AI 识别」同样在**起步**这一帧开窗（与录像 / 播报 / 航段灯同一个时机）：
+            // 到点不开——那时狗还在跑这个航点的作业（拍照 / 停留），窗口会被白白吃掉。
+            // 页面收到的是 `ai_point`（scope=leg），平台据此把窗口绑到「这一段」上，
+            // 到达下一个航点 / 终态 / 取消时收口（平台不会再拿「已离开航点」关它）。
+            let leg_start = if pending {
+                None
+            } else {
+                active.lock().await.as_ref().and_then(|task| {
+                    task.point_index
+                        .and_then(|index| task.ai_leg_at(index))
+                        .map(|leg| (task.task_code.clone(), leg.clone()))
+                })
+            };
+            if let Some((task_code, leg)) = leg_start {
+                ai.leg_started(out_tx, &task_code, &leg).await;
             }
         }
     }
@@ -904,6 +922,8 @@ pub(crate) fn classify_stage(task: &TaskSnapshot) -> (&'static str, String) {
 mod tests {
     use super::*;
     use crate::ai_patrol::AiPatrol;
+    use crate::ai_patrol::AiPoint;
+    use crate::ai_patrol::AiScope;
     use crate::lights::PointLights;
     use crate::photo::Photographer;
     use crate::record::Recorder;
@@ -966,6 +986,12 @@ mod tests {
         /// 打开航点灯光（指向一个假 Agent）：用来断言「什么时候开、什么时候关」
         fn with_lights(mut self, agent: String) -> Self {
             self.lights = Arc::new(PointLights::new(agent, true));
+            self
+        }
+
+        /// 打开航点 / 航段 AI 识别（指向一个假 Agent）：断言什么时候开窗、什么时候收口
+        fn with_ai(mut self, agent: String) -> Self {
+            self.ai = Arc::new(AiPatrol::with_jobs_dir(agent, true, None));
             self
         }
 
@@ -1161,6 +1187,29 @@ mod tests {
     }
 
     /// 开灯是 `tokio::spawn` 出去的：等它落地再断言，最多等 1s。
+    /// 假 AI Agent：客户端开窗前会读模型目录与运行态（航段窗口不预热，只要这两份）
+    async fn spawn_ai_agent() -> String {
+        let app = axum::Router::new()
+            .route(
+                "/api/detect/tasks",
+                axum::routing::get(|| async { axum::Json(json!({"tasks": []})) }),
+            )
+            .route(
+                "/api/detect/status",
+                axum::routing::get(|| async {
+                    axum::Json(json!({"running": false, "default_cam": "dogcam"}))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定假 AI Agent 失败");
+        let port = listener.local_addr().expect("取端口失败").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://127.0.0.1:{port}")
+    }
+
     async fn wait_lights(calls: &LightCalls, expected: usize) -> Vec<String> {
         for _ in 0..100 {
             if calls.lock().await.len() >= expected {
@@ -1589,6 +1638,82 @@ mod tests {
             vec!["on".to_string(), "off".to_string()],
             "走完这一段要关灯"
         );
+    }
+
+    /// 航段「AI 识别」跟着起步走：**到点不开**（那时狗还要跑这个点的作业），
+    /// 起步（离开起点航点）才上报 `ai_point`（scope=leg），同一个航段只报一次。
+    #[tokio::test]
+    async fn leg_ai_opens_on_departure_not_on_arrival() {
+        let agent = spawn_ai_agent().await;
+        let mut task = active_task("TK-1", Some("robot-1"));
+        task.ai_legs = vec![AiPoint {
+            index: 0,
+            scope: AiScope::Leg,
+            name: "航段 1→2".to_string(),
+            dwell: 0,
+            hint: "通道占用".to_string(),
+            scene: Some("fire".to_string()),
+            labels: vec!["flame".to_string()],
+            threshold: "置信度 ≥ 0.40".to_string(),
+            expect_count: None,
+            check_type: "exist".to_string(),
+            alert_when_missing: false,
+            notify_when_count_ok: false,
+        }];
+        let mut h = Harness::new(task).with_ai(agent);
+
+        // 到点 + 停留：段还没开始，一帧都不许开窗
+        for stage in ["patrol.point_arrived", "patrol.waiting"] {
+            h.feed(&frame(
+                task_at("robot-1", "running", stage, 0),
+                Value::Null,
+                json!([]),
+            ))
+            .await;
+        }
+        // 到点帧会把「关掉上一个窗口」的调用发出去（本地没有窗口，不会发消息）；
+        // 给后台留一点时间，才能证明是「没开」而不是「还没轮到」
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            drain_ai_points(&mut h).is_empty(),
+            "到点就开识别会让停留期间白白耗掉窗口"
+        );
+
+        // 起步：开窗（带 scope=leg + 起点航点下标），重复帧不重复开
+        for _ in 0..3 {
+            h.feed(&frame(
+                task_at("robot-1", "running", "patrol.navigating", 0),
+                Value::Null,
+                json!([]),
+            ))
+            .await;
+        }
+        let points = drain_ai_points(&mut h);
+        assert_eq!(points.len(), 1, "同一段只能开一次窗: {points:?}");
+        assert_eq!(points[0]["scope"], "leg");
+        assert_eq!(points[0]["pointIndex"], 0, "航段用起点航点下标");
+        assert_eq!(points[0]["pointName"], "航段 1→2");
+        assert_eq!(points[0]["scene"], "fire");
+
+        // 到达下一个航点（P2 没配 AI）：不再开新窗
+        h.feed(&frame(
+            task_at("robot-1", "running", "patrol.point_arrived", 1),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        assert!(drain_ai_points(&mut h).is_empty());
+    }
+
+    /// 取出所有发往平台的 `ai_point` 载荷
+    fn drain_ai_points(h: &mut Harness) -> Vec<Value> {
+        let mut sent = Vec::new();
+        while let Ok(msg) = h.out_rx.try_recv() {
+            if msg.msg_type == "ai_point" {
+                sent.push(msg.payload);
+            }
+        }
+        sent
     }
 
     /// 航点拍照跟着 5009 走：到点抓一张（重复帧不重抓），没配拍照的点不发请求。

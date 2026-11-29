@@ -468,3 +468,48 @@ B. client（正式环境：平台在公网、Agent 只在内网，服务端连�
 「5s 摘要不能关窗」）、`business/server/tests/ai_client_mode.rs`（客户端代调：`ai_point` →
 `ai_start` → `ai_detect`/`ai_alert`/`ai_end`，含 `exist + alertWhenMissing` 的未检出告警、
 被打断的窗口不记账、同一问题跨轮巡检只挂一张工单）。
+
+### 5.7 航段行进中的 AI 识别（2026-11-27）
+
+路线编辑器里「AI 识别」原来只在**航点动作**下拉里（动作库 `kind: "point"`），
+航段（两点之间移动期间）配不了。现在两侧都能配（`kind: "both"`），语义与
+航段录像 / 航段播报 / 航段灯**完全一致**：
+
+| 挂在哪 | 开窗 | 关窗 |
+| --- | --- | --- |
+| `points[].actions[]`（航点） | 到点（`patrol.point_arrived`）先预热，`patrol.waiting` 停稳后开始算 | 离开航点（阶段不再是 `patrol.point_*`）/ 终态 / 取消 |
+| `legs[].actions[]` / `returnLeg.actions[]`（航段） | **起步**（离开起点航点、底盘真正驱动，`pending_task` 不算） | **到达下一个航点** / 终态 / 取消 |
+
+链路只有「谁去调 Agent」那一处差别，其余全部复用 §5.6：
+
+```text
+客户端（起步那一帧）→ ai_point {scope:"leg", pointIndex:<起点航点下标>, pointName:"航段 1→2"}
+  → 平台 on_client_point：secs = LEG_WINDOW_SECS(1800) 兜底、dwell = 0、按 legs[i] 取数量配置
+  → ai_start {scope:"leg", planId, pointIndex:<起点>}
+  → 客户端 run_window：**直接带计划开识别**（不预热、不等停稳——狗已经在走）
+  → 到达下一个航点：客户端停窗；平台在「到点」那一帧收口（无 AI 点直接 ai_stop，
+    有 AI 点则由新窗口顶替并当场结算上一段）
+```
+
+几条容易忘的约束：
+
+- **`scope` 决定收口时机**。平台不能再用「已离开航点」关窗口——那正是航段开始的时刻
+  （`is_travel_stage` 下只有航点窗口会被关）。老客户端不发 `scope` = 航点，行为不变。
+- **窗口时长不套 `dwell + 8`**：航段用 `LEG_WINDOW_SECS`（30 min）兜底，正常收口靠
+  「到达下一个航点」。181 m 的直线按 0.4 m/s 要 450 s，用航点那 300 s 上限会半路掐掉。
+  「看够了没有」用最低 4 s 兜底（走不到 4 秒的极短航段不判「没找到」）。
+- **被新窗口顶替时要结算**。航段没有「已离开航点」这个收口点，它的终点是下一个航点到点，
+  而那一刻新窗口已经建起来了：不结算就永远等不到 `ai_end`（迟到的回报会被当成失效窗口
+  丢掉），数量核对 / 未检出这类结论会静默消失。
+- **去重键多一段 `leg:`**：`ai:<device>:<task>:<起点下标>:leg:<what>`。否则
+  「P3 的航点动作」和「从 P3 出发的航段动作」在 24h 内会复用同一张在办工单。
+  `notify::evidence_cleanup` 只读前三段，`ai_cleanup` 照旧删 `<计划>/pt<下标>/`
+  （两处存证本来就落在同一目录）。
+- **客户端「离开航点」只收航点窗口**（`AiPatrol::leave_point`）：5009 每 500ms 一帧，
+  用 `stop()` 会把刚开的航段窗口掐掉、还会清掉「已请求」让同一段被反复上报。
+
+**回归**：`business/client/src/ai_patrol/tests.rs::ai_legs_read_from_route_data`、
+`business/client/src/pump.rs::leg_ai_opens_on_departure_not_on_arrival`、
+`business/client/src/ai_patrol/agent_flow.rs::leg_window_starts_with_the_plan_without_the_settle_round_trip`、
+`business/server/tests/ai_client_mode.rs::leg_window_survives_travel_and_settles_at_the_next_point` /
+`replacing_a_leg_window_settles_its_count_conclusion`。

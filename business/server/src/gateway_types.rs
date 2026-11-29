@@ -149,6 +149,13 @@ pub struct TaskProgressPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AiPointPayload {
     pub task_code: String,
+    /// 挂在航点还是航段（`point` / `leg`）。
+    ///
+    /// 老客户端不发这个字段 = 航点（行为不变）。航段窗口由客户端在**起步**（离开起点
+    /// 航点）那一帧上报，`point_index` 是**起点航点下标**；平台不会再用「已离开航点」
+    /// 关它，而是等下一个航点到点 / 任务终态。
+    #[serde(default)]
+    pub scope: Option<String>,
     pub point_index: i64,
     #[serde(default)]
     pub point_name: Option<String>,

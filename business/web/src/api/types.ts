@@ -245,6 +245,11 @@ export interface RoutePointAction {
   trigger?: string;
   threshold?: string;
   retry?: number;
+  /*
+   * 下面的 `scene` / `labels` / `checkType` / `expectCount` / `alertWhenMissing` /
+   * `notifyWhenCountOk` 都是「AI 识别」专用，**航点动作与航段动作共用**：
+   * 航点 = 到点开窗、离开航点关；航段 = 起步（离开起点航点）开窗、到达下一个航点关。
+   */
   /**
    * 「AI 识别」专用：背包模型场景（Agent 的 `task`，如 `fire`）。
    * 来自「实时视频 → AI 识别」的模型目录；为空时服务端按 `param` 里的中文关键词匹配。
