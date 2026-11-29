@@ -633,6 +633,31 @@ async fn two_published_versions_do_not_flap_the_business_row() {
             .await
             .unwrap();
     assert_eq!(rows, 1);
+
+    // 行停在**旧的**已发布版本上（现场 2026-11-29 就是这个状态：v1.0 已发布、v1.1 也发布了）：
+    // 允许向前追到最新一版，但推上去之后不能再回头
+    sqlx::query(
+        "UPDATE map_versions SET source_id = '810', version = 'v1.0' WHERE id = 'ROS-MAP-100@v1.0'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    for round in 0..3 {
+        robodog_ops_server::handlers::maps::sync_map_statuses(&state)
+            .await
+            .expect("状态同步不应失败");
+        let row: (String, String) = sqlx::query_as(
+            "SELECT source_id, version FROM map_versions WHERE id = 'ROS-MAP-100@v1.0'",
+        )
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            row.0, "820",
+            "第 {round} 轮应追到最新发布的 v1.1 并停住: {row:?}"
+        );
+        assert_eq!(row.1, "v1.1");
+    }
 }
 
 async fn sqlite_query(pool: &sqlx::SqlitePool, sql: &str) {

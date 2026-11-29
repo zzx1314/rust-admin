@@ -334,13 +334,15 @@ impl PublishedVersion<'_> {
 /// 改名上传就成了另一条：现场 `2026_11_27_09_54_17` 与 `2026_11_27_09_54_17_1`
 /// 都停在已发布）。所以两条约束不能松：
 /// 1. 候选按**发布时间倒序**处理，最新那一版先占住业务行；
-/// 2. 业务行已经指向**任何一条仍已发布**的中台记录时就不再改它——
-///    否则每 30s 在两版之间来回翻转（2026-11-29 现场实测）。
+/// 2. 只允许**向前**走：业务行当前的链接仍指一条已发布记录、而且比这一版**更新**时就不动它。
+///    不能放宽成「指向任何仍已发布的记录就跳过」——那样已经在旧版上的行永远追不上新发布
+///    的那一版（2026-11-29 现场：行停在 v1.0，v1.1 发布了却进不来）；
+///    也不能收紧成「不管新旧都改」——那就是每 30s 在两版之间翻来翻去（同一现场实测）。
 ///
 /// 返回修掉的行数；任何失败只记日志，不影响地图列表本身。
 pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePool) -> usize {
-    let candidates: Vec<(i64,)> = match sqlx::query_as(
-        "SELECT id FROM dog_map
+    let candidates: Vec<(i64, Option<String>)> = match sqlx::query_as(
+        "SELECT id, publish_time FROM dog_map
          WHERE is_deleted = 0 AND map_status = '已发布'
            AND device_code IS NOT NULL AND TRIM(device_code) <> ''
          ORDER BY COALESCE(publish_time, '') DESC, id DESC",
@@ -357,8 +359,11 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
     if candidates.is_empty() {
         return 0;
     }
-    let published: std::collections::HashSet<String> =
-        candidates.iter().map(|(id,)| id.to_string()).collect();
+    // 已发布的 id → 发布时间：判断「业务行现在指的这版是不是比候选更新」
+    let published: std::collections::HashMap<String, String> = candidates
+        .iter()
+        .map(|(id, publish_time)| (id.to_string(), publish_time.clone().unwrap_or_default()))
+        .collect();
     let known: Vec<(String,)> = match sqlx::query_as(
         "SELECT source_id FROM map_versions
          WHERE source_id IS NOT NULL AND TRIM(source_id) <> ''",
@@ -375,11 +380,12 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
     let known: std::collections::HashSet<String> = known.into_iter().map(|(id,)| id).collect();
 
     let mut healed = 0_usize;
-    for (id,) in candidates {
+    for (id, publish_time) in candidates {
         if known.contains(&id.to_string()) {
             continue;
         }
-        match heal_one(state, backend, id, &published).await {
+        let publish_time = publish_time.unwrap_or_default();
+        match heal_one(state, backend, id, &publish_time, &published).await {
             Ok(true) => healed += 1,
             Ok(false) => {}
             Err(error) => tracing::warn!("补对齐中台地图 #{id} 失败: {error}"),
@@ -390,14 +396,15 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
 
 /// 单张地图的补对齐：中台这一版 → 认回同一张本体图的业务行（没有就放弃）。
 ///
-/// `published`：中台当前**已发布**的全部地图 id。业务行已指向其中一条时直接放弃，
-/// 不跟它抢——同一张本体图多版已发布时（见函数 `heal_published_versions` 的说明），
-/// 抢来抢去就会每轮扫描翻一次。
+/// `publish_time`：中台这一版的发布时间；`published`：已发布 id → 发布时间。
+/// 业务行当前的链接还是**更新**的一版已发布记录时直接放弃（只向前走，见
+/// `heal_published_versions` 的两条规则）。
 async fn heal_one(
     state: &AppState,
     backend: &SqlitePool,
     id: i64,
-    published: &std::collections::HashSet<String>,
+    publish_time: &str,
+    published: &std::collections::HashMap<String, String>,
 ) -> Result<bool, AppError> {
     let Some(source) = fetch_backend_map(backend, id).await? else {
         return Ok(false);
@@ -418,8 +425,10 @@ async fn heal_one(
             .fetch_optional(&state.db)
             .await?;
     let current = current.flatten().unwrap_or_default();
-    if published.contains(current.trim()) {
-        // 这一行已经指向一条仍然有效的已发布版本：不动它，避免两版已发布时来回翻
+    if let Some(current_time) = published.get(current.trim())
+        && current_time.as_str() >= publish_time
+    {
+        // 这一行指向的已发布版本不比候选旧：不动它（只向前走，避免两版已发布时来回翻）
         return Ok(false);
     }
     let version = source
