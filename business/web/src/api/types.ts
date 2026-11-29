@@ -651,6 +651,15 @@ export interface Alert {
   assigneeNote: string | null;
 }
 
+/** 分页列表的返回值（`GET /api/alerts` 这类服务端分页接口） */
+export interface Paged<T> {
+  items: T[];
+  /** 过滤后的总条数（不受分页影响） */
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
 /** 企业微信推送记录（`notifications` 表） */
 export interface NotificationRecord {
   id: number;

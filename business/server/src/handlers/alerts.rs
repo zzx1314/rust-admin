@@ -1,11 +1,17 @@
 use crate::app::AppState;
 use crate::db::now;
 use crate::error::{ApiResponse, AppError};
-use crate::models::{Alert, AlertQuery, AlertRequest};
+use crate::models::{Alert, AlertQuery, AlertRequest, Paged};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde_json::{Value, json};
 use sqlx::QueryBuilder;
+
+/// 告警列表缺省每页条数（前端告警中心默认也是这个值）
+pub const DEFAULT_PAGE_SIZE: i64 = 20;
+
+/// 每页条数上限：允许现场一次导出更多，但不允许「一把梭」把整张表拉进浏览器
+pub const MAX_PAGE_SIZE: i64 = 200;
 
 const ALERT_SELECT: &str = "SELECT a.id, a.alert_code, a.level, a.content, a.device_id,
     d.device_id AS device_code, a.park_id, p.park_name, a.status, a.occurred_at, a.handled_at,
@@ -16,33 +22,63 @@ const ALERT_SELECT: &str = "SELECT a.id, a.alert_code, a.level, a.content, a.dev
     LEFT JOIN parks p ON p.id = a.park_id
     LEFT JOIN work_orders w ON w.id = a.work_order_id";
 
-pub async fn list_alerts(
-    State(state): State<AppState>,
-    Query(query): Query<AlertQuery>,
-) -> Result<Json<ApiResponse<Vec<Alert>>>, AppError> {
-    let mut builder = QueryBuilder::<sqlx::Sqlite>::new(ALERT_SELECT);
+/// 列表 / 计数两条 SQL 共用同一份过滤条件（条件只引用 `alerts a` 的列，
+/// 所以计数用 `FROM alerts a` 不带 JOIN 也能对得上）。
+fn push_filters<'a>(builder: &mut QueryBuilder<'a, sqlx::Sqlite>, query: &AlertQuery) {
     builder.push(" WHERE 1 = 1");
     if let Some(status) = query
         .status
-        .filter(|value| !value.is_empty() && value != "全部")
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND a.status = ").push_bind(status);
+        builder.push(" AND a.status = ").push_bind(status.to_string());
     }
     if let Some(level) = query
         .level
-        .filter(|value| !value.is_empty() && value != "全部")
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND a.level = ").push_bind(level);
+        builder.push(" AND a.level = ").push_bind(level.to_string());
     }
     if let Some(park_id) = query.park_id {
         builder.push(" AND a.park_id = ").push_bind(park_id);
     }
-    builder.push(" ORDER BY a.occurred_at DESC, a.id DESC");
+}
+
+pub async fn list_alerts(
+    State(state): State<AppState>,
+    Query(query): Query<AlertQuery>,
+) -> Result<Json<ApiResponse<Paged<Alert>>>, AppError> {
+    // 分页只在这一个地方收口：告警表随时间只增不减（AI 每轮巡检都可能新增），
+    // 一次全量查询会把几千条塞给告警中心，页面渲染和接口耗时都会跟着线性涨。
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+
+    let mut count = QueryBuilder::<sqlx::Sqlite>::new("SELECT COUNT(*) FROM alerts a");
+    push_filters(&mut count, &query);
+    let total: i64 = count.build_query_scalar().fetch_one(&state.db).await?;
+
+    let mut builder = QueryBuilder::<sqlx::Sqlite>::new(ALERT_SELECT);
+    push_filters(&mut builder, &query);
+    builder
+        .push(" ORDER BY a.occurred_at DESC, a.id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind((page - 1) * page_size);
     let alerts = builder
         .build_query_as::<Alert>()
         .fetch_all(&state.db)
         .await?;
-    Ok(ApiResponse::ok(alerts))
+
+    Ok(ApiResponse::ok(Paged {
+        items: alerts,
+        total,
+        page,
+        page_size,
+    }))
 }
 
 pub async fn alert_stats(

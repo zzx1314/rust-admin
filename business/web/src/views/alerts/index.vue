@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { alertApi } from "@/api/ops";
@@ -13,6 +13,11 @@ import { dateTime } from "@/utils/format";
 const app = useAppStore();
 const router = useRouter();
 const alerts = ref<Alert[]>([]);
+/** 当前筛选条件下的总条数（服务端分页的 `total`，不是本页条数） */
+const total = ref(0);
+const page = ref(1);
+const pageSize = ref(20);
+const loading = ref(false);
 const stats = ref<{ total: number; counts: Record<string, number>; pending: number }>({
   total: 0,
   counts: {},
@@ -25,24 +30,56 @@ const detailAlert = ref<Alert | null>(null);
 
 const tabs = ["全部", "未处理", "处理中", "已处理"];
 
-const filteredAlerts = computed(() =>
-  alerts.value.filter(alert => {
-    const matchesStatus = filter.value === "全部" || alert.status === filter.value;
-    const matchesLevel = levelFilter.value === "全部" || alert.level === levelFilter.value;
-    return matchesStatus && matchesLevel;
-  })
-);
-
 function countOf(key: string) {
   return key === "全部" ? stats.value.total : stats.value.counts[key] ?? 0;
 }
 
+/**
+ * 请求序号：翻页 / 切筛选时后发的请求先回来会把旧数据盖上去，只认最后一次。
+ */
+let loadSeq = 0;
+
 async function load() {
-  const [list, statsData] = await Promise.all([alertApi.list(), alertApi.stats()]);
-  alerts.value = list;
-  stats.value = statsData;
-  app.pendingAlerts = statsData.pending;
+  const seq = ++loadSeq;
+  loading.value = true;
+  try {
+    const [paged, statsData] = await Promise.all([
+      alertApi.list({
+        status: filter.value === "全部" ? undefined : filter.value,
+        level: levelFilter.value === "全部" ? undefined : levelFilter.value,
+        page: page.value,
+        pageSize: pageSize.value
+      }),
+      alertApi.stats()
+    ]);
+    if (seq !== loadSeq) return;
+    // 处理完 / 删完最后一页的最后一条后会剩一个空页：退到最后一页重拉，别让人对着空白页
+    const lastPage = Math.max(1, Math.ceil(paged.total / pageSize.value));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
+    alerts.value = paged.items;
+    total.value = paged.total;
+    stats.value = statsData;
+    app.pendingAlerts = statsData.pending;
+  } finally {
+    if (seq === loadSeq) loading.value = false;
+  }
 }
+
+// 翻页（页码 / 每页条数）和筛选条件都直接落到服务端：告警表只增不减，
+// 前端不再全量拉回来自己 filter。
+watch([page, pageSize], () => {
+  void load();
+});
+watch([filter, levelFilter], () => {
+  if (page.value !== 1) {
+    page.value = 1;
+  } else {
+    void load();
+  }
+});
 
 async function handleAlert(alert: Alert) {
   await alertApi.handle(alert.id);
@@ -192,7 +229,7 @@ onMounted(load);
             </tr>
           </thead>
           <tbody>
-            <tr v-for="alert in filteredAlerts" :key="alert.id">
+            <tr v-for="alert in alerts" :key="alert.id">
               <td><span class="tag" :class="levelTag(alert.level)">{{ alert.level }}</span></td>
               <td>
                 <div class="cell-main">{{ alert.content }}</div>
@@ -242,13 +279,24 @@ onMounted(load);
                 </div>
               </td>
             </tr>
-            <tr v-if="!filteredAlerts.length">
+            <tr v-if="!alerts.length">
               <td colspan="8"><div class="empty-box">暂无告警记录</div></td>
             </tr>
           </tbody>
         </table>
       </div>
-      <div class="tfoot"><span>共 {{ filteredAlerts.length }} 条记录</span></div>
+      <div class="tfoot">
+        <span>共 {{ total }} 条记录{{ loading ? "（加载中）" : "" }}</span>
+        <el-pagination
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :total="total"
+          :page-sizes="[10, 20, 50, 100]"
+          layout="sizes, prev, pager, next, jumper"
+          background
+          small
+        />
+      </div>
     </div>
 
     <el-dialog v-model="detailVisible" title="告警详情" width="560px">

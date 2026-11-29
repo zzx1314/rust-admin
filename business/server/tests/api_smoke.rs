@@ -5506,6 +5506,109 @@ async fn alert_auto_dispatches_to_duty_owner() {
     assert_eq!(status, StatusCode::OK, "删除工单应成功: {body}");
 }
 
+/// 告警中心分页：`GET /api/alerts` 只回一页 + 总条数，不能把整张表拉给浏览器。
+///
+/// 告警表只增不减（AI 每轮巡检都可能新增），全量查询会让告警中心越用越卡；
+/// 这里钉住 `page` / `pageSize` 语义、上限 200、超尾页回空列表（前端据此退页），
+/// 以及状态筛选在**服务端**生效（前端不再自己 filter 全量数组）。
+#[tokio::test]
+async fn alerts_are_listed_page_by_page() {
+    let (state, _db) = test_state().await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let auth = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let send = |request: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (response.status(), json_body(response).await)
+        }
+    };
+    let post = |path: &str, body: String| {
+        let mut request = auth("POST", path);
+        *request.body_mut() = Body::from(body);
+        request
+    };
+
+    // 基线：播种自带的告警条数（用例不写死 5），并验证第一页的契约字段
+    let (status, first_page) = send(auth("GET", "/api/alerts?page=1&pageSize=10")).await;
+    assert_eq!(status, StatusCode::OK, "告警列表失败: {first_page}");
+    assert_eq!(first_page["data"]["page"], 1);
+    assert_eq!(first_page["data"]["pageSize"], 10);
+    let baseline = first_page["data"]["total"].as_i64().unwrap();
+    assert_eq!(
+        first_page["data"]["items"].as_array().unwrap().len() as i64,
+        baseline.min(10),
+        "一页最多 pageSize 条: {first_page}"
+    );
+
+    // 再造 5 条（occurredAt 排在最前，方便断言翻页顺序）
+    for (i, level) in ["提示", "提示", "警告", "警告", "严重"]
+        .iter()
+        .enumerate()
+    {
+        let (status, body) = send(post(
+            "/api/alerts",
+            format!(
+                r#"{{"level":"{level}","content":"分页用例 {i}","occurredAt":"2031-03-{:02} 10:00:00"}}"#,
+                i + 1
+            ),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "建告警失败: {body}");
+    }
+    let total = baseline + 5;
+
+    let (_, p1) = send(auth("GET", "/api/alerts?page=1&pageSize=2")).await;
+    assert_eq!(p1["data"]["total"].as_i64(), Some(total));
+    let items = p1["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "pageSize=2 应只回 2 条: {p1}");
+    assert_eq!(items[0]["content"], "分页用例 4");
+    assert_eq!(items[1]["content"], "分页用例 3");
+
+    let (_, p2) = send(auth("GET", "/api/alerts?page=2&pageSize=2")).await;
+    assert_eq!(p2["data"]["total"].as_i64(), Some(total));
+    assert_eq!(p2["data"]["items"][0]["content"], "分页用例 2");
+
+    // 超尾页：回空 items，但 total 仍是总数（前端据 total 算最后一页并退页）
+    let (_, beyond) = send(auth("GET", "/api/alerts?page=99&pageSize=2")).await;
+    assert_eq!(beyond["data"]["total"].as_i64(), Some(total));
+    assert!(
+        beyond["data"]["items"].as_array().unwrap().is_empty(),
+        "超尾页应为空列表: {beyond}"
+    );
+
+    // 每页条数上限 200、页码从 1 起：免得被一个手改的请求参数把整张表拉走
+    let (_, clamped) = send(auth("GET", "/api/alerts?page=0&pageSize=1000")).await;
+    assert_eq!(clamped["data"]["page"], 1);
+    assert_eq!(clamped["data"]["pageSize"], 200);
+
+    // 状态筛选在服务端生效：`total` 只算过滤后的条数
+    let (_, unhandled) =
+        send(auth("GET", "/api/alerts?status=%E6%9C%AA%E5%A4%84%E7%90%86&pageSize=200")).await;
+    let unhandled_items = unhandled["data"]["items"].as_array().unwrap();
+    assert_eq!(
+        unhandled["data"]["total"].as_i64(),
+        Some(unhandled_items.len() as i64)
+    );
+    assert!(
+        unhandled_items.iter().all(|row| row["status"] == "未处理"),
+        "status 过滤应只回未处理: {unhandled}"
+    );
+    assert!(
+        unhandled_items.iter().any(|row| row["content"] == "分页用例 0"),
+        "新建的告警应在未处理列表里: {unhandled}"
+    );
+}
+
 /// 企业微信 webhook 改为**平台内配置**：地址即凭据，所以读只回掩码、
 /// 写单独接口、通用设置接口既看不到也不接受它。
 #[tokio::test]

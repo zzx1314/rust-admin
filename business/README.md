@@ -199,6 +199,8 @@ POST   /api/routes/{id}/publish
 POST   /api/routes/{id}/optimize
 
 GET    /api/alerts                POST   /api/alerts
+                                  # 列表**服务端分页**：`?page=1&pageSize=20`（上限 200），
+                                  # 回 `{items,total,page,pageSize}`；可叠加 status / level / parkId
 GET    /api/alerts/stats
 POST   /api/alerts/handle-all
 GET    /api/alerts/{id}           PUT    /api/alerts/{id}      DELETE /api/alerts/{id}

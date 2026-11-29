@@ -11,6 +11,7 @@ import type {
   NotificationRecord,
   NotifyTestResult,
   NotifyWebhookStatus,
+  Paged,
   MapRefs,
   MapVersion,
   Park,
@@ -286,7 +287,11 @@ export const routeApi = {
 };
 
 export const alertApi = {
-  list: (params?: object) => get<Alert[]>("/alerts", params),
+  /**
+   * 告警列表：**服务端分页**（`page` / `pageSize`，`pageSize` 上限 200）。
+   * 告警表只增不减，不要再无条件全量拉取 —— 铃铛只取前几条，告警中心分页翻。
+   */
+  list: (params?: object) => get<Paged<Alert>>("/alerts", params),
   stats: () =>
     get<{ total: number; counts: Record<string, number>; pending: number }>(
       "/alerts/stats"

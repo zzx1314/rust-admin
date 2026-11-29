@@ -20,6 +20,8 @@ const syncTime = ref("");
 const bellOpen = ref(false);
 const userOpen = ref(false);
 const bellAlerts = ref<Alert[]>([]);
+/** 未处理告警总数（铃铛标题上的角标）：列表本身只取前几条，总数得看分页的 `total` */
+const bellAlertTotal = ref(0);
 const deviceTotal = ref(0);
 const onlineDevices = ref(0);
 /** 在办工单数（侧边栏红点）：待接单 / 处理中 / 待验收 合计 */
@@ -107,9 +109,14 @@ function globalSearch() {
 
 async function loadBell() {
   try {
-    bellAlerts.value = await alertApi.list({ status: "未处理" });
+    // 下拉里只展示前几条，总数单独取 `total` —— 告警列表已是服务端分页，
+    // 不带 `pageSize` 也会走默认 20 条，但角标必须显示真实的未处理总数。
+    const paged = await alertApi.list({ status: "未处理", pageSize: 5 });
+    bellAlerts.value = paged.items;
+    bellAlertTotal.value = paged.total;
   } catch {
     bellAlerts.value = [];
+    bellAlertTotal.value = 0;
   }
 }
 
@@ -354,7 +361,7 @@ watch(
         <div v-if="bellOpen" id="bellPop" class="popover">
           <div class="popover-head">
             <span>告警通知</span>
-            <span class="tag orange">{{ bellAlerts.length }} 条未处理</span>
+            <span class="tag orange">{{ bellAlertTotal }} 条未处理</span>
           </div>
           <template v-if="bellAlerts.length">
             <div

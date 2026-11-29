@@ -830,6 +830,20 @@ pub struct AlertQuery {
     pub status: Option<String>,
     pub level: Option<String>,
     pub park_id: Option<i64>,
+    /// 页码（1 基）。缺省 1
+    pub page: Option<i64>,
+    /// 每页条数。缺省 20，上限 200（见 `handlers::alerts::MAX_PAGE_SIZE`）
+    pub page_size: Option<i64>,
+}
+
+/// 分页返回值：`items` 只有本页，`total` 是**过滤后的总条数**（不受分页影响）。
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Paged<T> {
+    pub items: Vec<T>,
+    pub total: i64,
+    pub page: i64,
+    pub page_size: i64,
 }
 
 #[derive(Debug, Deserialize)]
