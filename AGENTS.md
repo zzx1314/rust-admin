@@ -474,6 +474,16 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
 `dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
 
+**删园区要把指向它的引用清干净（2026-11-29 现场：删 `test` 园区报「数据库操作失败」）**：
+`work_orders.park_id` / `shifts.park_id` 是**真外键**，`delete_park` 以前只清
+`zones` / `devices` / `tasks` / `park_map_bindings`，园区下面还有 16 条工单时 SQLite 直接
+`FOREIGN KEY constraint failed`（前端只看到「数据库操作失败」，看不出原因）。现在口径：
+**园区专属的（zones、`park_map_bindings`）删掉；跨园区的业务数据保留、只把 `park_id`
+清空**（devices / tasks / routes / alerts / work_orders / shifts / map_versions /
+task_recordings / task_photos）——那是历史与审计数据，不能跟着园区消失。另外
+`error.rs` 里外键冲突不再当 500：`is_foreign_key_violation()` → 400「仍被其它数据引用，
+请先处理引用它的记录」。回归：`tests/park_delete.rs`。
+
 **一个园区可以绑多张地图（2026-11-29 起，迁移 042 `park_map_bindings`）**：
 `parks.map_version_id` 仍是**默认基线**（路线没显式指定地图时 `resolve_route_map` 用它兜底，
 园区徽章 `parks.map_status` 也跟着它），多绑定放在新表
