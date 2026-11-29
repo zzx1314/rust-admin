@@ -182,6 +182,15 @@ let rotateState: {
   startAngle: number | null;
   pin: { x: number; y: number };
 } | null = null;
+/**
+ * 正在拖动的标注（下标 + 指针 id）：按住画布上已有的圆标拖 = 就地改位置。
+ * 只记下标不记对象：拖动过程中 `markers` 会被整体替换（保持响应式）。
+ */
+const draggingMarker = ref<{ index: number; pointerId: number } | null>(null);
+/** 本次拖动是否已经压过撤销快照（只点一下不动 = 不占用一步撤销） */
+let dragHistoryPushed = false;
+/** 「标注」工具下鼠标悬在圆标上（换 move 光标，提示可拖动） */
+const markerHovering = ref(false);
 
 const canEdit = computed(() =>
   EDITABLE_STATUS.includes(currentMap.value?.mapStatus ?? "")
@@ -354,6 +363,13 @@ function markerCoordText(marker: MapMarker) {
   return `(${x.toFixed(1)}, ${y.toFixed(1)}) m`;
 }
 
+/** 画布光标：「标注」工具下悬在圆标上 = move（可拖）、拖动中 = grabbing */
+const canvasCursor = computed(() => {
+  if (tool.value !== "marker") return undefined;
+  if (draggingMarker.value) return "grabbing";
+  return markerHovering.value ? "move" : "crosshair";
+});
+
 const brushStyle = computed(() => {
   const size = brushRadius.value * 2 * zoom.value;
   // canvas 是旋转后的坐标系，光标圆要按视图坐标定位（否则 90° 后会跑偏）
@@ -380,6 +396,9 @@ function resetState() {
   markerName.value = "";
   activeMarkerIndex.value = null;
   panelTab.value = "areas";
+  draggingMarker.value = null;
+  dragHistoryPushed = false;
+  markerHovering.value = false;
   draftingRect.value = null;
   drawing = false;
   currentStroke = null;
@@ -841,6 +860,57 @@ function addMarkerAt(event: PointerEvent) {
   render();
 }
 
+/**
+ * 按住已有圆标拖 = 就地改位置（只改坐标，不新建）。
+ *
+ * 只改 `markers` 里的 `x` / `y`：保存时还是那一条记录（id 不变），
+ * 服务端按整表替换更新它，不会变成「删一个加一个」。
+ * 拖动只在「标注」工具里生效——浏览 / 删除模式下按住图标不会误改位置。
+ */
+function startMarkerDrag(event: PointerEvent, index: number) {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  draggingMarker.value = { index, pointerId: event.pointerId };
+  dragHistoryPushed = false;
+  activeMarkerIndex.value = index;
+  panelTab.value = "markers";
+  canvas.setPointerCapture(event.pointerId);
+  render();
+}
+
+/** 拖动中的位置更新：换算回栅格坐标并限在图内（不能让点拖出图外）。 */
+function updateMarkerDrag(event: PointerEvent) {
+  if (!draggingMarker.value) return;
+  // 第一次真的移动时才压快照：只是点一下选中 / 拖了等于没动，不占撤销步
+  if (!dragHistoryPushed) {
+    pushMarkerHistory();
+    dragHistoryPushed = true;
+  }
+  const view = toCanvasPoint(event);
+  const point = canvasToRaster(view);
+  const index = draggingMarker.value.index;
+  markers.value = markers.value.map((item, at) =>
+    at === index
+      ? {
+          ...item,
+          x: Math.round(point.x * 100) / 100,
+          y: Math.round(point.y * 100) / 100
+        }
+      : item
+  );
+  render();
+}
+
+/** 拖动结束：释放指针捕获（位置已经落在 `markers` 里，保存时一并提交）。 */
+function endMarkerDrag(event?: PointerEvent) {
+  if (!draggingMarker.value) return;
+  draggingMarker.value = null;
+  dragHistoryPushed = false;
+  markerHovering.value = false;
+  if (event) canvasRef.value?.releasePointerCapture?.(event.pointerId);
+  render();
+}
+
 /** 删掉一个标注（保存后才真正从库里消失）。 */
 function removeMarker(index: number) {
   if (index < 0 || index >= markers.value.length) return;
@@ -1195,6 +1265,12 @@ function onPointerDown(event: PointerEvent) {
   }
   if (tool.value === "marker") {
     // 标注只写数据库：已发布 / 已归档的基线也能加
+    const markerIndex = markerIndexAtCanvasPoint(toCanvasPoint(event));
+    if (markerIndex >= 0) {
+      // 点在已有图标上 = 拖动改位置（不新建）；点空白 = 新增
+      startMarkerDrag(event, markerIndex);
+      return;
+    }
     addMarkerAt(event);
     return;
   }
@@ -1239,6 +1315,10 @@ function onPointerMove(event: PointerEvent) {
     updateRotateDrag(event);
     return;
   }
+  if (draggingMarker.value) {
+    updateMarkerDrag(event);
+    return;
+  }
   const view = toCanvasPoint(event);
   const point = canvasToRaster(view);
   cursor.value = {
@@ -1247,6 +1327,9 @@ function onPointerMove(event: PointerEvent) {
     // 鼠标在旋转后画布的空角上时，光标圆不该被拉到地图边缘
     visible: tool.value === "eraser" && inRaster(canvasToRasterRaw(view))
   };
+  // 「标注」工具：悬在已有圆标上时换 move 光标，告诉现场「这个可以拖」
+  markerHovering.value =
+    tool.value === "marker" && markerIndexAtCanvasPoint(view) >= 0;
   if (tool.value === "forbidden" && draftingRect.value) {
     draftingRect.value = {
       ...draftingRect.value,
@@ -1304,6 +1387,11 @@ function onPointerUp(event: PointerEvent) {
     render();
     return;
   }
+  // 拖动标注的收尾要排在最前面：下面都是擦除 / 画区域的分支
+  if (draggingMarker.value) {
+    endMarkerDrag(event);
+    return;
+  }
   if (drawing) {
     drawing = false;
     currentStroke = null;
@@ -1314,6 +1402,7 @@ function onPointerUp(event: PointerEvent) {
 
 function onPointerLeave() {
   cursor.value.visible = false;
+  markerHovering.value = false;
 }
 
 /** 拖动平移（浏览模式）/ 手动旋转视图（旋转模式） */
@@ -1666,11 +1755,11 @@ defineExpose({ open });
             placeholder="备注名（可选，≤ 40 字）"
           />
           <el-tooltip
-            content="标注只存在平台数据库（dog_map_marker），不写进地图包、不改 map_hash，也不会随「下发到狗体」同步给机器人。已发布 / 已归档的地图也能加。"
+            content="在图上点一下 = 新增一个标注；按住画布上已有的圆标拖动 = 就地改位置（拖动不会新建，保存时还是同一条记录）。标注只存在平台数据库（dog_map_marker），不写进地图包、不改 map_hash，也不会随「下发到狗体」同步给机器人；已发布 / 已归档的地图也能加、能拖。"
             placement="top"
           >
             <span class="marker-hint">
-              在图上点一下放一个 · 已有 {{ markers.length }} 个
+              点一下新增 · 按住图标拖动 · 已有 {{ markers.length }} 个
             </span>
           </el-tooltip>
         </template>
@@ -1826,7 +1915,8 @@ defineExpose({ open });
               ref="canvasRef"
               :style="{
                 width: `${viewWidth * zoom}px`,
-                height: `${viewHeight * zoom}px`
+                height: `${viewHeight * zoom}px`,
+                cursor: canvasCursor
               }"
               @pointerdown="onPointerDown"
               @pointermove="onPointerMove"
@@ -1936,7 +2026,8 @@ defineExpose({ open });
               删除后需点「保存」才会按建图原图还原该块栅格；没保存可用「放弃」整体退回。
             </template>
             <template v-else>
-              标注只存在平台（dog_map_marker）：不改地图包 /
+              在图上按住圆标可拖到别的位置（坐标变了才算修改）；标注只存在平台（dog_map_marker），不改地图包
+              /
               map_hash，也不会被「下发到狗体」同步给机器人。需点「保存」才落库。
             </template>
           </div>
