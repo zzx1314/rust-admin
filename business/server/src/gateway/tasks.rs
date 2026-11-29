@@ -354,7 +354,10 @@ pub(crate) async fn handle_task_progress(
                                 WHEN ?1 = '异常' THEN ?8
                                 ELSE resume_index END,
             -- 定位自动重试的预算按「一轮任务」算：跑完了就清零
-            locate_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE locate_retry_count END
+            locate_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE locate_retry_count END,
+            -- 航点异常策略的预算同样按「一轮任务」算：跑完了就清零
+            waypoint_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE waypoint_retry_count END,
+            waypoint_retry_point = CASE WHEN ?1 = '已完成' THEN NULL ELSE waypoint_retry_point END
          WHERE task_code = ?4
            AND (task_status NOT IN ('已完成', '异常') OR ?1 IN ('已完成', '异常'))",
     )
@@ -482,13 +485,13 @@ pub(crate) async fn handle_task_progress(
             .ok();
         }
 
-        // 定位类失败：按计划级预算自动从断点重新派单（见 [`maybe_auto_retry_localization`]）。
-        // 只认「执行中 → 异常」这一跳，而且只是**发起**：真正下发在延迟后重新确认状态。
+        // 异常自愈：定位类失败按计划级预算重新派单，其余按航点「异常策略」
+        // （`routeData.points[].onFail`）。只认「执行中 → 异常」这一跳，而且只是
+        // **发起**：真正下发在延迟后重新确认状态（见 [`maybe_auto_redispatch`]）。
         if status == crate::status::ABNORMAL
             && previous_status.as_deref() != Some(crate::status::ABNORMAL)
-            && is_localization_failure(payload)
         {
-            maybe_auto_retry_localization(state, &payload.task_code).await;
+            maybe_auto_redispatch(state, payload).await;
         }
     }
 }
@@ -599,15 +602,36 @@ async fn maybe_auto_retry_localization(state: &AppState, task_code: &str) {
     .await
     .ok();
 
+    spawn_auto_redispatch(state, row.id, task_code, note, "定位失效·自动重试", false);
+}
+
+/// 延迟后把任务按当前断点重新下发一次。
+///
+/// 三个细节：
+/// 1. **延迟 20s**（`ROBODOG_LOCATE_RETRY_DELAY_SECS` 可压）：给本体一点时间把上一轮的
+///    导航能力放开（5002 之后的 idle 有几百毫秒到几秒），也给现场一个「人工叫停」的窗口；
+/// 2. **延迟期间状态变了就不下发**：被取消 / 拖回待执行 / 人工重派 / 已完成后不能再把
+///    它跑起来（否则人工的处置会被自动逻辑盖掉）；
+/// 3. `resume_from_round_start`：航点策略要纠正一次 `resume_index`。同一轮的失败会有
+///    两条「异常」上报（5009 pump + 客户端收尾），第二条会把 `resume_index` 按断点重算，
+///    把「跳过 P3 → 从 P4 开始」又算回 P3——不纠正就永远停在同一个点上（见
+///    `waypoint::FailAction::Skip`）。
+fn spawn_auto_redispatch(
+    state: &AppState,
+    task_id: i64,
+    task_code: &str,
+    note: String,
+    label: &'static str,
+    resume_from_round_start: bool,
+) {
     let state = state.clone();
     let task_code = task_code.to_string();
+    let delay = retry_delay();
     tokio::spawn(async move {
-        // 给本体一点时间把上一轮的导航能力放开（5002 之后的 idle 有几百毫秒到几秒），
-        // 也给现场一个「人工叫停」的窗口：延迟期间被取消 / 人工重派就不动了。
         tokio::time::sleep(delay).await;
         let still: Option<String> =
             sqlx::query_scalar("SELECT task_status FROM tasks WHERE id = ?1")
-                .bind(row.id)
+                .bind(task_id)
                 .fetch_optional(&state.db)
                 .await
                 .ok()
@@ -616,28 +640,247 @@ async fn maybe_auto_retry_localization(state: &AppState, task_code: &str) {
             debug!("任务 {task_code} 在自动重试延迟期间状态已变（{still:?}），不再下发");
             return;
         }
-        let Ok(task) = crate::handlers::tasks::fetch_task(&state, row.id).await else {
+        if resume_from_round_start {
+            sqlx::query(
+                "UPDATE tasks SET resume_index = waypoint_round_start
+                  WHERE id = ?1 AND task_status = '异常'
+                    AND waypoint_round_start > 0
+                    AND (resume_index IS NULL OR resume_index <> waypoint_round_start)",
+            )
+            .bind(task_id)
+            .execute(&state.db)
+            .await
+            .ok();
+        }
+        let Ok(task) = crate::handlers::tasks::fetch_task(&state, task_id).await else {
             return;
         };
         match crate::handlers::tasks::dispatch_task_or_error(&state, &task, Some(&note)).await {
-            Ok(()) => info!("任务 {task_code} 定位失效后已自动重新下发"),
+            Ok(()) => info!("任务 {task_code} {label}：已自动重新下发（{note}）"),
             Err(error) => {
                 warn!("任务 {task_code} 自动重试下发失败: {error}");
-                sqlx::query(
-                    "INSERT INTO task_events (event_type, title, description, device_id, task_id,
-                        created_at)
-                     VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+                record_status_event(
+                    &state,
+                    task_id,
+                    &format!("任务 {task_code} 自动重试未下发"),
+                    &format!("{label}下发失败：{error}；请检查设备状态后手动重新下发"),
                 )
-                .bind(format!("任务 {task_code} 自动重试未下发"))
-                .bind(format!("定位失效自动重试下发失败：{error}；请检查设备状态后手动重新下发"))
-                .bind(row.id)
-                .bind(now())
-                .execute(&state.db)
-                .await
-                .ok();
+                .await;
             }
         }
     });
+}
+
+/// 写一条 `task_events`（status 类）：设备 / 任务都从 `tasks` 行上取，不额外传。
+async fn record_status_event(state: &AppState, task_id: i64, title: &str, description: &str) {
+    sqlx::query(
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+    )
+    .bind(title)
+    .bind(description)
+    .bind(task_id)
+    .bind(now())
+    .execute(&state.db)
+    .await
+    .ok();
+}
+
+/// 异常自愈的入口：**定位类失败**走计划级「定位重试」预算，其余按航点异常策略。
+///
+/// 两套预算**互斥**：定位失效在客户端 / 平台都有专门的判据与文案
+/// （见 `is_localization_failure`），再叠一层航点重试会把一次故障放大成
+/// 「N 次点重试 × M 次定位重试」，现场等一小时也等不到头。
+async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) {
+    if is_localization_failure(payload) {
+        maybe_auto_retry_localization(state, &payload.task_code).await;
+        return;
+    }
+    // 低电 / 急停 / 本体掉线这类失败重派只会再烧一遍电量：交给现场
+    if crate::waypoint::is_untouchable_failure(payload.message.as_deref()) {
+        debug!(
+            "任务 {} 的异常不套航点策略（{:?}）",
+            payload.task_code, payload.message
+        );
+        return;
+    }
+    maybe_auto_retry_waypoint(state, &payload.task_code).await;
+}
+
+/// 航点「异常策略」（`routeData.points[].onFail`）的自动处理。
+///
+/// 现场背景：一个点进不去（终点离障碍太近 `13377`、那个点的作业失败、卡住超时），
+/// 整条巡检就停在半路——后面几个点其实完全没问题。策略挂在航点上：
+/// - `跳过继续`：从**下一个**航点接着跑；
+/// - `重试 N 次`：从**这个**航点重跑，最多 N 次（每次都是一条完整的重派）；
+/// - `终止任务` / 没配：什么都不做（现状：任务保持「异常」等人工）。
+///
+/// 「哪个点算失败」= 断点（`tasks.resume_index`，`handle_task_progress` 已经算好：
+/// 到点作业失败 → 就是那个点；前往下一个点时失败 → 下一个点），但**不能早于本轮起点**
+/// `waypoint_round_start`——否则「跳过」会被同一轮的第二条异常上报算回原处，原地打转。
+///
+/// 每次动作都先写 `task_events` 再重派，现场从时间线就能看出「为什么狗又跑起来了」。
+async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str) {
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        route_id: Option<i64>,
+        resume_index: Option<i64>,
+        waypoint_round_start: i64,
+        waypoint_retry_point: Option<i64>,
+        waypoint_retry_count: i64,
+    }
+
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT id, route_id, resume_index, waypoint_round_start, waypoint_retry_point,
+                waypoint_retry_count
+           FROM tasks WHERE task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return;
+    };
+    // 没有路线（建图 / 回充 / 临时路径）就没有航点策略可言
+    let Some(route_id) = row.route_id else {
+        return;
+    };
+    let Some(points) = crate::waypoint::route_points(&state.db, route_id).await else {
+        return;
+    };
+    // 没有断点 = 失败发生在返程（所有航点都到过）：没有可重试 / 可跳过的点
+    let Some(resume) = row.resume_index.filter(|index| *index >= 0) else {
+        debug!("任务 {task_code} 的异常发生在返程（没有断点），不套航点策略");
+        return;
+    };
+    let target = resume.max(row.waypoint_round_start);
+    let Ok(index) = usize::try_from(target) else {
+        return;
+    };
+    let Some(action) = crate::waypoint::policy_at(&points, index) else {
+        return;
+    };
+    let total = points.len() as i64;
+    if total == 0 {
+        return;
+    }
+    let label = format!("第 {} 个航点", target + 1);
+    match action {
+        crate::waypoint::FailAction::Abort => {
+            debug!("任务 {task_code} {label} 的异常策略是「终止任务」，保持异常");
+        }
+        crate::waypoint::FailAction::Retry(max) => {
+            // 同一个点累加，换了点就重新计数（「跳过」不消耗重试次数）
+            let used = if row.waypoint_retry_point == Some(target) {
+                row.waypoint_retry_count
+            } else {
+                0
+            };
+            if used >= max {
+                record_status_event(
+                    state,
+                    row.id,
+                    &format!("任务 {task_code} 航点重试已用完"),
+                    &format!(
+                        "{label}连续 {used} 次没能完成（最多重试 {max} 次），不再自动重跑；                         任务保持「异常」，可在现场处理后续跑（任务详情「从断点继续」）"
+                    ),
+                )
+                .await;
+                return;
+            }
+            let attempt = used + 1;
+            // CAS：同一轮的两条「异常」上报（5009 pump + 客户端收尾）、以及人工操作
+            // 同时到达时，只有一条能真正发起重派
+            let claimed = sqlx::query(
+                "UPDATE tasks SET resume_index = ?1, waypoint_round_start = ?1,
+                    waypoint_retry_point = ?1, waypoint_retry_count = ?2, updated_at = ?3
+                  WHERE id = ?4 AND task_status = '异常'
+                    AND waypoint_retry_count = ?5
+                    AND COALESCE(waypoint_retry_point, -1) = ?6",
+            )
+            .bind(target)
+            .bind(attempt)
+            .bind(now())
+            .bind(row.id)
+            .bind(used)
+            .bind(row.waypoint_retry_point.unwrap_or(-1))
+            .execute(&state.db)
+            .await
+            .map(|result| result.rows_affected() > 0)
+            .unwrap_or(false);
+            if !claimed {
+                return;
+            }
+            let note = format!(
+                "{label}异常，按异常策略「重试 {max} 次」从 P{} 重跑（第 {attempt}/{max} 次）",
+                target + 1
+            );
+            record_status_event(
+                state,
+                row.id,
+                &format!("任务 {task_code} 航点异常·自动重试"),
+                &format!(
+                    "{note}：{}s 后重新派单；可用任务详情「取消」中止",
+                    retry_delay().as_secs()
+                ),
+            )
+            .await;
+            info!("任务 {task_code} {note}");
+            spawn_auto_redispatch(state, row.id, task_code, note, "航点异常", true);
+        }
+        crate::waypoint::FailAction::Skip => {
+            let next = target + 1;
+            if next >= total {
+                record_status_event(
+                    state,
+                    row.id,
+                    &format!("任务 {task_code} 无法跳过最后一个航点"),
+                    &format!(
+                        "{label}（最后一个航点）没能完成，没有后续航点可继续；                         任务保持「异常」，可在现场处理后续跑（任务详情「从断点继续」）"
+                    ),
+                )
+                .await;
+                return;
+            }
+            // CAS 的锚点是「本轮的起点」：同一轮的第二条异常上报（round_start 未变、
+            // 但 retry 计数与 round_start 都已被这次跳过改写）不会重复跳一次
+            let claimed = sqlx::query(
+                "UPDATE tasks SET resume_index = ?1, waypoint_round_start = ?1,
+                    waypoint_retry_point = NULL, waypoint_retry_count = 0, updated_at = ?2
+                  WHERE id = ?3 AND task_status = '异常' AND waypoint_round_start = ?4",
+            )
+            .bind(next)
+            .bind(now())
+            .bind(row.id)
+            .bind(row.waypoint_round_start)
+            .execute(&state.db)
+            .await
+            .map(|result| result.rows_affected() > 0)
+            .unwrap_or(false);
+            if !claimed {
+                return;
+            }
+            let note = format!(
+                "{label}异常，按异常策略「跳过继续」跳过，从 P{} 继续",
+                next + 1
+            );
+            record_status_event(
+                state,
+                row.id,
+                &format!("任务 {task_code} 航点异常·已跳过"),
+                &format!(
+                    "{note}：{}s 后重新派单（已跳过的航点不再执行）；可用任务详情「取消」中止",
+                    retry_delay().as_secs()
+                ),
+            )
+            .await;
+            info!("任务 {task_code} {note}");
+            spawn_auto_redispatch(state, row.id, task_code, note, "航点跳过", true);
+        }
+    }
 }
 
 /// 自动重试前的等待：让本体放开导航能力，也给现场留一个叫停窗口。
@@ -645,6 +888,9 @@ const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// 实际使用的等待：集成测试用 `ROBODOG_LOCATE_RETRY_DELAY_SECS` 压到 1s，
 /// 否则验一条「自动重派」链路要干等 20 秒。
+///
+/// 航点异常策略（跳过 / 重试）与定位重试共用这一个旋钮：两者都是「等本体放开导航
+/// 能力 + 给现场留叫停窗口」，分成两个变量只会让人以为能独立调。
 fn retry_delay() -> std::time::Duration {
     std::env::var("ROBODOG_LOCATE_RETRY_DELAY_SECS")
         .ok()

@@ -1,0 +1,564 @@
+//! 航点「异常策略」（`routeData.points[].onFail`）的回归测试。
+//!
+//! 现场背景：本体在某个航点上失败（规划不出轨迹 `13377` / 到点作业失败 / 卡住超时）时，
+//! 以前整条巡检就停在半路——后面几个点其实完全没问题。策略挂**航点**上：
+//!
+//! - `跳过继续`：从下一个航点接着跑；
+//! - `重试 N 次`：从这个航点（断点）重跑，最多 N 次，用完按「终止任务」处理；
+//! - `终止任务`（缺省 / 历史数据）：任务保持「异常」等人工，与升级前一致。
+//!
+//! 这里钉住五件事：
+//! 1. 三种策略各按各的来（重派载荷带 `startIndex`，与人工「从断点继续」同一条路径）；
+//! 2. 重试用完后**不再重派**，只在时间线里留一行说明；
+//! 3. 「跳过」会真的往后走（不会因为同一轮的第二条异常上报又算回原处）；
+//! 4. 低电 / 急停这类失败**不套**策略（重派只会再烧一遍电）；
+//! 5. `waypoint_round_start` 每次下发都写成载荷里的 startIndex。
+//!
+//! `ROBODOG_LOCATE_RETRY_DELAY_SECS=1` 把 20s 的等待压到 1s，避免为了验一条链路干等。
+
+use futures_util::{SinkExt, StreamExt};
+use robodog_ops_server::app::{AppState, build_router};
+use robodog_ops_server::config::Config;
+use robodog_ops_server::{db, gateway, seed};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_tungstenite::connect_async;
+use tokio_tungstenite::tungstenite::Message;
+
+const DEVICE_CODE: &str = "RD-003";
+const TASK_CODE: &str = "TK-WAYPOINT-1";
+const ROUTE_CODE: &str = "RT-WAYPOINT-1";
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDb {
+    dir: PathBuf,
+}
+
+impl Drop for TempDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn test_state() -> (AppState, TempDb) {
+    let dir = std::env::temp_dir().join(format!(
+        "robodog-ops-waypoint-test-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
+    let temp = TempDb { dir: dir.clone() };
+
+    let config = Arc::new(Config {
+        port: 0,
+        database_path: dir.join("test.db"),
+        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
+        jwt_ttl_hours: 1,
+        https_port: 0,
+        tls_cert: None,
+        tls_key: None,
+        web_dist: dir.join("web-dist"),
+        backend_db_path: dir.join("backend.db"),
+        zentai_base_url: None,
+        zentai_username: None,
+        zentai_password: None,
+        ingest_dir: dir.join("map_ingest"),
+        recording_dir: dir.join("recordings"),
+        photo_dir: dir.join("photos"),
+        recording_keep_days: 30,
+        photo_keep_days: 90,
+        service_token: Some("test-service-token".to_string()),
+        zentai_ws_url: None,
+        device_timeout_secs: 90,
+        task_timeout_secs: 120,
+        task_stuck_secs: 600,
+        backpack_base_url: None,
+        backpack_webrtc_url: None,
+        backpack_browser_url: None,
+        mediamtx_url: None,
+        backpack_tunnel_device: None,
+        backpack_devices: Vec::new(),
+        point_ai: "auto".to_string(),
+        ai_window_max_secs: 300,
+        public_url: None,
+        wecom_enabled: false,
+        wecom_webhook: None,
+        wecom_min_level: "警告".to_string(),
+        wecom_mention_all: false,
+    });
+
+    let pool = db::connect(&config).await.expect("连接测试库失败");
+    db::migrate(&pool).await.expect("迁移失败");
+    seed::seed(&pool).await.expect("播种失败");
+
+    sqlx::query(
+        "UPDATE devices SET park_id = COALESCE(park_id, 1), run_mode = 'sim',
+            body_online = 1, estop_software = 0, sdk_node_available = 1, ctrl_source = 0
+         WHERE device_id = ?1",
+    )
+    .bind(DEVICE_CODE)
+    .execute(&pool)
+    .await
+    .expect("设备置为可下发失败");
+
+    let state = AppState {
+        db: pool,
+        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        config,
+        device_connections: gateway::new_device_connections(),
+        command_results: gateway::new_command_result_waiters(),
+        video_hub: Default::default(),
+        agent_tunnel: Default::default(),
+        phone_audio: Default::default(),
+        ai_patrol: Default::default(),
+        caches: Default::default(),
+    };
+    (state, temp)
+}
+
+async fn spawn_server(state: AppState) -> u16 {
+    let router = build_router(state);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定随机端口失败");
+    let port = listener.local_addr().expect("取端口失败").port();
+    tokio::spawn(async move {
+        axum::serve(
+            listener,
+            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await
+        .expect("测试服务运行失败");
+    });
+    port
+}
+
+type DeviceWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn register_device(port: u16) -> DeviceWs {
+    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/device"))
+        .await
+        .expect("设备连不上网关");
+    ws.send(Message::Text(
+        json!({
+            "msgType": "register",
+            "ts": "2026-01-01 00:00:00",
+            "payload": {
+                "deviceId": DEVICE_CODE,
+                "secret": null,
+                "model": "X30-Pro",
+                "firmware": "test-fw",
+            },
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送注册帧失败");
+    next_msg_type(&mut ws, "register_ack").await;
+    ws
+}
+
+async fn next_msg(ws: &mut DeviceWs, msg_type: &str, wait: Duration) -> Option<Value> {
+    tokio::time::timeout(wait, async {
+        loop {
+            match ws.next().await {
+                Some(Ok(Message::Text(text))) => {
+                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
+                    if value["msgType"] == msg_type {
+                        return value;
+                    }
+                }
+                Some(Ok(_)) => continue,
+                Some(Err(error)) => panic!("{msg_type} 连接异常: {error}"),
+                None => panic!("{msg_type} 连接已关闭"),
+            }
+        }
+    })
+    .await
+    .ok()
+}
+
+async fn next_msg_type(ws: &mut DeviceWs, msg_type: &str) -> Value {
+    next_msg(ws, msg_type, Duration::from_secs(5))
+        .await
+        .unwrap_or_else(|| panic!("{msg_type} 在 5s 内没有收到"))
+}
+
+async fn report(ws: &mut DeviceWs, payload: Value) {
+    ws.send(Message::Text(
+        json!({ "msgType": "task_progress", "payload": payload }).to_string(),
+    ))
+    .await
+    .expect("发送进度帧失败");
+    next_msg_type(ws, "task_progress_ack").await;
+}
+
+async fn login(port: u16) -> String {
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "admin123"}))
+        .send()
+        .await
+        .expect("登录请求失败");
+    let body: Value = response.json().await.expect("登录响应不是 JSON");
+    body["data"]["token"]
+        .as_str()
+        .expect("登录响应缺少 token")
+        .to_string()
+}
+
+async fn dispatch_task(port: u16, token: &str, id: i64) -> u16 {
+    let client = reqwest::Client::new();
+    let response = client
+        .post(format!("http://127.0.0.1:{port}/api/tasks/{id}/dispatch"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("下发请求失败");
+    response.status().as_u16()
+}
+
+async fn insert_real_map(pool: &sqlx::SqlitePool) -> String {
+    let map_id = "TEST-MAP@v1.0";
+    // 每个测试文件用独立库，这里防重
+    let _ = sqlx::query("DELETE FROM map_versions WHERE id = ?1")
+        .bind(map_id)
+        .execute(pool)
+        .await;
+    sqlx::query(
+        "INSERT INTO map_versions (id, park_id, map_name, version, frame_id, crs, origin,
+            resolution, status, map_width, map_height, file_path, source, created_at)
+         VALUES (?1, 1, 'TEST-MAP', 'v1.0', 'test_map', 'ROS map_server', '-14.85, -13.45, 0.0',
+            '0.05 m/px', '已发布', 1088, 940, 'maps/test-model.zip', 'backend', '2026-11-01 00:00:00')",
+    )
+    .bind(map_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    map_id.to_string()
+}
+
+/// 五个航点，策略各不相同：
+/// P1 终止 / P2 跳过 / P3 重试 2 次 / P4 终止 / P5 跳过
+async fn insert_route(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
+    let point = |name: &str, x: f64, y: f64, on_fail: &str| {
+        json!({"name": name, "x": x, "y": y, "dwell": 0, "heading": 0, "onFail": on_fail,
+               "actions": []})
+    };
+    let data = json!({
+        "schemaVersion": 3,
+        "coordFrame": "map",
+        "loop": "往返",
+        "points": [
+            point("P1", -10.0, -10.0, "终止任务"),
+            point("P2", -5.0, -5.0, "跳过继续"),
+            point("P3", 0.0, 0.0, "重试 2 次"),
+            point("P4", 5.0, 5.0, "终止任务"),
+            point("P5", 8.0, 8.0, "跳过继续"),
+        ],
+        "legs": [{"mode": "沿道路", "speed": 1.2, "avoid": "标准", "actions": []}],
+        "returnLeg": null
+    });
+    sqlx::query(
+        "INSERT INTO routes (route_code, route_name, park_id, status, version, loop_mode,
+            default_speed, route_data, point_count, distance_m, duration_s, battery_pct,
+            map_version_id, created_at, updated_at, created_by)
+         VALUES (?1, '异常策略路线', 1, '已发布', 'v1.0', '往返', 1.2, ?2, 5, 18.0,
+            18, 0, ?3, '2026-11-01 00:00:00', '2026-11-01 00:00:00', 1)",
+    )
+    .bind(ROUTE_CODE)
+    .bind(data.to_string())
+    .bind(map_id)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
+    let device_pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let stamp = robodog_ops_server::db::now();
+    sqlx::query_scalar(
+        "INSERT INTO tasks (task_code, task_name, task_type, execute_mode, level, device_id,
+            park_id, route_id, plan_start, plan_end, task_status, progress, publish_status,
+            created_at, updated_at)
+         VALUES (?1, '异常策略', '定时巡检', '临时下发', '常规', ?2, 1, ?3, '00:00', '23:59',
+            '待执行', 0, '已发布', ?4, ?4)
+         RETURNING id",
+    )
+    .bind(TASK_CODE)
+    .bind(device_pk)
+    .bind(route_id)
+    .bind(&stamp)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// (task_status, resume_index, waypoint_round_start, waypoint_retry_point, waypoint_retry_count)
+async fn task_row(state: &AppState) -> (String, Option<i64>, i64, Option<i64>, i64) {
+    sqlx::query_as(
+        "SELECT task_status, resume_index, waypoint_round_start, waypoint_retry_point,
+                waypoint_retry_count
+           FROM tasks WHERE task_code = ?1",
+    )
+    .bind(TASK_CODE)
+    .fetch_one(&state.db)
+    .await
+    .expect("任务应存在")
+}
+
+async fn latest_event_title(state: &AppState, task_id: i64, pattern: &str) -> Option<String> {
+    sqlx::query_scalar(
+        "SELECT description FROM task_events
+          WHERE task_id = ?1 AND title LIKE ?2 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(task_id)
+    .bind(pattern)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten()
+}
+
+#[tokio::test]
+async fn skip_moves_on_and_retry_stops_after_its_budget() {
+    // 20s 的等待在测试里压到 1s（见 `gateway::tasks::retry_delay`）
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    // ① 首次下发：从起点跑，本轮起点 = 0
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    let frame = next_msg_type(&mut ws, "task_dispatch").await;
+    assert!(
+        frame["payload"].get("startIndex").is_none(),
+        "从起点跑时不下发 startIndex：{frame}"
+    );
+    assert_eq!(task_row(&state).await.2, 0, "本轮起点 = 0");
+
+    // ② 到 P2（下标 1）后异常：P2 的策略是「跳过继续」→ 从 P3（下标 2）重派
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 30,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 30,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "巡检任务失败: 到点拍照失败（path=/x map=/y）",
+        }),
+    )
+    .await;
+    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    assert_eq!(status, "异常");
+    assert_eq!(resume, Some(2), "跳过 P2 后断点落在 P3（0 基下标 2）");
+    assert_eq!(round_start, 2, "本轮起点跟着前进，否则跳过会原地打转");
+    assert_eq!(retry_count, 0, "「跳过」不消耗重试次数");
+
+    let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("跳过之后应自动重新下发");
+    assert_eq!(frame["payload"]["startIndex"], json!(2), "{frame}");
+    assert_eq!(
+        frame["payload"]["routeData"]["points"][0]["name"],
+        json!("P1"),
+        "载荷仍带整条路线（startIndex 决定从哪开始）：{frame}"
+    );
+    let note = latest_event_title(&state, id, "%已跳过%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("第 2 个航点") && text.contains("P3")),
+        "时间线要写清跳过了哪个点、从哪继续：{note:?}"
+    );
+
+    // ③ 到 P3（下标 2）后异常：P3 是「重试 2 次」→ 同一个点重派两次
+    for attempt in 1..=2 {
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+                "pointIndex": 3, "waypointIndex": 2, "stage": "patrol.point_completed",
+                "message": "航点作业完成",
+            }),
+        )
+        .await;
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "异常", "progress": 50,
+                "pointIndex": 3, "waypointIndex": 2, "stage": "patrol.point_completed",
+                "message": "终点（第 3 个航点）进不去：本体连续 3 次报规划失败（code=13377）",
+            }),
+        )
+        .await;
+        let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("第 {attempt} 次重试应自动重新下发"));
+        assert_eq!(
+            frame["payload"]["startIndex"],
+            json!(2),
+            "第 {attempt} 次重试要从同一个点（P3）重跑：{frame}"
+        );
+        let (status, resume, _, retry_point, retry_count) = task_row(&state).await;
+        assert_eq!(status, "执行中");
+        assert_eq!(resume, Some(2));
+        assert_eq!(retry_point, Some(2));
+        assert_eq!(retry_count, attempt, "重试次数要累计");
+    }
+
+    // ④ 第三次失败：预算（2 次）已经用完，不再重派，只在时间线说明
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+            "pointIndex": 3, "waypointIndex": 2, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 50,
+            "pointIndex": 3, "waypointIndex": 2, "stage": "patrol.point_completed",
+            "message": "终点（第 3 个航点）进不去：本体连续 3 次报规划失败（code=13377）",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "重试预算用完后不能再自动重派"
+    );
+    assert_eq!(task_row(&state).await.0, "异常");
+    let note = latest_event_title(&state, id, "%重试已用完%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("13377") || text.contains("2 次")),
+        "时间线要说明为什么不再重跑：{note:?}"
+    );
+
+    // ⑤ 「终止任务」的点不再重派（P4，下标 3）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 70,
+            "pointIndex": 4, "waypointIndex": 3, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 70,
+            "pointIndex": 4, "waypointIndex": 3, "stage": "patrol.point_completed",
+            "message": "巡检任务失败: 到点作业失败",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "「终止任务」的航点不能自己重跑"
+    );
+    assert_eq!(task_row(&state).await.0, "异常");
+}
+
+/// 最后一个航点配「跳过继续」也没法跳（后面没有点）+ 低电 / 急停不套策略。
+#[tokio::test]
+async fn last_waypoint_and_untouchable_failures_are_not_redispatched() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 最后一个航点（P5，下标 4）失败：P5 是「跳过继续」，但后面没有航点了
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 80,
+            "pointIndex": 5, "waypointIndex": 4, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 80,
+            "pointIndex": 5, "waypointIndex": 4, "stage": "patrol.point_completed",
+            "message": "巡检任务失败: 到点作业失败",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "最后一个航点没有可跳过的下一个点"
+    );
+    assert_eq!(task_row(&state).await.0, "异常");
+    assert!(
+        latest_event_title(&state, id, "%无法跳过%").await.is_some(),
+        "要说明「没有后续航点可继续」"
+    );
+
+    // 低电：即使那个点配了「跳过继续」，也不能自己重派
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 80,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 80,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "巡检任务拒绝下发: 电量 12% 低于阈值 20%",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "低电失败重派只会把电池再耗一遍"
+    );
+    assert_eq!(task_row(&state).await.0, "异常");
+}

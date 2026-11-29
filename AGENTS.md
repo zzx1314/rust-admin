@@ -467,13 +467,31 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
   定位类失败时，服务端等 20s 后按 `tasks.resume_index` 自动重新派单（有断点从断点续跑、没有断点
   从起点重跑），最多 `locate_retries` 次。**只认「执行中 → 异常」这一跳**（pump 与客户端收尾会各报一次
   「异常」，靠调用点跳变判定 + `locate_retry_count` CAS 双重收口），返程失败（所有航点都到过、
-  `resume_index = NULL`）不重派，非定位类失败（终点进不去 `13377`、低电）也不重派。人工下发 /
+  `resume_index = NULL`）不重派，低电也不重派；非定位类失败走**航点异常策略**（见下一段，
+  它有自己的预算，两套互斥——否则一次故障会放大成「N 次点重试 × M 次定位重试」）。人工下发 /
   拖回待执行 / 报「已完成」清零预算。
 客户端把失败打标：`task_progress.failureKind = "localization"`（`report::report_abnormal`），
 巡检途中 5009 持续 30s 报 `121/122/203/210` 会主动收尾并写「定位失效：…」（不再干等 180 s/点 的
 总超时），终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
 「定位 / localiz」关键字兜底。回归 `tests/task_locate_retry.rs`、
 `client zhpro::route::tests::classifies_localization_failures` / `loc_status_loss_classification`。
+
+**航点「异常策略」（迁移 041：`tasks.waypoint_round_start` / `waypoint_retry_point` /
+`waypoint_retry_count`）**：`routeData.points[].onFail` 三个值——`跳过继续`（从下一个点接着跑）/
+`重试 N 次`（从这个点重跑，最多 5 次）/ `终止任务`（缺省 = 现状，任务报「异常」等人工）。
+编辑器属性面板「异常策略」下拉（`web/src/utils/failPolicy.ts` 是解析口径，**别在别处再抄一份**；
+新航点默认 `终止任务`）。**消费方是平台，不是客户端**：`gateway/tasks.rs::maybe_auto_retry_waypoint`
+在「执行中 → 异常」这一跳读 `waypoint::route_points` → 按断点把任务重派一次（载荷带 `startIndex`，
+与人工「从断点继续」同一条路径），每次动作都先写 `task_events`（「第 3 个航点异常，按异常策略
+「跳过继续」跳过，从 P4 继续」）。三条不能松：①「目标点」取 `max(resume_index, waypoint_round_start)`，
+`round_start` 由 `push_task_dispatch` 每次下发写成 `startIndex`——同一轮的失败有两条「异常」上报
+（pump + 客户端收尾），第二条会把断点按断点算回去，没有这个下限「跳过 P3」会永远算回 P3 原地打转；
+② 定位类失败走计划级「定位重试」，低电 / 急停 / 本体掉线 / 已取消**不套**策略
+（`waypoint::is_untouchable_failure`）；③ 最后一个航点配了「跳过继续」也不能跳（后面没有点），
+只写一行说明。重试预算在同一个点上累加、换点归零，人工下发 / 拖回待执行 / 已完成清零；用完只留
+「重试已用完」不再重派。回归 `cargo test --test task_waypoint_strategy`、`cargo test --lib waypoint`。
+⚠️ 老路线里存的 `跳过继续`（2026-11-26 之前编辑器给的默认值）**从本次起真的会跳过**——这是字段
+第一次有消费方，升级后行为会变（`终止任务` 与「没配」保持原样）。
 
 **巡检的「超时 / 断链 / 重复下发」三条红线**（2026-11-27 `TK-1127-22` 现场复盘；
 `client/src/zhpro/route.rs`）：

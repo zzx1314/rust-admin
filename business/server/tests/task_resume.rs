@@ -217,15 +217,18 @@ async fn insert_route(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
         "schemaVersion": 3,
         "coordFrame": "map",
         "loop": "往返",
+        // 航点异常策略统一用默认的「终止任务」：本文件只验「断点记录 / 从断点继续」，
+        // 配了「跳过继续 / 重试」的话平台会自动重派，断点就不是这里断言的那个值了
+        // （三者的行为见 `tests/task_waypoint_strategy.rs`）。
         "points": [
             {"name": "P1", "x": -10.0, "y": -10.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []},
+             "heading": 0, "onFail": "终止任务", "actions": []},
             {"name": "P2", "x": -5.0, "y": -5.0, "dwell": 5, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []},
+             "heading": 0, "onFail": "终止任务", "actions": []},
             {"name": "P3", "x": 0.0, "y": 0.0, "dwell": 5, "radius": 0.3, "must": true,
-             "heading": 90, "onFail": "跳过继续", "actions": []},
+             "heading": 90, "onFail": "终止任务", "actions": []},
             {"name": "P4", "x": 5.0, "y": 5.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []}
+             "heading": 0, "onFail": "终止任务", "actions": []}
         ],
         "legs": [{"mode": "沿道路", "speed": 1.2, "avoid": "标准", "actions": []}],
         "returnLeg": null

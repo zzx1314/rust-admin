@@ -224,6 +224,17 @@ pub struct Task {
     /// 本轮已经自动重试过几次：与 [`Self::locate_retries`] 一起构成重试预算，
     /// 人工下发 / 任务完成时清零。
     pub locate_retry_count: i64,
+    /// **本轮**下发的起点航点（0 基，迁移 041）。
+    ///
+    /// 每次下发由 `push_task_dispatch` 写成载荷里的 `startIndex`。航点异常策略
+    /// （`routeData.points[].onFail`）用它兜住「同一轮的第二条异常上报把断点算回
+    /// 被跳过的点」：目标点取 `max(resume_index, waypoint_round_start)`。
+    pub waypoint_round_start: i64,
+    /// 当前正在按「重试 N 次」重试的航点（0 基；`None` = 没有在重试）。
+    /// 目标点变了就重新计数，见 `gateway::tasks::maybe_auto_retry_waypoint`。
+    pub waypoint_retry_point: Option<i64>,
+    /// 该航点已经自动重试过几次（与 `onFail` 里的 N 一起构成预算）。
+    pub waypoint_retry_count: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -293,6 +304,9 @@ pub struct TaskRow {
     pub locate_retries: i64,
     pub locate_timeout_secs: i64,
     pub locate_retry_count: i64,
+    pub waypoint_round_start: i64,
+    pub waypoint_retry_point: Option<i64>,
+    pub waypoint_retry_count: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -340,6 +354,9 @@ impl From<TaskRow> for Task {
             locate_retries: row.locate_retries,
             locate_timeout_secs: row.locate_timeout_secs,
             locate_retry_count: row.locate_retry_count,
+            waypoint_round_start: row.waypoint_round_start,
+            waypoint_retry_point: row.waypoint_retry_point,
+            waypoint_retry_count: row.waypoint_retry_count,
             level: row.level,
             device_id: row.device_id,
             device_code: row.device_code,

@@ -410,9 +410,9 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
     "loop": "闭环",
     "points": [
       { "name": "起点", "x": 0.0, "y": 0.0, "dwell": 0, "heading": 0,
-        "radius": 0.3, "must": true, "onFail": "跳过继续", "actions": [] },
+        "onFail": "跳过继续", "actions": [] },
       { "name": "配电柜", "x": 5.0, "y": 2.0, "dwell": 15, "heading": 90,
-        "radius": 0.3, "must": true, "onFail": "重试 2 次",
+        "onFail": "重试 2 次",
         "actions": [{ "type": "可见光拍照", "param": "1080P", "retry": 1 }] }
     ],
     "legs": [{ "mode": "沿道路", "speed": 1.5, "avoid": "标准" }],
@@ -593,7 +593,7 @@ RUST_LOG=robodog_device_client::zhpro::client=trace   /opt/robodog/client/robodo
 | `heading` | `goals[].pose.orientation` | 度 → 四元数 |
 | `radius` | `goal_tolerance.x/y` | 到达判定半径，默认 0.25 |
 | `dwell` | 客户端 sleep | 停留秒数 |
-| `must` + `onFail` | 客户端重试策略 | `must=true` 不可跳过 |
+| `onFail` | **平台**的异常策略 | 客户端不读：平台收到「异常」后按断点重派（`跳过继续` / `重试 N 次` / `终止任务`），见 `business/README.md`「航点异常策略」 |
 | `actions[].type` | 客户端作业 | `可见光拍照` → `PointAction::Photo` |
 
 `params` 里三个不能想当然的取值（都踩过）：

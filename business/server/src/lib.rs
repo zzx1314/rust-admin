@@ -39,6 +39,7 @@ pub mod staff_import;
 pub mod status;
 pub mod tls;
 pub mod video;
+pub mod waypoint;
 pub mod whep;
 pub mod xlsx;
 pub mod zentai;

@@ -186,6 +186,17 @@ export interface Task {
   locateTimeoutSecs: number;
   /** 本轮已经自动重试过几次（人工下发 / 任务完成清零） */
   locateRetryCount: number;
+  /**
+   * 航点异常策略（`routeData.points[].onFail`）的记账：**本轮**下发的起点航点（0 基）。
+   *
+   * 「跳过继续」靠它往前走（目标点 = `max(resumeIndex, waypointRoundStart)`），
+   * 否则同一轮的第二条异常上报会把断点算回被跳过的点，原地打转。
+   */
+  waypointRoundStart: number;
+  /** 正在按「重试 N 次」重试的航点（0 基）；`null` = 没有在重试 */
+  waypointRetryPoint: number | null;
+  /** 该航点已经自动重试过几次（同一航点累加，换点归零，人工下发 / 任务完成清零） */
+  waypointRetryCount: number;
   level: string | null;
   deviceId: number | null;
   deviceCode: string | null;
@@ -458,6 +469,18 @@ export interface RoutePoint {
    * 缺省 / `manual` = 手动（用 `heading` 的绝对角度，历史路线就是这个行为）。
    */
   headingMode?: "auto" | "manual";
+  /**
+   * 异常策略：本体没能完成这个航点时怎么办。
+   *
+   * - `跳过继续`：从下一个航点接着跑；
+   * - `重试 N 次`：从这个航点（断点）重跑最多 N 次；
+   * - `终止任务`：任务报「异常」等人工处理，**缺省 / 历史数据就是这个行为**。
+   *
+   * 中文短句是历史口径（老数据里已经存着 `"跳过继续"` / `"重试 2 次"`），
+   * 解析见 `utils/failPolicy.ts`；消费方是**业务平台**（按断点重新下发），
+   * 客户端 / 板端不读它。
+   */
+  onFail?: string;
   actions: RoutePointAction[];
 }
 

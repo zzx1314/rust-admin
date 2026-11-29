@@ -1,0 +1,230 @@
+//! 航点「异常策略」（`routeData.points[].onFail`）。
+//!
+//! 现场问题：本体在某个航点上失败（规划不出轨迹 `13377`、到点作业失败、那个点卡住
+//! 超时）时，整条巡检直接停在半路，无人值守的定时巡检就白跑一轮——而绝大多数
+//! 情况下「后面那几个点」完全没问题。
+//!
+//! 策略挂在**航点**上（一个点一个口径，与到点动作无关）：
+//!
+//! | `onFail` | 含义 |
+//! |----------|------|
+//! | `跳过继续` | 跳过这个点，从下一个点接着跑 |
+//! | `重试 N 次` | 从这个点（断点）重跑，最多 N 次；用完了按「终止任务」处理 |
+//! | `终止任务` | 报「异常」等人工处理（**缺省 / 历史数据**，升级不改场上表现） |
+//!
+//! 执行方是**平台**，不是客户端：平台收到「异常」后按 [`FailAction`] 把任务
+//! 重新下发一次（载荷带 `startIndex`，与人工「从断点继续」完全同一条路径），
+//! 见 `gateway::tasks::maybe_auto_redispatch`。为什么放在平台：
+//!
+//! - 本体协议里没有「按点失败策略」的字段（`4024` 路径点只认
+//!   `position/orientation/properties{type,tasks}`），只能靠「重派一条更短的路线」
+//!   来表达，而这正是平台已有的断点续跑机制；
+//! - 平台的 `task_events` 能留痕（「第 3 个航点异常，已跳过，从 P4 继续」），
+//!   客户端自己重发在平台上看起来只是「又跑了一次」，没人知道跳过了哪个点。
+//!
+//! 「哪个点算失败」的口径沿用断点（`tasks.resume_index`）：到点作业失败 →
+//! 断点就是这个点；前往下一个点时失败 → 断点是下一个点。再叠加
+//! `tasks.waypoint_round_start`（本轮起点）兜住「同一轮里第二次异常上报把断点算回去」
+//! 的循环风险。
+
+use serde_json::Value;
+use sqlx::SqlitePool;
+
+/// 单点重试次数上限：一个点重跑 5 次已经要十几分钟，再多不如人工去看
+pub const MAX_RETRIES: i64 = 5;
+
+/// 一个航点的异常策略
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailAction {
+    /// 跳过这个航点，从下一个继续
+    Skip,
+    /// 从这个航点重跑，最多 `n` 次（1~[`MAX_RETRIES`]）
+    Retry(i64),
+    /// 终止任务（缺省行为）
+    Abort,
+}
+
+/// 解析 `onFail`。
+///
+/// 字段从来没被校验过（2026-11-26 之前编辑器里挂着但没人读），历史数据里可能是
+/// `跳过继续` / `重试 2 次` / 中止路线 / 人工接管 / 空，所以按关键字容错：
+/// - 含「跳过」→ [`FailAction::Skip`]；
+/// - 含「重试」→ [`FailAction::Retry`]，N 取里面的数字（没有就 1）；
+/// - 其余一律 [`FailAction::Abort`]（含老值「中止路线」「人工接管」）。
+pub fn parse_on_fail(raw: Option<&str>) -> FailAction {
+    let text = raw.unwrap_or_default().trim();
+    if text.contains("跳过") {
+        return FailAction::Skip;
+    }
+    if text.contains("重试") {
+        let digits: String = text.chars().filter(char::is_ascii_digit).collect();
+        let count = digits.parse::<i64>().unwrap_or(1).clamp(1, MAX_RETRIES);
+        return FailAction::Retry(count);
+    }
+    FailAction::Abort
+}
+
+/// `points[index].onFail` 对应的策略；下标越界 / 路线缺失返回 `None`（不接管）。
+pub fn policy_at(points: &[Value], index: usize) -> Option<FailAction> {
+    let point = points.get(index)?;
+    Some(parse_on_fail(point.get("onFail").and_then(Value::as_str)))
+}
+
+/// 落库前把 `points[].onFail` 归一成三个规范值（`跳过继续` / `重试 N 次` / `终止任务`）。
+///
+/// 历史数据里有「中止路线」「人工接管」这类从没被消费过的写法，也有手填的
+/// 「重试3次」；归一之后**控制台下拉 / 平台的重派判据 / 文档**三者才对得上。
+/// 空 / 没有这个字段保持原样（缺省就是「终止任务」，但不去给每条老数据刷一遍字段）。
+///
+/// 认不出来的值归一成 `终止任务`——那本来就是它的实际行为，留着一个没人认识的字串
+/// 只会让现场以为「配了点什么」。
+pub fn normalize_on_fail(data: &mut Value) -> usize {
+    let Some(points) = data.get_mut("points").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let mut changed = 0;
+    for point in points {
+        let Some(map) = point.as_object_mut() else {
+            continue;
+        };
+        let Some(raw) = map.get("onFail").and_then(Value::as_str) else {
+            continue;
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let canonical = match parse_on_fail(Some(raw)) {
+            FailAction::Skip => "跳过继续".to_string(),
+            FailAction::Retry(count) => format!("重试 {count} 次"),
+            FailAction::Abort => "终止任务".to_string(),
+        };
+        if canonical != raw {
+            map.insert("onFail".to_string(), Value::String(canonical));
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// 路线里的航点数组（`routeData.points`）。解析失败返回 `None`。
+pub async fn route_points(db: &SqlitePool, route_id: i64) -> Option<Vec<Value>> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT route_data FROM routes WHERE id = ?1")
+            .bind(route_id)
+            .fetch_optional(db)
+            .await
+            .ok()?;
+    let value: Value = serde_json::from_str(raw.flatten()?.as_str()).ok()?;
+    Some(value.get("points")?.as_array()?.clone())
+}
+
+/// 这类失败**不该**套航点策略：重派只会把电量 / 时间再烧一遍。
+///
+/// - 低电 / 电量：本体自己按 `min_recharge_battery` 回充，重派必然再被客户端低电守卫拦；
+/// - 急停 / 本体离线 / 未连接本体：设备不可用，重派只会得到一条失败事件；
+/// - 已取消：人工叫停，不能再自己跑起来。
+///
+/// 定位类失败不在这里判：它有自己的计划级预算（`locate_retries`），
+/// 两套预算叠加会把一次故障的重试次数放大成 10 次。
+pub fn is_untouchable_failure(message: Option<&str>) -> bool {
+    let Some(message) = message else {
+        return false;
+    };
+    const BLOCKERS: [&str; 7] = [
+        "低电",
+        "电量",
+        "急停",
+        "离线",
+        "未连接本体",
+        "本体链路",
+        "已取消",
+    ];
+    BLOCKERS.iter().any(|word| message.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_the_three_canonical_modes() {
+        assert_eq!(parse_on_fail(Some("跳过继续")), FailAction::Skip);
+        assert_eq!(parse_on_fail(Some("重试 2 次")), FailAction::Retry(2));
+        assert_eq!(parse_on_fail(Some("终止任务")), FailAction::Abort);
+    }
+
+    #[test]
+    fn parses_legacy_and_hand_written_values() {
+        // 老编辑器的两个值：「中止路线」「人工接管」都等于终止（不能再自己跑）
+        assert_eq!(parse_on_fail(Some("中止路线")), FailAction::Abort);
+        assert_eq!(parse_on_fail(Some("人工接管")), FailAction::Abort);
+        // 手写的空格 / 没空格 / 只有数字
+        assert_eq!(parse_on_fail(Some("重试3次")), FailAction::Retry(3));
+        assert_eq!(parse_on_fail(Some("  跳过继续 ")), FailAction::Skip);
+        // 次数缺省 / 越界都夹回 1~MAX_RETRIES
+        assert_eq!(parse_on_fail(Some("重试")), FailAction::Retry(1));
+        assert_eq!(parse_on_fail(Some("重试 0 次")), FailAction::Retry(1));
+        assert_eq!(
+            parse_on_fail(Some("重试 99 次")),
+            FailAction::Retry(MAX_RETRIES)
+        );
+        // 空 / 认不出来 = 终止（升级当天不能让没配的点自己跳过）
+        assert_eq!(parse_on_fail(None), FailAction::Abort);
+        assert_eq!(parse_on_fail(Some("")), FailAction::Abort);
+        assert_eq!(parse_on_fail(Some("随便写的")), FailAction::Abort);
+    }
+
+    #[test]
+    fn save_normalizes_point_policies_to_the_canonical_wording() {
+        let mut data = json!({
+            "points": [
+                {"name": "P1", "onFail": "中止路线"},
+                {"name": "P2", "onFail": "重试3次"},
+                {"name": "P3", "onFail": "跳过继续"},
+                {"name": "P4"},
+            ]
+        });
+        assert_eq!(normalize_on_fail(&mut data), 2, "只改写不规范的两条");
+        assert_eq!(data["points"][0]["onFail"], json!("终止任务"));
+        assert_eq!(data["points"][1]["onFail"], json!("重试 3 次"));
+        assert_eq!(data["points"][2]["onFail"], json!("跳过继续"));
+        assert!(
+            data["points"][3].get("onFail").is_none(),
+            "没有这个字段就保持缺省，不往老数据里刷字段"
+        );
+        // 幂等：再归一一次什么都不改
+        assert_eq!(normalize_on_fail(&mut data), 0);
+    }
+
+    #[test]
+    fn policy_lookup_follows_the_point_index() {
+        let points = vec![
+            json!({"name": "P1", "onFail": "跳过继续"}),
+            json!({"name": "P2"}),
+            json!({"name": "P3", "onFail": "重试 3 次"}),
+        ];
+        assert_eq!(policy_at(&points, 0), Some(FailAction::Skip));
+        assert_eq!(
+            policy_at(&points, 1),
+            Some(FailAction::Abort),
+            "缺字段 = 终止"
+        );
+        assert_eq!(policy_at(&points, 2), Some(FailAction::Retry(3)));
+        assert_eq!(policy_at(&points, 3), None, "越界不接管");
+    }
+
+    #[test]
+    fn battery_and_estop_failures_are_not_retried() {
+        assert!(is_untouchable_failure(Some(
+            "巡检任务拒绝下发: 电量 12% 低于阈值 20%"
+        )));
+        assert!(is_untouchable_failure(Some("急停未解除")));
+        assert!(is_untouchable_failure(Some("本体链路已断")));
+        assert!(is_untouchable_failure(Some("任务已取消")));
+        assert!(!is_untouchable_failure(Some(
+            "终点（第 4 个航点）进不去：本体连续 3 次报规划失败（code=13377）"
+        )));
+        assert!(!is_untouchable_failure(None));
+    }
+}

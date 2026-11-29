@@ -243,15 +243,17 @@ async fn insert_route(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
         "schemaVersion": 3,
         "coordFrame": "map",
         "loop": "往返",
+        // 异常策略用默认的「终止任务」：本文件验的是**定位**预算（`locate_retries`），
+        // 航点级「跳过继续 / 重试」会另起一次重派，把这里的断言搅混。
         "points": [
             {"name": "P1", "x": -10.0, "y": -10.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []},
+             "heading": 0, "onFail": "终止任务", "actions": []},
             {"name": "P2", "x": -5.0, "y": -5.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []},
+             "heading": 0, "onFail": "终止任务", "actions": []},
             {"name": "P3", "x": 0.0, "y": 0.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []},
+             "heading": 0, "onFail": "终止任务", "actions": []},
             {"name": "P4", "x": 5.0, "y": 5.0, "dwell": 0, "radius": 0.3, "must": true,
-             "heading": 0, "onFail": "跳过继续", "actions": []}
+             "heading": 0, "onFail": "终止任务", "actions": []}
         ],
         "legs": [{"mode": "沿道路", "speed": 1.2, "avoid": "标准", "actions": []}],
         "returnLeg": null

@@ -340,7 +340,8 @@ async fn seed_ai_route(
             "heading": 90,
             "radius": 0.4,
             "must": false,
-            "onFail": "跳过继续",
+            // 「终止任务」：这里上报「异常」只是在模拟取消，别让航点策略自己重派
+            "onFail": "终止任务",
             "actions": [action]
         }],
         "legs": []

@@ -40,6 +40,15 @@ import {
 } from "@/utils/constants";
 import { normalizeSpeakText } from "@/utils/speak";
 import {
+  FAIL_MAX_RETRIES,
+  FAIL_POLICY_OPTIONS,
+  failPolicyHint,
+  failPolicyLabel,
+  formatFailPolicy,
+  parseFailPolicy,
+  type FailMode
+} from "@/utils/failPolicy";
+import {
   autoHeadingOf,
   cloneRouteData,
   computeRouteMetrics,
@@ -1222,6 +1231,34 @@ async function makeAllHeadingsAuto() {
   ElMessage.success("已按航线走向重算全部航点朝向");
 }
 
+/** 选中航点的异常策略（缺省 / 认不出来 = 终止任务，历史行为不变） */
+const selectedFailPolicy = computed(() => parseFailPolicy(selectedPoint.value?.onFail));
+
+/**
+ * 切换选中航点的异常策略。
+ *
+ * 直接写回 `onFail` 短句（`跳过继续` / `重试 N 次` / `终止任务`）——深度监听草稿会
+ * 自动落库，和坐标 / 停留时长一样不需要再点保存。从「重试」切走时记住次数，
+ * 切回来还是上次那个 N。
+ */
+function setFailMode(mode: FailMode) {
+  const point = selectedPoint.value;
+  if (!point) return;
+  const current = selectedFailPolicy.value;
+  const retries = current.mode === "retry" ? current.retries : 2;
+  snapshot();
+  point.onFail = formatFailPolicy(mode, retries);
+}
+
+/** 重试次数（仅 `retry`）：夹回 1~FAIL_MAX_RETRIES，不合法时退回 2 次 */
+function setFailRetries(value: unknown) {
+  const point = selectedPoint.value;
+  if (!point) return;
+  const number = Math.round(Number(value));
+  snapshot();
+  point.onFail = formatFailPolicy("retry", Number.isFinite(number) && number > 0 ? number : 2);
+}
+
 function legDistance(index: number) {
   const data = draft.value?.data;
   if (!data) return 0;
@@ -1241,6 +1278,8 @@ function timelineSteps() {
     // 自动朝向在拖点 / 改下一点后会变，执行时序要显示**实际生效**的角度
     heading: headingOf(data, index),
     auto: isAutoHeading(point),
+    // 异常策略在时序里也标一下：现场对着一份路线讨论「这个点报错会怎样」时最直接
+    fail: failPolicyLabel(point.onFail),
     legActions: data.legs[index]?.actions.length ?? 0,
     isLast: index === data.points.length - 1
   }));
@@ -2399,7 +2438,7 @@ onBeforeUnmount(() => {
               <b>{{ step.point.name }}</b>
               <span
                 >{{ step.point.actions.length }} 项点动作 · 停留 {{ step.point.dwell }}s · 机身
-                {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }}</span
+                {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }} · 异常：{{ step.fail }}</span
               >
               <span v-if="!step.isLast" style="color: #0284c7">
                 ↓ 段 {{ step.index + 1 }}：{{ step.legActions }} 项行进任务
@@ -2503,6 +2542,38 @@ onBeforeUnmount(() => {
                   <button class="btn sm ghost" @click="makeAllHeadingsAuto">
                     全部航点改为自动朝向
                   </button>
+                </div>
+                <div class="rt-field">
+                  <label>异常策略</label>
+                  <select
+                    class="input"
+                    :value="selectedFailPolicy.mode"
+                    title="本体没能完成这个航点（规划失败 / 到点作业失败）时的处理方式；由业务平台按断点重新下发执行"
+                    @change="setFailMode(($event.target as HTMLSelectElement).value as FailMode)"
+                  >
+                    <option v-for="item in FAIL_POLICY_OPTIONS" :key="item.value" :value="item.value">
+                      {{ item.label }}
+                    </option>
+                  </select>
+                </div>
+                <div v-if="selectedFailPolicy.mode === 'retry'" class="rt-field">
+                  <label>重试次数</label>
+                  <input
+                    class="input"
+                    type="number"
+                    min="1"
+                    :max="FAIL_MAX_RETRIES"
+                    :value="selectedFailPolicy.retries"
+                    title="这个航点最多重跑几次（含前往它的那一段）；用完了按「终止任务」处理"
+                    @change="setFailRetries(($event.target as HTMLInputElement).value)"
+                  />
+                  <span class="muted" style="font-size: 11px">次（1~{{ FAIL_MAX_RETRIES }}）</span>
+                </div>
+                <div class="rt-hint" style="margin: 2px 0 0">
+                  {{ failPolicyHint(selectedPoint.onFail) }}
+                  <template v-if="selectedFailPolicy.mode !== 'abort'">
+                    任务时间线会记下「自动重试 / 已跳过」，可在任务详情「取消」中止。
+                  </template>
                 </div>
 
                 <div class="rt-sec-title">

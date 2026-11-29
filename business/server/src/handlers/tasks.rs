@@ -17,6 +17,7 @@ pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_typ
     t.end_task, t.light_night_only, t.light_fill, t.light_led,
     t.light_night_start, t.light_night_end,
     t.locate_retries, t.locate_timeout_secs, t.locate_retry_count,
+    t.waypoint_round_start, t.waypoint_retry_point, t.waypoint_retry_count,
     t.level, t.device_id, d.device_id AS device_code, t.park_id, p.park_name, t.zone_id,
     z.zone_name, t.route_id, r.route_code, r.route_name, t.plan_start, t.plan_end,
     t.schedule_days, t.last_dispatched_on, t.publish_status, t.published_at,
@@ -502,6 +503,9 @@ pub(crate) async fn push_task_dispatch(
         "UPDATE tasks SET task_status = '执行中', progress = 0, progress_updated_at = ?1,
             robot_task_id = NULL, robot_stage = NULL, robot_updated_at = NULL,
             last_waypoint_index = CASE WHEN resume_index > 0 THEN resume_index - 1 ELSE NULL END,
+            -- 本轮起点：航点异常策略（`routeData.points[].onFail`）据此判「跳过要往前走」，
+            -- 并保证换了一轮就重新计数（见 `gateway::tasks::maybe_auto_retry_waypoint`）
+            waypoint_round_start = COALESCE(resume_index, 0),
             updated_at = ?1
          WHERE id = ?2",
     )
@@ -733,7 +737,9 @@ pub async fn dispatch_task(
     // 定位自动重试的预算从**这一轮人工下发**重新算（否则前一天失败两次的计划
     // 今天一上来就没有重试机会了）
     sqlx::query(
-        "UPDATE tasks SET resume_index = ?1, locate_retry_count = 0, updated_at = ?2 WHERE id = ?3",
+        "UPDATE tasks SET resume_index = ?1, locate_retry_count = 0,
+            waypoint_retry_point = NULL, waypoint_retry_count = 0, updated_at = ?2
+         WHERE id = ?3",
     )
     .bind(start)
     .bind(now())
@@ -1191,10 +1197,14 @@ pub async fn update_task_status(
     if payload.task_status == crate::status::RUNNING && !resumable(&existing) {
         // 这条路径是「开始 / 恢复执行」，不是「从断点继续」：断点清掉，从起点重跑。
         // 要续跑走 `POST /tasks/{id}/dispatch` 带 `{ "resume": true }`。
-        sqlx::query("UPDATE tasks SET resume_index = NULL, locate_retry_count = 0 WHERE id = ?1")
-            .bind(id)
-            .execute(&state.db)
-            .await?;
+        sqlx::query(
+            "UPDATE tasks SET resume_index = NULL, locate_retry_count = 0,
+                waypoint_retry_point = NULL, waypoint_retry_count = 0
+             WHERE id = ?1",
+        )
+        .bind(id)
+        .execute(&state.db)
+        .await?;
         let existing = fetch_task(&state, id).await?;
         dispatch_task_or_error(&state, &existing, None).await?;
         return Ok(ApiResponse::ok(fetch_task(&state, id).await?));
@@ -1212,7 +1222,8 @@ pub async fn update_task_status(
     if payload.task_status == crate::status::PENDING {
         sqlx::query(
             "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL,
-                locate_retry_count = 0, updated_at = ?3
+                locate_retry_count = 0, waypoint_retry_point = NULL, waypoint_retry_count = 0,
+                updated_at = ?3
              WHERE id = ?4",
         )
         .bind(&payload.task_status)
