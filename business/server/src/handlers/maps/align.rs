@@ -42,10 +42,17 @@ pub struct AlignMapRequest {
 
 /// 把中台「已发布」的一版地图对齐进业务库（幂等）。
 ///
-/// 三条分支，按优先级：
+/// 按优先级：
 /// 1. 业务库已有 `source_id` 相同的行 → 什么都不做（重复通知）；
-/// 2. 能认回「同一张本体图」的业务行 → 原地更新中台链接 / 版本 / 包元数据 / 状态；
-/// 3. 认不回来 → 新建一行（命名沿用中台图名，园区按 `parkCode` 反查）。
+/// 2. 认回「同一张本体图」的业务行，而它现在指的版本**还活着（仍已发布）** →
+///    **绝不改写它**：引用它的路线 / 园区基线 / 任务保持原样，这一版**另起一行**；
+/// 3. 认回的那一行已经指向**死链接**（中台删了 / 归档了）→ 原地升级，id 不变；
+/// 4. 完全认不回来 → 新建一行（园区按 `parkCode` 反查）。
+///
+/// 第 2 条是现场口径（2026-11-29）：中台同一张本体图有两条都已发布的记录
+/// （`2026_11_27_09_54_17` v1.0 与改名后的 `..._1` v1.1），业务平台要**各占一行**，
+/// 而且「之前引用 v1.0 的路线不能被自动改到 v1.1」。以前的「跟着最新版原地覆盖」
+/// 会悄悄把引用改掉，这里不再这么做。
 pub async fn apply_align_map(
     state: &AppState,
     payload: &AlignMapRequest,
@@ -56,8 +63,18 @@ pub async fn apply_align_map(
 
     // 中台才是地图主库：元数据一律以中台这一行为准，不接受调用方传值。
     let backend = backend_pool(state).await?;
-    let source = fetch_backend_map(&backend, payload.map_id).await?;
+    let result = align_with_zentai(state, &backend, payload).await;
     backend.close().await;
+    result
+}
+
+/// [`apply_align_map`] 的实现：需要中台连接，用来判断「业务行现在指的那条中台记录还活着吗」。
+async fn align_with_zentai(
+    state: &AppState,
+    backend: &SqlitePool,
+    payload: &AlignMapRequest,
+) -> Result<Value, AppError> {
+    let source = fetch_backend_map(backend, payload.map_id).await?;
     let Some(source) = source else {
         return Err(AppError::NotFound(format!(
             "中台地图 #{} 不存在（可能已被删除）",
@@ -80,7 +97,6 @@ pub async fn apply_align_map(
         .filter(|value| !value.is_empty())
         .unwrap_or(ingest::ROBOT_MAP_VERSION)
         .to_string();
-    let timestamp = now();
 
     // 包落一份到业务侧（预览 / `下发地图` 都用它）；中台包读不到时沿用相对路径。
     let (file_path, map_hash) = localize_package(state, &source).await;
@@ -120,7 +136,12 @@ pub async fn apply_align_map(
         note: &note,
     };
 
-    // 2) 认回同一张本体图的业务行：原地换链接，路线 / 基线 / 任务引用不变
+    // 2) 认回同一张本体图的业务行
+    //
+    // 关键分叉：那一行现在指的版本还活着吗？
+    // - 还活着（仍「已发布」）→ **不动它**：引用它的路线 / 园区基线 / 任务保持原样，
+    //   这一版另起一行（中台两条已发布记录 → 业务平台两行）；
+    // - 已经死掉（中台删了 / 归档了）→ 原地升级，免得路线引用一张中台已经不存在的图。
     if let Some(map_id) = find_same_body_row(
         state,
         source.device_code.as_deref(),
@@ -129,6 +150,23 @@ pub async fn apply_align_map(
     )
     .await?
     {
+        if links_to_another_published_version(state, backend, &map_id, &source_id).await? {
+            let (new_map_id, _) = insert_aligned_row(state, &published, Some(&map_id)).await?;
+            tracing::info!(
+                "中台地图 #{}（{version}）与业务地图 {map_id} 是同一张本体图的不同已发布版本：\
+                 新增业务地图 {new_map_id}（原行与引用不动）",
+                source.id
+            );
+            return Ok(json!({
+                "mapId": new_map_id,
+                "siblingOf": map_id,
+                "sourceId": source_id,
+                "version": version,
+                "created": true,
+                "updated": false,
+                "reason": "同一张本体图另有一版仍已发布，新增一行",
+            }));
+        }
         published.write_onto(state, &map_id).await?;
         tracing::info!(
             "中台地图 #{}（{version}）已对齐到业务地图 {map_id}（原地更新，引用不变）",
@@ -143,113 +181,8 @@ pub async fn apply_align_map(
         }));
     }
 
-    // 3) 业务库里完全没有这张图：按导入新建一行
-    let map_id = format!("ROS-MAP-{source_id}@{version}");
-    let frame_id = source
-        .frame_id
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| format!("ros_map_{source_id} / 局部米制"));
-    let crs = source
-        .crs
-        .clone()
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "ROS map_server / 局部 ENU".to_string());
-    // 本体目录名：包名能对上已登记的本体目录就沿用，避免导入出一张本体上没有的图
-    let source_ref =
-        crate::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref()).await?;
-    let already: Option<String> = sqlx::query_scalar("SELECT id FROM map_versions WHERE id = ?1")
-        .bind(&map_id)
-        .fetch_optional(&state.db)
-        .await?;
-    if already.is_some() {
-        // 极端情况：id 被别的记录占了（同名同版本的另一张中台图）——只补中台链接
-        sqlx::query(
-            "UPDATE map_versions SET source_id = ?1, status = '已发布', note = ?2 WHERE id = ?3",
-        )
-        .bind(&source_id)
-        .bind(&note)
-        .bind(&map_id)
-        .execute(&state.db)
-        .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO map_versions (id, park_id, device_code, map_name, version, frame_id, crs,
-                origin, resolution, floors, road_count, no_go_count, status, map_hash, map_width,
-                map_height, note, published_at, created_at, source, source_id, file_name,
-                file_path, file_size, source_ref)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '已发布', ?13, ?14,
-                ?15, ?16, ?17, ?18, 'backend', ?19, ?20, ?21, ?22, ?23)",
-        )
-        .bind(&map_id)
-        .bind(park_id)
-        .bind(
-            source
-                .device_code
-                .as_deref()
-                .map(str::trim)
-                .filter(|value| !value.is_empty()),
-        )
-        .bind(&source.map_name)
-        .bind(&version)
-        .bind(&frame_id)
-        .bind(&crs)
-        .bind(
-            source
-                .map_origin
-                .clone()
-                .unwrap_or_else(|| "0.0, 0.0, 0.0".to_string()),
-        )
-        .bind(
-            source
-                .resolution
-                .clone()
-                .unwrap_or_else(|| "0.05 m/px".to_string()),
-        )
-        .bind(source.floors.clone().unwrap_or_else(|| "1F".to_string()))
-        .bind(source.road_count.unwrap_or(0))
-        .bind(source.nogo_count.unwrap_or(0))
-        .bind(&map_hash)
-        .bind(source.map_width)
-        .bind(source.map_height)
-        .bind(&note)
-        .bind(
-            source
-                .publish_time
-                .clone()
-                .unwrap_or_else(|| timestamp.clone()),
-        )
-        .bind(&timestamp)
-        .bind(&source_id)
-        .bind(&source.file_name)
-        .bind(&file_path)
-        .bind(source.file_size)
-        .bind(&source_ref)
-        .execute(&state.db)
-        .await?;
-    }
-
-    // 园区还没有基线时顺手绑上：否则这张图发布了、园区页照样是「还没有绑定任何地图」
-    let bound = match park_id {
-        Some(park_id) => {
-            let updated = sqlx::query(
-                "UPDATE parks SET map_version_id = ?1, map_status = '已标定', updated_at = ?2
-                 WHERE id = ?3 AND map_version_id IS NULL",
-            )
-            .bind(&map_id)
-            .bind(&timestamp)
-            .bind(park_id)
-            .execute(&state.db)
-            .await?
-            .rows_affected();
-            updated > 0
-        }
-        None => false,
-    };
-    tracing::info!(
-        "中台地图 #{}（{version}）已作为新地图 {map_id} 导入业务库（绑定园区基线：{bound}）",
-        source.id
-    );
+    // 3) 业务库里完全没有这张图：新增一行
+    let (map_id, bound) = insert_aligned_row(state, &published, None).await?;
     Ok(json!({
         "mapId": map_id,
         "sourceId": source_id,
@@ -322,27 +255,219 @@ impl PublishedVersion<'_> {
     }
 }
 
+/// 同一张本体图上已有的业务行，给新增行继承用的几列。
+#[derive(Debug, sqlx::FromRow)]
+struct SiblingRow {
+    park_id: Option<i64>,
+    device_code: Option<String>,
+    source_ref: Option<String>,
+    owner_user_id: Option<i64>,
+}
+
+/// 给这一版**新增一行**业务地图（不动任何已有行）。
+///
+/// 返回（业务地图 id，是否顺手绑成了园区基线）。
+///
+/// `sibling`：同一张本体图上已有的业务行，用来继承园区 / 上报设备 / 归属人 /
+/// 本体目录名（`source_ref` 是「下发地图写回本体哪个目录」的唯一依据，不能丢）。
+async fn insert_aligned_row(
+    state: &AppState,
+    published: &PublishedVersion<'_>,
+    sibling: Option<&str>,
+) -> Result<(String, bool), AppError> {
+    let source = published.source;
+    let source_id = published.source_id;
+    let version = published.version;
+    let map_id = format!("ROS-MAP-{source_id}@{version}");
+    let timestamp = now();
+
+    let already: Option<String> = sqlx::query_scalar("SELECT id FROM map_versions WHERE id = ?1")
+        .bind(&map_id)
+        .fetch_optional(&state.db)
+        .await?;
+    if already.is_some() {
+        // 极端情况：id 已被占（同一中台 id 的重复记录）——只补链接与状态，不重复插入
+        sqlx::query(
+            "UPDATE map_versions SET source_id = ?1, status = '已发布', note = ?2 WHERE id = ?3",
+        )
+        .bind(source_id)
+        .bind(published.note)
+        .bind(&map_id)
+        .execute(&state.db)
+        .await?;
+        return Ok((map_id, false));
+    }
+
+    let sibling_row: Option<SiblingRow> = match sibling {
+        Some(id) => {
+            sqlx::query_as(
+                "SELECT park_id, device_code, source_ref, owner_user_id FROM map_versions
+                 WHERE id = ?1",
+            )
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?
+        }
+        None => None,
+    };
+    let sibling_row = sibling_row.unwrap_or(SiblingRow {
+        park_id: None,
+        device_code: None,
+        source_ref: None,
+        owner_user_id: None,
+    });
+    let park_id = published.park_id.or(sibling_row.park_id);
+    let device_code = source
+        .device_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or(sibling_row.device_code);
+    // 本体目录名：先继承同一张本体图那行，再按包名去业务库里认一次
+    let source_ref = match sibling_row.source_ref.map(|value| value.trim().to_string()) {
+        Some(value) if !value.is_empty() => Some(value),
+        _ => {
+            crate::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref()).await?
+        }
+    };
+    let frame_id = source
+        .frame_id
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| format!("ros_map_{source_id} / 局部米制"));
+    let crs = source
+        .crs
+        .clone()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "ROS map_server / 局部 ENU".to_string());
+
+    sqlx::query(
+        "INSERT INTO map_versions (id, park_id, device_code, map_name, version, frame_id, crs,
+            origin, resolution, floors, road_count, no_go_count, status, map_hash, map_width,
+            map_height, note, published_at, created_at, source, source_id, file_name,
+            file_path, file_size, owner_user_id, source_ref)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, '已发布', ?13, ?14,
+            ?15, ?16, ?17, ?18, 'backend', ?19, ?20, ?21, ?22, ?23, ?24)",
+    )
+    .bind(&map_id)
+    .bind(park_id)
+    .bind(device_code)
+    .bind(&source.map_name)
+    .bind(version)
+    .bind(&frame_id)
+    .bind(&crs)
+    .bind(
+        source
+            .map_origin
+            .clone()
+            .unwrap_or_else(|| "0.0, 0.0, 0.0".to_string()),
+    )
+    .bind(
+        source
+            .resolution
+            .clone()
+            .unwrap_or_else(|| "0.05 m/px".to_string()),
+    )
+    .bind(source.floors.clone().unwrap_or_else(|| "1F".to_string()))
+    .bind(source.road_count.unwrap_or(0))
+    .bind(source.nogo_count.unwrap_or(0))
+    .bind(published.map_hash)
+    .bind(source.map_width)
+    .bind(source.map_height)
+    .bind(published.note)
+    .bind(
+        source
+            .publish_time
+            .clone()
+            .unwrap_or_else(|| timestamp.clone()),
+    )
+    .bind(&timestamp)
+    .bind(source_id)
+    .bind(&source.file_name)
+    .bind(published.file_path)
+    .bind(source.file_size)
+    .bind(sibling_row.owner_user_id)
+    .bind(&source_ref)
+    .execute(&state.db)
+    .await?;
+
+    // 园区还没有基线时顺手绑上：新园区不会因为「图发布了但没人绑」而一直空着。
+    // 已经有基线的园区**绝不替换**（园区基线是运维选的，不是这里能改的）。
+    let bound = match park_id {
+        Some(park_id) => {
+            let updated = sqlx::query(
+                "UPDATE parks SET map_version_id = ?1, map_status = '已标定', updated_at = ?2
+                 WHERE id = ?3 AND map_version_id IS NULL",
+            )
+            .bind(&map_id)
+            .bind(&timestamp)
+            .bind(park_id)
+            .execute(&state.db)
+            .await?
+            .rows_affected();
+            updated > 0
+        }
+        None => false,
+    };
+    tracing::info!(
+        "中台地图 #{source_id}（{version}）已作为新地图 {map_id} 进入业务库（园区基线：{bound}）"
+    );
+    Ok((map_id, bound))
+}
+
+/// 业务行现在指的版本是否**仍然是中台的「已发布」记录**（且不是这一版）。
+///
+/// 是 → 这一版另起一行，别去改动一条还在被引用、而且仍然有效的版本；
+/// 否（空 / 中台删了 / 中台归档了）→ 允许原地升级。
+async fn links_to_another_published_version(
+    state: &AppState,
+    backend: &SqlitePool,
+    map_id: &str,
+    candidate_id: &str,
+) -> Result<bool, AppError> {
+    let current: Option<Option<String>> =
+        sqlx::query_scalar("SELECT source_id FROM map_versions WHERE id = ?1")
+            .bind(map_id)
+            .fetch_optional(&state.db)
+            .await?;
+    let Some(Some(current)) = current else {
+        return Ok(false);
+    };
+    let current = current.trim();
+    if current.is_empty() || current == candidate_id {
+        return Ok(false);
+    }
+    let Ok(current_id) = current.parse::<i64>() else {
+        return Ok(false);
+    };
+    let row: Option<(String, i64)> =
+        sqlx::query_as("SELECT map_status, is_deleted FROM dog_map WHERE id = ?1")
+            .bind(current_id)
+            .fetch_optional(backend)
+            .await?;
+    Ok(matches!(row, Some((status, 0)) if status.trim() == "已发布"))
+}
+
 /// 自愈：中台已发布、业务库却没有对应行的情况。
 ///
 /// 覆盖三类遗漏：发布通知没送到（信道重连 / 业务平台重启）、本功能上线前就已经
 /// 派生发布过的存量数据、业务平台库里被手工改过 `source_id` 的行。
-/// 由 `sync_map_statuses`（启动 + 每 30s + 拉地图列表时）顺手跑，**只做认得回的那一半**：
-/// 业务库完全没有这张图时不在这里新建——那种要向人确认园区，是 `import-backend`
-/// 与 [`apply_align_map`] 分支 3 的语义。
+/// 由 `sync_map_statuses`（启动 + 每 30s + 拉地图列表时）顺手跑。
 ///
-/// ⚠️ **同一张本体图可能有多条「已发布」的中台记录**（中台按「名字 + 设备」认图，
-/// 改名上传就成了另一条：现场 `2026_11_27_09_54_17` 与 `2026_11_27_09_54_17_1`
-/// 都停在已发布）。所以两条约束不能松：
-/// 1. 候选按**发布时间倒序**处理，最新那一版先占住业务行；
-/// 2. 只允许**向前**走：业务行当前的链接仍指一条已发布记录、而且比这一版**更新**时就不动它。
-///    不能放宽成「指向任何仍已发布的记录就跳过」——那样已经在旧版上的行永远追不上新发布
-///    的那一版（2026-11-29 现场：行停在 v1.0，v1.1 发布了却进不来）；
-///    也不能收紧成「不管新旧都改」——那就是每 30s 在两版之间翻来翻去（同一现场实测）。
+/// 口径与 [`apply_align_map`] 完全一致：
+/// - 业务行指的是**另一条仍已发布**的中台记录 → 这一版**新增一行**，不动那条（引用它的
+///   路线不能被悄悄改版本）；
+/// - 业务行指的是**死链接**（中台删了 / 归档了）→ 原地升级，id 不变；
+/// - 认不回来（业务库里根本没有这张本体图）→ **不新建**：那种要向人确认园区，
+///   是 `import-backend` 的语义。
+///
+/// 候选按发布时间倒序处理，只影响「多个候选同时抢一条死链接行」时谁先接管（最新的先）。
 ///
 /// 返回修掉的行数；任何失败只记日志，不影响地图列表本身。
 pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePool) -> usize {
-    let candidates: Vec<(i64, Option<String>)> = match sqlx::query_as(
-        "SELECT id, publish_time FROM dog_map
+    let candidates: Vec<(i64,)> = match sqlx::query_as(
+        "SELECT id FROM dog_map
          WHERE is_deleted = 0 AND map_status = '已发布'
            AND device_code IS NOT NULL AND TRIM(device_code) <> ''
          ORDER BY COALESCE(publish_time, '') DESC, id DESC",
@@ -359,11 +484,6 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
     if candidates.is_empty() {
         return 0;
     }
-    // 已发布的 id → 发布时间：判断「业务行现在指的这版是不是比候选更新」
-    let published: std::collections::HashMap<String, String> = candidates
-        .iter()
-        .map(|(id, publish_time)| (id.to_string(), publish_time.clone().unwrap_or_default()))
-        .collect();
     let known: Vec<(String,)> = match sqlx::query_as(
         "SELECT source_id FROM map_versions
          WHERE source_id IS NOT NULL AND TRIM(source_id) <> ''",
@@ -380,12 +500,11 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
     let known: std::collections::HashSet<String> = known.into_iter().map(|(id,)| id).collect();
 
     let mut healed = 0_usize;
-    for (id, publish_time) in candidates {
+    for (id,) in candidates {
         if known.contains(&id.to_string()) {
             continue;
         }
-        let publish_time = publish_time.unwrap_or_default();
-        match heal_one(state, backend, id, &publish_time, &published).await {
+        match heal_one(state, backend, id).await {
             Ok(true) => healed += 1,
             Ok(false) => {}
             Err(error) => tracing::warn!("补对齐中台地图 #{id} 失败: {error}"),
@@ -395,21 +514,11 @@ pub(crate) async fn heal_published_versions(state: &AppState, backend: &SqlitePo
 }
 
 /// 单张地图的补对齐：中台这一版 → 认回同一张本体图的业务行（没有就放弃）。
-///
-/// `publish_time`：中台这一版的发布时间；`published`：已发布 id → 发布时间。
-/// 业务行当前的链接还是**更新**的一版已发布记录时直接放弃（只向前走，见
-/// `heal_published_versions` 的两条规则）。
-async fn heal_one(
-    state: &AppState,
-    backend: &SqlitePool,
-    id: i64,
-    publish_time: &str,
-    published: &std::collections::HashMap<String, String>,
-) -> Result<bool, AppError> {
+async fn heal_one(state: &AppState, backend: &SqlitePool, id: i64) -> Result<bool, AppError> {
     let Some(source) = fetch_backend_map(backend, id).await? else {
         return Ok(false);
     };
-    let Some(map_id) = find_same_body_row(
+    let Some(sibling) = find_same_body_row(
         state,
         source.device_code.as_deref(),
         &source.map_name,
@@ -419,18 +528,6 @@ async fn heal_one(
     else {
         return Ok(false);
     };
-    let current: Option<Option<String>> =
-        sqlx::query_scalar("SELECT source_id FROM map_versions WHERE id = ?1")
-            .bind(&map_id)
-            .fetch_optional(&state.db)
-            .await?;
-    let current = current.flatten().unwrap_or_default();
-    if let Some(current_time) = published.get(current.trim())
-        && current_time.as_str() >= publish_time
-    {
-        // 这一行指向的已发布版本不比候选旧：不动它（只向前走，避免两版已发布时来回翻）
-        return Ok(false);
-    }
     let version = source
         .map_version
         .as_deref()
@@ -443,7 +540,7 @@ async fn heal_one(
     let park_id = resolve_park_id(state, source.park_code.as_deref()).await?;
     let park_label = park_label(state, park_id).await?;
     let note = format!("中台地图 #{id}（{version}）已发布版本补对齐 · 园区：{park_label}");
-    PublishedVersion {
+    let published = PublishedVersion {
         source: &source,
         source_id: &source_id,
         version: &version,
@@ -451,10 +548,18 @@ async fn heal_one(
         map_hash: map_hash.as_deref(),
         park_id,
         note: &note,
+    };
+
+    if links_to_another_published_version(state, backend, &sibling, &source_id).await? {
+        // 那条行还指着一版有效的已发布记录：这一版另起一行，原行（及其路线）不动
+        let (new_map_id, _) = insert_aligned_row(state, &published, Some(&sibling)).await?;
+        tracing::info!(
+            "中台地图 #{id}（{version}）补对齐为新业务地图 {new_map_id}（同一本体图另有一版已发布，{sibling} 不动）"
+        );
+        return Ok(true);
     }
-    .write_onto(state, &map_id)
-    .await?;
-    tracing::info!("中台地图 #{id}（{version}）已补对齐到业务地图 {map_id}");
+    published.write_onto(state, &sibling).await?;
+    tracing::info!("中台地图 #{id}（{version}）已补对齐到业务地图 {sibling}");
     Ok(true)
 }
 

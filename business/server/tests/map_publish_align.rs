@@ -171,26 +171,47 @@ async fn insert_zentai_map(
 }
 
 /// 业务库里「本体回传」的一行（开发板/现场 ingest 写出来的形状）。
-async fn insert_robot_row(state: &AppState, id: &str, source_id: &str, status: &str, park_id: i64) {
+///
+/// `map_name` 同时决定 `file_name` / `source_ref`（本体目录名）——现场这三者就是同一个
+/// 本体目录名；要模拟「中台改过名但仍指向同一个包」的图，用 `set_zentai_file_name` 单独改中台那一侧。
+async fn insert_robot_row(
+    state: &AppState,
+    id: &str,
+    source_id: &str,
+    status: &str,
+    park_id: i64,
+    map_name: &str,
+) {
     sqlx::query(
         "INSERT INTO map_versions (id, park_id, device_code, map_name, version, frame_id, crs,
             origin, resolution, floors, road_count, no_go_count, status, map_hash, map_width,
             map_height, note, published_at, created_at, source, source_id, file_name, file_path,
             file_size, source_ref)
-         VALUES (?1, ?2, 'RD-TEST-1', '2026_11_27_09_54_17_1', 'v1.0', 'ros_map_100 / 局部米制',
+         VALUES (?1, ?2, 'RD-TEST-1', ?5, 'v1.0', 'ros_map_100 / 局部米制',
             'ROS map_server / 局部 ENU', '-1.0, -2.0, 0.0', '0.05 m/px', '1F', 0, 0, ?3,
             'hash-100', 1088, 940, '机器人建图自动回传 · 中台 dog_map #100',
             '2026-11-27 10:00:00', '2026-11-27 09:56:00', 'robot-mapping', ?4,
-            '2026_11_27_09_54_17_1.zip', 'maps/robot.zip', 1024,
-            '/ota/alg_data/map/history_map/2026_11_27_09_54_17_1')",
+            ?5 || '.zip', 'maps/robot.zip', 1024,
+            '/ota/alg_data/map/history_map/' || ?5)",
     )
     .bind(id)
     .bind(park_id)
     .bind(status)
     .bind(source_id)
+    .bind(map_name)
     .execute(&state.db)
     .await
     .expect("插入业务地图失败");
+}
+
+/// 中台那一版的包名（决定本体目录名）：现场一个本体目录上的两版共用同一个 zip。
+async fn set_zentai_file_name(pool: &sqlx::SqlitePool, id: i64, file_name: &str) {
+    sqlx::query("UPDATE dog_map SET file_name = ?1 WHERE id = ?2")
+        .bind(file_name)
+        .bind(id)
+        .execute(pool)
+        .await
+        .expect("改中台包名失败");
 }
 
 fn align(map_id: i64) -> AlignMapRequest {
@@ -205,7 +226,15 @@ fn align(map_id: i64) -> AlignMapRequest {
 async fn published_derived_version_is_aligned_onto_the_same_business_row() {
     let (state, _db) = test_state().await;
     // 父版本 v1.0：本体回传入库，中台发布后已被归档（状态同步会把它改成「已归档」）
-    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+    insert_robot_row(
+        &state,
+        "ROS-MAP-100@v1.0",
+        "100",
+        "已归档",
+        1,
+        "2026_11_27_09_54_17_1",
+    )
+    .await;
     // 园区基线 + 路线都钉在这一行上
     sqlx::query("UPDATE parks SET map_version_id = 'ROS-MAP-100@v1.0' WHERE id = 1")
         .execute(&state.db)
@@ -414,7 +443,15 @@ async fn alignment_rejects_unpublished_versions() {
 #[tokio::test]
 async fn status_sync_heals_a_published_version_that_never_reached_the_business_db() {
     let (state, _db) = test_state().await;
-    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+    insert_robot_row(
+        &state,
+        "ROS-MAP-100@v1.0",
+        "100",
+        "已归档",
+        1,
+        "2026_11_27_09_54_17_1",
+    )
+    .await;
     let zentai = fake_zentai(&state).await;
     insert_zentai_map(
         &zentai,
@@ -539,7 +576,15 @@ async fn alignment_recognises_an_imported_parent_row_by_its_body_directory() {
 #[tokio::test]
 async fn alignment_follows_the_zentai_map_name() {
     let (state, _db) = test_state().await;
-    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+    insert_robot_row(
+        &state,
+        "ROS-MAP-100@v1.0",
+        "100",
+        "已归档",
+        1,
+        "2026_11_27_09_54_17",
+    )
+    .await;
     let zentai = fake_zentai(&state).await;
     insert_zentai_map(
         &zentai,
@@ -552,6 +597,8 @@ async fn alignment_follows_the_zentai_map_name() {
         "hash-200",
     )
     .await;
+    // 名字被改过，包还是同一个本体目录的包
+    set_zentai_file_name(&zentai, 200, "2026_11_27_09_54_17.zip").await;
     zentai.close().await;
 
     apply_align_map(&state, &align(200)).await.expect("应对齐");
@@ -568,15 +615,23 @@ async fn alignment_follows_the_zentai_map_name() {
 
 /// 同一张本体图有**两条都已发布**的中台记录（中台按「名字 + 设备」认图，改名上传就成了
 /// 另一条：现场 `2026_11_27_09_54_17` v1.0 与 `2026_11_27_09_54_17_1` v1.1 都停在已发布）。
-/// 自愈必须收敛到**最新发布**的那一版，并且**不能每 30s 在两版之间翻来翻去**
-/// （2026-11-29 上线后现场实测到的抖动）。
+///
+/// 口径：**一版一行**。业务行原来指的那条中台记录已经死了（被删 / 归档）时，最新的那版
+/// 接管这一行（引用它的路线/基线不用改），其余已发布版本各自新增一行；再扫也不会翻来翻去。
 #[tokio::test]
-async fn two_published_versions_do_not_flap_the_business_row() {
+async fn published_siblings_each_get_their_own_row() {
     let (state, _db) = test_state().await;
-    insert_robot_row(&state, "ROS-MAP-100@v1.0", "100", "已归档", 1).await;
+    insert_robot_row(
+        &state,
+        "ROS-MAP-100@v1.0",
+        "100",
+        "已归档",
+        1,
+        "2026_11_27_09_54_17",
+    )
+    .await;
 
     let zentai = fake_zentai(&state).await;
-    // v1.0：老名字，先发布
     insert_zentai_map(
         &zentai,
         810,
@@ -588,11 +643,11 @@ async fn two_published_versions_do_not_flap_the_business_row() {
         "hash-810",
     )
     .await;
-    sqlx::query("UPDATE dog_map SET publish_time = '2026-11-29 14:47:18' WHERE id = 810")
-        .execute(&zentai)
-        .await
-        .unwrap();
-    // v1.1：改名成 ..._1，后发布
+    sqlite_query(
+        &zentai,
+        "UPDATE dog_map SET publish_time = '2026-11-29 14:47:18' WHERE id = 810",
+    )
+    .await;
     insert_zentai_map(
         &zentai,
         820,
@@ -609,9 +664,11 @@ async fn two_published_versions_do_not_flap_the_business_row() {
         "UPDATE dog_map SET publish_time = '2026-11-29 15:27:38' WHERE id = 820",
     )
     .await;
+    // 现场这两条记录共用同一个包（只是名字被改过）：本体目录名仍然是 ..._17
+    set_zentai_file_name(&zentai, 820, "2026_11_27_09_54_17.zip").await;
     zentai.close().await;
 
-    // 连扫三次：第一次收敛到最新发布的 v1.1，之后不能再变
+    // 连扫三次：死链接那一行被最新的 v1.1 接管，v1.0 另起一行，之后不再变化
     for round in 0..3 {
         robodog_ops_server::handlers::maps::sync_map_statuses(&state)
             .await
@@ -622,42 +679,190 @@ async fn two_published_versions_do_not_flap_the_business_row() {
         .fetch_one(&state.db)
         .await
         .unwrap();
-        assert_eq!(row.0, "820", "第 {round} 轮应停在最新发布的 v1.1: {row:?}");
+        assert_eq!(row.0, "820", "第 {round} 轮：死链接由最新版接管: {row:?}");
         assert_eq!(row.1, "v1.1");
+        let rows: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM map_versions WHERE device_code = 'RD-TEST-1'")
+                .fetch_one(&state.db)
+                .await
+                .unwrap();
+        assert_eq!(rows, 2, "第 {round} 轮：两条已发布版本各占一行: {row:?}");
     }
 
-    // 两条中台记录都在，但业务库里同一张本体图仍然只有一行
-    let rows: i64 =
-        sqlx::query_scalar("SELECT COUNT(*) FROM map_versions WHERE device_code = 'RD-TEST-1'")
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
-    assert_eq!(rows, 1);
+    // 旧版本那一行确实存在，指向中台 #810
+    let older: (String, String, Option<i64>) = sqlx::query_as(
+        "SELECT map_name, version, park_id FROM map_versions WHERE source_id = '810'",
+    )
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(older.0, "2026_11_27_09_54_17");
+    assert_eq!(older.1, "v1.0");
+    assert_eq!(older.2, Some(1), "园区跟着同一张本体图走");
+}
 
-    // 行停在**旧的**已发布版本上（现场 2026-11-29 就是这个状态：v1.0 已发布、v1.1 也发布了）：
-    // 允许向前追到最新一版，但推上去之后不能再回头
+/// **引用某版地图的路线不能被自动改版本**：业务行已经指向一条仍「已发布」的记录时，
+/// 后来的新版本只能**新增一行**，绝不能把这行（以及引用它的路线）改写过去。
+#[tokio::test]
+async fn a_row_linked_to_a_published_version_is_never_rewritten() {
+    let (state, _db) = test_state().await;
+    // 业务行指向中台 #810（v1.0），并已被路线引用
+    insert_robot_row(
+        &state,
+        "ROS-MAP-810@v1.0",
+        "810",
+        "已发布",
+        1,
+        "2026_11_27_09_54_17",
+    )
+    .await;
     sqlx::query(
-        "UPDATE map_versions SET source_id = '810', version = 'v1.0' WHERE id = 'ROS-MAP-100@v1.0'",
+        "UPDATE routes SET map_version_id = 'ROS-MAP-810@v1.0' WHERE route_code = 'RT-001'",
     )
     .execute(&state.db)
     .await
     .unwrap();
+
+    let zentai = fake_zentai(&state).await;
+    insert_zentai_map(
+        &zentai,
+        810,
+        "2026_11_27_09_54_17",
+        "v1.0",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-810",
+    )
+    .await;
+    sqlite_query(
+        &zentai,
+        "UPDATE dog_map SET publish_time = '2026-11-29 14:47:18' WHERE id = 810",
+    )
+    .await;
+    insert_zentai_map(
+        &zentai,
+        820,
+        "2026_11_27_09_54_17_1",
+        "v1.1",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-820",
+    )
+    .await;
+    sqlite_query(
+        &zentai,
+        "UPDATE dog_map SET publish_time = '2026-11-29 15:27:38' WHERE id = 820",
+    )
+    .await;
+    // 现场这两条记录共用同一个包（只是名字被改过）：本体目录名仍然是 ..._17
+    set_zentai_file_name(&zentai, 820, "2026_11_27_09_54_17.zip").await;
+    zentai.close().await;
+
     for round in 0..3 {
         robodog_ops_server::handlers::maps::sync_map_statuses(&state)
             .await
             .expect("状态同步不应失败");
-        let row: (String, String) = sqlx::query_as(
-            "SELECT source_id, version FROM map_versions WHERE id = 'ROS-MAP-100@v1.0'",
+        let row: (String, String, String) = sqlx::query_as(
+            "SELECT map_name, version, source_id FROM map_versions WHERE id = 'ROS-MAP-810@v1.0'",
         )
         .fetch_one(&state.db)
         .await
         .unwrap();
         assert_eq!(
-            row.0, "820",
-            "第 {round} 轮应追到最新发布的 v1.1 并停住: {row:?}"
+            row,
+            (
+                "2026_11_27_09_54_17".to_string(),
+                "v1.0".to_string(),
+                "810".to_string()
+            ),
+            "第 {round} 轮：已发布版本上的行不许被改写"
         );
-        assert_eq!(row.1, "v1.1");
     }
+    // 新版本自己被建成新行，路线依旧挂在 v1.0 上
+    let newer: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM map_versions WHERE source_id = '820'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(newer, 1, "新发布的 v1.1 应该另起一行");
+    let route_map: Option<String> =
+        sqlx::query_scalar("SELECT map_version_id FROM routes WHERE route_code = 'RT-001'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(
+        route_map.as_deref(),
+        Some("ROS-MAP-810@v1.0"),
+        "路线引用不变"
+    );
+}
+
+/// 中台「发布」通知同一套口径：发布 v1.1 不会把引用 v1.0 的那一行改掉。
+#[tokio::test]
+async fn publishing_a_sibling_version_adds_a_row_instead_of_stealing() {
+    let (state, _db) = test_state().await;
+    insert_robot_row(
+        &state,
+        "ROS-MAP-810@v1.0",
+        "810",
+        "已发布",
+        1,
+        "2026_11_27_09_54_17",
+    )
+    .await;
+
+    let zentai = fake_zentai(&state).await;
+    insert_zentai_map(
+        &zentai,
+        810,
+        "2026_11_27_09_54_17",
+        "v1.0",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-810",
+    )
+    .await;
+    insert_zentai_map(
+        &zentai,
+        820,
+        "2026_11_27_09_54_17_1",
+        "v1.1",
+        "已发布",
+        "RD-TEST-1",
+        "PK-001",
+        "hash-820",
+    )
+    .await;
+    // 现场两条记录共用同一个包（v1.1 只是改了名字）：本体目录名仍是 ..._17
+    set_zentai_file_name(&zentai, 820, "2026_11_27_09_54_17.zip").await;
+    zentai.close().await;
+
+    let data = apply_align_map(&state, &align(820)).await.expect("应对齐");
+    assert_eq!(data["mapId"].as_str(), Some("ROS-MAP-820@v1.1"));
+    assert_eq!(data["siblingOf"].as_str(), Some("ROS-MAP-810@v1.0"));
+    assert_eq!(data["created"].as_bool(), Some(true));
+
+    let old: (String, String) =
+        sqlx::query_as("SELECT version, map_name FROM map_versions WHERE id = 'ROS-MAP-810@v1.0'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(old, ("v1.0".to_string(), "2026_11_27_09_54_17".to_string()));
+
+    // 幂等：再通知一次不再新增
+    let again = apply_align_map(&state, &align(820))
+        .await
+        .expect("重复通知应成功");
+    assert_eq!(again["created"].as_bool(), Some(false));
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM map_versions WHERE device_code = 'RD-TEST-1'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert_eq!(rows, 2);
 }
 
 async fn sqlite_query(pool: &sqlx::SqlitePool, sql: &str) {
