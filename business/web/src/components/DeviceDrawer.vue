@@ -785,9 +785,6 @@ async function emergencyStop() {
             </div>
 
             <div class="link-tools">
-              <span class="muted">
-                本体连不上、状态迟迟不刷新时可重建客户端到本体的连接；不会改动本体、任务或遥控器。
-              </span>
               <button class="btn sm" :disabled="!canReconnect || busy" @click="reconnectBody">
                 <AppIcon name="refresh" />重连本体链路
               </button>
