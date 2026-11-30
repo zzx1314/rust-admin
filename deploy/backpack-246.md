@@ -558,12 +558,55 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261130-1134
 /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
 
+## 4.10 2026-11-30 傍晚：设备客户端「起步看门狗」（任务受理了却不动底盘）
+
+现场反馈：平台派单后**定位已经准确、手柄也能看到任务地图**，但狗不开始执行，尾巴灯是**蓝的**
+（= 普通遥控模式、不是 SDK 任务色）；此时在平台上点一次「暂停」再点「继续」，立刻变绿运动。
+
+判读：`5000 kind=4` 已被受理（`5001` 回了 `task_id`）、`4030` 载图定位也成功了，卡的是**本体没把
+这条任务接上**——`5009` 里要么根本没有它，要么 `lifecycle/stage` 停在
+`pending` / `patrol.preparing` / `patrol.localizing` / `patrol.capturing_origin`，底盘一次都没被驱动
+（与 `pump` 里「`pending_task` 期间底盘未驱动、尾巴灯非任务色」同一判据）。人工「暂停 → 继续」
+之所以好使，是 `5006` 会让本体重新驱动当前任务（若平台当时 `robot_task_id` 为空，那次「继续」
+按 `!resumable` 走的是**整条重新下发**，还会补发一发 `1302 cmd=62` 切导航模式）。
+
+客户端改法（把人工解法自动化 + 不再无声挂住）：
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | `create_patrol_task` 加起步看门狗：`5000` 受理后 `START_STALL_GRACE`（60 s）还没驱动底盘、且本体**不在**重定位（`loc=121` / 状态不新鲜）时，自动补一对 `5004 → 5006`（一条任务只补一次）；`START_STALL_TIMEOUT`（150 s）仍不动则返回带 `5009 lifecycle/stage` + `task_state` + `loc` 的结论。补过之后 `PENDING_TIMEOUT` 不再抢在前面判死 | — |
+| `business/client/src/mock_body.rs` | 假本体新增 `MockOptions::stall_patrol` / `start_stalled_patrol()`，复刻该症状（受理后停在 `pending` + `patrol.preparing`，收到 `5006` 才起步） | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制（`md5 4c5cf922…`，上一版 `523ff6d5…`）；**先传 `/tmp` 再 `install`**（直接覆盖会 ETXTBSY） | `robodog-device-client.bak-20261130-1719` |
+
+发版方式：`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→
+`scp -P 3006` 走 frpc 隧道到 `/tmp` → `install -m 0755` → `systemctl restart`。
+
+实测（17:19 用一键脚本：`--dry` 确认在线 → 备份 → 上传 → 安装 → 重启）：
+`本体连接就绪: client_id=4` → `正在连接业务服务: wss://39.107.55.13:3443/ws/device` →
+`设备注册成功: 0202222672400230（园区 13）`、`sdk_node=true`、`急停已解除`、`ctrl_source=1`，
+近 15 分钟无 WARN/ERROR；板上 `grep -ac 起步卡住 <bin>` = 4，确认跑的是新包。
+
+下次派单时的验证点：
+
+- 正常一轮：`巡检任务已受理: …` → `5009 … stage=patrol.navigating`，**不应**出现「起步卡住」；
+- 复现老问题时：60 s 出现 `巡检任务 … 已受理 60s 但本体一直没驱动底盘（5009 lifecycle=… stage=…）
+  → 自动补一次「暂停 / 恢复」` + `起步卡住：已发 5006 恢复 …`，灯应变绿起步；
+- 150 s 仍不动：平台收到「本体受理了巡检任务但 150s 都没开始执行（… stage=… task_state=…
+  loc=…）」——**这条日志就是钉真根因的证据**（候选：停在普通遥控模式 / 导航能力被其它任务
+  占着 / 遥控器抢权）。
+
+⚠️ 派单前本体必须**站立**：本次重启后 1315 报 `lie_down`，门禁会以「本体当前为卧倒姿态，
+请先点「站立」再执行」直接拒单（与本改动无关）。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261130-1719
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
 | --- | --- | --- |
 | `/opt/backpack-relay/relay_push.py.bak*` | 9 份，约 0.5M | 11-18 反复调试留下的，**留最近 2 份即可** |
-| `/opt/robodog/client/robodog-device-client.bak*` | 35 份，约 275M | 每次发布都留一份，建议只留最近 3 份 |
+| `/opt/robodog/client/robodog-device-client.bak*` | 36 份，约 285M | 每次发布都留一份（最新 `bak-20261130-1719`），建议只留最近 3 份 |
 | `/var/snap/mediamtx/common/mediamtx.yml.bak*` | 5 份 | 现状稳定，留 1 份即可 |
 | `/etc/systemd/system/*.service.bak-*` | 4 份 | 与本仓库 unit 重复，可删（最新一份是 2026-11-20 迁移前的 `backpack-agent.service.bak-20261120-151458`） |
 | `/etc/robodog/client.toml.bak-*` | 1 份 | 2026-11-20 迁移前（没有 `[ai] jobs_dir`）的副本，确认新配置生效后可删 |
