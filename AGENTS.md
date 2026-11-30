@@ -696,11 +696,22 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
    `clear_local_runner` 返回 `true`（槽位里还是自己）时才清。以前 17:12:30 旧 runner
    报了一条「任务已取消」把平台任务翻成异常，新一轮的「执行中」上报被「终态不可回退」
    全部丢掉，平台 17:12~17:16 一条进度都没有。
+4. **本体受理了任务却不动底盘，不许无声挂住**（2026-12 现场：定位已收敛、手柄能看到任务
+   地图，狗不动、尾巴灯停在普通遥控色（蓝），平台只显示「执行中 0%」；人工点一次「暂停 →
+   继续」立刻变绿运动）。这种状态 `5009` 里要么根本没有这条任务，要么 `stage` 停在
+   `pending` / `patrol.preparing|localizing|capturing_origin`。客户端 `create_patrol_task`
+   自带起步看门狗：`START_STALL_GRACE`（60s）内没动底盘就**自动补一对 `5004` → `5006`**
+   （一条任务只补一次），到 `START_STALL_TIMEOUT`（150s）还不动作结论（带
+   `5009 lifecycle/stage` + `task_state` + `loc` 与处置建议），不再干等到总超时。
+   真本体那一步为什么没接上目前没有定论（候选：停在普通遥控模式 / 导航能力被其它任务占着 /
+   遥控器抢权），所以这里做的是「复刻人工验证过的解法 + 把结论说清楚」，不要改成无声重发 5000。
 
 回归：`client zhpro::route::tests::patrol_timeout_keeps_the_per_point_floor` /
 `patrol_timeout_grows_with_long_legs` /
 `body_link_loss_fails_fast_instead_of_waiting_for_the_deadline` /
-`superseded_flag_is_per_round`、`client orphan::tests::remember_dedups_and_take_all_drains`。
+`superseded_flag_is_per_round` /
+`accepted_but_stalled_task_gets_an_automatic_pause_resume`、
+`client orphan::tests::remember_dedups_and_take_all_drains`。
 ⚠️ 平台侧「任务超时容忍」设置（`platform.task_timeout_minutes`）**只播种、没接线**，
 真正生效的是 `server.toml` 的 `task_timeout_secs`（默认 120）/ `task_stuck_secs`（600）；
 而且看门狗判异常**只改库 + 推群**，不给狗下发任何指令——所以「平台判失败、狗还在跑」

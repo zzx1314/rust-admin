@@ -805,6 +805,20 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 > 只查 `current_task` 时它完全不可见，平台一直显示「执行中」而底盘根本没被驱动。
 > 排队超过 `PENDING_TIMEOUT`（60s）直接判「任务未真正执行」，不必等到 180s/点 的截止时间。
 
+**起步看门狗（2026-12 现场补，`START_STALL_GRACE` / `START_STALL_TIMEOUT`）**：
+现场症状是「`5000` 已经被受理（`5001` 给了 task_id）、平台侧定位也收敛了、手柄能看到任务地图，
+狗就是不动，尾巴灯停在**普通遥控色（蓝）**，平台只能看到「执行中 0%」」；此时人工在平台上点一次
+「暂停」再点「继续」，本体立刻变绿起步。也就是说本体收下了任务却没把它接上 —— `5009` 里要么
+**根本没有这条任务**，要么 `stage` 停在 `pending` / `patrol.preparing` /
+`patrol.localizing` / `patrol.capturing_origin`。
+
+所以 `create_patrol_task` 现在自带一个看门狗：受理 60s 还没驱动底盘就**自动补一对 `5004` → `5006`**
+（等价人工点「暂停 → 继续」，日志 `巡检任务 … 已受理 60s 但本体一直没驱动底盘`），一条任务只补一次；
+补完到 150s 仍不动就给出结论（带 `5009 lifecycle/stage` / `task_state` / `loc` 与处置建议），
+不再对着一条永远不会开始的任务干等到总超时。回归：
+`zhpro::route::tests::accepted_but_stalled_task_gets_an_automatic_pause_resume`
+（假本体 `--robot mock` 的 `MockOptions::stall_patrol` 复刻这个症状）。
+
 **总超时预算按航段几何算（2026-11-27 补，`patrol_timeout_secs`）**：`180 s/点` 只是
 **下界**，实际预算 = `90 s 固定开销 + (里程 / 0.4 m/s + 各点 dwell / 录像时长) × 1.15`，
 与 `180 × 本轮点数` 取大。以前死写 `180 s/点`，一条 181 m 的航段就吃掉两个点的全部预算

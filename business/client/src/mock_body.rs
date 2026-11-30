@@ -124,6 +124,48 @@ pub async fn start_with_log(
     map_dirs: Vec<String>,
     route_exist: bool,
 ) -> Result<(String, EventLog), String> {
+    start_with_options(port, step, map_dirs, route_exist, MockOptions::default()).await
+}
+
+/// 假本体的可调行为（默认全部关着 = 真机的正常行为）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct MockOptions {
+    /// 巡检任务 `5000 kind=4` 受理后**不驱动底盘**：留在 `current_task` 里，
+    /// `lifecycle=pending` + `stage=patrol.preparing`，并且永远不会自己结束；
+    /// 收到 `5006`（恢复）才真正起步。
+    ///
+    /// 这就是现场 2026-12 的症状：「定位已经收敛、手柄也能看到任务地图，狗就是不动、
+    /// 尾巴灯停在普通遥控色（蓝）」，人工点一次「暂停 → 继续」立刻变绿运动。
+    pub stall_patrol: bool,
+}
+
+/// 起假本体：**巡检任务受理后不驱动底盘**，直到收到 `5006` 恢复才起步。
+///
+/// 用来回归「起步看门狗会自动补一次暂停 / 恢复」（见 `zhpro::route::START_STALL_GRACE`）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_stalled_patrol(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions { stall_patrol: true },
+    )
+    .await
+}
+
+async fn start_with_options(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+    options: MockOptions,
+) -> Result<(String, EventLog), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("假本体绑定 127.0.0.1:{port} 失败: {e}"))?;
@@ -132,7 +174,12 @@ pub async fn start_with_log(
         .map_err(|e| format!("读取假本体端口失败: {e}"))?;
     info!("假本体已监听 ws://{addr}/control（联调模式，非真机）");
 
-    let state = Arc::new(Mutex::new(MockState::new(step, map_dirs, route_exist)));
+    let state = Arc::new(Mutex::new(MockState::new(
+        step,
+        map_dirs,
+        route_exist,
+        options.stall_patrol,
+    )));
     let client_seq = Arc::new(AtomicU64::new(1));
     let events: EventLog = Arc::new(Mutex::new(Vec::new()));
 
@@ -239,6 +286,9 @@ struct MockState {
     battery: f64,
     odometer: f64,
     pose: (f64, f64),
+    /// 「巡检受理了但不动底盘」模式（见 [`MockOptions::stall_patrol`]），
+    /// 收到 `5006` 后自动关掉（同一条链路上的后续任务按正常行为跑）。
+    stall_patrol: bool,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -249,7 +299,7 @@ struct MockState {
 pub type EventLog = Arc<Mutex<Vec<String>>>;
 
 impl MockState {
-    fn new(step: Duration, map_dirs: Vec<String>, route_exist: bool) -> Self {
+    fn new(step: Duration, map_dirs: Vec<String>, route_exist: bool, stall_patrol: bool) -> Self {
         Self {
             boot_id: format!("mock-boot-{}", now_ms()),
             snapshot_seq: 0,
@@ -267,6 +317,7 @@ impl MockState {
             battery: 86.0,
             odometer: 12.4,
             pose: (0.0, 0.0),
+            stall_patrol,
         }
     }
 
@@ -585,6 +636,8 @@ async fn run_control<S>(
                 .and_then(Value::as_u64)
                 .map(|kind| format!("5000:{kind}")),
             T_TASK_CANCEL => Some("5002".to_string()),
+            T_TASK_PAUSE => Some("5004".to_string()),
+            T_TASK_RESUME => Some("5006".to_string()),
             _ => None,
         };
         if let Some(event) = recorded {
@@ -775,7 +828,10 @@ async fn run_control<S>(
                     };
                     let goal_step = guard.step;
                     let started_at = tokio::time::Instant::now();
-                    let ends_at = if kind == 1 {
+                    // 「受理了但不动底盘」模式：只针对巡检（kind=4），任务永远不自己结束，
+                    // 等 `5006` 恢复才真正起步。
+                    let stalled = kind == 4 && guard.stall_patrol;
+                    let ends_at = if kind == 1 || stalled {
                         None
                     } else {
                         Some(started_at + goal_step * total as u32)
@@ -785,8 +841,12 @@ async fn run_control<S>(
                         name,
                         task_type,
                         kind,
-                        lifecycle: "running".to_string(),
-                        stage: stage.to_string(),
+                        lifecycle: if stalled { "pending" } else { "running" }.to_string(),
+                        stage: if stalled {
+                            "patrol.preparing".to_string()
+                        } else {
+                            stage.to_string()
+                        },
                         progress: 0.0,
                         index: 0,
                         total,
@@ -849,10 +909,28 @@ async fn run_control<S>(
             }
             T_TASK_RESUME => {
                 let step = guard.step;
+                let mut unstalled = false;
                 if let Some(task) = guard.current.as_mut() {
+                    // `lifecycle=pending` = 「受理了但一直没驱动底盘」（见
+                    // [`MockOptions::stall_patrol`]）：恢复才真正起步 —— 现场「点暂停 →
+                    // 继续」立刻变绿运动就是这个语义。
+                    let stalled = task.lifecycle == "pending";
                     task.lifecycle = "running".to_string();
-                    task.stage = "navigation.navigating".to_string();
-                    task.ends_at = Some(tokio::time::Instant::now() + step);
+                    task.stage = if stalled && task.kind == 4 {
+                        "patrol.navigating".to_string()
+                    } else {
+                        "navigation.navigating".to_string()
+                    };
+                    if stalled {
+                        unstalled = true;
+                        task.started_at = tokio::time::Instant::now();
+                        task.ends_at = Some(task.started_at + task.goal_step * task.total as u32);
+                    } else {
+                        task.ends_at = Some(tokio::time::Instant::now() + step);
+                    }
+                }
+                if unstalled {
+                    guard.stall_patrol = false;
                 }
                 let _ = tx.send(ok_ack(T_TASK_RESUME, msg_id)).await;
             }
@@ -945,6 +1023,7 @@ mod tests {
             Duration::from_millis(1500),
             vec![DEFAULT_MAP_DIR.to_string()],
             true,
+            false,
         )
     }
 

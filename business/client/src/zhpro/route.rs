@@ -305,6 +305,28 @@ pub const IDLE_WAIT: Duration = Duration::from_secs(15);
 /// 又不会让现场对着一条永远不会开始的任务等到 180s/点 的截止时间。
 pub const PENDING_TIMEOUT: Duration = Duration::from_secs(60);
 
+/// 巡检任务**已被本体受理**（`5001` 给了 `task_id`）却一直没驱动底盘，多久补一次
+/// 「暂停 / 恢复」（`5004` + `5006`）。
+///
+/// 现场症状（2026-12）：平台派单后「定位已经收敛、手柄也能看到任务地图」，狗就是不动、
+/// 尾巴灯停在**普通遥控色（蓝）**，平台只能看到「执行中 0%」；此时人工在平台上点一次
+/// 「暂停」再点「继续」，本体立刻变绿起步。也就是说 `5000` 被受理了、本体却没把这条
+/// 任务接上（`5009` 里要么根本没有它，要么 `stage` 停在
+/// `pending` / `patrol.preparing` / `patrol.localizing` / `patrol.capturing_origin`）。
+///
+/// 60 s 覆盖得住本体自己的一次全量重定位（现场 30 s 上下），又不会让现场对着一条永远
+/// 不会开始的任务干等到 `180 s/点` 的总超时。
+pub const START_STALL_GRACE: Duration = Duration::from_secs(60);
+
+/// 补过「暂停 / 恢复」之后又等这么久还没起步，就给出结论（不再无声挂住）。
+///
+/// 小于单点的总超时下界（180 s）：同一条卡住的任务要报「没开始执行」，
+/// 而不是报一句假的「巡检任务超时」。
+pub const START_STALL_TIMEOUT: Duration = Duration::from_secs(150);
+
+/// 「暂停 → 恢复」之间的间隔：给本体受理 `5004` 的时间，再发 `5006`。
+pub const START_NUDGE_GAP: Duration = Duration::from_millis(500);
+
 /// 本体链路断了（`control` / `bulkdata` 任一关闭）时给平台的结论。
 ///
 /// 断链之后**重连会换一个新的 `ZhProClient`**，还在跑的 `RouteRunner` 握着旧 client：
@@ -768,6 +790,9 @@ pub struct RouteRunner {
     /// 断链后重连会换一个新的 `ZhProClient`，本 runner 里的 `client` 就永久死了：
     /// 只能靠这个信号**立刻失败**，不能干等到 `180 s/点` 的预算用完（见 [`BODY_LINK_LOST`]）。
     body_down: tokio::sync::watch::Receiver<bool>,
+    /// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`，默认见 [`START_STALL_GRACE`] /
+    /// [`START_STALL_TIMEOUT`]。联调 / 回归用例可以缩短，免得每个用例干等 60 s。
+    start_watchdog: Mutex<(Duration, Duration)>,
 }
 
 impl RouteRunner {
@@ -788,7 +813,14 @@ impl RouteRunner {
             min_recharge_battery: Mutex::new(25.0),
             battery_percent: Mutex::new(None),
             body_down,
+            start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
         }
+    }
+
+    /// 改「起步看门狗」的两个窗口（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_start_watchdog(&self, grace: Duration, timeout: Duration) {
+        *self.start_watchdog.lock().await = (grace, timeout);
     }
 
     /// 本体链路是不是已经断了（断了就不要再等任何东西）
@@ -943,6 +975,31 @@ impl RouteRunner {
             .ok_or_else(|| "未准备执行计划".to_string())?;
         let total = *self.total.lock().await;
         self.run_patrol(&plan, total).await
+    }
+
+    /// 起步卡住时补一对 `5004` → `5006`：等价现场人工在平台上点「暂停 → 继续」。
+    ///
+    /// 现场 2026-12 实测：`5000` 被本体受理（`5001` 给了 task_id）、定位也收敛了，
+    /// 但狗就是不动、尾巴灯停在普通遥控色；手动点一次暂停再继续，本体立刻重新驱动当前任务。
+    /// 两条都是 best-effort：失败只记日志，结论由 [`START_STALL_TIMEOUT`] 兜。
+    async fn nudge_stalled_start(client: &ZhProClient, task_id: &str) {
+        match client
+            .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
+            .await
+        {
+            Ok(_) => debug!("起步卡住：已发 5004 暂停 {task_id}"),
+            // 本体已经不认识这条任务了（已终态 / 固件不认这个 id）：继续往下走，
+            // 5006 会回 13896，反正 START_STALL_TIMEOUT 会给结论。
+            Err(e) => warn!("起步卡住，暂停（5004）没送出去: {e}"),
+        }
+        tokio::time::sleep(START_NUDGE_GAP).await;
+        match client
+            .call(T_TASK_RESUME, json!({ "task_id": task_id }))
+            .await
+        {
+            Ok(_) => info!("起步卡住：已发 5006 恢复 {task_id}，等本体重新驱动底盘"),
+            Err(e) => warn!("起步卡住，恢复（5006）没送出去: {e}"),
+        }
     }
 
     /// 巡检模式（`5000 kind=4`，与官方 App 一致）执行整条航线。
@@ -1179,6 +1236,14 @@ impl RouteRunner {
         let mut final_point_since: Option<tokio::time::Instant> = None;
         // 5009 持续报「重定位中 / 定位丢失 / 定位失败」的起点（见 `LOCALIZATION_LOST_GRACE`）
         let mut loc_lost_since: Option<tokio::time::Instant> = None;
+        // 起步看门狗：`5001` 已经给了 task_id，可本体一直没驱动底盘（见 [`START_STALL_GRACE`]）。
+        // 现场验证过的解法就是这里自动补的那一对 `5004` / `5006`。
+        let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
+        let accepted_at = tokio::time::Instant::now();
+        // 见到过「已经起步」的 5009 帧（`patrol.navigating` 及之后）就再也不看这个看门狗
+        let mut started = false;
+        // 「暂停 / 恢复」一条任务只补一次
+        let mut nudged = false;
         loop {
             if self.is_cancelled() {
                 return Err("任务已取消".to_string());
@@ -1211,7 +1276,53 @@ impl RouteRunner {
             if gate_result.boot_changed {
                 return Err("算法节点重启（boot_id 变化），本体任务已失效".to_string());
             }
-            let Some(task) = frame.task_for(&task_id) else {
+            let found = frame.task_for(&task_id).cloned();
+            // 起步看门狗（现场 2026-12：`5000` 受理了、狗就是不动，尾巴灯停在普通遥控色）：
+            // 5009 里**根本没有这条任务**，或者它还停在
+            // `pending` / `patrol.preparing|localizing|capturing_origin`，都算「没开始执行」。
+            // 先自动补一对 `5004` / `5006`（等价人工点「暂停 → 继续」），补完还不动作结论。
+            let stalling = found.as_ref().is_none_or(|task| {
+                !task.is_terminal() && in_patrol_start_stage(&task.lifecycle, &task.stage)
+            });
+            if stalling && !started {
+                let waited = accepted_at.elapsed();
+                let detail = match found.as_ref() {
+                    Some(task) => format!("5009 lifecycle={} stage={}", task.lifecycle, task.stage),
+                    None => "5009 里还没有这条任务".to_string(),
+                };
+                if !nudged && waited >= stall_grace {
+                    nudged = true;
+                    warn!(
+                        "巡检任务 {task_id} 已受理 {}s 但本体一直没驱动底盘（{detail}，\
+                         task_state={} loc={}）：自动补一次「暂停 / 恢复」\
+                         （5004 → 5006，等价现场点「暂停 → 继续」）",
+                        waited.as_secs(),
+                        frame.robot_task_state,
+                        frame.loc_status
+                    );
+                    Self::nudge_stalled_start(&self.client, &task_id).await;
+                } else if waited >= stall_timeout {
+                    let nudge_note = if nudged {
+                        "已自动补过一次「暂停 / 恢复」仍不驱动底盘"
+                    } else {
+                        "本体没有把这条任务接上"
+                    };
+                    return Err(format!(
+                        "本体受理了巡检任务但 {}s 都没开始执行（{detail}，本体 task_state={} \
+                         loc={}）：{nudge_note}。多半是本体停在\
+                         普通遥控模式 / 导航能力被其它任务占着——先确认遥控器已断电、本体上\
+                         没有残留任务；仍不行就在业务控制台点「重启算法服务」（只重启 .1 的 \
+                         dog_task，腿不掉力）后重新下发",
+                        waited.as_secs(),
+                        frame.robot_task_state,
+                        frame.loc_status
+                    ));
+                }
+            } else if !stalling {
+                // 已经起步（或在终态）：起步看门狗这一轮不再需要
+                started = true;
+            }
+            let Some(task) = found.as_ref() else {
                 continue;
             };
             // 只认「还在排队」：current_task 里已经是这条任务就不算 pending
@@ -1225,7 +1336,9 @@ impl RouteRunner {
                     .is_some_and(|pending| pending.task_id == task_id);
             if pending {
                 let since = *pending_since.get_or_insert_with(tokio::time::Instant::now);
-                if since.elapsed() > PENDING_TIMEOUT {
+                // 已经补过「暂停 / 恢复」就不再按 60s 判死：那一下可能真的把它从队列里踢出来，
+                // 是否给结论交给起步看门狗（`START_STALL_TIMEOUT`）。
+                if since.elapsed() > PENDING_TIMEOUT && !nudged {
                     return Err(format!(
                         "任务在 pending_task 排队超过 {}s 仍未启动（本体上还有一条没结束的任务 / \
                          导航能力没释放），任务未真正执行",
@@ -2127,6 +2240,58 @@ mod tests {
         assert!(
             !runner.is_superseded(),
             "新一轮 prepare 必须清掉上一轮的顶替标记"
+        );
+    }
+
+    /// 起步卡住：`5001` 已经给了 task_id，但本体一直没驱动底盘（现场：定位已收敛、
+    /// 手柄能看到任务地图，狗就是不动、尾巴灯停在普通遥控色，人工点「暂停 → 继续」
+    /// 立刻变绿运动）。客户端必须**自动补那一下**，而不是无声挂住。
+    #[tokio::test]
+    async fn accepted_but_stalled_task_gets_an_automatic_pause_resume() {
+        let (host, events) =
+            crate::mock_body::start_stalled_patrol(0, Duration::from_millis(50), vec![], true)
+                .await
+                .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        // 把看门狗窗口缩短到用例尺度（现场默认 60s / 150s）
+        runner
+            .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(5))
+            .await;
+        runner.prepare(plan("往返")).await;
+        let outcome = tokio::time::timeout(Duration::from_secs(30), runner.run())
+            .await
+            .expect("看门狗应该把卡住的任务踢起来，而不是干等到总超时")
+            .expect("巡检应该跑完");
+        assert!(
+            outcome.success,
+            "自动补暂停/恢复后任务必须能跑完: {outcome:?}"
+        );
+
+        let log = events.lock().await.clone();
+        let create = log
+            .iter()
+            .position(|event| event == "5000:4")
+            .unwrap_or_else(|| panic!("应该发过 5000 kind=4：{log:?}"));
+        let after: Vec<&String> = log.iter().skip(create + 1).collect();
+        let pause = after
+            .iter()
+            .position(|event| *event == "5004")
+            .unwrap_or_else(|| panic!("起步卡住必须自动补一次暂停（5004）：{log:?}"));
+        assert!(
+            after.iter().skip(pause + 1).any(|event| *event == "5006"),
+            "暂停之后必须补恢复（5006），否则本体一直停在暂停态：{log:?}"
+        );
+        // 只踢一次：跑起来之后不许再反复暂停/恢复（会打断真实航点作业）
+        assert_eq!(
+            log.iter().filter(|event| *event == "5004").count(),
+            1,
+            "看门狗只该踢一次：{log:?}"
+        );
+        assert_eq!(
+            log.iter().filter(|event| *event == "5000:4").count(),
+            1,
+            "踢一下就够，不该重新下发任务：{log:?}"
         );
     }
 
