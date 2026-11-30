@@ -927,6 +927,19 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 `detect_jobs/<plan>/pt<n>/*.jpg`，平台读不到，所以由客户端（与 Agent 同机）读盘后上报 ——
 数量核对附在 `ai_alert.evidenceImage`（板端 `plan_hit.evidence` 给路径），实时检出附在
 `ai_detect.evidenceImage`。
+⚠️ **证据图按类别各一张**（2026-11-30 现场 AL-1673 / AL-1674：同一航点「检出 car」和
+「检出 trash_bin」两条消息内容不同、图却一模一样）。板端一个航点写两种：
+`pt<n>/<cam>_<时间戳>.jpg` 是**整帧图**（取采样窗口里框最多的那一帧，数量结论告警用它），
+`pt<n>/labels/<类别>_<时间戳>.jpg` 是**每类各一张、只画该类的框**（只检出 1 个类别时
+不写这份，整帧图就是它的图），路径随
+`plan_hit.evidence_by_label` 下发，客户端按类别取（`plan_hit_label_evidence` /
+`AiPatrol::label_evidence`），这一类没有才退整帧图。老板端没这个字段 → 退回整帧图
+（升级客户端不丢图）。文件名前缀口径在板端 `detect.py::_safe_label` 与客户端
+`safe_label` 各一份，**改一边要同步改另一边**；回归
+`plan_count_selftest`（按类别证据图那段）、`client
+ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
+`old_board_without_label_evidence_falls_back_to_the_frame` /
+`late_evidence_is_filled_per_label_when_the_window_closes`。
 ⚠️ 检出的图**不是检出那一刻就有的**：板端 `_plan_frame` 要先连采 3 帧命中、画框存证，
 才发带 `evidence` 的 `plan_hit`（实测比第一帧检出晚 **4.6s**）。所以客户端把命中**先挂起**、
 拿到 `plan_hit.evidence` 再上报（`ai_detect` 晚几秒，换来卡片后面必有图；8s 等不到就先发
@@ -949,7 +962,8 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`
-（画框 JPG + `result.json`，计划目录空了连它一起删）——板端每命中一次写一张图，一天几十轮
+（画框 JPG + `result.json` + `labels/` 里按类别那几张，计划目录空了连它一起删）——
+板端每个航点写「整帧一张 + 每类各一张」，一天几十轮
 巡检很快把板子写满，而图进群之后没有第二次用途。三条线不能松：**只在推送成功后删**
 （没图 / 图被拒 / 设备不在线都不删）、**窗口还开着先记账**（`AiPatrol::pending_cleanup`，
 收尾扫完盘再删，否则会把还没推出去的那张图毁掉）、**只删安全路径**（`planId` 只认字母数字

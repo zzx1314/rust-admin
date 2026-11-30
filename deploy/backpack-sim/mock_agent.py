@@ -75,6 +75,7 @@ import json
 import os
 import queue
 import random
+import re
 import subprocess
 import threading
 import time
@@ -507,7 +508,11 @@ def render_jpeg(path, boxes=(), caption=""):
 
 
 def write_evidence(plan, label, found):
-    """落盘 `<jobs>/<plan_id>/pt<idx>/*.jpg` + `result.json`（真板子的目录布局）"""
+    """落盘 `<jobs>/<plan_id>/pt<idx>/*.jpg` + `result.json`（真板子的目录布局）
+
+    与本节点一起写 `labels/<类别>_<时间戳>.jpg`（真板子 `detect.py::_plan_write_labels`
+    同一布局）：客户端按类别取图，两条告警（车 / 垃圾桶）才不会共用同一张。
+    """
     directory = os.path.join(JOBS_DIR, str(plan["plan_id"]), "pt%d" % plan["point_index"])
     os.makedirs(directory, exist_ok=True)
     stamp = int(time.time() * 1000)
@@ -522,6 +527,12 @@ def write_evidence(plan, label, found):
     caption = "sim %s pt%s found=%s expect=%s" % (
         plan["plan_id"], plan["point_index"], found, plan.get("expect_count"))
     render_jpeg(path, boxes, caption)
+    # 按类别那一份：只画这一类的框，客户端让每条告警带自己的图
+    labels_dir = os.path.join(directory, "labels")
+    os.makedirs(labels_dir, exist_ok=True)
+    label_path = os.path.join(labels_dir, "%s_%s.jpg" % (_safe_label(label["name"]),
+                                                          time.strftime("%Y%m%d_%H%M%S")))
+    render_jpeg(label_path, boxes, caption)
     with open(os.path.join(directory, "result.json"), "w", encoding="utf-8") as handle:
         json.dump({
             "plan_id": plan["plan_id"],
@@ -535,10 +546,17 @@ def write_evidence(plan, label, found):
             and plan.get("expect_count") is not None
             and found != plan["expect_count"],
             "evidence": path,
+            "evidence_by_label": {label["name"]: label_path},
             "ts": time.time(),
         }, handle, ensure_ascii=False, indent=2)
     media_dir, media_frames = write_media_frames(plan, label)
-    return path, boxes, media_dir, media_frames
+    return path, boxes, media_dir, media_frames, {label["name"]: label_path}
+
+
+def _safe_label(name):
+    """类别名 → 文件名片段（与真板子 `detect.py::_safe_label` 同一口径）。"""
+    text = re.sub(r"[^A-Za-z0-9_\-]", "_", str(name or "")).strip("_")
+    return (text or "label")[:40]
 
 
 def write_media_frames(plan, label):
@@ -612,8 +630,9 @@ def emit_plan_hit(plan, with_evidence):
         "evidence": "",
     }
     if found > 0 and with_evidence:
-        path, boxes, media_dir, media_frames = write_evidence(plan, label, found)
+        path, boxes, media_dir, media_frames, by_label = write_evidence(plan, label, found)
         event["evidence"] = path
+        event["evidence_by_label"] = by_label
         event["boxes"] = boxes
         # 媒体归档（中台「同步媒体」从这里取图）
         event["media_dir"] = media_dir

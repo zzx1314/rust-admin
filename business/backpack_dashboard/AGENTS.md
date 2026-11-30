@@ -328,6 +328,13 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
      没命中的航点永远等不到 `ai_cleanup`），启动时还会兜底清一把超 3 天没动过的目录；
      排查时设备客户端开 `[ai] keep_evidence`（或 `ROBODOG_AI_KEEP_EVIDENCE=1`），
      三条清理全跳过、目录原样留着（默认关，排查完记得手动清）；
+     点目录里的 `<cam>_<时间戳>.jpg` 是**整帧图**（取采样窗口里框最多的那一帧，数量
+     结论告警用它）；**按类别各一张**的在 `pt<航点下标>/labels/<类别>_<时间戳>.jpg`
+     （`_plan_write_labels`，只画该类的框；只检出 1 个类别时不写）：一个航点同时检出车和垃圾桶时，两条告警
+     必须各带各的图，不能让「检出 trash_bin」配一张只有车的画面（2026-11-30
+     现场 AL-1673 / AL-1674）。路径随 `plan_hit.evidence_by_label` 下发，客户端
+     `ai_patrol` 按类别取图；**文件名前缀口径在两边各一份**（板端 `_safe_label` /
+     客户端 `safe_label`），改一边要同步改另一边；
   2. `MEDIA_DATA_DIR/<plan_id>/pt<航点下标>/<cam>_<序号>_<时间戳>.jpg` + `result.json`
      —— **媒体归档**，给中台「媒体资源」用。命中时固定保存 `save_frames` 帧
      （取采样窗口里检出数最大的前 N 帧，**一律存原始帧、不画框**——它是训练数据，

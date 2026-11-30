@@ -31,6 +31,7 @@
   上报数量告警）。`expect_count` 为空 = 不核对数量。
 """
 import os
+import re
 import json
 import time
 import queue
@@ -272,6 +273,49 @@ def _count_by_label(boxes):
         key = b.get("label") or "?"
         out[key] = out.get(key, 0) + 1
     return out
+
+
+def _safe_label(label):
+    """类别名 → 文件名片段（只留字母 / 数字 / `_` / `-`，其余换成 `_`）。
+
+    与设备客户端 `ai_patrol::label_evidence` 扫 `labels/` 目录时的口径一致：
+    它按 `<类别>_<时间戳>.jpg` 的前缀认图，改这里要同步改那边。
+    """
+    text = re.sub(r"[^A-Za-z0-9_\-]", "_", str(label or "")).strip("_")
+    return (text or "label")[:40]
+
+
+def _track_label_best(st, cam, record):
+    """按类别记一份「该类框最多的那一帧」。
+
+    为什么不能只留一张整帧图（`st["best_*"]`）：整帧图取的是「总框数最多」的那一帧，
+    一个航点同时检出车和垃圾桶时，图上往往只有其中一类的框 —— 群里两条告警
+    （「检出 car」「检出 trash_bin」）却共用同一张图，另一条看到的是别人的画面
+    （2026-11-30 现场 AL-1673 / AL-1674）。这里给每个类别各挑一帧、只画它的框，
+    由 `_plan_write` 另存一份，随 `plan_hit.evidence_by_label` 下发。
+    """
+    boxes = record.get("boxes") or []
+    for label, count in (record.get("counts") or {}).items():
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0:
+            continue
+        own = [b for b in boxes if b.get("label") == label]
+        if not own:
+            continue
+        prev = st["best_by_label"].get(label)
+        # 同类框数最多的一帧；并列时留先出现的那帧（更接近「刚看到它」的画面）
+        if prev is not None and prev["count"] >= count:
+            continue
+        st["best_by_label"][label] = {
+            "count": count,
+            "boxes": own,
+            "jpg": record.get("jpg") or b"",
+            "frame": dict(record.get("frame") or {}),
+            "cam": cam,
+        }
 
 
 # 任务类型：只判「有没有」，或判「数量对不对」
@@ -888,8 +932,12 @@ class DetectManager:
                     "best_boxes": boxes,
                     "best_jpg": jpg,
                     "best_frame": dict(frame or {}),
+                    # 每个类别自己那帧（框数最多的一帧）：证据图按类别各出一份，见
+                    # `_track_label_best` / `_plan_write_labels`
+                    "best_by_label": {},
                 }
                 plan["sampling"] = st
+                _track_label_best(st, cam, record)
                 if st["left"] > 0:
                     return
             elif st["cam"] != cam:
@@ -898,6 +946,7 @@ class DetectManager:
             else:
                 st["frames"].append(record)
                 del st["frames"][:-save_frames]
+                _track_label_best(st, cam, record)
                 if total >= st["best_total"]:
                     st.update(best_total=total, best_counts=dict(counts or {}),
                               best_boxes=boxes, best_jpg=jpg,
@@ -1048,6 +1097,9 @@ class DetectManager:
             evidence_path = out
         except Exception as e:
             evidence_error = "画框存证失败: %s" % e
+        # 按类别各写一份（只画这一类的框）：群里「检出 X」「检出 Y」两条告警各带各的图。
+        # 失败只丢那一类（客户端退回上面那张整帧图），不影响告警。
+        label_evidence = self._plan_write_labels(st, out_dir)
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
@@ -1071,6 +1123,7 @@ class DetectManager:
             "reason": reason,
             "dir": out_dir,
             "evidence": evidence_path,
+            "evidence_by_label": label_evidence,
         }
         # 媒体归档：本次固定保存的 N 帧写进 MEDIA_DATA_DIR/<plan>/pt<n>/，
         # 中台下发「同步媒体」后由设备客户端逐张回传并删除。这一步失败不影响
@@ -1092,6 +1145,48 @@ class DetectManager:
         # 「找到目标」与「数量不一致告警」。框数据也带上，页面可以直接回放。
         self._emit_sse({k: v for k, v in result.items() if k != "boxes"})
         return result
+
+    def _plan_write_labels(self, st, out_dir):
+        """按类别写 `pt<n>/labels/<类别>_<时间戳>.jpg`，返回 `{类别: 路径}`。
+
+        为什么要放 `labels/` 子目录：设备客户端「拿不到 `plan_hit` 的路径时扫点目录
+        取最新一张」只看 `pt<n>/` 这一层（`newest_evidence_file`），子目录里的图不会
+        把那张整帧图顶掉。客户端 `ai_patrol::label_evidence` 按同一前缀认图，
+        改文件名格式要同步改它。
+
+        写盘 / 画框失败只丢这一类（返回里没有它）：告警本身照发，客户端退回整帧图。
+        只检出**一个类别**时不写：整帧图就是这一类自己的图，能省一次 ffmpeg。
+        """
+        out = {}
+        by_label = st.get("best_by_label") or {}
+        # 只有一个类别时整帧图就是它自己的图（同一个类别、同一帧取最大），
+        # 不用多跑一次 ffmpeg、多存一份：客户端拿不到 `evidence_by_label` 会退整帧图。
+        if len(by_label) <= 1:
+            return out
+        label_dir = os.path.join(out_dir, "labels")
+        try:
+            os.makedirs(label_dir, exist_ok=True)
+        except Exception as e:
+            print("[detect] 按类别证据图目录创建失败 %s: %s" % (label_dir, e), flush=True)
+            return out
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        src = os.path.join(FRAME_DIR, "_plan_best_label.jpg")
+        for label, item in by_label.items():
+            path = os.path.join(label_dir, "%s_%s.jpg" % (_safe_label(label), stamp))
+            try:
+                os.makedirs(FRAME_DIR, exist_ok=True)
+                with open(src, "wb") as f:
+                    f.write(item.get("jpg") or b"")
+                frame = item.get("frame") or {}
+                evidence.save_frame(
+                    src, item.get("boxes") or [],
+                    frame.get("w") or config.CAPTURE_WIDTH,
+                    frame.get("h") or config.CAPTURE_HEIGHT,
+                    path)
+                out[label] = path
+            except Exception as e:
+                print("[detect] 按类别证据图写失败 %s: %s" % (path, e), flush=True)
+        return out
 
     def _emit(self, cam, resp, ts):
         """过滤 + 中文映射 -> SSE detect 事件；有检出才落盘。"""

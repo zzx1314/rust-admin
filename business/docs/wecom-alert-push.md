@@ -441,19 +441,21 @@ AI 识别**检出**、以及**数量核对不一致**时，群里会多一条图
 **图片字节怎么到服务端**（关键：平台读不到板端磁盘）：
 
 ```
-板端 detect_jobs/<plan>/pt<n>/dogcam_1.jpg
+板端 detect_jobs/<plan>/pt<n>/dogcam_1.jpg            ← 整帧图（框最多的那一帧）
+板端 detect_jobs/<plan>/pt<n>/labels/<类别>_<时间戳>.jpg  ← 按类别各一张（只画该类的框）
         │  客户端与 Agent 同机（127.0.0.1），只有它能读盘
         ├─ 数量核对（plan_hit.evidence 直接给路径）
         │    ai_patrol::evidence_image_base64() → ai_alert.evidenceImage
         │    → 服务端 ai_patrol::on_client_alert
         └─ 实时检出（SSE detect 只有框、没有路径）
              命中先挂起（不发空卡片），等板端 plan_hit（图在它之前已落盘）
-             ai_patrol::plan_hit_evidence() 读 plan_hit.evidence；读不到再
+             ai_patrol::plan_hit_label_evidence() 按类别取图（evidence_by_label），
+             这一类没有就退整帧图（plan_hit.evidence）；都读不到再
              window_evidence() 扫 <jobs_dir>/<plan>/pt<n>/ 取本轮最新一张
              → ai_detect.evidence（路径）+ ai_detect.evidenceImage（base64）
              → 服务端 ai_patrol::on_client_detect
              等不到图（板端只命中 1 帧、采样跑不完 → plan_hit 到窗口收尾才发）：
-             8s 兜底先发卡片；停识别后扫到图 → ai_evidence（只补图）
+             8s 兜底先发卡片；停识别后按类别扫 labels/ 补图 → ai_evidence（只补图）
              → 服务端 ai_patrol::on_client_evidence → notify::alert_evidence
         ▼
 notify::evidence_image()（校验）→ Notice.image
@@ -463,6 +465,15 @@ notify::evidence_image()（校验）→ Notice.image
 
 约定与边界：
 
+- **图按类别分，不能让两类共用一张**：板端一个航点写两种图 —— `pt<n>/<cam>_<时间戳>.jpg`
+  是框最多的那一帧（数量结论告警用它），`pt<n>/labels/<类别>_<时间戳>.jpg` 是
+  **每个类别各一张、只画该类的框**（只检出 1 个类别时不写，整帧图就是它的图），
+  路径随 `plan_hit.evidence_by_label` 下发，客户端
+  `plan_hit_label_evidence()` / `label_evidence()` 按类别取。为什么必须分：同一航点
+  同时检出车和垃圾桶时，整帧图往往只有其中一类的框，2026-11-30 现场 AL-1673（car）
+  与 AL-1674（trash_bin）两条消息内容不同、图一模一样，看图的人根本分不清哪条是哪条。
+  老版本板端没有这个字段 → 空表，客户端退回整帧图（行为与以前一致，升级客户端不丢图）。
+  文件名前缀口径在板端 `_safe_label` / 客户端 `safe_label` 各一份，改一边要同步改另一边。
 - **有人能读盘的时候两类 AI 告警都带图**：检出（实时）+ 数量核对。未检出、设备故障
   这类本来就没有命中帧，仍然只发卡片（卡片里有路径就写路径）。
 - **检出告警的图要等板端「采样收尾」**：板端 `_plan_frame` 命中后要连采
@@ -492,7 +503,8 @@ notify::evidence_image()（校验）→ Notice.image
   一个都不中就不带图，告警照发。
 - **推完即删板端存证**：图片那条回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
   `ai_cleanup {planId, pointIndex, reason}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`
-  （画框 JPG + `result.json`；计划目录空了连它一起删）。为什么要删：板端每命中一次写一张图，
+  （画框 JPG + `result.json` + `labels/` 里按类别那几张；计划目录空了连它一起删）。
+  为什么要删：板端每个航点写「整帧一张 + 每类各一张」，
   一天几十轮巡检很快把板子存储写满，而图进了群之后没有第二次用途（平台读不到板端磁盘）。
   三条安全线：
   1. **只在推送成功后删**（`send_image` 返回 `true` 才发指令）：图片被拒 / webhook 失效 /

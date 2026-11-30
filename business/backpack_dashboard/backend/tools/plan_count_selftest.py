@@ -16,6 +16,7 @@
 
     python3 backend/tools/plan_count_selftest.py
 """
+import json
 import os
 import sys
 import tempfile
@@ -70,6 +71,11 @@ def _run(manager, cam, total, events):
     return hits[0] if hits else None
 
 
+def _run_boxes(manager, cam, boxes, counts):
+    """推一帧指定框（多类别用），返回本次新增的 plan_hit（可能没有）。"""
+    manager._plan_frame(cam, RAW_JPEG, boxes, counts, {"w": 640, "h": 360})
+
+
 def _sample(manager, cam, total, events):
     """按 DETECT_PLAN_COUNT_SAMPLE 帧推完一轮采样，返回最终 plan_hit。"""
     hit = None
@@ -116,6 +122,11 @@ def main():
               all(os.path.isfile(os.path.join(hit["dir"], n))
                   for n in (os.path.basename(hit["evidence"]), "result.json")),
               hit["dir"])
+        # 只检出 1 个类别时整帧图就是它自己的图：不另外写 labels/（省一次 ffmpeg）
+        check("单个类别：不写 labels/",
+              not (hit.get("evidence_by_label") or {})
+              and not os.path.isdir(os.path.join(hit["dir"], "labels")),
+              str(hit.get("evidence_by_label")))
 
     # ---- 任务类型 2：数量一致 ----
     manager.set_plan("SELFTEST-PLAN", 1, 3, "count")
@@ -175,6 +186,45 @@ def main():
     check("采集默认开：不传开关时仍然写媒体归档",
           hit is not None and bool(hit.get("media_dir")),
           str(hit and hit.get("media_dir")))
+
+    # ---- 证据图按类别各一份（同一航点检出两类目标）----
+    # 整帧图（`evidence`）取「总框数最多」那一帧：两类目标分别在不同帧命中时，
+    # 图上往往只有其中一类的框，群里另一条告警看到的就是别人的画面。
+    # 所以按类别另存一份 `pt<n>/labels/<类别>_<时间戳>.jpg`。
+    def boxes_of(label, i=0):
+        box = _box(i)
+        box["label"] = label
+        box["zh"] = label
+        return box
+
+    manager.set_plan("SELFTEST-LABELS", 0, None, "exist")
+    before = len(events)
+    _run_boxes(manager, "dogcam", [boxes_of("car")], {"car": 1})
+    _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
+    _run_boxes(manager, "dogcam", [boxes_of("car"), boxes_of("trash_bin", 1)],
+               {"car": 1, "trash_bin": 1})
+    hit = next((e for e in events[before:] if e.get("type") == "plan_hit"), None)
+    check("按类别证据图：生成 plan_hit", hit is not None)
+    if hit:
+        by_label = hit.get("evidence_by_label") or {}
+        check("按类别证据图：每类一份",
+              set(by_label) == {"car", "trash_bin"}, str(sorted(by_label)))
+        paths = list(by_label.values())
+        check("按类别证据图：各是各自的文件",
+              len(set(paths)) == len(paths), str(paths))
+        check("按类别证据图：都在 labels/ 子目录",
+              all(os.path.basename(os.path.dirname(p)) == "labels" for p in paths),
+              str(paths))
+        check("按类别证据图：都落盘", all(os.path.isfile(p) for p in paths), str(paths))
+        check("按类别证据图：整帧图仍然是点目录那层",
+              os.path.dirname(hit.get("evidence") or "") == hit["dir"],
+              str(hit.get("evidence")))
+        result_json = os.path.join(hit["dir"], "result.json")
+        with open(result_json, encoding="utf-8") as f:
+            saved = json.load(f)
+        check("按类别证据图：result.json 也记了每类的路径",
+              set(saved.get("evidence_by_label") or {}) == {"car", "trash_bin"},
+              str(saved.get("evidence_by_label")))
 
     # ---- 任务类型 2：数量不一致 ----
     manager.set_plan("SELFTEST-PLAN", 2, 5, "count")

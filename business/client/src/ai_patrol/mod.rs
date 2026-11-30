@@ -26,7 +26,7 @@
 
 use crate::wire::{WsMessage, send};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -511,6 +511,12 @@ pub(crate) struct Leftover {
     pending: Vec<(String, f64)>,
     /// 有卡片发出时没带上图：收尾拿到图就补发一张
     image_missing: bool,
+    /// 按类别落盘的命中帧（`plan_hit.evidence_by_label`）：`label → (路径, base64)`。
+    ///
+    /// 一个航点板端只写一张整帧图时，「检出车」「检出垃圾桶」两条告警会共用同一张图，
+    /// 而那张图上往往只有其中一类的框。新版板端按类别另存一份，收尾补发时每类各用
+    /// 自己的图；老板端没有这个字段（空表）就退回整帧图。
+    label_evidence: HashMap<String, (String, String)>,
 }
 
 /// 当前窗口（进程内唯一：Agent 单路推理）
@@ -1023,6 +1029,30 @@ async fn plan_hit_evidence(event: &Value) -> Option<(String, String)> {
     Some((path, image))
 }
 
+/// 板端 `plan_hit.evidence_by_label` 指向的「按类别存的命中帧」：`label → (路径, base64)`。
+///
+/// 同一个航点检出多个类别时，整帧图（[`plan_hit_evidence`]）只能挂一条告警：板端写的
+/// 是「总框数最多的那一帧」，图上往往只有其中一类的框（2026-11-30 现场 AL-1673 /
+/// AL-1674：检出 car 和 trash_bin 两条告警的图一模一样）。新版板端按类别各写一份，
+/// 客户端按类别取图，每条检出带自己那类的画面。
+///
+/// 老版本板端没有这个字段 → 空表，调用方退回整帧图（行为与今天一致）。
+async fn plan_hit_label_evidence(event: &Value) -> HashMap<String, (String, String)> {
+    let mut out: HashMap<String, (String, String)> = HashMap::new();
+    let Some(items) = event.get("evidence_by_label").and_then(Value::as_object) else {
+        return out;
+    };
+    for (label, path) in items {
+        let Some(path) = path.as_str().map(str::trim).filter(|path| !path.is_empty()) else {
+            continue;
+        };
+        if let Some(image) = evidence_image_from_path(path).await {
+            out.insert(label.clone(), (path.to_string(), image));
+        }
+    }
+    out
+}
+
 /// 把「数量核对不一致」告警里的证据图读成 base64（供平台发企业微信图片消息）。
 ///
 /// 图片在板端本地磁盘（`detect_jobs/<plan>/pt<n>/dogcam_1.jpg`），平台读不到，
@@ -1102,6 +1132,26 @@ fn jobs_root_from_evidence(event: &Value) -> Option<String> {
     let root = point_dir.parent()?.parent()?;
     let root = root.to_string_lossy().trim_end_matches('/').to_string();
     Some(root).filter(|root| !root.is_empty())
+}
+
+/// 类别名 → 板端按类别证据图的文件名前缀。
+///
+/// 与板端 `detect.py::_safe_label` 同一口径（非 `[A-Za-z0-9_-]` 一律换成 `_`、
+/// 去掉首尾 `_`、截 40 字符）：板端写 `labels/<类别>_<时间戳>.jpg`，客户端按前缀认图。
+fn safe_label(label: &str) -> Option<String> {
+    let text: String = label
+        .trim()
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let text = text.trim_matches('_').to_lowercase();
+    (!text.is_empty()).then(|| text.chars().take(40).collect())
 }
 
 /// 计划 id 能不能安全地拼进存证路径。

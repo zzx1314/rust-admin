@@ -613,6 +613,231 @@ async fn hit_alert_carries_the_board_evidence_frame() {
     assert_eq!(decoded, bytes, "发出去的必须是命中帧原图字节");
 }
 
+/// 一个航点同时检出两类目标：板端按类别各写一张（`plan_hit.evidence_by_label`），
+/// 客户端让每条 `ai_detect` 带自己那一类的图，而不是两条告警共用整帧那张。
+///
+/// 2026-11-30 现场 AL-1673 / AL-1674：同一航点「检出 car」和「检出 trash_bin」
+/// 两条企业微信消息内容不一样，图却是同一张（整帧图只有一类的框）。
+#[tokio::test]
+async fn each_detect_uses_its_own_label_evidence_frame() {
+    let root = temp_jobs_dir("labels");
+    let point_dir = root.join("TK-1").join("pt0");
+    let labels_dir = point_dir.join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let overall = point_dir.join("dogcam_20261130_093637.jpg");
+    let car = labels_dir.join("car_20261130_093637.jpg");
+    let trash = labels_dir.join("trash_bin_20261130_093637.jpg");
+    let car_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x11];
+    let trash_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x12];
+
+    // 板端的真实顺序：命中帧先落盘，`plan_hit` 随后才发。先写盘会让客户端在
+    // 「检出那一刻扫盘」就拿到图，测不到「挂起 → 按类别补图」这条主路径。
+    let writer = (overall.clone(), car.clone(), trash.clone());
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let _ = std::fs::write(&writer.0, [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+        let _ = std::fs::write(&writer.1, car_bytes);
+        let _ = std::fs::write(&writer.2, trash_bytes);
+    });
+
+    let head = format!(
+        "data: {}\n\ndata: {}\n\n",
+        detect_event("car", 0.81),
+        detect_event("trash_bin", 0.69),
+    );
+    let hit = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "plan_hit",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "found": true,
+            "found_count": 2,
+            "count_alert": false,
+            "evidence": overall.to_string_lossy().to_string(),
+            "evidence_by_label": {
+                "car": car.to_string_lossy().to_string(),
+                "trash_bin": trash.to_string_lossy().to_string(),
+            },
+        })
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, head, Some((Duration::from_millis(400), hit)), None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload()).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(5)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "两个类别各报一条检出: {messages:?}");
+    let find = |label: &str| {
+        detects
+            .iter()
+            .find(|payload| payload["label"] == label)
+            .unwrap_or_else(|| panic!("缺 {label} 的检出: {messages:?}"))
+    };
+    let car_payload = find("car");
+    let trash_payload = find("trash_bin");
+    assert_eq!(
+        car_payload["evidence"].as_str().unwrap_or_default(),
+        car.to_string_lossy(),
+        "car 要带自己那张图: {car_payload}"
+    );
+    assert_eq!(
+        trash_payload["evidence"].as_str().unwrap_or_default(),
+        trash.to_string_lossy(),
+        "trash_bin 要带自己那张图: {trash_payload}"
+    );
+    use base64::Engine as _;
+    let decode = |payload: &Value| {
+        let encoded = payload["evidenceImage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("检出要带证据图字节: {payload}"));
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("证据图应是合法 base64")
+    };
+    assert_eq!(decode(car_payload), car_bytes, "car 的图不能是别的类别那张");
+    assert_eq!(decode(trash_payload), trash_bytes);
+}
+
+/// 老板端（没有 `plan_hit.evidence_by_label`）：退回整帧图，不能因为升级客户端就丢图。
+#[tokio::test]
+async fn old_board_without_label_evidence_falls_back_to_the_frame() {
+    let root = temp_jobs_dir("labels-old");
+    let point_dir = root.join("TK-1").join("pt0");
+    std::fs::create_dir_all(&point_dir).expect("建存证目录失败");
+    let overall = point_dir.join("dogcam_1.jpg");
+    let bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    std::fs::write(&overall, bytes).expect("写整帧图失败");
+
+    let events = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\n",
+        detect_event("car", 0.81),
+        detect_event("trash_bin", 0.69),
+        json!({
+            "type": "plan_hit",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "found": true,
+            "found_count": 2,
+            "count_alert": false,
+            "evidence": overall.to_string_lossy().to_string(),
+        }),
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, events, None, None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload()).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(5)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "{messages:?}");
+    for payload in &detects {
+        assert!(
+            payload["evidence"]
+                .as_str()
+                .unwrap_or_default()
+                .ends_with("TK-1/pt0/dogcam_1.jpg"),
+            "老板端也要带整帧图: {payload}"
+        );
+    }
+}
+
+/// 板端到窗口收尾才落盘（`plan_hit` 赶不上读事件流）：`finish` 按类别扫
+/// `pt<n>/labels/` 补图，两条告警各带各的，而不是共用整帧那张。
+#[tokio::test]
+async fn late_evidence_is_filled_per_label_when_the_window_closes() {
+    let root = temp_jobs_dir("labels-late");
+    let point_dir = root.join("TK-1").join("pt0");
+    let labels_dir = point_dir.join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let car_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x11];
+    let trash_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x12];
+    // 板端到窗口收尾才 `_plan_flush` 落盘：窗口开起来时一张图都还没有，
+    // 等一下再写（写早了会在「检出那一刻扫盘」就被拿到，测不到收尾补图那条路）。
+    let writer = (
+        point_dir.join("dogcam_1.jpg"),
+        labels_dir.join("car_20261130_093637.jpg"),
+        labels_dir.join("trash_bin_20261130_093637.jpg"),
+    );
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = std::fs::write(&writer.0, [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+        let _ = std::fs::write(&writer.1, car_bytes);
+        let _ = std::fs::write(&writer.2, trash_bytes);
+    });
+
+    // 只有检出、没有 plan_hit：挂起的命中只能等窗口收尾时扫盘补图
+    let events = format!(
+        "data: {}\n\ndata: {}\n\n",
+        detect_event("car", 0.81),
+        detect_event("trash_bin", 0.69),
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, events, None, None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload()).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(15)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "{messages:?}");
+    use base64::Engine as _;
+    let decode = |label: &str| {
+        let payload = detects
+            .iter()
+            .find(|payload| payload["label"] == label)
+            .unwrap_or_else(|| panic!("缺 {label} 的检出: {messages:?}"));
+        let encoded = payload["evidenceImage"]
+            .as_str()
+            .unwrap_or_else(|| panic!("收尾补图要带字节: {payload}"));
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .expect("证据图应是合法 base64")
+    };
+    assert_eq!(decode("car"), car_bytes, "car 要用自己那张图: {messages:?}");
+    assert_eq!(decode("trash_bin"), trash_bytes);
+}
+
+/// 一帧检出的 SSE 事件（假 Agent 的事件流片段）
+fn detect_event(label: &str, conf: f64) -> Value {
+    json!({
+        "type": "detect",
+        "cam": "dogcam",
+        "task": "firextinguisher",
+        "boxes": [{"label": label, "zh": label, "conf": conf}],
+    })
+}
+
 /// 板端命中帧比 SSE `detect` 晚落盘（现场实测作业收尾时才写）：客户端要等它一会儿，
 /// 而不是「那一刻没文件就不带图」。
 #[tokio::test]

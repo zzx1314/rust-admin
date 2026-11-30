@@ -33,7 +33,7 @@ impl AiPatrol {
     /// 平台把证据图推进企业微信群之后，删掉板端这一轮的存证
     /// （`detect_jobs/<计划>/pt<航点>/` 里的画框 JPG + `result.json`）。
     ///
-    /// 为什么要删：板端每命中一次写一张图，巡检一天几十轮，板子存储很快被图片吃满；
+    /// 为什么要删：板端每个航点写「整帧一张 + 每类各一张」，巡检一天几十轮，板子存储很快被图片吃满；
     /// 而图进了群之后没有第二次用途（平台读不到板端磁盘）。
     ///
     /// 窗口还开着就先记账（[`AiPatrol::pending_cleanup`]）：那时板端可能还在写图，
@@ -272,5 +272,61 @@ impl AiPatrol {
             info!("航点 AI 识别：启动兜底清理了 {removed} 个残留的计划存证目录");
         }
         removed
+    }
+
+    /// 板端按类别存的命中帧：`<存证根>/<计划>/pt<n>/labels/<类别>_<时间戳>.jpg`。
+    ///
+    /// 只用于「板端到窗口收尾才落盘、`plan_hit` 已经赶不上读事件流」那条路
+    /// （见 [`AiPatrol::finish`]）：[`AiPatrol::window_evidence`] 扫的是点目录这一层的
+    /// 整帧图，一类一条告警会共用它（`car` 和 `trash_bin` 的图一模一样）。这里按类别
+    /// 各取一张，让补发的卡片也各带各的图。文件名口径与板端 `detect.py::_safe_label`
+    /// 一致（改那边要同步改 [`safe_label`] / `_plan_write_labels`）。
+    /// 失败一律 `None`：**不带图不能影响告警**。
+    pub(crate) async fn label_evidence(
+        &self,
+        start: &AiStart,
+        label: &str,
+        since: SystemTime,
+    ) -> Option<(String, String)> {
+        let plan = start.plan_id.trim();
+        let needle = safe_label(label)?;
+        if plan.is_empty() || start.point_index < 0 {
+            return None;
+        }
+        let root = self.jobs_root().await?;
+        let dir = Path::new(&root)
+            .join(plan)
+            .join(format!("pt{}", start.point_index))
+            .join("labels");
+        let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
+        let mut best: Option<(SystemTime, String)> = None;
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let path = entry.path();
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().to_lowercase())
+                .unwrap_or_default();
+            if !(name.ends_with(".jpg") || name.ends_with(".png")) || !name.starts_with(&needle) {
+                continue;
+            }
+            let Ok(meta) = entry.metadata().await else {
+                continue;
+            };
+            if meta.len() > EVIDENCE_IMAGE_MAX_BYTES {
+                continue;
+            }
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if modified < since {
+                continue;
+            }
+            if best.as_ref().map(|(at, _)| modified > *at).unwrap_or(true) {
+                best = Some((modified, path.to_string_lossy().to_string()));
+            }
+        }
+        let path = best?.1;
+        let image = evidence_image_from_path(&path).await?;
+        Some((path, image))
     }
 }
