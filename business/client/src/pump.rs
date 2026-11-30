@@ -25,6 +25,7 @@ use crate::wire::WsMessage;
 use crate::wire::send;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
+use crate::zhpro::mapping::describe_loc_status;
 use crate::zhpro::teleop;
 use serde_json::Value;
 use serde_json::json;
@@ -64,6 +65,16 @@ pub(crate) fn spawn_zhpro_pump(
         let dedup = Arc::new(Mutex::new(EventDedup::default()));
         // 只在任务快照的 lifecycle/stage/error 变化时打一条，避免 5009 500ms 心跳刷屏
         let mut last_task_log: Option<String> = None;
+        // 定位状态时间线：同样只在变化时打一条。
+        //
+        // 现场最难查的一类问题是「下发后定位准过一次 → 一两秒后又飘走 → 半分钟才
+        // 重新收敛」，根因可能在客户端（多发了 `1302 cmd=62` / `4030`）、也可能在
+        // 本体（`patrol.localizing` 自己重定位）。以前 `journalctl` 里看不到定位
+        // 状态什么时候变的、那时本体在跑哪一步，只能靠 `ROBODOG_FRAME_DUMP` 抓全帧
+        // 再用 jq 翻。有了这一行，默认日志就能对着「已切导航模式 / 4030 / 定位已就绪 /
+        // 5000 载荷」几条直接排出先后顺序（见 `business/client/README.md`
+        // 「巡检起步前的定位守卫」）。
+        let mut last_loc_status: Option<i64> = None;
         // 5009 驱动的任务进度（本体任务 / 返充出桩）：自己一套去重窗口，
         // 不能真按 500ms 原样上报，也不能傻到一帧不漏地刷日志
         let mut progress_reporter = ProgressReporter::default();
@@ -93,6 +104,32 @@ pub(crate) fn spawn_zhpro_pump(
                         );
                         state.lock().await.current_task = None;
                         last_task_log = None;
+                        // 算法节点重启后定位是全新的一轮，「旧值 → 新值」没有参考意义
+                        last_loc_status = None;
+                    }
+                    if last_loc_status != Some(accepted.frame.loc_status) {
+                        // 带上本体此刻的阶段：`patrol.localizing` 说明这次掉定位是**任务起步**
+                        // 里本体自己重定位，`-` 说明当时根本没有任务（那就是我们发的
+                        // 4030 / 切模式把它重置了）。
+                        let stage = accepted
+                            .frame
+                            .current
+                            .as_ref()
+                            .or(accepted.frame.pending.as_ref())
+                            .map(|task| task.stage.as_str())
+                            .filter(|stage| !stage.is_empty())
+                            .unwrap_or("-");
+                        let before = last_loc_status
+                            .map(|status| format!("{status}({})", describe_loc_status(status)))
+                            .unwrap_or_else(|| "未知".to_string());
+                        info!(
+                            "定位状态 {before} → {}({})：fresh={} 本体阶段={stage} task_state={}",
+                            accepted.frame.loc_status,
+                            describe_loc_status(accepted.frame.loc_status),
+                            accepted.frame.loc_fresh,
+                            accepted.frame.robot_task_state
+                        );
+                        last_loc_status = Some(accepted.frame.loc_status);
                     }
                     if accepted.frame.reason != "heartbeat" {
                         debug!(
