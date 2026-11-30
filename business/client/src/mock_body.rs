@@ -10,6 +10,7 @@
 //! 状态推送  → 1315（1Hz）/ 1207（模块可用性）/ 5009（500ms V2 快照）
 //! 控制权    → 1204 → 1205(status_code=0, client_id=本端)
 //! 地图      → 4012 → 4013（map_path_list / map_route_exist / charge_point_exist）
+//! 路径      → 4024 → 4025 / 4028 → 4029（巡检任务的航点都在这条路径里）
 //! 定位      → 4030 → 4031，随后 5009 的 loc_state.status 收敛到 100
 //! 任务      → 5000 kind=2 → 5001(task_id) → 5009 running → 5009 success
 //!             5002 → 5003（建图时补一条 4001 保存结果）
@@ -111,6 +112,18 @@ pub async fn start(
     map_dirs: Vec<String>,
     route_exist: bool,
 ) -> Result<String, String> {
+    start_with_log(port, step, map_dirs, route_exist)
+        .await
+        .map(|(host, _)| host)
+}
+
+/// 同上，额外返回「关键报文序列」，供回归用例断言协议**顺序**。
+pub async fn start_with_log(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|e| format!("假本体绑定 127.0.0.1:{port} 失败: {e}"))?;
@@ -121,7 +134,9 @@ pub async fn start(
 
     let state = Arc::new(Mutex::new(MockState::new(step, map_dirs, route_exist)));
     let client_seq = Arc::new(AtomicU64::new(1));
+    let events: EventLog = Arc::new(Mutex::new(Vec::new()));
 
+    let spawn_events = events.clone();
     tokio::spawn(async move {
         loop {
             let Ok((stream, peer)) = listener.accept().await else {
@@ -129,6 +144,7 @@ pub async fn start(
             };
             let state = state.clone();
             let client_seq = client_seq.clone();
+            let events = spawn_events.clone();
             tokio::spawn(async move {
                 let mut path = String::new();
                 // tungstenite 的握手回调签名固定，Err 类型不能换，这里显式放开 lint
@@ -149,13 +165,13 @@ pub async fn start(
                     run_bulkdata(ws, peer.to_string()).await;
                 } else {
                     let client_id = client_seq.fetch_add(1, Ordering::SeqCst) as u32;
-                    run_control(ws, peer.to_string(), client_id, state).await;
+                    run_control(ws, peer.to_string(), client_id, state, events).await;
                 }
             });
         }
     });
 
-    Ok(format!("ws://{addr}"))
+    Ok((format!("ws://{addr}"), events))
 }
 
 /// 一次任务（5000 / 5014 创建）
@@ -224,6 +240,13 @@ struct MockState {
     odometer: f64,
     pose: (f64, f64),
 }
+
+/// 假本体收到的「关键报文」序列（联调 / 回归用）。
+///
+/// 元素形如 `"1302:62"`（切导航模式）/ `"4030"`（载图定位）/ `"4024"`（写路径）/
+/// `"5000:4"`（巡检任务）。用来断言**顺序**：例如「4030 收敛之后不许再发
+/// `1302 cmd=62`」——那一发会把刚收敛的定位上下文重置掉。
+pub type EventLog = Arc<Mutex<Vec<String>>>;
 
 impl MockState {
     fn new(step: Duration, map_dirs: Vec<String>, route_exist: bool) -> Self {
@@ -405,6 +428,7 @@ async fn run_control<S>(
     peer: String,
     client_id: u32,
     state: Arc<Mutex<MockState>>,
+    events: EventLog,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -544,6 +568,32 @@ async fn run_control<S>(
         }
 
         let mut guard = state.lock().await;
+        // 把会互相影响的几条记下来（见 [`EventLog`]）：切模式 / 载图定位 / 写路径 / 建任务。
+        // 顺序能说明问题：`4030` 之后再来一条 `1302:62`，定位就白热了。
+        let recorded = match req_type {
+            T_COMMAND => env
+                .data
+                .get("cmd")
+                .and_then(Value::as_u64)
+                .map(|cmd| format!("1302:{cmd}")),
+            T_LOCATE => Some("4030".to_string()),
+            T_PATH_ADD => Some("4024".to_string()),
+            T_PATH_MODIFY => Some("4028".to_string()),
+            T_TASK_CREATE => env
+                .data
+                .get("kind")
+                .and_then(Value::as_u64)
+                .map(|kind| format!("5000:{kind}")),
+            T_TASK_CANCEL => Some("5002".to_string()),
+            _ => None,
+        };
+        if let Some(event) = recorded {
+            let mut log = events.lock().await;
+            log.push(event);
+            if log.len() > 256 {
+                log.remove(0);
+            }
+        }
         match req_type {
             T_HANDSHAKE => {
                 let _ = tx
@@ -665,9 +715,15 @@ async fn run_control<S>(
                     "假本体: ← {} path_id={path_id} points={count}",
                     env.head.msg_type
                 );
-                let ack = env.head.msg_type + 1;
+                // ⚠️ 传**请求**类型，`response()` 自己会 +1：以前这里先 +1 再传进去，
+                // 回的是 4026 / 4030（应为 4025 / 4029），客户端一直等到超时——
+                // 所以 `--robot mock` 下从来没真正跑通过一条巡检下发。
                 let _ = tx
-                    .send(response(ack, msg_id, json!({ "code": 0, "msg": "ok" })))
+                    .send(response(
+                        env.head.msg_type,
+                        msg_id,
+                        json!({ "code": 0, "msg": "ok" }),
+                    ))
                     .await;
             }
             T_TASK_CREATE => {

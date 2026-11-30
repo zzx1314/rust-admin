@@ -284,14 +284,16 @@ pub(crate) async fn push_map_to_body(
     let summary =
         mapupload::push_map_to_robot(&http, &file_base, &robot_map.map_id, &package).await?;
 
+    // 切导航模式 → 载图定位（顺序不能反：`1302 cmd=62` 会把已经收敛的定位上下文
+    // 重置掉，先定位再切模式等于白定位一遍，下次醒来就是「位姿飘走 + 30 s 重新收敛」）
+    if let Err(error) = zhpro::teleop::enter_navigation_mode(client).await {
+        warn!("下发地图后切导航模式失败: {error}");
+    }
     // 重新载图，让本体导航立刻使用新栅格
     let status = zhpro::mapping::relocalize(client, &robot_map.path, None, LOCATE_TIMEOUT)
         .await
         .map_err(|error| format!("{summary}；但重新载图失败：{error}"))?;
     state.lock().await.active_map = Some(map_id.clone());
-    if let Err(error) = zhpro::teleop::enter_navigation_mode(client).await {
-        warn!("下发地图后切导航模式失败: {error}");
-    }
     Ok(format!(
         "{summary}；已重新载图加载最新地图（{map_id}，status={status}）"
     ))

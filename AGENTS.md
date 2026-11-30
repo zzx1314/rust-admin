@@ -620,7 +620,10 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
   拖回待执行 / 报「已完成」清零预算。
 客户端把失败打标：`task_progress.failureKind = "localization"`（`report::report_abnormal`），
 巡检途中 5009 持续 30s 报 `121/122/203/210` 会主动收尾并写「定位失效：…」（不再干等 180 s/点 的
-总超时），终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
+总超时，**但起步阶段 `pending` / `patrol.preparing|localizing|capturing_origin` 不算**——那几步
+本体本来就在载图重定位，一次全量重定位现场就是 30s 上下，拿它算「定位失效」等于在刚收敛的那一刻
+把任务判异常；回归 `client zhpro::route::tests::start_stages_do_not_count_as_localization_lost`），
+终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
 「定位 / localiz」关键字兜底。回归 `tests/task_locate_retry.rs`、
 `client zhpro::route::tests::classifies_localization_failures` / `loc_status_loss_classification`。
 
@@ -830,6 +833,13 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 `ensure_localized()` 判「这条路线绑的图 + loc 100」，缺一项就自己 4030 重定位、不收敛再
 重试一次，不依赖人工点「重新定位」；`state.active_map` 只在定位真的成功后更新，不要按计划里
 的 `mapId` 乐观写入（否则守卫会误判「已载好」而跳过自动重定位）。
+⛔ **`1302 cmd=62`（切导航模式）一条任务只发一次，且必须在 4030 之前**：切模式会重置已收敛的
+定位上下文。2026-12 现场「下发后 5s 内定位准确一次 → 1~2s 后位姿飘走 → 再过半分钟才重新收敛、
+狗才动」就是 `run_patrol` 在守卫之后又补了一发 cmd=62 造成的（那半分钟全是白花的全量重定位）。
+现在 `run_patrol` 只补 `1204`（`ensure_control`，幂等），只有 `13897` 重试分支才再切模式；
+`重新定位` / `下发地图` 两条链路同样是「先切模式再 4030」。回归
+`client zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after`
+（假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。
 
 **航点灯光（补光灯 / LED）= 计划自动开灯（优先）或航点 / 航段动作 + 计划夜间开关**：
 计划表单里有「自动开灯（补光灯 / LED）+ 仅夜间 + 夜间时段」（`tasks.light_fill` /

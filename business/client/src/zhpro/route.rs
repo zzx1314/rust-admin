@@ -437,6 +437,25 @@ pub const LOCALIZATION_FAULT_WINDOW: Duration = Duration::from_secs(120);
 /// 而平台也不知道该重定位。30s 足够过滤掉偶发的 121 抖动。
 pub const LOCALIZATION_LOST_GRACE: Duration = Duration::from_secs(30);
 
+/// 巡检任务**起步阶段**的 stage：本体在这几步里本来就在载图 / 重定位 / 采起点位姿。
+///
+/// 这几帧的 `121 重定位中` 是**过程**，不是故障：一次全量重定位现场就要 30 s 上下，
+/// 正好等于 [`LOCALIZATION_LOST_GRACE`]，拿它算「定位失效」等于在刚收敛的那一刻把
+/// 任务判异常（平台再按「定位重试」预算重派，白跑一遍）。
+const PATROL_START_STAGES: [&str; 3] = [
+    "patrol.preparing",
+    "patrol.localizing",
+    "patrol.capturing_origin",
+];
+
+/// 这一帧是不是还在起步阶段（已受理 / 载图定位 / 采起点位姿）。
+///
+/// 只看 stage 不够：「已受理、等本体停稳」时 `current_task` 还是空的（在
+/// `pending_task` 里），lifecycle 是 `pending`。
+pub fn in_patrol_start_stage(lifecycle: &str, stage: &str) -> bool {
+    lifecycle == "pending" || PATROL_START_STAGES.contains(&stage)
+}
+
 /// 5009 的定位状态是不是「已经丢了，需要重定位」：
 /// `121` 重定位中 / `122` 定位丢失 / `203` 定位异常 / `210` 定位失败。
 ///
@@ -999,9 +1018,18 @@ impl RouteRunner {
             return Err(BODY_LINK_LOST.to_string());
         }
 
-        // 1) 控制权 + 导航模式：4044/5000 都在 4000~5999 非白名单区间，没控制权网关不转发
-        if let Err(e) = super::teleop::enter_navigation_mode(&self.client).await {
-            warn!("切导航模式失败（继续尝试下发，但本体可能拒任务）: {e}");
+        // 1) 控制权：4044/5000 都在 4000~5999 非白名单区间，没控制权网关不转发。
+        //
+        // ⛔ **这里不许再发 `1302 cmd=62`（切导航模式）**。派单链路已经在
+        // `handlers/task.rs` 的定位守卫**之前**切过一次（官方顺序：`1204` →
+        // `1302 cmd=62` → 选图定位 → 建任务，见 `business/README.md`「定位与「机器狗
+        // 不在图上」」），而**切模式会把已经收敛的定位上下文重置掉**。以前在 4030
+        // 收敛之后、4024/5000 之前又补了一次 cmd=62，现场表现就是：
+        // 「下发后 5 s 内定位准确一次 → 1~2 s 后位姿飘走 → 再过半分钟才重新收敛、
+        // 狗才开始动」——那半分钟就是被自己重置出来的全量重定位。
+        // `ensure_control` 是幂等的（已持有直接返回），只补 1204 的缺失（网关会丢 5000）。
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
         }
         // 1) 避障等级：导航每次回到 STANDBY 会恢复为 40，任务启动后必须重设
         self.apply_avoid_level(plan.avoid_level).await;
@@ -1065,6 +1093,11 @@ impl RouteRunner {
                     BUSY_BACKOFF.as_secs()
                 );
                 tokio::time::sleep(BUSY_BACKOFF).await;
+                // 13897 也可能是「本体停在通用（手动）模式」：重试前再切一次导航模式。
+                // 放在**失败之后**，就不会像上面那样把刚收敛的定位重置掉。
+                if let Err(e) = super::teleop::enter_navigation_mode(&self.client).await {
+                    warn!("重试前切导航模式失败: {e}");
+                }
                 continue;
             }
             return Ok(self
@@ -1237,7 +1270,10 @@ impl RouteRunner {
             // 反复规划（位姿已经漂了）。持续 [`LOCALIZATION_LOST_GRACE`] 就主动收尾，
             // 让平台按计划级「定位重试」预算从断点重派——否则只能等满 180 s/点 的总超时，
             // 现场看到的是「执行中」干等几十分钟。
-            let loc_lost = loc_status_lost(frame.loc_status);
+            // 起步阶段（载图 / 重定位 / 采起点位姿）里的 121/122 不算「定位失效」：
+            // 本体这会儿正在做全量重定位，本来就是「重定位中」（见 `PATROL_START_STAGES`）。
+            let starting = in_patrol_start_stage(&task.lifecycle, &task.stage);
+            let loc_lost = loc_status_lost(frame.loc_status) && !starting;
             if loc_lost {
                 let since = *loc_lost_since.get_or_insert_with(tokio::time::Instant::now);
                 if since.elapsed() > LOCALIZATION_LOST_GRACE {
@@ -2091,6 +2127,78 @@ mod tests {
         assert!(
             !runner.is_superseded(),
             "新一轮 prepare 必须清掉上一轮的顶替标记"
+        );
+    }
+
+    /// 起步阶段（载图 / 重定位 / 采起点位姿）的 `121` 是**过程**，不能算「定位失效」
+    #[test]
+    fn start_stages_do_not_count_as_localization_lost() {
+        for stage in [
+            "patrol.preparing",
+            "patrol.localizing",
+            "patrol.capturing_origin",
+        ] {
+            assert!(
+                in_patrol_start_stage("running", stage),
+                "{stage} 阶段本体正在载图重定位，不能判定位失效"
+            );
+        }
+        // 还在等本体停稳（current_task 为空、在 pending_task 里）
+        assert!(in_patrol_start_stage("pending", ""));
+        // 真的在路上才算
+        for stage in [
+            "patrol.navigating",
+            "patrol.point_arrived",
+            "patrol.retrying",
+        ] {
+            assert!(
+                !in_patrol_start_stage("running", stage),
+                "{stage} 是在跑途中，定位掉了就该报"
+            );
+        }
+    }
+
+    /// 切导航模式（`1302 cmd=62`）必须在载图定位（`4030`）**之前**发出。
+    ///
+    /// 反过来（定位收敛后再切模式）会把定位上下文重置掉，现场表现就是：
+    /// 「下发后 5 s 内定位准确一次 → 1~2 s 后位姿飘走 → 再过半分钟才重新收敛、狗才动」。
+    /// 派单链路（`handlers/task.rs`）已经是「先切模式、再定位、最后 `runner.run()`」，
+    /// 所以 runner 里**不许**再补一发 cmd=62。
+    #[tokio::test]
+    async fn navigation_mode_is_switched_before_locating_not_after() {
+        let (host, events) =
+            crate::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+                .await
+                .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        // 照 `handlers/task.rs` 的真实顺序走一遍：切导航模式 → 4030 定位收敛 → 执行
+        crate::zhpro::teleop::enter_navigation_mode(&client)
+            .await
+            .expect("切导航模式失败");
+        crate::zhpro::mapping::relocalize(
+            &client,
+            "/ota/alg_data/map/history_map/2026_11_10_16_15_06",
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("载图定位失败");
+        let runner = RouteRunner::new(client.clone());
+        runner.prepare(plan("往返")).await;
+        runner.run().await.expect("巡检应该能跑完");
+
+        let log = events.lock().await.clone();
+        let locate = log
+            .iter()
+            .position(|event| event == "4030")
+            .unwrap_or_else(|| panic!("应该发过 4030：{log:?}"));
+        assert!(
+            !log.iter().skip(locate + 1).any(|event| event == "1302:62"),
+            "4030 收敛之后又在切导航模式（会把定位重置、白白多花 30s 重定位）：{log:?}"
+        );
+        assert!(
+            log.iter().skip(locate + 1).any(|event| event == "5000:4"),
+            "定位之后仍要下发巡检任务：{log:?}"
         );
     }
 }

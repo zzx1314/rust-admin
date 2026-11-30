@@ -635,6 +635,14 @@ pub(crate) async fn handle(
                                         "用上次位姿文件"
                                     }
                                 );
+                                // 切导航模式**必须在载图定位之前**：`1302 cmd=62` 会把已经
+                                // 收敛的定位上下文重置掉，先定位再切模式 = 白定位一遍
+                                // （现场表现：「已重定位」之后位姿马上飘走，再过 30 s 才收敛）。
+                                // 而且不切回导航模式，后续 5000 会被回 13897 capability busy。
+                                if let Err(e) = zhpro::teleop::enter_navigation_mode(&client).await
+                                {
+                                    warn!("重定位前切导航模式失败: {e}");
+                                }
                                 match zhpro::mapping::relocalize(
                                     &client,
                                     &map_path,
@@ -645,13 +653,6 @@ pub(crate) async fn handle(
                                 {
                                     Ok(status) => {
                                         state.lock().await.active_map = Some(map_id.clone());
-                                        // 重定位完就切导航模式：否则后续 5000 会被回
-                                        // 13897 capability busy（本体仍在手动模式）。
-                                        if let Err(e) =
-                                            zhpro::teleop::enter_navigation_mode(&client).await
-                                        {
-                                            warn!("重定位后切导航模式失败: {e}");
-                                        }
                                         Ok(format!("重定位完成：{map_id}（status={status}）"))
                                     }
                                     Err(e) => Err(format!("重定位失败：{e}")),
