@@ -170,3 +170,11 @@ path = "tests/api/static_site_tests.rs"
 [[test]]
 name = "memory_token_store_tests"
 path = "tests/system/auth/memory_token_store_tests.rs"
+
+[[test]]
+name = "sqlite_token_store_tests"
+path = "tests/system/auth/sqlite_token_store_tests.rs"
+
+[[test]]
+name = "session_restart_tests"
+path = "tests/system/auth/session_restart_tests.rs"

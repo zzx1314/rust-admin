@@ -116,7 +116,9 @@ ssh root@39.107.55.13 'rm -rf /tmp/ra-deploy && mkdir /tmp/ra-deploy &&
 systemctl status rust-admin-zentai rust-admin-robodog
 journalctl -u rust-admin-zentai -f
 journalctl -u rust-admin-robodog -f
-systemctl restart rust-admin-zentai        # 会话存内存：重启后需重新登录
+systemctl restart rust-admin-zentai        # 会话在 auth_token 表里，重启/升级不掉线
+# 注意：在 auth_token 表上线（token_store = "sqlite"）之前的那次升级仍会掉一次线，
+# 之后不再受重启影响。zentai.config.toml 每次升级会被覆盖，里面已固定 sqlite。
 ```
 
 ## 机器狗客户端
@@ -146,7 +148,7 @@ ROBODOG_SERVER_TLS_CA=/etc/robodog/platform.crt \
 
 - `GET http://39.107.55.13:3007/` → 200，前端 index.html；`/static/js/*` 命中长缓存 + gzip（2.7MB → 913KB）；
 - 深链 `/dogDevice` → 200（SPA 回落）；`/api/不存在` → 404 JSON（不会被回落成 HTML）；
-- 登录 `POST /api/token`（前端 AES 加密密码）→ 返回 access/refresh token，内存会话可读、错误 token 401；
+- 登录 `POST /api/token`（前端 AES 加密密码）→ 返回 access/refresh token（落 `auth_token` 表，重启不掉线）、错误 token 401；
 - 业务平台 `GET :3008/api/health` → 200；控制台首页 200；
 - 业务平台反向控制信道已连上中台：`ws://127.0.0.1:3007/api/dogDevice/control-plane/ws`；
 - 模拟客户端从外网连 `ws://39.107.55.13:3008/ws/device` 注册成功，设备自动同步到中台台账。

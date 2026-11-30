@@ -481,6 +481,7 @@ mod tests {
                 "add_device_management",
                 "add_device_management_menu",
                 "add_dog_command_audit",
+                "create_auth_token",
                 "add_map_device_code",
                 "backfill_map_version",
                 "add_media_origin_fields",

@@ -6,10 +6,14 @@
 
 database_url = "sqlite:data/users.db?mode=rwc"
 
-# 会话令牌存进程内存：这台机器不装 Redis。
-# 代价：服务重启后所有人需要重新登录；且只能单实例（本机就是一个实例）。
-# 想换回 Redis：删掉这行，并补上 [redis] 段 + APP_REDIS_PASSWORD。
-token_store = "memory"
+# 会话令牌存**中台自己的库**（`auth_token` 表，看 migrations/p_sys/28_*）：
+# 这台机器不装 Redis，但会话必须活过重启 —— 以前这里是 `memory`，每次升级
+# `systemctl restart` 都把所有人踢回登录页（`validate_token` 查不到上一进程存的
+# 令牌 → 401 → 前端 refresh 也 401 → 强制登出）。
+# 与业务平台的差别只是实现方式：那边用无状态 JWT（不存会话），这边沿用
+# 「服务端存一份」以便登出 / 顶号 / 改密立即生效，只是把存储从内存换成 SQLite。
+# 想换回 Redis：改成 `token_store = "redis"` 并补上 [redis] 段 + APP_REDIS_PASSWORD。
+token_store = "sqlite"
 
 [server]
 host = "0.0.0.0"

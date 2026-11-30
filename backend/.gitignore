@@ -3,3 +3,5 @@
 .sisyphus
 # 本地 secrets（run.sh 自动 source）
 .env.local
+# run.sh 首次生成后复用的 JWT 签名密钥（换掉它等于全员重新登录）
+.jwt_secret

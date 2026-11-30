@@ -27,6 +27,7 @@ use crate::migration::Migrator;
 use crate::system::auth::memory_store::InMemoryTokenStore;
 use crate::system::auth::repository::RedisTokenStore;
 use crate::system::auth::service::AuthService;
+use crate::system::auth::sqlite_store::SqliteTokenStore;
 use crate::system::sys_auth::service::SysAuthService;
 use crate::system::sys_dict::repository::SeaOrmSysDictRepository;
 use crate::system::sys_dict::service::SysDictService;
@@ -103,6 +104,11 @@ impl App {
                 let url = config.redis_url();
                 tracing::info!("会话令牌存储：Redis");
                 Arc::new(RedisTokenStore::new(&url))
+            }
+            TokenStoreKind::Sqlite => {
+                // 会话写进中台自己的库：升级 / 重启服务不掉线，也不需要 Redis。
+                tracing::info!("会话令牌存储：SQLite（auth_token 表，重启后会话保留）");
+                Arc::new(SqliteTokenStore::new(Arc::new(self.conn.clone())))
             }
             TokenStoreKind::Memory => {
                 tracing::warn!(

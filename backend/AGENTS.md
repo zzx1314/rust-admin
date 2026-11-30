@@ -32,10 +32,24 @@ cargo run
 Redis 若启用了 `requirepass`（`docker-compose.yml` 里的是 `123456`），还需 `export APP_REDIS_PASSWORD=123456`，
 否则登录会报 `Redis set failed: NOAUTH: Authentication required`。`./run.sh` 会自动探测并补上。
 
-**不想装 Redis**：`APP_TOKEN_STORE=memory ./run.sh` 会把登录会话存到进程内存
-（`src/system/auth/memory_store.rs`），`[redis]` 段可整段删掉。代价是进程重启后
-所有人需要重新登录，且不能多实例共享会话。默认仍是 `redis`，选了 `redis` 却漏配
+**不想装 Redis**：两个后端二选一。
+
+- `APP_TOKEN_STORE=sqlite ./run.sh`（或 `token_store = "sqlite"`）把会话写进中台
+  自己的库（`src/system/auth/sqlite_store.rs` + `auth_token` 表，迁移
+  `migrations/p_sys/28_create_auth_token.sql`）。**重启 / 升级不掉线**，也支持
+  多实例（同一个库文件），单机部署推荐这一条 —— 正式环境（`deploy/external-hz`）
+  就是它。
+- `APP_TOKEN_STORE=memory ./run.sh` 存进程内存（`src/system/auth/memory_store.rs`），
+  **每次 `systemctl restart` 都会把所有人踢回登录页**（`validate_token` 查不到
+  上一进程存的令牌 → 401 → 前端 refresh 也 401 → 强制登出）。只在调试时用。
+
+两种都会让 `[redis]` 段可以整段删掉。默认仍是 `redis`，选了 `redis` 却漏配
 `[redis]` 时启动即报错，而不是等用户登录才失败。
+
+⚠️ 换后端（含 `memory` → `sqlite`）会让**升级那一刻**的在线会话失效一次，之后
+不再受重启影响。另外 `APP_JWT_SECRET` 必须跨重启稳定：换了密钥已签发的令牌签名
+验不过，存哪都掉线（`./run.sh` 首次生成后写进 `.jwt_secret` 复用，生产用
+`zentai.env`）。
 
 ### 前端静态托管
 

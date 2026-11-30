@@ -1012,8 +1012,15 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 when Redis enforces `requirepass` (the compose one uses `123456`), otherwise
 login fails with `Redis set failed: NOAUTH: Authentication required`.
 
-没有 Redis 的机器可以用内存令牌存储：`APP_TOKEN_STORE=memory ./run.sh`
-（`[redis]` 段可删；进程重启后需重新登录，仅单实例可用）。默认仍是 Redis。
+没有 Redis 的机器有两个会话后端：`APP_TOKEN_STORE=sqlite ./run.sh` 把会话写进
+中台库的 `auth_token` 表（**重启 / 升级不掉线**，单机推荐；正式环境
+`deploy/external-hz` 用的就是它），或 `APP_TOKEN_STORE=memory ./run.sh` 存进程内存
+（**每次重启全员重新登录**）。两者都能把 `[redis]` 段整段删掉。默认仍是 Redis。
+⚠️ 会话能不能活过重启，取决于**存储后端 + `APP_JWT_SECRET` 是否稳定**：正式环境密钥
+在 `/opt/hz/rust-admin/zentai.env`（`install.sh` 已存在就不重写），本地 `./run.sh`
+首次生成后写进 `backend/.jwt_secret` 复用。业务平台之所以重启不掉线，是因为它用
+**无状态 JWT**（只验签名 + `exp`，服务端不存会话）；中台保留「服务端存一份」以便
+登出 / 顶号 / 改密立即生效，只把存储从内存换成了 SQLite。
 
 ### 单端口部署（不再需要 nginx）
 
@@ -1049,6 +1056,22 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 幽灵会话）。回归：`api_smoke::refresh_rotates_the_session_token` /
 `plain_http_pages_redirect_to_https_but_api_does_not` /
 `pages_are_not_redirected_without_an_https_public_url`。
+
+**中台的登录态也要活过重启（2026-12-02 起）**：以前中台每次 `systemctl restart`
+（= 每次升级）都把人踢回登录页，业务平台却不受影响——差别不是「谁更健壮」，而是
+存储方式：业务平台的 JWT **无状态**（只验签名 + `exp`，服务端不存会话），中台要拿
+「服务端存的那一份」和请求里的令牌比对（登出 / 顶号 / 改密立即生效都靠它），而那份
+存在**进程内存**里（`token_store = "memory"`）→ 重启即丢 → `validate_token` 401 →
+前端拿 refresh 去续期，refresh 同样查不到 → 401 → 强制登出。
+现在默认换成 `token_store = "sqlite"`（`auth_token` 表，迁移
+`migrations/p_sys/28_create_auth_token.sql`，实现 `src/system/auth/sqlite_store.rs`）：
+**升级 / 重启不掉线**，仍然保留原有的会话语义。三条别改坏：① 生产配置
+`deploy/external-hz/config/zentai.config.toml` 必须是 `sqlite`（改回 `memory` 就又
+「每次升级全员掉线」）；② `zentai.env` 里的 `APP_JWT_SECRET` 必须跨重启稳定
+（`install.sh` 已存在就不重写；换密钥 = 已签发令牌全部失效，存哪都掉线）；③ 会话
+存的是中台库 `data/users.db`，`install.sh` 不碰 `data/`，别加清库步骤。
+回归：`tests/system/auth/session_restart_tests.rs`（重启后 access 仍有效 + refresh
+仍能轮换）、`sqlite_token_store_tests`（含 `memory` 后端重启即失效的对照）。
 
 外网正式环境：`root@39.107.55.13`，安装目录 `/opt/hz/rust-admin`，
 中台 <http://39.107.55.13:3007>（3000 被本机 frps 占用）、业务平台
@@ -1114,7 +1137,9 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 ## Important Notes
 
 - **Backend**: SQLite database at `backend/data/users.db`; session storage is
-  Redis by default, or process memory with `APP_TOKEN_STORE=memory`
+  Redis by default, the `auth_token` table of that DB with
+  `APP_TOKEN_STORE=sqlite` (survives restarts, used in production), or process
+  memory with `APP_TOKEN_STORE=memory` (restart = everyone re-login)
 - **Frontend**: Requires Node 18+/pnpm 9+, 4GB RAM for dev, 8GB for build
 - Both projects have pre-commit hooks — run lint before committing
 - Backend tests use UUID-based temporary database files

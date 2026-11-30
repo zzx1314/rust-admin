@@ -72,7 +72,7 @@ ssh root@39.107.55.13 'hostname'                         # 免密登录
 1. 解包到 `/opt/hz/rust-admin`，旧文件保留、配置文件备份成 `*.bak.<时间戳>`；
 2. **保留** `zentai.env` / `robodog.env`（不存在才生成，两个服务共用同一个
    `SERVICE_TOKEN`）；
-3. 重装两个 systemd unit 并 `restart`（会话存内存，重启后用户需重新登录）；
+3. 重装两个 systemd unit 并 `restart`（中台会话存 `auth_token` 表、业务平台用无状态 JWT，**重启/升级都不掉线**；只有把 `token_store` 从 `memory` 换成 `sqlite` 的那一次升级会掉线一次）；
 4. 自检：打印 `:3007`、`:3008` 的 HTTP 状态和 `/api/health`。
 
 ### 发布后校验

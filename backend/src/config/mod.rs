@@ -61,8 +61,9 @@ pub struct AppConfig {
     pub redis: Option<RedisConfig>,
     /// 登录会话（access / refresh 令牌）存在哪里。
     ///
-    /// 默认 Redis；设 `APP_TOKEN_STORE=memory` 后改用进程内存，不再需要
-    /// redis-server（代价：重启后所有人重新登录，也无法多实例共享会话）。
+    /// 默认 Redis；设 `APP_TOKEN_STORE=sqlite` 后改用中台自己的库（不需要
+    /// redis-server，且**重启 / 升级不掉线**，单机部署推荐）；
+    /// `APP_TOKEN_STORE=memory` 是进程内存（重启后所有人重新登录）。
     #[serde(default)]
     pub token_store: TokenStoreKind,
     /// Injected from `APP_JWT_SECRET`; never present in `config.toml`.
@@ -80,6 +81,9 @@ pub enum TokenStoreKind {
     /// 默认：Redis。进程重启不掉线，支持多实例共享会话。
     #[default]
     Redis,
+    /// 中台自己的 SQLite（`data/users.db` 的 `auth_token` 表）。不需要 Redis，
+    /// **重启 / 升级不掉线**；单机部署（`deploy/external-hz`）用它。
+    Sqlite,
     /// 进程内内存。不需要 Redis，适合单实例部署；重启即全体重新登录。
     Memory,
 }
@@ -235,7 +239,8 @@ impl AppConfig {
         if self.token_store == TokenStoreKind::Redis && self.redis.is_none() {
             return Err(ConfigError::Message(format!(
                 "`[redis]` 段缺失：`token_store = \"redis\"`（默认值）需要 Redis 连接信息。\
-                 \n  · 单机部署没有 Redis？设 `APP_TOKEN_STORE=memory` 改用进程内存存储；\
+                 \n  · 单机部署没有 Redis？设 `APP_TOKEN_STORE=sqlite` 把会话存进中台库\
+                 （重启不掉线，推荐），或 `APP_TOKEN_STORE=memory` 存进程内存（重启需重新登录）；\
                  \n  · 或者补上 `[redis]` 的 host / port（密码用 {REDIS_PASSWORD_ENV} 注入）。"
             )));
         }
