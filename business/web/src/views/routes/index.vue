@@ -744,10 +744,11 @@ const selectedHeading = computed<number | null>(() => {
   return headingOf(draft.value.data, selIdx.value);
 });
 
-/** 还有没有手动点：没有就不用显示「全部改为自动」 */
-const hasManualHeading = computed(
-  () => Boolean(draft.value) && draft.value!.data.points.some(point => !isAutoHeading(point))
+/** 仍是手动角度的航点数：0 就不用显示工具栏的「全部自动朝向」 */
+const manualHeadingCount = computed(
+  () => (draft.value ? draft.value.data.points.filter(point => !isAutoHeading(point)).length : 0)
 );
+const hasManualHeading = computed(() => manualHeadingCount.value > 0);
 
 const selectedLeg = computed<RouteLeg | null>(() => {
   if (!draft.value || selType.value !== "leg") return null;
@@ -1576,7 +1577,13 @@ function setHeadingMode(value: "auto" | "manual") {
   }
 }
 
-/** 全部航点改为自动朝向（把已有路线从「绝对角度」一次性切过来） */
+/**
+ * 全部航点改为自动朝向（把已有路线从「绝对角度」一次性切过来）。
+ *
+ * 整条路线的批量操作，**入口在画布工具栏**（与「顺序优化」同一类），不进单个航点的
+ * 属性面板——以前挂在选中航点的面板里，看着像「只改这个点」。
+ * 单个航点的口径仍是属性面板的「到点朝向」下拉。
+ */
 async function makeAllHeadingsAuto() {
   if (!draft.value) return;
   try {
@@ -2514,6 +2521,14 @@ onBeforeUnmount(() => {
             <div class="rt-tool-sep" />
             <button class="rt-tool" @click="undo"><AppIcon name="undo" />撤销</button>
             <button class="rt-tool" @click="optimizeRoute"><AppIcon name="shuffle" />顺序优化</button>
+            <button
+              v-if="hasManualHeading"
+              class="rt-tool ink"
+              :title="`把 ${manualHeadingCount} 个仍在用手动角度的航点改成「朝向下一个航点」自动计算（整条路线，可撤销）`"
+              @click="makeAllHeadingsAuto"
+            >
+              <AppIcon name="compass" />全部自动朝向
+            </button>
             <button class="rt-tool danger" @click="deletePoint"><AppIcon name="trash" />删除航点</button>
             <button
               class="rt-tool"
@@ -3018,10 +3033,12 @@ onBeforeUnmount(() => {
                   />
                   <span class="muted" style="font-size: 11px">° 到点转头</span>
                 </div>
-                <div v-if="hasManualHeading" class="rt-hint" style="margin: 2px 0 0">
-                  <button class="btn sm ghost" @click="makeAllHeadingsAuto">
-                    全部航点改为自动朝向
-                  </button>
+                <div
+                  v-if="headingModeOf(selectedPoint) === 'manual' && hasManualHeading"
+                  class="rt-hint"
+                  style="margin: 2px 0 0"
+                >
+                  整条路线改成自动朝向：画布工具栏「全部自动朝向」
                 </div>
                 <div class="rt-field">
                   <label>异常策略</label>
