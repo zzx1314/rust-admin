@@ -532,6 +532,32 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 （前提是 3008 重新开）。平台换证书（重新生成 `tls/server.crt`）后要重新拷一次到板上，
 否则启动直接报「读不到 / 令牌不匹配」级别的错误（这是故意的，比默默连不上好查）。
 
+## 4.9 2026-11-30 上午：设备客户端只切一次导航模式（修「定位后位姿又被重置」）
+
+现场反馈：每次下发任务，**5 s 内定位准确一次 → 1~2 s 后位姿飘走 → 再过半分钟才重新收敛、
+狗开始动**。根因在设备客户端：`handlers/task.rs` 已在定位守卫**之前**切过一次导航模式
+（`1302 cmd=62`），而 `run_patrol` 在 `4030` 收敛之后又补了一发——切模式会把已收敛的定位
+上下文重置，于是白做一次全量重定位（30 s 上下）。顺带把「定位失效」看门狗在起步阶段
+（`patrol.localizing` 等）的 30 s 计时也去掉了，免得卡在边界上把刚收敛的任务判异常。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | `run_patrol` 不再补 `1302 cmd=62`，只补幂等 `1204`（`ensure_control`）；切模式挪进 `13897` 重试分支；`in_patrol_start_stage()` 让起步阶段不算定位失效 | — |
+| `business/client/src/maps.rs` / `handlers/command.rs` | 「下发地图」「重新定位」改成**先切模式 → 再 4030**（原来是反的） | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制（`md5 523ff6d5…`，上一版 `495ec6e9…`，2026-11-30 10:53）；**先传 `/tmp` 再 `install`**（直接覆盖会 ETXTBSY） | `robodog-device-client.bak-20261130-1134` |
+
+发版方式：`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→
+`scp -P 3006` 走 frpc 隧道到 `/tmp` → `install -m 0755` → `systemctl restart`。
+
+实测（11:34）：`握手成功 client_id=2` → `本体连接就绪` → `wss://39.107.55.13:3443` →
+`设备注册成功: 0202222672400230（园区 13）`，`sdk_node=true`、急停已解除，无 ERROR/panic。
+
+下次下发时验证点：日志里一轮只应出现**一句**「已切导航模式（控制权已持有，1302 cmd=62）」，
+且它在 `4030 载图定位` 之前；`4030` 之后到 `5000 kind=4` 之间不应再有切模式。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261130-1134
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
