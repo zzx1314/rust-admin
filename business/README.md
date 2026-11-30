@@ -1045,6 +1045,30 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 
 回归：`cargo test --test task_waypoint_strategy`、`cargo test --lib waypoint`。
 
+## 连续失败熔断与「谁做的」（迁移 044）
+
+自动重派本来是为了让无人值守的巡检自己缓过来，但它同时是「异常 → 执行中」的
+主要来源：`push_task_dispatch` 一进门就把状态写成「执行中」，控制台上的计划于是
+看着像平台自己在乱跑。2026-11-30 `TK-1129-23 广汇工业园test4` 就是这样：本体定位
+持续失效，20 分钟里状态被拉了十几次，最后一半是平台自动重派、一半是人把卡片
+拖回「待执行」再点「开始执行」。
+
+现在有两道闸和一条痕迹：
+
+| 字段 / 机制 | 含义 |
+| --- | --- |
+| `tasks.fail_streak` / `fail_streak_started_at` | **连续失败次数**。只在「执行中 → 异常」这一跳 +1（同一轮的两条异常上报不重复计），超过熔断窗口（`ROBODOG_AUTO_RETRY_BREAKER_WINDOW_SECS`，默认 1800s）重新从 1 计，「已完成」清 0 |
+| `ROBODOG_AUTO_RETRY_BREAKER`（默认 5，0 = 关） | 连续失败到这个次数就不再**自动**重派；同一串失败只写一条 `event_type='auto_retry_blocked'` 的「已熔断」事件（重派是 20s 一轮，每轮写会把时间线刷满） |
+| `tasks.auto_retry_count` / `auto_retry_at` | **本轮**平台自动重派过几次 / 最近一次时间（人工下发、任务完成清零），看板卡片直接显示「自动重试 N 次」 |
+| `task_events.actor` | 谁做的：REST 操作 = 登录账号，中台 = `中台`，自动重试 / 看门狗 / 到点下发 = `系统`（设备上报的进度事件留空） |
+
+两条口径别改：**人工下发不受熔断限制**（现场已经确认过原因，`POST /tasks/{id}/dispatch`
+与 `PUT /tasks/{id}/status` 照常放行），而且它们**只清 `auto_retry_count`、不清
+`fail_streak`**——后者是计划健康度，人工反复重跑不该把熔断计数抹掉，否则
+「拖回待执行清零预算 + 人工下发」正好能把熔断机制架空（那正是现场的做法）。
+
+回归：`cargo test --test task_retry_breaker`。
+
 ## 航点净空与「原地待命」的停车位
 
 `endTaskMode = none`（原地待命）时，**最后一个航点就是停车位姿**（本体

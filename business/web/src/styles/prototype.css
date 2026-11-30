@@ -346,6 +346,16 @@ button{cursor:pointer}
 .tc-info{display:grid;gap:5px;font-size:11px;color:var(--muted);margin:10px 0}
 .tc-info span{display:flex;align-items:center;gap:6px}
 .tc-info .ic{width:12px;height:12px;color:#a3b2c4}
+/*
+ * 卡片上的两个「别误读」角标：
+ * 「自动重试 N 次」= 平台异常自愈把状态写回了「执行中」（不是有人在点）；
+ * 「连续失败 N 次」= 计划还没跑成过，到熔断阈值后平台会停手。
+ */
+.tag.auto-retry{background:#eef6ff;color:#0369a1;display:inline-flex;align-items:center;gap:4px;font-weight:600}
+.tag.fail-streak{background:#fef3f2;color:#b42318;display:inline-flex;align-items:center;gap:4px;font-weight:600}
+/* 事件流里的操作人：系统 = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的 */
+.tag.actor-system{background:#f1f5f9;color:#475569}
+.tag.actor-human{background:#ecfdf5;color:#047857}
 .tc-prog{display:flex;align-items:center;gap:8px;margin-top:10px}
 .tc-prog .bar{flex:1}
 .tc-foot{display:flex;align-items:center;justify-content:space-between;margin-top:11px;padding-top:10px;border-top:1px solid var(--line-2)}

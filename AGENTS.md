@@ -655,6 +655,27 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 ⚠️ 老路线里存的 `跳过继续`（2026-11-26 之前编辑器给的默认值）**从本次起真的会跳过**——这是字段
 第一次有消费方，升级后行为会变（`终止任务` 与「没配」保持原样）。
 
+**连续失败熔断 + 事件留痕「谁做的」（迁移 044：`tasks.fail_streak` / `fail_streak_started_at` /
+`auto_retry_count` / `auto_retry_at`、`task_events.actor`）**。现场背景（2026-11-30
+`TK-1129-23 广汇工业园test4`）：本体定位 / 传感器持续失效时，一条计划 20 分钟里被
+「异常 → 执行中」拉了十几次。两个来源叠在一起：① 平台的异常自愈（航点策略 / 定位重试）
+每次重派都由 `push_task_dispatch` 把状态写成「执行中」；② 控制台把卡片拖回「待执行」
+（顺带清掉重试预算）再点「开始执行」。事件流里既看不出是谁干的，也拦不住。现在：
+- `fail_streak` 只在**「执行中 → 异常」这一跳** +1（同一轮的两条异常上报不重复计），
+  超过 `ROBODOG_AUTO_RETRY_BREAKER_WINDOW_SECS`（默认 1800s）重新从 1 计，「已完成」清 0；
+- `maybe_auto_redispatch` 进门先过 `auto_retry_blocked`：`fail_streak >=
+  ROBODOG_AUTO_RETRY_BREAKER`（默认 5，设 0 = 关熔断）就**不再自动重派**，同一串失败只写
+  一条 `event_type='auto_retry_blocked'` 的事件（重派是 20s 一轮，每轮写会把时间线刷满）；
+- **人工下发不受熔断限制**（现场已确认过原因），`POST /tasks/{id}/dispatch` 与
+  `PUT /tasks/{id}/status` 只清 `auto_retry_count`（本轮自动重派次数），**故意不清**
+  `fail_streak`——那是计划健康度，人工反复重跑不该把熔断计数抹掉；
+- `task_events.actor` 记「谁做的」：REST 操作写登录账号、中台写 `中台`、自动重试 /
+  看门狗 / 到点下发写 `系统`，设备上报的进度事件留空；看板卡片直接显示「自动重试 N 次」/
+  「连续失败 N 次」，详情页事件流带操作人标签。
+回归：`cargo test --test task_retry_breaker`
+（`repeated_failures_stop_auto_redispatch_and_leave_a_trail` /
+`manual_status_change_records_the_operator`）。
+
 **巡检的「超时 / 断链 / 重复下发」三条红线**（2026-11-27 `TK-1127-22` 现场复盘；
 `client/src/zhpro/route.rs`）：
 

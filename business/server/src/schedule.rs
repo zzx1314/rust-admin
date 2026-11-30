@@ -797,8 +797,9 @@ async fn record_event(
     description: String,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES ('schedule', ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES ('schedule', ?1, ?2, ?3, ?4, '系统', ?5)",
     )
     .bind(title)
     .bind(description)
@@ -851,6 +852,10 @@ mod tests {
             waypoint_round_start: 0,
             waypoint_retry_point: None,
             waypoint_retry_count: 0,
+            fail_streak: 0,
+            fail_streak_started_at: None,
+            auto_retry_count: 0,
+            auto_retry_at: None,
             level: Some("常规".to_string()),
             device_id: Some(1),
             device_code: Some("RD-001".to_string()),

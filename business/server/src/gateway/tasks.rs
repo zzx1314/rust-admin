@@ -110,13 +110,22 @@ pub async fn sweep_stuck_tasks(state: &AppState) -> Result<u64, AppError> {
             route_point_count(&state.db, task_code).await,
         );
         // 带上 task_status 条件：扫描期间客户端刚好补报终态时不要覆盖真实结果
+        // `fail_streak` 一并累加：看门狗判的异常也是真失败，不记的话熔断只看得到
+        // 客户端主动上报的那一半。
         let result = sqlx::query(
-            "UPDATE tasks SET task_status = '异常', resume_index = ?3, updated_at = ?1
+            "UPDATE tasks SET task_status = '异常', resume_index = ?3, updated_at = ?1,
+                fail_streak = CASE WHEN fail_streak_started_at IS NULL
+                    OR (julianday(?1) - julianday(fail_streak_started_at)) * 86400 >= ?4
+                    THEN 1 ELSE fail_streak + 1 END,
+                fail_streak_started_at = CASE WHEN fail_streak_started_at IS NULL
+                    OR (julianday(?1) - julianday(fail_streak_started_at)) * 86400 >= ?4
+                    THEN ?1 ELSE fail_streak_started_at END
              WHERE id = ?2 AND task_status = '执行中'",
         )
         .bind(&timestamp)
         .bind(task_pk)
         .bind(resume_index)
+        .bind(breaker_window_secs())
         .execute(&state.db)
         .await?;
         if result.rows_affected() == 0 {
@@ -338,6 +347,10 @@ pub(crate) async fn handle_task_progress(
             .await
             .ok()
             .flatten();
+    // 「这一次异常」= 状态真的从别的值跳到异常。只有这一跳才计一次连续失败
+    // （同一轮的两条异常上报不能算两次，否则熔断阈值还没到就先翻倍了）。
+    let counts_as_failure = status == crate::status::ABNORMAL
+        && previous_status.as_deref() != Some(crate::status::ABNORMAL);
 
     let result = sqlx::query(
         "UPDATE tasks SET task_status = ?1, progress = ?2, updated_at = ?3,
@@ -357,7 +370,26 @@ pub(crate) async fn handle_task_progress(
             locate_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE locate_retry_count END,
             -- 航点异常策略的预算同样按「一轮任务」算：跑完了就清零
             waypoint_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE waypoint_retry_count END,
-            waypoint_retry_point = CASE WHEN ?1 = '已完成' THEN NULL ELSE waypoint_retry_point END
+            waypoint_retry_point = CASE WHEN ?1 = '已完成' THEN NULL ELSE waypoint_retry_point END,
+            -- 连续失败计数（自动重试熔断用，迁移 044）：只有「执行中 → 异常」这一跳 +1；
+            -- 超过熔断窗口重新从 1 算；跑完了清零。
+            fail_streak = CASE
+                WHEN ?1 = '已完成' THEN 0
+                WHEN ?10 = 1 THEN CASE
+                    WHEN fail_streak_started_at IS NULL
+                      OR (julianday(?3) - julianday(fail_streak_started_at)) * 86400 >= ?9
+                    THEN 1 ELSE fail_streak + 1 END
+                ELSE fail_streak END,
+            fail_streak_started_at = CASE
+                WHEN ?1 = '已完成' THEN NULL
+                WHEN ?10 = 1 THEN CASE
+                    WHEN fail_streak_started_at IS NULL
+                      OR (julianday(?3) - julianday(fail_streak_started_at)) * 86400 >= ?9
+                    THEN ?3 ELSE fail_streak_started_at END
+                ELSE fail_streak_started_at END,
+            -- 本轮自动重派计数：完成即清零（人工下发在 REST 层清）
+            auto_retry_count = CASE WHEN ?1 = '已完成' THEN 0 ELSE auto_retry_count END,
+            auto_retry_at = CASE WHEN ?1 = '已完成' THEN NULL ELSE auto_retry_at END
          WHERE task_code = ?4
            AND (task_status NOT IN ('已完成', '异常') OR ?1 IN ('已完成', '异常'))",
     )
@@ -369,6 +401,8 @@ pub(crate) async fn handle_task_progress(
     .bind(payload.stage.as_deref())
     .bind(waypoint_index)
     .bind(resume_index)
+    .bind(breaker_window_secs())
+    .bind(i64::from(counts_as_failure))
     .execute(db)
     .await;
 
@@ -442,9 +476,10 @@ pub(crate) async fn handle_task_progress(
             // 断点：在时间线里写清楚「从哪继续」，否则现场只知道断了、不知道能不能接上
             if let Some(index) = resume_index {
                 sqlx::query(
-                    "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+                    "INSERT INTO task_events (event_type, title, description, device_id, task_id,
+                        actor, created_at)
                      VALUES ('status', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3),
-                             (SELECT id FROM tasks WHERE task_code = ?4), ?5)",
+                             (SELECT id FROM tasks WHERE task_code = ?4), ?5, ?6)",
                 )
                 .bind(format!("任务 {} 中断于第 {} 个航点", payload.task_code, index + 1))
                 .bind(format!(
@@ -455,6 +490,8 @@ pub(crate) async fn handle_task_progress(
                 ))
                 .bind(device_id)
                 .bind(&payload.task_code)
+                // 失败原因来自设备上报，但「记下断点」是平台算的
+                .bind("系统")
                 .bind(&timestamp)
                 .execute(db)
                 .await
@@ -588,8 +625,9 @@ async fn maybe_auto_retry_localization(state: &AppState, task_code: &str) {
     let delay = retry_delay();
     info!("任务 {task_code} {note}：{}s 后重新下发", delay.as_secs());
     sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, '系统', ?4)",
     )
     .bind(format!("任务 {task_code} 定位失效·自动重试"))
     .bind(format!(
@@ -655,8 +693,28 @@ fn spawn_auto_redispatch(
         let Ok(task) = crate::handlers::tasks::fetch_task(&state, task_id).await else {
             return;
         };
-        match crate::handlers::tasks::dispatch_task_or_error(&state, &task, Some(&note)).await {
-            Ok(()) => info!("任务 {task_code} {label}：已自动重新下发（{note}）"),
+        match crate::handlers::tasks::dispatch_task_or_error(
+            &state,
+            &task,
+            Some(&note),
+            Some("系统"),
+        )
+        .await
+        {
+            Ok(()) => {
+                // 「本轮自动重派几次」：卡片上要能直接看出来是平台在重试，
+                // 而不是只有点进详情翻事件流才知道
+                sqlx::query(
+                    "UPDATE tasks SET auto_retry_count = auto_retry_count + 1, auto_retry_at = ?1
+                      WHERE id = ?2",
+                )
+                .bind(now())
+                .bind(task_id)
+                .execute(&state.db)
+                .await
+                .ok();
+                info!("任务 {task_code} {label}：已自动重新下发（{note}）");
+            }
             Err(error) => {
                 warn!("任务 {task_code} 自动重试下发失败: {error}");
                 record_status_event(
@@ -672,10 +730,14 @@ fn spawn_auto_redispatch(
 }
 
 /// 写一条 `task_events`（status 类）：设备 / 任务都从 `tasks` 行上取，不额外传。
+///
+/// 这里的调用方全是平台自己（自动重试 / 熔断 / 看门狗），所以 `actor` 固定写 `系统`，
+/// 现场在时间线上能一眼分出「这条是平台干的」还是「这条是某个账号点的」。
 async fn record_status_event(state: &AppState, task_id: i64, title: &str, description: &str) {
     sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, ?4)",
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE id = ?3), ?3, '系统', ?4)",
     )
     .bind(title)
     .bind(description)
@@ -692,6 +754,16 @@ async fn record_status_event(state: &AppState, task_id: i64, title: &str, descri
 /// （见 `is_localization_failure`），再叠一层航点重试会把一次故障放大成
 /// 「N 次点重试 × M 次定位重试」，现场等一小时也等不到头。
 async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) {
+    // 连续失败熔断：同一条计划在窗口内反复失败时不再自动重派。
+    // 这一道必须在**所有**自动重派之前：定位重试与航点策略各有一套预算，两套互斥
+    // 但叠上人工重跑就会无限循环（见 `auto_retry_blocked` 的文档）。
+    if auto_retry_blocked(state, &payload.task_code).await {
+        debug!(
+            "任务 {} 连续失败已达熔断阈值，自动重派停手",
+            payload.task_code
+        );
+        return;
+    }
     if is_localization_failure(payload) {
         maybe_auto_retry_localization(state, &payload.task_code).await;
         return;
@@ -900,6 +972,120 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
 
 /// 自动重试前的等待：让本体放开导航能力，也给现场留一个叫停窗口。
 const RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// 连续失败熔断阈值：同一条计划连着失败到这个次数就不再**自动**重派。
+///
+/// 现场背景（2026-11-30 `TK-1129-23 广汇工业园test4`）：本体定位/传感器持续
+/// 失效时，一条计划 20 分钟里被「异常 → 执行中」拉了十几次——自动重派每次都会把
+/// 状态写回「执行中」，叠加人工「拖回待执行再下发」（顺手清掉重试预算），界面看上去
+/// 就是平台自己在乱跑，狗在场上白跑到没电。
+///
+/// 只拦**自动**重派：人工「开始执行 / 从断点继续」永远可跑（现场已经确认过原因）。
+/// 任务「已完成」或这一串失败超出 [`AUTO_RETRY_BREAKER_WINDOW_SECS`] 就重新计数。
+const AUTO_RETRY_BREAKER: i64 = 5;
+
+/// 熔断窗口（秒）：只有窗口内的连续失败才记账，隔了一夜的老失败不该拦今天。
+const AUTO_RETRY_BREAKER_WINDOW_SECS: i64 = 1800;
+
+/// 熔断阈值（`ROBODOG_AUTO_RETRY_BREAKER`，`0` = 关掉熔断）。
+fn breaker_limit() -> i64 {
+    std::env::var("ROBODOG_AUTO_RETRY_BREAKER")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(AUTO_RETRY_BREAKER)
+        .max(0)
+}
+
+/// 熔断窗口秒数（`ROBODOG_AUTO_RETRY_BREAKER_WINDOW_SECS`，最小 60s）。
+fn breaker_window_secs() -> i64 {
+    std::env::var("ROBODOG_AUTO_RETRY_BREAKER_WINDOW_SECS")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<i64>().ok())
+        .unwrap_or(AUTO_RETRY_BREAKER_WINDOW_SECS)
+        .max(60)
+}
+
+/// 连续失败是否已经熔断——是则自动重派**停手**，只在时间线里留一句话。
+///
+/// 判定看 `tasks.fail_streak` / `fail_streak_started_at`（迁移 044）。同一串失败
+/// 只写一条 `auto_retry_blocked` 事件：重派是 20s 一轮的，每轮都写会把时间线刷满，
+/// 反倒把「到底哪一步坏了」遮掉。
+async fn auto_retry_blocked(state: &AppState, task_code: &str) -> bool {
+    let limit = breaker_limit();
+    if limit <= 0 {
+        return false;
+    }
+    #[derive(sqlx::FromRow)]
+    struct Row {
+        id: i64,
+        fail_streak: i64,
+        fail_streak_started_at: Option<String>,
+    }
+    let row = sqlx::query_as::<_, Row>(
+        "SELECT id, fail_streak, fail_streak_started_at FROM tasks WHERE task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    let Some(row) = row else {
+        return false;
+    };
+    if row.fail_streak < limit {
+        return false;
+    }
+    // 老的一串（已超出窗口）不再拦着：现场可能修了半天才回来跑
+    let window = breaker_window_secs();
+    let started = row.fail_streak_started_at.clone().unwrap_or_default();
+    let fresh = chrono::NaiveDateTime::parse_from_str(&started, "%Y-%m-%d %H:%M:%S")
+        .map(|started| (chrono::Local::now().naive_local() - started).num_seconds() < window)
+        .unwrap_or(false);
+    if !fresh {
+        debug!("任务 {task_code} 的连续失败记录已过期（{started}），按新的一串重新计数");
+        return false;
+    }
+
+    let logged: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM task_events
+          WHERE task_id = ?1 AND event_type = 'auto_retry_blocked' AND created_at >= ?2
+          ORDER BY id DESC LIMIT 1",
+    )
+    .bind(row.id)
+    .bind(&started)
+    .fetch_optional(&state.db)
+    .await
+    .ok()
+    .flatten();
+    if logged.is_none() {
+        let minutes = window / 60;
+        // 单独的 `event_type`（不是 `status`）：一是这条只写一次（上面的去重查询靠它），
+        // 二是前端能把「平台停止自动重试」跟普通状态变更区分开。
+        sqlx::query(
+            "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+                created_at)
+             VALUES ('auto_retry_blocked', ?1, ?2,
+                     (SELECT device_id FROM tasks WHERE id = ?3), ?3, '系统', ?4)",
+        )
+        .bind(format!(
+            "任务 {task_code} 自动重试已熔断（连续失败 {} 次）",
+            row.fail_streak
+        ))
+        .bind(format!(
+            "最近 {minutes} 分钟内连续失败 {limited} 次（阈值 {limit}），平台不再自动重派：\
+             先排查本体定位/导航（或设备离线 / 急停），修好后再点「开始执行」或「从断点继续」；\
+             人工下发不受熔断限制",
+            limited = row.fail_streak,
+            limit = limit
+        ))
+        .bind(row.id)
+        .bind(now())
+        .execute(&state.db)
+        .await
+        .ok();
+    }
+    true
+}
 
 /// 实际使用的等待：集成测试用 `ROBODOG_LOCATE_RETRY_DELAY_SECS` 压到 1s，
 /// 否则验一条「自动重派」链路要干等 20 秒。

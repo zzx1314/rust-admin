@@ -200,6 +200,18 @@ export interface Task {
   waypointRetryPoint: number | null;
   /** 该航点已经自动重试过几次（同一航点累加，换点归零，人工下发 / 任务完成清零） */
   waypointRetryCount: number;
+  /**
+   * **连续失败次数**（迁移 044）：只在「执行中 → 异常」这一跳 +1，超熔断窗口重算，
+   * 任务「已完成」清零。与 `locateRetryCount` / `waypointRetryCount` 的区别：
+   * 那两个是**预算**（拖回待执行会清零），这个是**计划健康度**。
+   */
+  failStreak: number;
+  /** 这一串连续失败的第一条时间；`null` = 没有失败记录 */
+  failStreakStartedAt: string | null;
+  /** **本轮**平台已经自动重派过几次（人工下发 / 任务完成清零），卡片上直接展示 */
+  autoRetryCount: number;
+  /** 最近一次自动重派的时间 */
+  autoRetryAt: string | null;
   level: string | null;
   deviceId: number | null;
   deviceCode: string | null;
@@ -756,6 +768,11 @@ export interface TaskEvent {
   eventType: string;
   title: string;
   description: string | null;
+  /**
+   * 这条事件是谁造成的：登录账号 / `系统`（自动重试、看门狗、到点下发）/ `中台`；
+   * 设备上报的进度事件为 `null`。时间线上据此区分「平台自己干的」与「人点的」。
+   */
+  actor: string | null;
   deviceCode: string | null;
   taskCode: string | null;
   createdAt: string;

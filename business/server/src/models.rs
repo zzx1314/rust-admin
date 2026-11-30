@@ -239,6 +239,21 @@ pub struct Task {
     pub waypoint_retry_point: Option<i64>,
     /// 该航点已经自动重试过几次（与 `onFail` 里的 N 一起构成预算）。
     pub waypoint_retry_count: i64,
+    /// **连续失败次数**（迁移 044）：只在「执行中 → 异常」这一跳 +1，
+    /// 超过熔断窗口重算，任务「已完成」清零。
+    ///
+    /// 与 `locate_retry_count` / `waypoint_retry_count` 的区别：那两个是**预算**
+    /// （人工拖回待执行会清零），这个是**计划健康度**（只看有没有真的跑成过）。
+    /// 自动重派在它达到熔断阈值时直接停手，见 `gateway::tasks::auto_retry_blocked`。
+    pub fail_streak: i64,
+    /// 这一串连续失败的第一条时间（判断熔断窗口是否还新鲜）。
+    pub fail_streak_started_at: Option<String>,
+    /// **本轮**平台已经自动重派过几次（迁移 044）。人工下发 / 任务完成清零。
+    ///
+    /// 卡片上据此显示「本轮自动重试 N 次」：不然「异常 → 执行中」看起来像平台自己乱跑。
+    pub auto_retry_count: i64,
+    /// 最近一次自动重派的时间。
+    pub auto_retry_at: Option<String>,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -311,6 +326,10 @@ pub struct TaskRow {
     pub waypoint_round_start: i64,
     pub waypoint_retry_point: Option<i64>,
     pub waypoint_retry_count: i64,
+    pub fail_streak: i64,
+    pub fail_streak_started_at: Option<String>,
+    pub auto_retry_count: i64,
+    pub auto_retry_at: Option<String>,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -361,6 +380,10 @@ impl From<TaskRow> for Task {
             waypoint_round_start: row.waypoint_round_start,
             waypoint_retry_point: row.waypoint_retry_point,
             waypoint_retry_count: row.waypoint_retry_count,
+            fail_streak: row.fail_streak,
+            fail_streak_started_at: row.fail_streak_started_at,
+            auto_retry_count: row.auto_retry_count,
+            auto_retry_at: row.auto_retry_at,
             level: row.level,
             device_id: row.device_id,
             device_code: row.device_code,
@@ -468,6 +491,9 @@ pub struct TaskEvent {
     pub event_type: String,
     pub title: String,
     pub description: Option<String>,
+    /// 这条事件是谁造成的（迁移 044）：登录账号 / `系统`（自动重试、看门狗、到点下发）/
+    /// `中台`；设备上报的进度事件留空。
+    pub actor: Option<String>,
     pub device_code: Option<String>,
     pub task_code: Option<String>,
     pub created_at: String,

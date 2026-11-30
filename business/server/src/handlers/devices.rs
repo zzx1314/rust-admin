@@ -730,8 +730,8 @@ pub async fn list_device_events(
     let device = fetch_device(&state, id).await?;
     auth::ensure_device_access(&state, &claims, &device.device_id).await?;
     let events = sqlx::query_as::<_, crate::models::TaskEvent>(
-        "SELECT e.id, e.event_type, e.title, e.description, d.device_id AS device_code,
-            t.task_code, e.created_at
+        "SELECT e.id, e.event_type, e.title, e.description, e.actor,
+            d.device_id AS device_code, t.task_code, e.created_at
          FROM task_events e
          LEFT JOIN devices d ON d.id = e.device_id
          LEFT JOIN tasks t ON t.id = e.task_id

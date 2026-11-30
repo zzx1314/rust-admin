@@ -1398,6 +1398,20 @@ onBeforeUnmount(() => {
             >
               <AppIcon name="warn" />断点 {{ resumeLabel(task) }}
             </span>
+            <span
+              v-if="task.autoRetryCount > 0"
+              class="tag auto-retry"
+              :title="`本轮平台已自动重派 ${task.autoRetryCount} 次（最近 ${task.autoRetryAt ?? '—'}）：异常自愈会把状态写回「执行中」，不是有人在点`"
+            >
+              <AppIcon name="refresh" />自动重试 {{ task.autoRetryCount }} 次
+            </span>
+            <span
+              v-if="task.failStreak >= 3"
+              class="tag fail-streak"
+              :title="`连续失败 ${task.failStreak} 次（自 ${task.failStreakStartedAt ?? '—'}）：到熔断阈值（默认 5 次 / 30 分钟）后平台不再自动重派，人工「开始执行 / 从断点继续」不受限制`"
+            >
+              <AppIcon name="warn" />连续失败 {{ task.failStreak }} 次
+            </span>
           </div>
           <div class="tc-prog">
             <ProgressBar
@@ -1541,6 +1555,9 @@ onBeforeUnmount(() => {
                 <StatusBadge :status="task.taskStatus" @click="clickStatusBadge(task.taskStatus)" />
                 <div v-if="resumePoint(task) !== null" class="cell-sub">
                   断点 {{ resumeLabel(task) }}
+                </div>
+                <div v-if="task.autoRetryCount > 0" class="cell-sub" style="color: #b45309">
+                  自动重试 {{ task.autoRetryCount }} 次
                 </div>
               </td>
               <td>
@@ -1970,6 +1987,31 @@ onBeforeUnmount(() => {
           </b>
         </div>
         <div class="kv"><span>完成进度</span><b>{{ detailTask.progress }}%</b></div>
+        <!--
+          自动重试 / 连续失败：现场最容易被误读的一项 ——
+          「计划处于异常，怎么又变成执行中了」十有八九是平台在自动重派，不是有人在点。
+          连续失败到熔断阈值后平台会停手，修好本体后人工点「开始执行 / 从断点继续」不受限制。
+        -->
+        <div v-if="detailTask.autoRetryCount > 0 || detailTask.failStreak > 0" class="kv">
+          <span>异常自愈</span>
+          <b>
+            <span v-if="detailTask.autoRetryCount > 0">
+              本轮自动重试 {{ detailTask.autoRetryCount }} 次
+              <span class="muted" style="font-weight: 400; margin-left: 4px">
+                最近 {{ detailTask.autoRetryAt ?? "—" }}
+              </span>
+            </span>
+            <span v-if="detailTask.failStreak > 0" :style="detailTask.autoRetryCount > 0 ? 'margin-left: 8px' : ''">
+              连续失败 {{ detailTask.failStreak }} 次
+              <span class="muted" style="font-weight: 400; margin-left: 4px">
+                自 {{ detailTask.failStreakStartedAt ?? "—" }}
+              </span>
+            </span>
+            <div class="muted" style="font-weight: 400; margin-top: 3px; line-height: 1.6">
+              连续失败到阈值（默认 5 次 / 30 分钟）后平台不再自动重派，任务停在「异常」等人工处理
+            </div>
+          </b>
+        </div>
         <div class="bar" style="margin-top: 12px">
           <i :style="{ width: `${detailTask.progress}%` }" />
         </div>
@@ -2206,6 +2248,16 @@ onBeforeUnmount(() => {
           <div class="act-kv" style="font-size: 11.5px; gap: 7px">
             <div v-for="event in detailEvents" :key="event.id">
               <b class="mono muted">{{ event.createdAt.slice(5, 16) }}</b> · {{ event.title }}
+              <!--
+                操作人：`系统` = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的。
+                以前事件流不记这个，现场只能上服务器翻日志猜「谁把它拖回待执行的」。
+              -->
+              <span
+                v-if="event.actor"
+                class="tag"
+                :class="event.actor === '系统' ? 'actor-system' : 'actor-human'"
+                style="margin-left: 6px; transform: translateY(-1px)"
+              >{{ event.actor }}</span>
               <div v-if="event.description" style="margin-top: 2px; line-height: 1.6">
                 {{ event.description }}
               </div>

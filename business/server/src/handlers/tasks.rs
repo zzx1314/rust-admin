@@ -18,6 +18,7 @@ pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_typ
     t.light_night_start, t.light_night_end,
     t.locate_retries, t.locate_timeout_secs, t.locate_retry_count,
     t.waypoint_round_start, t.waypoint_retry_point, t.waypoint_retry_count,
+    t.fail_streak, t.fail_streak_started_at, t.auto_retry_count, t.auto_retry_at,
     t.level, t.device_id, d.device_id AS device_code, t.park_id, p.park_name, t.zone_id,
     z.zone_name, t.route_id, r.route_code, r.route_name, t.plan_start, t.plan_end,
     t.schedule_days, t.last_dispatched_on, t.publish_status, t.published_at,
@@ -250,17 +251,29 @@ pub async fn create_task(
     Extension(claims): Extension<Claims>,
     Json(payload): Json<TaskRequest>,
 ) -> Result<Json<ApiResponse<Task>>, AppError> {
-    let task = create_task_core(&state, payload, Some(claims.sub)).await?;
+    let task =
+        create_task_core_as(&state, payload, Some(claims.sub), Some(&claims.username)).await?;
     Ok(ApiResponse::ok(task))
 }
 
 /// 建任务并尝试立即下发（设备已绑定且在线时）。
 ///
 /// 网页端与中台内部接口共用，避免「网页建任务」与「中台下发任务」两套语义。
+/// 不关心「谁建的」的调用方（脚本 / 测试）走这个薄封装，事件里 `actor` 为空。
 pub async fn create_task_core(
     state: &AppState,
     payload: TaskRequest,
     created_by: Option<i64>,
+) -> Result<Task, AppError> {
+    create_task_core_as(state, payload, created_by, None).await
+}
+
+/// 同上，额外把**操作人**写进时间线（登录账号 / `中台`）。
+pub async fn create_task_core_as(
+    state: &AppState,
+    payload: TaskRequest,
+    created_by: Option<i64>,
+    actor: Option<&str>,
 ) -> Result<Task, AppError> {
     if payload.task_name.trim().is_empty() {
         return Err(AppError::BadRequest("任务名称不能为空".to_string()));
@@ -365,6 +378,7 @@ pub async fn create_task_core(
         format!("任务已加入待执行队列（发布状态：{publish_status}）"),
         payload.device_id,
         Some(id),
+        actor,
     )
     .await?;
 
@@ -388,6 +402,7 @@ pub async fn create_task_core(
             crate::schedule::schedule_hint(&task, now),
             task.device_id,
             Some(id),
+            actor,
         )
         .await?;
         return Ok(task);
@@ -406,6 +421,7 @@ pub async fn create_task_core(
                 crate::schedule::schedule_hint(&task, now),
                 task.device_id,
                 Some(id),
+                actor,
             )
             .await?;
             return fetch_task(state, id).await;
@@ -427,6 +443,7 @@ pub async fn create_task_core(
                                 reason.clone(),
                                 task.device_id,
                                 Some(id),
+                                actor,
                             )
                             .await?;
                             Some(reason)
@@ -656,8 +673,9 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
     warn!("任务 {} 终点净空不足: {message}", task.task_code);
     let timestamp = now();
     sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES ('dispatch', ?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES ('dispatch', ?1, ?2, ?3, ?4, '系统', ?5)",
     )
     .bind(format!(
         "{} 终点净空不足，原地待命可能停不进去",
@@ -674,11 +692,13 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
 
 /// 下发任务；设备不在线时返回可读错误，绝不把状态单独改成「执行中」。
 ///
-/// `note` 只影响事件流文案（例如「从 P4 继续」），不参与下发。
+/// `note` 只影响事件流文案（例如「从 P4 继续」），不参与下发；`actor` 写进事件
+/// （登录账号 / `系统`），现场据此分辨「这条是人工还是平台自动重派」。
 pub(crate) async fn dispatch_task_or_error(
     state: &AppState,
     task: &Task,
     note: Option<&str>,
+    actor: Option<&str>,
 ) -> Result<(), AppError> {
     if task.task_status == crate::status::DONE {
         return Err(AppError::BadRequest(format!(
@@ -721,6 +741,7 @@ pub(crate) async fn dispatch_task_or_error(
                 },
                 task.device_id,
                 Some(task.id),
+                actor,
             )
             .await?;
             Ok(())
@@ -767,10 +788,13 @@ pub async fn dispatch_task(
     // 先落库再取一份新的：`build_dispatch_payload` 读的就是这一列
     let previous = task.resume_index;
     // 定位自动重试的预算从**这一轮人工下发**重新算（否则前一天失败两次的计划
-    // 今天一上来就没有重试机会了）
+    // 今天一上来就没有重试机会了）；`auto_retry_count` 是「本轮自动重派几次」，
+    // 也在这里清零——**连续失败次数 `fail_streak` 故意不清**：那是计划健康度，
+    // 人工反复重跑不该把熔断计数抹掉（见迁移 044）。
     sqlx::query(
         "UPDATE tasks SET resume_index = ?1, locate_retry_count = 0,
-            waypoint_retry_point = NULL, waypoint_retry_count = 0, updated_at = ?2
+            waypoint_retry_point = NULL, waypoint_retry_count = 0,
+            auto_retry_count = 0, auto_retry_at = NULL, updated_at = ?2
          WHERE id = ?3",
     )
     .bind(start)
@@ -782,7 +806,9 @@ pub async fn dispatch_task(
     let note = start
         .filter(|index| *index > 0)
         .map(|index| format!("从 P{} 继续，之前的航点不再执行", index + 1));
-    if let Err(error) = dispatch_task_or_error(&state, &task, note.as_deref()).await {
+    if let Err(error) =
+        dispatch_task_or_error(&state, &task, note.as_deref(), Some(&claims.username)).await
+    {
         // 没发出去（设备离线 / 急停 / 被接管）时把断点原样还回去：
         // 否则现场修好设备后「从 Pn 继续」这个入口就消失了，只能整条重跑。
         sqlx::query("UPDATE tasks SET resume_index = ?1 WHERE id = ?2")
@@ -907,6 +933,7 @@ pub async fn publish_task(
         format!("{hint}（人工「开始执行」不受发布状态限制）"),
         updated.device_id,
         Some(id),
+        Some(&claims.username),
     )
     .await?;
     info!("task {} 已发布，进入自动调度", updated.task_code);
@@ -953,6 +980,7 @@ pub async fn unpublish_task(
         "不再按计划时间自动下发；已经下发的那一次不受影响，需要人跟着收尾".to_string(),
         task.device_id,
         Some(id),
+        Some(&claims.username),
     )
     .await?;
     info!("task {} 已撤回为草稿，停止自动调度", task.task_code);
@@ -1031,6 +1059,7 @@ pub async fn call_task(
         ),
         task.device_id,
         Some(id),
+        Some(&claims.username),
     )
     .await;
     info!("task {} 呼叫已下发：{text}", task.task_code);
@@ -1207,6 +1236,7 @@ pub async fn update_task(
         ),
         device_id,
         Some(id),
+        Some(&claims.username),
     )
     .await?;
     Ok(ApiResponse::ok(fetch_task(&state, id).await?))
@@ -1231,14 +1261,15 @@ pub async fn update_task_status(
         // 要续跑走 `POST /tasks/{id}/dispatch` 带 `{ "resume": true }`。
         sqlx::query(
             "UPDATE tasks SET resume_index = NULL, locate_retry_count = 0,
-                waypoint_retry_point = NULL, waypoint_retry_count = 0
+                waypoint_retry_point = NULL, waypoint_retry_count = 0,
+                auto_retry_count = 0, auto_retry_at = NULL
              WHERE id = ?1",
         )
         .bind(id)
         .execute(&state.db)
         .await?;
         let existing = fetch_task(&state, id).await?;
-        dispatch_task_or_error(&state, &existing, None).await?;
+        dispatch_task_or_error(&state, &existing, None, Some(&claims.username)).await?;
         return Ok(ApiResponse::ok(fetch_task(&state, id).await?));
     }
 
@@ -1255,7 +1286,7 @@ pub async fn update_task_status(
         sqlx::query(
             "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL,
                 locate_retry_count = 0, waypoint_retry_point = NULL, waypoint_retry_count = 0,
-                updated_at = ?3
+                auto_retry_count = 0, auto_retry_at = NULL, updated_at = ?3
              WHERE id = ?4",
         )
         .bind(&payload.task_status)
@@ -1291,6 +1322,7 @@ pub async fn update_task_status(
         format!("当前进度 {}%", progress),
         existing.device_id,
         Some(id),
+        Some(&claims.username),
     )
     .await?;
     Ok(ApiResponse::ok(fetch_task(&state, id).await?))
@@ -1353,13 +1385,13 @@ pub async fn list_task_events(
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
     let events = sqlx::query_as::<_, crate::models::TaskEvent>(
-        "SELECT e.id, e.event_type, e.title, e.description, d.device_id AS device_code,
-            t.task_code, e.created_at
+        "SELECT e.id, e.event_type, e.title, e.description, e.actor,
+            d.device_id AS device_code, t.task_code, e.created_at
          FROM task_events e
          LEFT JOIN devices d ON d.id = e.device_id
          LEFT JOIN tasks t ON t.id = e.task_id
          WHERE e.task_id = ?1
-         ORDER BY e.created_at DESC, e.id DESC LIMIT 20",
+         ORDER BY e.created_at DESC, e.id DESC LIMIT 40",
     )
     .bind(id)
     .fetch_all(&state.db)
@@ -1408,16 +1440,20 @@ async fn record_event(
     description: String,
     device_id: Option<i64>,
     task_id: Option<i64>,
+    // 谁做的：登录账号 / `系统` / `中台`；设备上报的事件传 `None`。
+    actor: Option<&str>,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
     )
     .bind(event_type)
     .bind(title)
     .bind(description)
     .bind(device_id)
     .bind(task_id)
+    .bind(actor)
     .bind(now())
     .execute(&state.db)
     .await?;

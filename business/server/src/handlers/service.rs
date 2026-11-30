@@ -438,7 +438,7 @@ pub async fn apply_task(
     })?;
 
     begin_request(state, &meta.request_id, "task", device_code).await?;
-    let task = tasks::create_task_core(
+    let task = tasks::create_task_core_as(
         state,
         TaskRequest {
             task_code: None,
@@ -472,6 +472,7 @@ pub async fn apply_task(
             description: payload.description.clone(),
         },
         None, // 中台控制面下发，不记录业务创建人
+        Some("中台"),
     )
     .await?;
 

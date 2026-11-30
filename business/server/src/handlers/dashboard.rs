@@ -376,8 +376,8 @@ pub async fn summary(
 
     // ── 最新动态：当前人的任务事件 + 当前人设备事件 + 告警 ──────
     let mut timeline_builder = QueryBuilder::<Sqlite>::new(
-        "SELECT e.id, e.event_type, e.title, e.description, d.device_id AS device_code,
-            t.task_code, e.created_at
+        "SELECT e.id, e.event_type, e.title, e.description, e.actor,
+            d.device_id AS device_code, t.task_code, e.created_at
          FROM task_events e
          LEFT JOIN devices d ON d.id = e.device_id
          LEFT JOIN tasks t ON t.id = e.task_id
@@ -432,6 +432,8 @@ pub async fn summary(
                 "{} · {status}",
                 park_name.unwrap_or_else(|| "未归属园区".to_string())
             )),
+            // 告警来源是设备/平台（门禁码、离线、低电），没有操作人
+            actor: None,
             device_code,
             task_code: None,
             created_at: occurred_at,
