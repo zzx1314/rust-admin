@@ -1290,7 +1290,10 @@ impl RouteRunner {
                     Some(task) => format!("5009 lifecycle={} stage={}", task.lifecycle, task.stage),
                     None => "5009 里还没有这条任务".to_string(),
                 };
-                if !nudged && waited >= stall_grace {
+                // 本体自己在重定位（121 / 状态不新鲜）时先别踢：那是在忙，不是没接上。
+                // 现场那次是「定位已经准确了狗还不动」，所以这一脚要踢的是这个状态。
+                let localizing = frame.loc_status == 121 || !frame.loc_fresh;
+                if !nudged && waited >= stall_grace && !localizing {
                     nudged = true;
                     warn!(
                         "巡检任务 {task_id} 已受理 {}s 但本体一直没驱动底盘（{detail}，\
