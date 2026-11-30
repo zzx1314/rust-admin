@@ -130,33 +130,82 @@ pub(crate) fn normalize_check_type(explicit: Option<&str>, expect: Option<i64>) 
     }
 }
 
-/// 识别用哪一路相机：路线动作 `aiCamera` 优先，否则看客户端报上来的 `aiCamera`。
+/// 一次识别最多同时用几路相机（`dogcam` + `cam0`~`cam3` = 5 路，与板端
+/// `DETECT_ALLOWED_CAMS` 一致）。超出的按顺序丢掉：板端 NPU 是分时轮询，
+/// 路数越多每路帧率越低，不能让脏数据把帧率摊薄。
+pub(crate) const MAX_AI_CAMERAS: usize = 5;
+
+/// 识别用哪几路相机（**多选**）：路线动作优先，否则看客户端报上来的。
 ///
-/// **两级都是 `None` 就不指定**（返回 `None`），而不是猜一个默认值：
+/// **两级都是空就不指定**（返回空 `Vec`），而不是猜一个默认值：
 ///
 /// - 历史路线没这个字段，板端 `DETECT_CAMS` 才是它的默认，平台不该替它决定；
 /// - 操作员在「实时视频」里把 AI 手动切到 `cam0`，下一个航点开窗时如果平台又把
 ///   `cams` 写回 `dogcam`，那次手动切换连一个航点都活不过（2026-12-01 现场：挡住
 ///   机器狗前置后 AI 全是黑画面，切到背包相机也活不过一个航点）。
 ///
-/// 只有 `Some(cam)` 才随 `ai_start` / `detect/*` 下发 `cams`。
-pub(crate) fn resolve_camera(
-    route_camera: Option<&str>,
-    client_camera: Option<&str>,
-) -> Option<String> {
-    let clean = |value: &str| {
-        let text = value.trim();
-        (!text.is_empty()).then(|| text.to_string())
+/// 只有非空时才随 `ai_start` / `detect/*` 下发 `cams`。
+pub(crate) fn resolve_cameras(route_cameras: &[String], client_cameras: &[String]) -> Vec<String> {
+    // 客户端上报的数组没经过 `parse_cameras`（那是解析 `Value` 的）：这里再清一遍，
+    // 免得脏数据 / 超多路把板端帧率摊薄。
+    let clean = |cams: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for cam in cams {
+            let text = cam.trim();
+            if text.is_empty() || out.len() >= MAX_AI_CAMERAS {
+                continue;
+            }
+            if !out.iter().any(|item| item == text) {
+                out.push(text.to_string());
+            }
+        }
+        out
     };
-    route_camera
-        .and_then(clean)
-        .or_else(|| client_camera.and_then(clean))
+    let route = clean(route_cameras);
+    if route.is_empty() {
+        clean(client_cameras)
+    } else {
+        route
+    }
 }
 
-/// 日志 / 状态输出里显示「哪一路」：没指定就写「板端默认」（板端 `DETECT_CAMS`）。
-pub(crate) fn cam_label(cam: Option<&str>) -> &str {
-    cam.filter(|value| !value.trim().is_empty())
-        .unwrap_or("板端默认")
+/// 解析「用哪几路识别」：新字段 `aiCameras`（数组，多选）优先，老字段
+/// `aiCamera`（字符串，单选 / 历史数据）兜底。
+///
+/// 去掉空白、去重、只留字符串，并限制在 [`MAX_AI_CAMERAS`] 路以内；
+/// 具体路名（`dogcam` / `cam0`~`cam3`）的合法性由板端 `_norm_cams` 兜底，
+/// 平台不抄一份白名单（多一个地方要同步）。
+pub(crate) fn parse_cameras(multi: Option<&Value>, single: Option<&Value>) -> Vec<String> {
+    fn push(out: &mut Vec<String>, value: &str) {
+        let text = value.trim();
+        if text.is_empty() || out.len() >= MAX_AI_CAMERAS {
+            return;
+        }
+        if !out.iter().any(|item| item == text) {
+            out.push(text.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = multi.and_then(Value::as_array) {
+        for item in items.iter().filter_map(Value::as_str) {
+            push(&mut out, item);
+        }
+    }
+    if out.is_empty()
+        && let Some(value) = single.and_then(Value::as_str)
+    {
+        push(&mut out, value);
+    }
+    out
+}
+
+/// 日志 / 状态输出里显示「哪几路」：没指定就写「板端默认」（板端 `DETECT_CAMS`）。
+pub(crate) fn cam_label(cameras: &[String]) -> String {
+    if cameras.is_empty() {
+        "板端默认".to_string()
+    } else {
+        cameras.join("/")
+    }
 }
 
 /// 板端 `plan_hit` 事件里的数量核对结论：只在 `countAlert` 为真时返回

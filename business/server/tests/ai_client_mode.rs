@@ -378,8 +378,9 @@ async fn seed_ai_route(
     "TK-AI-C".to_string()
 }
 
-/// 给已播种的路线动作补一个字段（`aiCamera`）：模拟「编辑器里给这个航点选了背包相机」。
-async fn set_route_ai_camera(state: &AppState, task_code: &str, camera: &str) {
+/// 给已播种的路线动作补一个相机字段（`aiCameras` 多选）：模拟「编辑器里给这个航点
+/// 选了一路 / 几路背包相机」。老字段 `aiCamera` 保留写入（首位），验证多选优先。
+async fn set_route_ai_cameras(state: &AppState, task_code: &str, cameras: &[&str]) {
     let route_data: String = sqlx::query_scalar(
         "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
          WHERE t.task_code = ?1",
@@ -389,7 +390,10 @@ async fn set_route_ai_camera(state: &AppState, task_code: &str, camera: &str) {
     .await
     .expect("查路线失败");
     let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
-    data["points"][0]["actions"][0]["aiCamera"] = json!(camera);
+    data["points"][0]["actions"][0]["aiCameras"] = json!(cameras);
+    if let Some(first) = cameras.first() {
+        data["points"][0]["actions"][0]["aiCamera"] = json!(first);
+    }
     sqlx::query(
         "UPDATE routes SET route_data = ?1
          WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
@@ -501,7 +505,7 @@ async fn event_titles(state: &AppState) -> Vec<String> {
         .expect("查任务事件失败")
 }
 
-/// 航点动作配了 `aiCamera`（背包相机）→ 随 `ai_start` 下发 `cam`。
+/// 航点动作配了 `aiCameras`（背包相机，多选）→ 随 `ai_start` 下发 `cams`（+ 老字段首路）。
 ///
 /// 现场背景（2026-12-01）：机器狗前置被挡住后 AI 只剩黑画面，而平台以前只会下发
 /// 板端的 `default_cam`（= `dogcam`），路线里怎么配都没用 —— 挡住前置就等于 AI 全废。
@@ -516,7 +520,7 @@ async fn point_ai_camera_switches_the_ai_to_the_backpack_lens() {
         None,
     )
     .await;
-    set_route_ai_camera(&state, &task_code, "cam1").await;
+    set_route_ai_cameras(&state, &task_code, &["cam1"]).await;
     let port = spawn_server(state.clone()).await;
     let (mut ws, _device) = register_device(port).await;
 
@@ -527,17 +531,51 @@ async fn point_ai_camera_switches_the_ai_to_the_backpack_lens() {
     let start = next_msg(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["action"], "start", "{start}");
     assert_eq!(
-        start["payload"]["cam"], "cam1",
-        "动作配了 aiCamera 就必须下发它（不是板端 default_cam）: {start}"
+        start["payload"]["cams"],
+        json!(["cam1"]),
+        "动作配了 aiCameras 就必须下发它（不是板端 default_cam）: {start}"
     );
+    assert_eq!(start["payload"]["cam"], "cam1", "{start}");
 
-    // 板端已经在识别（操作员手动开的）：action=config 热切换，照样带 cam
+    // 板端已经在识别（操作员手动开的）：action=config 热切换，照样带 cams
     ws.send(Message::Text(ai_point(&task_code, true).to_string()))
         .await
         .expect("发送 ai_point 失败");
     let config = next_msg(&mut ws, "ai_start").await;
     assert_eq!(config["payload"]["action"], "config", "{config}");
+    assert_eq!(config["payload"]["cams"], json!(["cam1"]), "{config}");
     assert_eq!(config["payload"]["cam"], "cam1", "{config}");
+}
+
+/// 多选：动作配了 `cam0` + `cam2` → 两路都随 `ai_start.cams` 下发，板端同时识别。
+#[tokio::test]
+async fn multiple_ai_cameras_are_dispatched_together() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    set_route_ai_cameras(&state, &task_code, &["cam0", "cam2"]).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    assert_eq!(
+        start["payload"]["cams"],
+        json!(["cam0", "cam2"]),
+        "两路都要下发（板端在 NPU 上分时轮询）: {start}"
+    );
+    assert_eq!(
+        start["payload"]["cam"], "cam0",
+        "老客户端只认单路：给首路，不能丢: {start}"
+    );
 }
 
 /// 客户端上报 `ai_point` → 服务端按同一套规则解析并下发 `ai_start`，
@@ -573,10 +611,11 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
         "{start}"
     );
     assert_eq!(
-        start["cam"],
+        start["cams"],
         Value::Null,
-        "路线动作没配 aiCamera 就不该下发 cam（板端用它自己那一路）: {start}"
+        "路线动作没配相机就不该下发 cams（板端用它自己那几路）: {start}"
     );
+    assert_eq!(start["cam"], Value::Null, "{start}");
     assert_eq!(start["fps"], 3);
     assert_eq!(
         start["secs"], 108,

@@ -1628,7 +1628,7 @@ class DetectManager:
                 "multi_cam": not config.DETECT_SINGLE_CAM,
                 "allowed_cams": list(config.DETECT_ALLOWED_CAMS),
                 # 默认路（`DETECT_DEFAULT_CAM`）：只在请求里根本不带 `cams` 时兜底。
-                # 航点 / 航段的「用哪一路」由路线动作 `aiCamera` 决定，见 config.py。
+                # 航点 / 航段的「用哪几路」由路线动作 `aiCameras`（多选）决定，见 config.py。
                 "default_cam": config.DETECT_DEFAULT_CAM,
                 "preview_stream": config.OSD_STREAM,
                 "osd": osd.status(),

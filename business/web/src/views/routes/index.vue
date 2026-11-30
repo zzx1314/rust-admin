@@ -28,8 +28,9 @@ const MapBaselineDialog = defineAsyncComponent(
 );
 import {
   ACTION_LIB,
+  AI_CAMERA_MAX,
   AI_CAMERAS,
-  aiCameraLabel,
+  aiCamerasLabel,
   PHOTO_CAMERAS,
   PHOTO_MAX_FRAMES,
   RECORD_CAMERAS,
@@ -178,13 +179,14 @@ const actionForm = reactive({
    */
   notifyWhenCountOk: false,
   /**
-   * AI 识别用哪一路相机（`aiCamera`）：`dogcam` 机器狗前置 / `cam0`~`cam3` 背包四路，
-   * 空 = 不指定（板端用当前那一路）。
+   * AI 识别同时用哪几路相机（`aiCameras`，可多选）：`dogcam` 机器狗前置 +
+   * `cam0`~`cam3` 背包四路，空数组 = 不指定（板端用当前那几路）。
    *
    * 现场用途：机器狗前置被遮挡 / 朝墙时，只有换到背包相机才看得见目标
-   * （2026-12-01 现场：挡住前置后 AI 全黑，怎么配都没用）。
+   * （2026-12-01 现场：挡住前置后 AI 全黑，怎么配都没用）。多路是板端 NPU
+   * 分时轮询，不是真并发，所以每路帧率会按路数摊薄（最多 `AI_CAMERA_MAX` 路）。
    */
-  aiCamera: "",
+  aiCameras: [] as string[],
   /**
    * 到点开补光灯（背包板 GPIO，走板端 Agent `/api/lights`）。
    * 离开航点 / 任务结束时自动关；计划勾了「仅夜间自动开灯」时只在夜间开。
@@ -456,13 +458,50 @@ function actionCheckTypeLabel(action: {
   return action.alertWhenMissing ? "是否存在（找不到也告警）" : "是否存在";
 }
 
+/** 从动作里读多选相机：新字段 `aiCameras` 优先，老数据 `aiCamera` 单路兜底 */
+function actionAiCameras(action: {
+  aiCameras?: string[] | null;
+  aiCamera?: string | null;
+}): string[] {
+  const list = Array.isArray(action.aiCameras) ? action.aiCameras : [];
+  const valid = list
+    .map(value => String(value ?? "").trim())
+    .filter(value => AI_CAMERAS.some(item => item.value === value))
+    .slice(0, AI_CAMERA_MAX);
+  if (valid.length) return valid;
+  return AI_CAMERAS.some(item => item.value === action.aiCamera)
+    ? [action.aiCamera as string]
+    : [];
+}
+
 /** 动作卡片上的识别相机文案：没配返回空串（不占一行）
  *
- * 空 = 不指定：板端用它当前那一路（`DETECT_CAMS` / 操作员在实时视频里手动切的）。
+ * 空数组 = 不指定：板端用它当前那几路（`DETECT_CAMS` / 操作员在实时视频里手动切的）。
  */
-function actionAiCameraLabel(action: { aiCamera?: string | null }) {
-  const label = aiCameraLabel(action.aiCamera);
-  return label ? label : "";
+function actionAiCameraLabel(action: { aiCameras?: string[] | null; aiCamera?: string | null }) {
+  return aiCamerasLabel(actionAiCameras(action));
+}
+
+/** 多选识别相机：勾上 / 取消勾选，超过上限就挡回去（与业务平台 / 板端同一上限） */
+function toggleAiCamera(value: string, checked: boolean) {
+  const picked = actionForm.aiCameras;
+  if (checked) {
+    if (picked.includes(value)) return;
+    if (picked.length >= AI_CAMERA_MAX) {
+      ElMessage.warning(`最多同时识别 ${AI_CAMERA_MAX} 路，先取消一路再选`);
+      return;
+    }
+    picked.push(value);
+  } else {
+    const index = picked.indexOf(value);
+    if (index >= 0) picked.splice(index, 1);
+  }
+}
+
+/** 模板里的复选框事件 → `toggleAiCamera`（不在模板里写 TS 断言） */
+function onAiCameraChange(value: string, event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  toggleAiCamera(value, !!target?.checked);
 }
 
 /** 动作卡片上的灯光文案：没配灯返回空串（不占一行）
@@ -1963,10 +2002,9 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       expectCount: existing.expectCount ?? null,
       alertWhenMissing: existing.alertWhenMissing === true,
       notifyWhenCountOk: existing.notifyWhenCountOk === true,
-      // 老数据没有 aiCamera：留空 = 板端当前那一路（历史路线行为不变）
-      aiCamera: AI_CAMERAS.some(item => item.value === existing.aiCamera)
-        ? existing.aiCamera
-        : "",
+      // 识别相机：新字段 `aiCameras`（多选）优先，老数据只有 `aiCamera` 单路。
+      // 留空 = 板端当前那几路（历史路线行为不变）
+      aiCameras: actionAiCameras(existing),
       lightFill: existing.lightFill === true,
       lightLed: existing.lightLed === true,
       recordSeconds: Number(existing.recordSeconds) || 15,
@@ -2004,7 +2042,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     expectCount: null,
     alertWhenMissing: false,
     notifyWhenCountOk: false,
-    aiCamera: "",
+    aiCameras: [],
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -2032,7 +2070,7 @@ function syncActionDefaults() {
   actionForm.expectCount = null;
   actionForm.alertWhenMissing = false;
   actionForm.notifyWhenCountOk = false;
-  actionForm.aiCamera = "";
+  actionForm.aiCameras = [];
   actionForm.lightFill = false;
   actionForm.lightLed = false;
   actionForm.recordSeconds = 15;
@@ -2173,8 +2211,14 @@ function saveAction() {
     ...(countTask && actionForm.notifyWhenCountOk ? { notifyWhenCountOk: true } : {}),
     // 「未检出也告警」只对存在性任务有意义（数量任务自带「0 ≠ N」告警）
     ...(ai && !countTask && actionForm.alertWhenMissing ? { alertWhenMissing: true } : {}),
-    // 识别相机：空 = 不写字段（平台不下发 cams，板端保持当前那一路）
-    ...(ai && actionForm.aiCamera ? { aiCamera: actionForm.aiCamera } : {}),
+    // 识别相机：多选。空 = 不写字段（平台不下发 cams，板端保持当前那几路）；
+    // 同时写老字段 `aiCamera`（首路）给老客户端 / 老平台兜底。
+    ...(ai && actionForm.aiCameras.length
+      ? {
+          aiCameras: [...actionForm.aiCameras].slice(0, AI_CAMERA_MAX),
+          aiCamera: actionForm.aiCameras[0]
+        }
+      : {}),
     // 灯光：航点动作 = 到点开 / 离开航点关；航段动作 = 起步开（离开起点航点）/ 走完这一段关
     // （客户端的灯怎么收口见 `client/src/lights.rs` 的 `leave_point` / `keep_alive`）
     ...(actionForm.lightFill ? { lightFill: true } : {}),
@@ -3386,16 +3430,25 @@ onBeforeUnmount(() => {
               title="由上方「置信度阈值」滑杆决定"
             />
           </div>
-          <div class="field">
-            <label>识别相机</label>
-            <select v-model="actionForm.aiCamera" class="select">
-              <option v-for="camera in AI_CAMERAS" :key="camera.value" :value="camera.value">
+          <div class="field" style="grid-column: 1 / -1">
+            <label>
+              识别相机
+              <span class="muted">（可多选，最多 {{ AI_CAMERA_MAX }} 路）</span>
+            </label>
+            <div style="display: flex; gap: 16px; flex-wrap: wrap">
+              <label v-for="camera in AI_CAMERAS" :key="camera.value" class="chk">
+                <input
+                  type="checkbox"
+                  :checked="actionForm.aiCameras.includes(camera.value)"
+                  @change="onAiCameraChange(camera.value, $event)"
+                />
                 {{ camera.label }}
-              </option>
-            </select>
+              </label>
+            </div>
             <div class="rt-hint" style="margin: 4px 0 0">
-              板端 NPU 单路推理。机器狗前置被遮挡 / 朝墙时换到背包相机；
-              <b>不指定</b> = 用板端当前那一路（不会覆盖操作员在实时视频里手动切的）。
+              选几路板端就同时识别几路（NPU 单模型分时轮询，每路帧率 ≈ 3 fps / 路数）。
+              机器狗前置被遮挡 / 朝墙时把背包相机也勾上；
+              <b>不勾</b> = 用板端当前那几路（不会覆盖操作员在实时视频里手动切的）。
             </div>
           </div>
           <div class="field">

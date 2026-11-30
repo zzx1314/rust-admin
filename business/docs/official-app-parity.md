@@ -289,12 +289,14 @@ B. client（正式环境：平台在公网、Agent 只在内网，服务端连�
   → 客户端收尾 ai_end（带 expired）；任务终态/取消时服务端下发 ai_stop
 ```
 
-**用哪一路相机识别 = 路线动作 `aiCamera`（2026-12-01 起）**：`dogcam`（机器狗前置，
-板端默认）/ `cam0`~`cam3`（背包四路 USB；红外 `dog-ipcam` 不在板端
-`DETECT_ALLOWED_CAMS` 里，不参与 AI），**空 = 不指定**。A / B 两条链路都把它透传成
-`ai_start.cam` → 客户端 `/api/detect/start|config` 的 `cams`（板端 `configure()` 支持
-运行中热切换，抓帧与板端 OSD 一起换路）。没配就**不带 `cams`**：板端保持现状
-（`DETECT_CAMS`，或操作员在「实时视频」里手动切的那一路）。
+**用哪几路相机识别 = 路线动作 `aiCameras`（多选，2026-12-01 起；老字段
+`aiCamera` 单选兼容）**：`dogcam`（机器狗前置，板端默认）/ `cam0`~`cam3`（背包四路
+USB；红外 `dog-ipcam` 不在板端 `DETECT_ALLOWED_CAMS` 里，不参与 AI），**最多 5 路、
+空 = 不指定**。A / B 两条链路都把它透传成 `ai_start.cams`（数组；老平台 / 老客户端
+只认单路时用 `ai_start.cam` = 首路）→ 客户端 `/api/detect/start|config` 的 `cams`
+（板端 `configure()` 支持运行中热切换，抓帧与板端 OSD 一起换路；多路是 NPU 分时
+轮询，每路帧率 ≈ `DETECT_FPS / 路数`）。没配就**不带 `cams`**：板端保持现状
+（`DETECT_CAMS`，或操作员在「实时视频」里手动切的那几路）。
 以前两条链路都拿 `/api/detect/status.default_cam`（环境变量
 `DETECT_DEFAULT_CAM` = `dogcam`，**是配置默认值，不是正在跑的那一路**）当默认相机下发，
 于是每个航点到点都把操作员手动切到背包相机的选择改回机器狗前置；前置被遮挡 / 朝墙时

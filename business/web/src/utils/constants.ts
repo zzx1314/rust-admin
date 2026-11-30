@@ -142,17 +142,17 @@ export const PHOTO_CAMERAS = [
 export const PHOTO_MAX_FRAMES = 5;
 
 /**
- * AI 识别用哪一路相机（航点 / 航段动作的 `aiCamera`）。
+ * AI 识别用哪几路相机（航点 / 航段动作的 `aiCameras`，**可多选**）。
  *
  * 范围与板端 `backend/config.py::DETECT_ALLOWED_CAMS` 一致：机器狗前置 + 背包四路 USB，
- * **红外不参与 AI**（`dog-ipcam` 不在板端允许清单里）。空 = 不指定：板端用自己当前那一路
+ * **红外不参与 AI**（`dog-ipcam` 不在板端允许清单里）。空 = 不指定：板端用自己当前那几路
  * （`DETECT_CAMS`，或操作员在「实时视频」里手动切的），平台不下发也不覆盖。
  *
  * 现场意义：机器狗前置被遮挡 / 朝墙时，把识别换到背包相机是唯一能看到目标的办法
- * （2026-12-01 现场：挡住前置后 AI 全是黑画面）。
+ * （2026-12-01 现场：挡住前置后 AI 全是黑画面）。选几路板端就在 NPU 上分时轮询几路
+ * （每路帧率 ≈ `DETECT_FPS / 路数`），不是真并发。
  */
 export const AI_CAMERAS = [
-  { value: "", label: "不指定（跟随板端当前那一路）" },
   { value: "dogcam", label: "机器狗前置（可见光）" },
   { value: "cam0", label: "背包相机 · 左前" },
   { value: "cam1", label: "背包相机 · 右前" },
@@ -160,11 +160,25 @@ export const AI_CAMERAS = [
   { value: "cam3", label: "背包相机 · 左后" }
 ];
 
-/** 动作卡片上显示相机名（`aiCamera` 为空时返回空串，不占一行） */
+/** 一次最多同时用几路识别（与业务平台 `MAX_AI_CAMERAS` / 板端允许列表一致） */
+export const AI_CAMERA_MAX = AI_CAMERAS.length;
+
+/** 动作卡片上显示相机名（旧字段 `aiCamera`；空时返回空串，不占一行） */
 export function aiCameraLabel(value?: string | null) {
   const camera = String(value ?? "").trim();
   if (!camera) return "";
   return AI_CAMERAS.find(item => item.value === camera)?.label || camera;
+}
+
+/** 多路相机的展示名：`cam0,cam2` → 「背包相机 · 左前 + 背包相机 · 右后」；空返回空串 */
+export function aiCamerasLabel(values?: string[] | null) {
+  const list = Array.isArray(values)
+    ? values.map(value => String(value ?? "").trim()).filter(Boolean)
+    : [];
+  if (!list.length) return "";
+  return list
+    .map(value => AI_CAMERAS.find(item => item.value === value)?.label || value)
+    .join(" + ");
 }
 
 /**

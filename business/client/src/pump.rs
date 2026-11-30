@@ -1668,7 +1668,7 @@ mod tests {
             check_type: "exist".to_string(),
             alert_when_missing: false,
             notify_when_count_ok: false,
-            camera: None,
+            cameras: Vec::new(),
         }];
         let mut h = Harness::new(task).with_ai(agent);
 

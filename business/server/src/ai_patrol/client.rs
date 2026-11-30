@@ -57,11 +57,19 @@ impl AiPatrol {
             .as_ref()
             .map(|item| item.task.clone())
             .unwrap_or_else(|| payload.hint.clone());
-        // 用哪一路：动作 `aiCamera` 优先（客户端从路线数据里带上来），两级都没有就
-        // **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）顶上：那是配置默认值，
-        // 不是正在跑的那一路，每次开窗都写回 dogcam 会让操作员在「实时视频」里手动切到
-        // 背包相机的动作白做（挡住机器狗前置时 AI 就只能看黑画面）。见 [`resolve_camera`]。
-        let client_cam = payload.ai_camera.clone();
+        // 用哪几路：动作 `aiCameras`（多选）/ 老字段 `aiCamera` 优先（客户端从路线数据
+        // 里带上来），两级都没有就 **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）
+        // 顶上：那是配置默认值，不是正在跑的那一路，每次开窗都写回 dogcam 会让操作员在
+        // 「实时视频」里手动切到背包相机的动作白做（挡住机器狗前置时 AI 就只能看黑画面）。
+        // 见 [`resolve_cameras`]。
+        let mut client_cams = payload.ai_cameras.clone();
+        if client_cams.is_empty()
+            && let Some(cam) = payload.ai_camera.as_deref()
+            && !cam.trim().is_empty()
+        {
+            // 老客户端只带单路字段：按一路处理（历史行为不变）
+            client_cams = vec![cam.trim().to_string()];
+        }
         // 航段窗口：起步就开、到达下一个航点关，没有「停留时长」可用——
         // 时长只做客户端掉线时的兜底（[`LEG_WINDOW_SECS`] = 30 min），
         // 不能套 `dwell + 8`（那会默认 12 s，一段路还没走完窗口就到期了）。
@@ -120,8 +128,8 @@ impl AiPatrol {
             },
             _ => None,
         };
-        // 动作 `aiCamera`：路线数据是唯一真源（旧版客户端不带这个字段）
-        let mut route_cam: Option<String> = None;
+        // 动作 `aiCameras` / `aiCamera`：路线数据是唯一真源（旧版客户端不带这些字段）
+        let mut route_cams: Vec<String> = Vec::new();
         if let Some(point) = route_action
             && let Some(action) = point.find_ai_action()
         {
@@ -129,9 +137,9 @@ impl AiPatrol {
             check_type = action.check_type.clone();
             alert_when_missing = action.alert_when_missing;
             notify_when_count_ok = action.notify_when_count_ok;
-            route_cam = action.ai_camera.clone();
+            route_cams = action.ai_cameras.clone();
         }
-        let camera = resolve_camera(route_cam.as_deref(), client_cam.as_deref());
+        let cameras = resolve_cameras(&route_cams, &client_cams);
 
         let cfg = WindowConfig {
             device_code: device_code.to_string(),
@@ -150,7 +158,7 @@ impl AiPatrol {
             check_type,
             alert_when_missing,
             notify_when_count_ok,
-            camera: camera.clone(),
+            cams: cameras.clone(),
             secs,
             dwell,
         };
@@ -170,7 +178,7 @@ impl AiPatrol {
                 scene: task_name.clone(),
                 labels: labels.clone(),
                 threshold,
-                cam: camera.clone(),
+                cams: cameras.clone(),
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),
@@ -226,10 +234,12 @@ impl AiPatrol {
             // 关时板端只写告警证据图，不再往媒体归档目录攒训练图。
             "captureEnabled": media.enabled,
         });
-        // 相机只在路线动作里明确配了才下发 `cam`：没配时客户端原样不带这个字段，
-        // 板端就用它当前那一路（`DETECT_CAMS` / 操作员手动切的），不会被改回 dogcam。
-        if let Some(cam) = &camera {
-            body["cam"] = json!(cam);
+        // 相机只在路线动作里明确配了才下发（`cams` 数组 + 老客户端认的 `cam` 首路）：
+        // 没配时客户端原样不带这个字段，板端就用它当前那几路（`DETECT_CAMS` /
+        // 操作员手动切的），不会被改回 dogcam。
+        if !cameras.is_empty() {
+            body["cams"] = json!(cameras);
+            body["cam"] = json!(cameras[0]);
         }
         if !crate::gateway::send_message_to_device(
             &state.device_connections,
@@ -271,7 +281,7 @@ impl AiPatrol {
             } else {
                 labels.join("/")
             },
-            cam_label(camera.as_deref()),
+            cam_label(&cameras),
             if was_running {
                 "config（复用已开的识别）"
             } else {

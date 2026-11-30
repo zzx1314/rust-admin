@@ -387,8 +387,11 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
   `relay.py` 的 dogcam720 用 `CAPTURE_NOUT_FPS`。带框预览的 `OSD_FPS` 要同步降，
   否则源 15fps 会被 `fps=30` 补重复帧白耗编码。2026-11-19 线上已设 15，见
   `deploy/backpack-246.md` §4.1。
-- **NPU 单路独占**：`DETECT_FPS_MAX=12` 是上限；`/api/detect/start` 只接受一路 camera
-  （`single_cam=true`），不要放开多路并发。
+- **NPU 单模型串行**：`DETECT_FPS_MAX=12` 是上限；多路不是真并发，而是在
+  `_sched_loop` 里**分时轮询**（每路实际帧率 ≈ `DETECT_FPS / 路数`）。
+  `/api/detect/start|config` 接受 `cams` 数组（`_norm_cams` 保留全部合法路），
+  路线动作 `aiCameras` 多选经平台/客户端下发；不要把轮询改成多进程真并发
+  （NPU 抢不到、抓帧也会把 CMA 吃光）。
 - 代码风格沿用现有：4 空格、中文注释/文档字符串、模块顶部写「为什么」；不要引入
   pandas/numpy 这类板端没有的依赖（离线包在 `backend/package/`，已在 `.gitignore`）。
 

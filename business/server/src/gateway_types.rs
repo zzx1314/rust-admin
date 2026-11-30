@@ -202,16 +202,25 @@ pub struct AiPointPayload {
     /// 板端默认相机（`/api/detect/status` 的 `default_cam`）
     ///
     /// **仅作运维线索**：它是板端的**配置默认值**，不是正在跑的那一路，所以不能拿它
-    /// 当「这台机器该用哪一路识别」。相机只认路线动作 `ai_camera`（见 [`Self::ai_camera`]）。
+    /// 当「这台机器该用哪几路识别」。相机只认路线动作 `aiCameras`（多选）/ 老字段
+    /// `ai_camera`（见 [`Self::ai_cameras`]）。
     #[serde(default)]
     pub agent_cam: Option<String>,
     /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）。
     ///
     /// **空 = 不指定**：平台不下发 `cams`，板端就用自己当前那一路（操作员在「实时视频」
     /// 手动切的也保得住）。只有路线动作里明确配了某一路才覆盖，见
-    /// [`crate::ai_patrol::resolve_camera`] 与 `business/docs/official-app-parity.md` §5.6。
+    /// [`crate::ai_patrol::resolve_cameras`] 与 `business/docs/official-app-parity.md` §5.6。
+    ///
+    /// 老字段（单选）：新客户端会同时带上 `aiCameras` 数组，两者都有时以数组为准。
     #[serde(default)]
     pub ai_camera: Option<String>,
+    /// 动作 `aiCameras`：这个航点 / 航段**同时**用哪几路识别（多选，新字段）。
+    ///
+    /// 板端 NPU 单模型串行，多路是分时轮询（每路帧率 ≈ `DETECT_FPS / 路数`）；
+    /// 空 = 不指定（同 [`Self::ai_camera`]），不拿板端 `agent_cam` 顶上。
+    #[serde(default)]
+    pub ai_cameras: Vec<String>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）

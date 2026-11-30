@@ -179,8 +179,8 @@ pub(crate) struct Window {
     /// 实际下发的识别类别（空 = 该场景全部类别），排查「勾了类别还是报了别的目标」用
     labels: Vec<String>,
     threshold: f64,
-    /// 本窗口用哪一路识别：`None` = 没指定（板端用它自己那一路，见 [`resolve_camera`]）
-    cam: Option<String>,
+    /// 本窗口用哪几路识别：空 = 没指定（板端用它自己那几路，见 [`resolve_cameras`]）
+    cams: Vec<String>,
     started_at: String,
     /// 窗口开出来的时刻：判「狗在这个点上看够了没有」用（见 [`settle_no_hit`]）
     started: Instant,
@@ -333,8 +333,10 @@ impl AiPatrol {
                     "labels": window.labels,
                     "threshold": window.threshold,
                     // 没指定相机时为 null（不是 "dogcam"）：板端当前那一路可能已经被
-                    // 操作员在「实时视频」里换掉了，快照不该报个假的
-                    "cam": window.cam,
+                    // 操作员在「实时视频」里换掉了，快照不该报个假的。
+                    // `cams` 是完整的多选列表，`cam` 只为老调用方保留首路。
+                    "cam": window.cams.first(),
+                    "cams": window.cams,
                     "startedAt": window.started_at,
                     "windowSecs": window.cfg.secs,
                     // 收尾宽限期里窗口还「在」，但已经不再接受新的一轮（见 `CLOSE_GRACE`）
@@ -577,7 +579,7 @@ impl AiPatrol {
             check_type: action.check_type.clone(),
             alert_when_missing: action.alert_when_missing,
             notify_when_count_ok: action.notify_when_count_ok,
-            camera: action.ai_camera.clone(),
+            cams: action.ai_cameras.clone(),
             secs,
             dwell,
         };
@@ -598,7 +600,7 @@ impl AiPatrol {
                 scene: action.hint.clone(),
                 labels: Vec::new(),
                 threshold,
-                cam: None,
+                cams: action.ai_cameras.clone(),
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),

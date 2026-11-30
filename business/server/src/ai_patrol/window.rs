@@ -119,11 +119,12 @@ pub(crate) struct WindowConfig {
     /// 只发群消息：不进告警中心、不派单、不建工单（见 `notify::count_matched`）。
     /// `exist` 任务没有「数量一致」这种结论，这个字段对它无效。
     pub(crate) notify_when_count_ok: bool,
-    /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）
+    /// 动作 `aiCameras`（多选，新字段）/ `aiCamera`（单选，历史数据）：这个航点 /
+    /// 航段用哪几路识别（`dogcam` / `cam0`~`cam3`）
     ///
-    /// `None` = 没配：**不下发 `cams`**，板端用它自己当前那一路（`DETECT_CAMS`，或
-    /// 操作员在「实时视频」手动切的）。见 [`resolve_camera`]。
-    pub(crate) camera: Option<String>,
+    /// 空 = 没配：**不下发 `cams`**，板端用它自己当前那几路（`DETECT_CAMS`，或
+    /// 操作员在「实时视频」手动切的）。见 [`resolve_cameras`]。
+    pub(crate) cams: Vec<String>,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论
     pub(crate) dwell: u64,
@@ -179,21 +180,13 @@ pub(crate) async fn run_window(
         .as_ref()
         .map(|item| scene_labels(tasks_json.as_ref(), &item.task, &config.labels))
         .unwrap_or_default();
-    let cam = config.camera.clone();
+    let cams = config.cams.clone();
     let task_name = scene
         .as_ref()
         .map(|item| item.task.clone())
         .unwrap_or_else(|| config.hint.clone());
 
-    update_resolved(
-        &state,
-        &stop,
-        &task_name,
-        &labels,
-        threshold,
-        cam.as_deref(),
-    )
-    .await;
+    update_resolved(&state, &stop, &task_name, &labels, threshold, &cams).await;
 
     // 2) 启动（已在跑就热更新，避免「识别已在运行」被拒）
     //    计划 id / 航点下标 / 检查目标数量一并下发：板端命中即按计划目录存证，
@@ -219,11 +212,11 @@ pub(crate) async fn run_window(
         "expect_count": config.expect_count,
         "capture_enabled": capture_enabled,
     });
-    // 相机只在路线动作里**明确配了**才下发：没配时板端用它自己那一路，
+    // 相机只在路线动作里**明确配了**才下发（多选数组）：没配时板端用它自己那几路，
     // 不能拿 `/api/detect/status` 的 `default_cam` 顶上去（那是配置默认值，不是
     // 正在跑的那一路，会把操作员手动切的相机每次开窗都改回 dogcam）。
-    if let Some(cam) = &cam {
-        body["cams"] = json!([cam]);
+    if !cams.is_empty() {
+        body["cams"] = json!(cams);
     }
 
     if let Err(error) = start_detect(&client, &base, &body, was_running).await {
@@ -245,7 +238,7 @@ pub(crate) async fn run_window(
         } else {
             labels.join("/")
         },
-        cam_label(cam.as_deref()),
+        cam_label(&cams),
         config.secs
     );
 
@@ -661,7 +654,7 @@ pub(crate) async fn update_resolved(
     scene: &str,
     labels: &[String],
     threshold: f64,
-    cam: Option<&str>,
+    cams: &[String],
 ) {
     let mut guard = state.ai_patrol.active.lock().await;
     if let Some(window) = guard.as_mut()
@@ -670,7 +663,7 @@ pub(crate) async fn update_resolved(
         window.scene = scene.to_string();
         window.labels = labels.to_vec();
         window.threshold = threshold;
-        window.cam = cam.map(str::to_string);
+        window.cams = cams.to_vec();
     }
 }
 

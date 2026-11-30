@@ -158,7 +158,7 @@ fn point() -> AiPoint {
         check_type: "count".to_string(),
         alert_when_missing: false,
         notify_when_count_ok: false,
-        camera: None,
+        cameras: Vec::new(),
     }
 }
 
@@ -338,8 +338,9 @@ async fn point_arrived_reports_agent_catalog_to_platform() {
     assert_eq!(msg.payload["checkType"], "count", "任务类型要一起报给平台");
     assert_eq!(msg.payload["agentRunning"], false);
     assert_eq!(msg.payload["agentCam"], "dogcam");
-    // 路线动作没配 `aiCamera`：不带字段（平台也就不下发 `cam`，板端用它自己那一路）
+    // 路线动作没配 `aiCamera`：不带字段（平台也就不下发 `cams`，板端用它自己那几路）
     assert_eq!(msg.payload["aiCamera"], Value::Null);
+    assert_eq!(msg.payload["aiCameras"], json!([]));
     assert_eq!(
         msg.payload["tasks"]["tasks"][0]["task"], "firextinguisher",
         "必须把板端模型目录原样带上去，否则服务端算不出场景"
@@ -355,8 +356,8 @@ async fn point_arrived_reports_agent_catalog_to_platform() {
     );
 }
 
-/// 路线动作配了 `aiCamera`（背包相机）→ 随 `ai_point` 报给平台，
-/// 平台再把它当成 `ai_start.cam` 下发回来（挡住机器狗前置的现场靠它换路）。
+/// 路线动作配了 `aiCameras`（背包相机，多选）→ 随 `ai_point` 报给平台，
+/// 平台再把它当成 `ai_start.cams` 下发回来（挡住机器狗前置的现场靠它换路）。
 #[tokio::test]
 async fn point_reports_the_configured_ai_camera() {
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
@@ -365,9 +366,11 @@ async fn point_reports_the_configured_ai_camera() {
     let (tx, mut rx) = mpsc::channel(8);
 
     let mut configured = point();
-    configured.camera = Some("cam1".to_string());
+    configured.cameras = vec!["cam1".to_string(), "cam3".to_string()];
     ai.point_arrived(&tx, "TK-1", &configured).await;
     let msg = rx.recv().await.expect("应上报 ai_point");
+    assert_eq!(msg.payload["aiCameras"], json!(["cam1", "cam3"]));
+    // 老平台只认单路：首位也要按老字段带一份
     assert_eq!(msg.payload["aiCamera"], "cam1");
 }
 
@@ -383,7 +386,7 @@ async fn ai_start_without_a_camera_leaves_the_board_on_its_own_stream() {
     let (tx, mut rx) = mpsc::channel(16);
 
     let mut unspecified = exist_start_payload_secs(1);
-    unspecified.cam = None;
+    unspecified.cams = Vec::new();
     ai.start(&tx, unspecified).await;
     let _ = drain_until_end(&mut rx, Duration::from_secs(5)).await;
 
@@ -402,7 +405,7 @@ async fn ai_start_without_a_camera_leaves_the_board_on_its_own_stream() {
     let ai = Arc::new(AiPatrol::new(agent, true));
     let (tx, mut rx) = mpsc::channel(16);
     let mut configured = exist_start_payload_secs(1);
-    configured.cam = Some("cam1".to_string());
+    configured.cams = vec!["cam0".to_string(), "cam1".to_string()];
     ai.start(&tx, configured).await;
     let _ = drain_until_end(&mut rx, Duration::from_secs(5)).await;
 
@@ -412,9 +415,9 @@ async fn ai_start_without_a_camera_leaves_the_board_on_its_own_stream() {
         .find(|(kind, _)| kind == "start")
         .map(|(_, body)| body.clone())
         .expect("应调用 /api/detect/start");
-    assert_eq!(started["cams"], json!(["cam1"]), "{started}");
+    assert_eq!(started["cams"], json!(["cam0", "cam1"]), "{started}");
     if let Some((_, registered)) = bodies.iter().find(|(kind, _)| kind == "config") {
-        assert_eq!(registered["cams"], json!(["cam1"]), "{registered}");
+        assert_eq!(registered["cams"], json!(["cam0", "cam1"]), "{registered}");
     }
 }
 
@@ -1157,7 +1160,7 @@ fn leg() -> AiPoint {
         check_type: "exist".to_string(),
         alert_when_missing: false,
         notify_when_count_ok: false,
-        camera: None,
+        cameras: Vec::new(),
     }
 }
 

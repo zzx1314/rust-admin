@@ -26,8 +26,8 @@ impl AiPatrol {
     ) {
         // 第一段：识别参数（场景 / 类别 / 阈值 / 相机 / 帧率），**不带计划**
         //
-        // 相机只在平台明确下发 `cam` 时带上：没带就不传 `cams`，板端用它当前那一路
-        // （`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——以前这里回退成
+        // 相机只在平台明确下发相机时带上（`cams` 多选数组）：没带就不传 `cams`，板端用它
+        // 当前那几路（`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——以前这里回退成
         // `dogcam`，每次开窗都把背包相机改回机器狗前置（挡住前置时 AI 全是黑画面）。
         let mut preheat = json!({
             "task": start.task,
@@ -54,12 +54,16 @@ impl AiPatrol {
             // 老平台没下发时不传，板端按老行为——即「开」）
             "capture_enabled": start.media_capture,
         });
-        // 平台配了相机才覆盖（`ai_start.cam`），否则两边都不传 `cams`
-        if let Some(cam) = &start.cam {
-            preheat["cams"] = json!([cam]);
-            plan["cams"] = json!([cam]);
+        // 平台配了相机才覆盖（`ai_start.cams`，老平台只有 `cam` 单路），否则两边都不传 `cams`
+        if !start.cams.is_empty() {
+            preheat["cams"] = json!(start.cams);
+            plan["cams"] = json!(start.cams);
         }
-        let cam_label = start.cam.as_deref().unwrap_or("板端默认");
+        let cam_label = if start.cams.is_empty() {
+            "板端默认".to_string()
+        } else {
+            start.cams.join("/")
+        };
         let path = if start.action == "config" {
             "/api/detect/config"
         } else {

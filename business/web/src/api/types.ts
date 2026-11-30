@@ -308,15 +308,23 @@ export interface RoutePointAction {
    */
   notifyWhenCountOk?: boolean;
   /**
-   * 「AI 识别」专用：用哪一路相机识别。
+   * 「AI 识别」专用：同时用哪几路相机识别（**多选**，`dogcam` / `cam0`~`cam3`）。
    *
    * - `dogcam` = 机器狗前置可见光（板端默认，走当前分辨率档位）；
    * - `cam0`~`cam3` = 背包四路 USB（左前 / 右前 / 右后 / 左后）；
-   * - 红外 `dog-ipcam` 不参与 AI（板端 `DETECT_ALLOWED_CAMS` 里没有它）。
+   * - 红外 `dog-ipcam` 不参与 AI（板端 `DETECT_ALLOWED_CAMS` 里没有它）；
+   * - 最多 5 路（`AI_CAMERA_MAX`），板端 NPU 单模型分时轮询：每路帧率 ≈ 3 fps / 路数。
    *
-   * **不配（空）/ 老数据 = 不指定**：服务端不下发 `cams`，板端用它当前那一路
+   * **不配（空数组）/ 老数据 = 不指定**：服务端不下发 `cams`，板端用它当前那几路
    * （`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——平台不会把操作员切好的
    * 那一路每次都改回前置。前置被遮挡 / 朝墙时，靠这个字段把识别换到背包相机。
+   */
+  aiCameras?: string[];
+  /**
+   * 「AI 识别」专用：识别用的单路相机（**历史字段**，老客户端 / 老后端只认它）。
+   *
+   * 新编辑器写 `aiCameras`（+ 这里的首路，给老版本兜底）。读的时候以数组为准，
+   * 数组为空 / 不存在时才回退到这个字段。
    */
   aiCamera?: string;
   /**

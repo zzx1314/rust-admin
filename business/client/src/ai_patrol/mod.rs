@@ -172,11 +172,12 @@ pub struct AiPoint {
     /// 只影响「要不要把板端的 `plan_hit.count_ok=true` 转成 `ai_count`」；
     /// 平台收到后**只推群消息，不落告警、不建工单**（见 `server/src/notify.rs`）。
     pub notify_when_count_ok: bool,
-    /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）
+    /// 动作 `aiCameras`（多选，新字段）/ `aiCamera`（单选，历史数据）：这个航点 /
+    /// 航段用哪几路识别（`dogcam` / `cam0`~`cam3`）
     ///
-    /// `None` = 没配（历史路线）：随 `ai_point` 不带 `aiCamera`，平台也就不下发 `cams`，
-    /// 板端用它自己那一路。挡住机器狗前置的现场靠它把 AI 换到背包相机。
-    pub camera: Option<String>,
+    /// 空 = 没配（历史路线）：随 `ai_point` 不带 `aiCameras` / `aiCamera`，平台也就不下发
+    /// `cams`，板端用它自己那几路。挡住机器狗前置的现场靠它把 AI 换到背包相机。
+    pub cameras: Vec<String>,
 }
 
 /// 解析 `routeData`（`{"points":[...]}`）里所有带 AI 识别动作的航点。
@@ -316,14 +317,9 @@ fn ai_point_from_action(
             .get("notifyWhenCountOk")
             .and_then(Value::as_bool)
             .unwrap_or(false),
-        // 识别用哪一路：板端 `DETECT_ALLOWED_CAMS` 之外的名字由板端 `_norm_cams` 兜底，
-        // 客户端**不再抄一份白名单**（多一个地方要同步）。
-        camera: action
-            .get("aiCamera")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string),
+        // 识别用哪几路：板端 `DETECT_ALLOWED_CAMS` 之外的名字由板端 `_norm_cams` 兜底，
+        // 客户端**不再抄一份白名单**（多一个地方要同步）。多选优先，老单选字段兜底。
+        cameras: parse_ai_cameras(action.get("aiCameras"), action.get("aiCamera")),
     }
 }
 
@@ -393,11 +389,12 @@ pub struct AiStart {
     pub notify_when_count_ok: bool,
     pub labels: Vec<String>,
     pub conf: f64,
-    /// 用哪一路识别（`dogcam` / `cam0`~`cam3`）。
+    /// 用哪几路识别（`dogcam` / `cam0`~`cam3`，多选）。
     ///
-    /// `None` = 平台没指定（路线动作没配 `aiCamera`）：**不下发 `cams`**，板端用它当前
-    /// 那一路——操作员在「实时视频」里手动切到背包相机的选择就不会被每次开窗改回 dogcam。
-    pub cam: Option<String>,
+    /// 空 = 平台没指定（路线动作没配相机）：**不下发 `cams`**，板端用它当前那几路
+    /// ——操作员在「实时视频」里手动切到背包相机的选择就不会被每次开窗改回 dogcam。
+    /// 平台下发 `cams` 数组（新）/ `cam` 单路（旧平台）都认。
+    pub cams: Vec<String>,
     pub fps: u32,
     pub secs: u64,
     /// 板端媒体目录（中台参数配置 `media_picture_dir`，经业务平台下发）。
@@ -478,12 +475,7 @@ impl AiStart {
                 })
                 .unwrap_or_default(),
             conf: value.get("conf").and_then(Value::as_f64).unwrap_or(0.5),
-            cam: value
-                .get("cam")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|text| !text.is_empty())
-                .map(str::to_string),
+            cams: parse_ai_cameras(value.get("cams"), value.get("cam")),
             fps: value.get("fps").and_then(Value::as_u64).unwrap_or(3) as u32,
             media_dir: value
                 .get("mediaDir")
@@ -794,9 +786,9 @@ impl AiPatrol {
             .and_then(|value| value.get("running"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // 板端**当前在跑**的那一路：`cams[0]` 才是真的（`default_cam` 只是配置默认值，
+        // 板端**当前在跑**的那几路：`cams` 才是真的（`default_cam` 只是配置默认值，
         // 操作员可能在「实时视频」里手动换过）。只用于日志 / 上报信息，平台不会再拿它
-        // 覆盖路线动作里配的 `aiCamera`。
+        // 覆盖路线动作里配的 `aiCameras`。
         let cam = status
             .as_ref()
             .and_then(|value| value.get("cams"))
@@ -819,7 +811,11 @@ impl AiPatrol {
             point.name,
             point.scene,
             point.labels,
-            point.camera.as_deref().unwrap_or("板端默认")
+            if point.cameras.is_empty() {
+                "板端默认".to_string()
+            } else {
+                point.cameras.join("/")
+            }
         );
         send(
             out_tx,
@@ -845,9 +841,11 @@ impl AiPatrol {
                 "tasks": tasks,
                 "agentRunning": running,
                 "agentCam": cam,
-                // 路线动作配的识别相机（`aiCamera`）：平台以路线数据为准，
-                // 这里带上便于平台读不到路线时也能用上（老平台不认就不管）
-                "aiCamera": point.camera,
+                // 路线动作配的识别相机（`aiCameras` 多选）：平台以路线数据为准，
+                // 这里带上便于平台读不到路线时也能用上（老平台只认 `aiCamera` 单路，
+                // 所以首位也按老字段再带一份）
+                "aiCameras": point.cameras,
+                "aiCamera": point.cameras.first(),
             }),
         )
         .await;
@@ -962,6 +960,34 @@ fn parse_expect_count(value: Option<&Value>) -> Option<i64> {
                 .map(|raw| raw as i64)
         })?;
     (number >= 1).then(|| number.min(999))
+}
+
+/// 识别用哪几路相机：新字段 `aiCameras`（数组，多选）优先，老字段 `aiCamera`
+/// （字符串，单选 / 历史数据）兜底。去空白、去重，上限 5 路（与板端
+/// `DETECT_ALLOWED_CAMS` 一致）。具体路名合法性交给板端 `_norm_cams`。
+fn parse_ai_cameras(multi: Option<&Value>, single: Option<&Value>) -> Vec<String> {
+    const MAX_CAMERAS: usize = 5;
+    fn push(out: &mut Vec<String>, value: &str) {
+        let text = value.trim();
+        if text.is_empty() || out.len() >= MAX_CAMERAS {
+            return;
+        }
+        if !out.iter().any(|item| item == text) {
+            out.push(text.to_string());
+        }
+    }
+    let mut out: Vec<String> = Vec::new();
+    if let Some(items) = multi.and_then(Value::as_array) {
+        for item in items.iter().filter_map(Value::as_str) {
+            push(&mut out, item);
+        }
+    }
+    if out.is_empty()
+        && let Some(value) = single.and_then(Value::as_str)
+    {
+        push(&mut out, value);
+    }
+    out
 }
 
 /// 任务类型归一化：`exist`（检测是否存在）/ `count`（检测数量是否正确）。

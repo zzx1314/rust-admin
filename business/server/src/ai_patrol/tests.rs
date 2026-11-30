@@ -31,46 +31,72 @@ fn expect_count_parsing_is_lenient_but_never_zero() {
     assert_eq!(action.expect_count, Some(2));
 }
 
-/// 识别用哪一路相机：路线动作 `aiCamera` 优先，客户端上报兜底；两级都没有就
-/// **不指定**（`None`）——板端用它自己当前那一路，平台不替它决定（见 `resolve_camera`）。
+/// 识别用哪几路相机（多选）：路线动作优先，客户端上报兜底；两级都没有就
+/// **不指定**（空 `Vec`）——板端用它自己当前那几路，平台不替它决定（见 `resolve_cameras`）。
 #[test]
-fn ai_camera_is_only_used_when_someone_configured_it() {
+fn ai_cameras_are_only_used_when_someone_configured_them() {
     assert_eq!(
-        resolve_camera(Some("cam2"), Some("dogcam")),
-        Some("cam2".to_string()),
-        "路线动作优先于客户端上报的板端默认"
+        resolve_cameras(
+            &["cam2".to_string(), "cam3".to_string()],
+            &["dogcam".to_string()]
+        ),
+        vec!["cam2".to_string(), "cam3".to_string()],
+        "路线动作优先于客户端上报的板端默认（而且是多路）"
     );
     assert_eq!(
-        resolve_camera(None, Some(" cam1 ")),
-        Some("cam1".to_string())
+        resolve_cameras(&[], &["cam1".to_string()]),
+        vec!["cam1".to_string()]
     );
-    assert_eq!(resolve_camera(Some("  "), Some(" ")), None);
-    assert_eq!(resolve_camera(None, None), None);
+    assert!(resolve_cameras(&[], &[]).is_empty());
 
     // 日志 / 状态里没指定相机写「板端默认」，不能写 dogcam（那会骗人）
-    assert_eq!(cam_label(None), "板端默认");
-    assert_eq!(cam_label(Some("cam0")), "cam0");
+    assert_eq!(cam_label(&[]), "板端默认");
+    assert_eq!(
+        cam_label(&["cam0".to_string(), "cam2".to_string()]),
+        "cam0/cam2"
+    );
 }
 
-/// 路线动作字段 `aiCamera`：正常值去掉空白；空串 / 缺字段 = 没配（历史数据）。
+/// 路线动作相机：新字段 `aiCameras` 数组优先（多选、去空白、去重、上限 5 路），
+/// 老字段 `aiCamera` 字符串兜底（历史数据 / 老编辑器）。
 #[test]
-fn ai_camera_is_parsed_from_the_action() {
+fn ai_cameras_are_parsed_from_the_action() {
     let point = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({
+            "type": "AI 识别",
+            "aiCameras": [" cam0 ", "cam0", "", "cam3"],
+            "aiCamera": "cam1",
+        })],
+    };
+    assert_eq!(
+        point.find_ai_action().unwrap().ai_cameras,
+        vec!["cam0".to_string(), "cam3".to_string()],
+        "数组优先、去空白去重，不再看老字段"
+    );
+
+    // 老数据只有单选字段：按一路识别（历史行为不变）
+    let legacy = PointRow {
         name: "P1".to_string(),
         dwell: 5,
         actions: vec![json!({"type": "AI 识别", "aiCamera": " cam3 "})],
     };
     assert_eq!(
-        point.find_ai_action().unwrap().ai_camera.as_deref(),
-        Some("cam3")
+        legacy.find_ai_action().unwrap().ai_cameras,
+        vec!["cam3".to_string()]
     );
 
-    let legacy = PointRow {
+    let empty = PointRow {
         name: "P1".to_string(),
         dwell: 5,
-        actions: vec![json!({"type": "AI 识别", "aiCamera": "  "})],
+        actions: vec![json!({"type": "AI 识别", "aiCamera": "  ", "aiCameras": []})],
     };
-    assert!(legacy.find_ai_action().unwrap().ai_camera.is_none());
+    assert!(empty.find_ai_action().unwrap().ai_cameras.is_empty());
+
+    // 脏数据不能把帧率摊薄：超过 5 路按顺序截断
+    let many = (0..8).map(|i| format!("c{i}")).collect::<Vec<_>>();
+    assert_eq!(parse_cameras(Some(&json!(many)), None).len(), MAX_AI_CAMERAS);
 }
 
 #[test]
@@ -142,7 +168,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         check_type: check_type.to_string(),
         alert_when_missing: false,
         notify_when_count_ok: notify,
-        camera: None,
+        cams: Vec::new(),
         secs: 20,
         dwell: 10,
     };
