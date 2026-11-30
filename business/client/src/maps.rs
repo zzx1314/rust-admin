@@ -306,6 +306,29 @@ pub(crate) struct MapSyncOutcome {
     pub report: mapupload::SyncReport,
 }
 
+/// 本体地图目录名快照（4013 列表）：随心跳 `maps` 上报。
+///
+/// 平台下发任务前据此判断「计划绑定的地图在不在狗体上」（`dispatch::map_block_reason`）：
+/// 不在就当场拦下并给出提示，而不是把任务推过来、客户端回一句「地图不在本体上」
+/// 再把任务判成异常。
+///
+/// 读失败不动旧值：4013 偶尔慢 / 本体刚重连时拿不到列表，保留上一次的快照绝对
+/// 比清空好——清空会让平台退回「不知道」（不拦），反复闪断时现场会看到时拦时不拦。
+pub(crate) async fn refresh_body_maps(state: &Shared<RobotState>, client: &Arc<ZhProClient>) {
+    match MapManager::new(client.clone()).list().await {
+        Ok(maps) => {
+            let dirs: Vec<String> = maps.iter().map(|map| map.map_id.clone()).collect();
+            debug!(
+                "本体现有地图 {} 张（随心跳上报给平台）：{}",
+                dirs.len(),
+                dirs.join(", ")
+            );
+            state.lock().await.body_maps = Some(dirs);
+        }
+        Err(error) => warn!("读取本体地图列表失败（心跳 maps 保持上一次的值）: {error}"),
+    }
+}
+
 /// 同步本体地图到平台。
 ///
 /// - `refresh`：`true` = 中台/控制台显式「同步地图」，要求把本体最新图全部刷上去（内容未变的仍会跳过）；

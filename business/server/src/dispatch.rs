@@ -344,6 +344,145 @@ pub async fn device_block_reason(
     Ok(None)
 }
 
+/// 本体地图快照的有效期。
+///
+/// 客户端 60s 刷一次本体 4013 列表；超过这么久没更新（客户端 / 本体长时间不通）就
+/// 按「不知道」处理，不拿旧快照拦任务——旧快照最常见的两种误拦是「刚下完地图」和
+/// 「遥控器上刚删地图」，两者都该由客户端自己的 4013 核对兜底。
+///
+/// 老客户端（不带心跳 `maps` 字段）/ 从未上报过的设备两列都是 NULL，同样不拦：
+/// 升级平台不能把「还没升级客户端」的现场一起堵死。
+pub const BODY_MAP_FRESH_SECS: i64 = 900;
+
+/// 计划绑定的地图是否在狗体上：`None` = 可以下发（或无法判断），`Some(原因)` = 拦下。
+///
+/// 只在下发前做的一次轻量判断（读设备行上心跳带来的 4013 快照），不发任何帧、不等
+/// 设备回执——所以人工下发、到点自动下发、设备上线补发三条路都能用它，不会把设备
+/// WebSocket 循环卡住。
+pub async fn task_map_block_reason(
+    db: &SqlitePool,
+    task: &Task,
+) -> Result<Option<String>, AppError> {
+    let Some(device_pk) = task.device_id else {
+        return Ok(None);
+    };
+    let map = resolve_map(db, task).await?;
+    map_block_reason(db, device_pk, map.as_ref()).await
+}
+
+/// `map_block_reason` 读的设备行：(device_code, 当前载着的地图, 本体地图快照, 快照时间)
+type BodyMapRow = (String, Option<String>, Option<String>, Option<String>);
+
+/// 同 [`task_map_block_reason`]，但地图已由 [`build_dispatch_payload`] 解析好。
+///
+/// 没有绑定地图（建图这类没有路线的任务）时直接放行：那不是「地图不在本体上」，
+/// 也没法判断，保持升级前行为。
+pub async fn map_block_reason(
+    db: &SqlitePool,
+    device_pk: i64,
+    map: Option<&DispatchMap>,
+) -> Result<Option<String>, AppError> {
+    let Some(map) = map else {
+        return Ok(None);
+    };
+    let row: Option<BodyMapRow> = sqlx::query_as(
+        "SELECT device_id, active_map_id, body_maps, body_maps_at FROM devices WHERE id = ?1",
+    )
+    .bind(device_pk)
+    .fetch_optional(db)
+    .await?;
+    let Some((device_code, active_map, Some(raw), reported_at)) = row else {
+        return Ok(None);
+    };
+    // 本体当前正载着这张图 = 它肯定在狗体上（刚建完图 / 刚载过图，4013 快照可能还没刷新）。
+    // 这一条比列表优先：它描述的是本体此刻的**事实**。
+    if active_map
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .is_some_and(|active| {
+            map_candidates(map)
+                .iter()
+                .any(|candidate| candidate == active)
+        })
+    {
+        return Ok(None);
+    }
+    if raw.trim().is_empty() || !body_map_snapshot_fresh(reported_at.as_deref()) {
+        return Ok(None);
+    }
+    let dirs: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+    if map_matches_body_maps(&dirs, map) {
+        return Ok(None);
+    }
+
+    let candidates = map_candidates(map);
+    let mut available: Vec<&str> = dirs.iter().map(|dir| dir.trim()).collect();
+    available.retain(|dir| !dir.is_empty());
+    available.sort_unstable();
+    let shown = if available.is_empty() {
+        "（本体上一张地图都没有）".to_string()
+    } else {
+        format!("{}（共 {} 张）", available.join(", "), available.len())
+    };
+    Ok(Some(format!(
+        "设备 {device_code} 的本体上没有计划要用的地图（要找的本体目录：{}）；本体现有：{shown}。\
+         任务保持待执行，请先把地图同步到本体（设备管理 →「同步地图」，或中台地图页「下发到狗体」）\
+         再执行计划，否则本体只会回 13898 map not found / missing map.yaml",
+        candidates.join(" / ")
+    )))
+}
+
+/// 快照是否还新鲜（`body_maps_at` 是平台收到上报的时间）
+fn body_map_snapshot_fresh(reported_at: Option<&str>) -> bool {
+    let Some(raw) = reported_at.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Ok(at) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") else {
+        return false;
+    };
+    (chrono::Local::now().naive_local() - at).num_seconds() <= BODY_MAP_FRESH_SECS
+}
+
+/// 下发载荷里地图目录名的候选集：与客户端 `MapManager::resolve` 的核对顺序一致
+/// （`mapDir` → `mapPath` 最后一段 → 业务 ID → 业务 ID 的合成名）。
+///
+/// 宁可多认几个候选也不能少：少一个就会在「图其实在狗体上」时误拦，而多一个的
+/// 代价只是退回升级前行为（客户端自己核对 4013）。
+fn map_candidates(map: &DispatchMap) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for candidate in [
+        map.map_dir.as_str(),
+        map.map_path.as_str(),
+        map.map_id.as_str(),
+    ] {
+        let name = candidate
+            .trim()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .trim();
+        if !name.is_empty() && !out.iter().any(|known| known == name) {
+            out.push(name.to_string());
+        }
+    }
+    let synthetic = crate::mapdir::synthetic_dir(&map.map_id);
+    if !synthetic.is_empty() && !out.iter().any(|known| known == &synthetic) {
+        out.push(synthetic);
+    }
+    out
+}
+
+/// 本体上报的目录里有没有这张地图
+fn map_matches_body_maps(dirs: &[String], map: &DispatchMap) -> bool {
+    let candidates = map_candidates(map);
+    dirs.iter().any(|dir| {
+        let dir = dir.trim();
+        !dir.is_empty() && candidates.iter().any(|candidate| candidate == dir)
+    })
+}
+
 /// 航点坐标能否下发：米制标记 + 非示意坐标系 + 全部落在图内。
 ///
 /// 智航 5000 kind=2 的 `goals[].position` 是地图坐标系下的米（协议 §2.5.1.4），
@@ -510,5 +649,82 @@ mod tests {
         );
         assert_eq!(normalize_end_task("瞎写"), None);
         assert_eq!(normalize_end_task("  "), None);
+    }
+
+    fn body_map(id: &str, dir: &str, path: &str) -> DispatchMap {
+        DispatchMap {
+            map_id: id.to_string(),
+            map_path: path.to_string(),
+            map_dir: dir.to_string(),
+            map_type: 1,
+            park_id: 1,
+            map_name: "图".to_string(),
+            version: "v1.0".to_string(),
+        }
+    }
+
+    /// 本体上报的目录里有没有这张图：与客户端 `MapManager::resolve` 的候选一致，
+    /// 多认几个（合成名 / 路径尾段），少认一个就会「图明明在狗体上却被拦」。
+    #[test]
+    fn body_map_matching_accepts_the_real_directory_name() {
+        let map = body_map(
+            "ROS-MAP-1794793550232@v1.0",
+            "2026_11_27_09_54_17",
+            "2026_11_27_09_54_17",
+        );
+        // 建图会话目录名（source_ref）——最常见的情况
+        assert!(map_matches_body_maps(
+            &["2026_11_27_09_54_17".to_string()],
+            &map
+        ));
+        // 本体上报的目录名带空格 / 大小写差异不该当成同一张图
+        assert!(!map_matches_body_maps(
+            &["2026_11_27_09_54_18".to_string()],
+            &map
+        ));
+        // 一张都没有
+        assert!(!map_matches_body_maps(&[], &map));
+    }
+
+    /// 路径形态的 `mapPath`（历史数据）按最后一段比，不比整条路径
+    #[test]
+    fn body_map_matching_uses_the_last_path_segment() {
+        let map = body_map(
+            "MAP-ZJ-01@v2.1",
+            "/ota/alg_data/map/history_map/MAP-ZJ-01_v2.1",
+            "/ota/alg_data/map/history_map/MAP-ZJ-01_v2.1",
+        );
+        assert!(map_matches_body_maps(&["MAP-ZJ-01_v2.1".to_string()], &map));
+        assert!(!map_matches_body_maps(
+            &["/ota/alg_data/map/history_map/MAP-ZJ-01_v2.1".to_string()],
+            &map
+        ));
+    }
+
+    /// 拿不到本体目录名时退回业务 ID 的合成名；本体若真用这个名字建图，也要认
+    #[test]
+    fn body_map_matching_falls_back_to_the_synthetic_dir() {
+        let map = body_map("MAP-ZJ-01@v2.1", "", "");
+        assert!(map_matches_body_maps(&["MAP-ZJ-01_v2.1".to_string()], &map));
+        // 客户端 `resolve` 的候选里也有业务 ID 原文（`@` 不替换），不能比它更严
+        assert!(map_matches_body_maps(&["MAP-ZJ-01@v2.1".to_string()], &map));
+        assert!(!map_matches_body_maps(
+            &["MAP-ZJ-01_v2.0".to_string()],
+            &map
+        ));
+    }
+
+    /// 快照新鲜度：过期（或根本没见过）一律当「不知道」，不能拿旧列表拦任务
+    #[test]
+    fn stale_body_map_snapshot_is_not_trusted() {
+        let fresh = crate::db::now();
+        assert!(body_map_snapshot_fresh(Some(&fresh)));
+        assert!(!body_map_snapshot_fresh(None));
+        assert!(!body_map_snapshot_fresh(Some("  ")));
+        assert!(!body_map_snapshot_fresh(Some("不是时间")));
+        let old = (chrono::Local::now() - chrono::Duration::seconds(BODY_MAP_FRESH_SECS + 5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(!body_map_snapshot_fresh(Some(&old)));
     }
 }

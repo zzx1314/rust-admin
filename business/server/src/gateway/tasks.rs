@@ -1012,6 +1012,23 @@ pub(crate) async fn dispatch_pending_tasks(
             return Ok(());
         }
     };
+    // 地图在位门禁（与 `push_task_dispatch` 同一套判据）：本体上没有这张图时不推，
+    // 任务保持待执行。这里是心跳驱动的补发，不能写事件（每 10s 一次会刷爆时间线），
+    // 只记日志；人工「开始执行」会拿到带原因的 400。
+    match crate::dispatch::map_block_reason(db, device_pk, dispatch.map.as_ref()).await {
+        Ok(Some(reason)) => {
+            debug!(
+                "device {device_id} 暂不补发任务 {}：{reason}",
+                task.task_code
+            );
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!("check body maps for task {}: {error}", task.task_code);
+            return Ok(());
+        }
+    }
     let payload = serde_json::to_value(&dispatch).unwrap_or_default();
 
     // 先置态再发：与 `push_task_dispatch` 保持一致，客户端拒单的上报不会被覆盖。

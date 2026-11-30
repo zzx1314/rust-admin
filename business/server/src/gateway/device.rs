@@ -692,6 +692,28 @@ pub(crate) async fn handle_heartbeat(
         .execute(db)
         .await;
     }
+    // 本体地图目录名快照（客户端 60s 一次读 4013 列表上报）：下发任务前
+    // `dispatch::map_block_reason` 拿它判「计划要用的地图在不在狗体上」。
+    // 只有带了才覆写（老客户端不带，库里保持 NULL = 不知道，不拦任务），
+    // 并记下收到时间，过期快照不再参与判断。
+    if let Some(maps) = payload.maps.as_ref() {
+        let dirs: Vec<&str> = maps
+            .iter()
+            .map(|item| item.trim())
+            .filter(|item| !item.is_empty())
+            .collect();
+        let encoded = serde_json::to_string(&dirs).unwrap_or_else(|_| "[]".to_string());
+        let _ = sqlx::query(
+            "UPDATE devices SET body_maps = ?1, body_maps_at = ?2, updated_at = ?3
+               WHERE device_id = ?4",
+        )
+        .bind(&encoded)
+        .bind(&timestamp_clone)
+        .bind(&timestamp_clone)
+        .bind(&device_id_clone)
+        .execute(db)
+        .await;
+    }
     if let Some(fw) = payload
         .firmware
         .as_deref()

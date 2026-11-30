@@ -72,6 +72,14 @@ pub struct HeartbeatPayload {
     pub loc_status: Option<i64>,
     /// 机器人当前生效地图（业务侧 mapId，如 `ROS-MAP-3@v1.0`）
     pub map_id: Option<String>,
+    /// 本体上现有的地图目录名（客户端 60s 一次读 4013 `map_path_list` 上报）
+    ///
+    /// 平台下发任务前据此判断「计划绑定的地图在不在狗体上」（见
+    /// `dispatch::map_block_reason`）：不在就当场拦下、给现场一句能照着做的提示，
+    /// 而不是把任务推过去、客户端回一句「地图不在本体上」再把任务判成异常。
+    /// 老客户端不带这个字段 → 平台当「不知道」，不拦。
+    #[serde(default)]
+    pub maps: Option<Vec<String>>,
     /// 1315 `ctrl_source`：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器）
     pub ctrl_source: Option<i64>,
     /// 1315 `motion_status`：stand_up / lie_down / walk …（卧倒时走不动）

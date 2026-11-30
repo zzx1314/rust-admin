@@ -354,6 +354,15 @@ pub(crate) fn spawn_zhpro_pump(
                         send_map_saved_event(&out_tx, true, &saved.message, map_hint.clone()).await;
                         info!("建图任务 {task_code} 收尾: {message}");
                         *local_mapping.lock().await = None;
+                        // 新地图刚落到本体：立刻刷新地图目录快照（心跳 `maps`），否则平台
+                        // 还会拿旧列表把「刚建好的图」判成「本体上没有」而拦下发。
+                        {
+                            let state = state.clone();
+                            let client = client.clone();
+                            tokio::spawn(async move {
+                                crate::maps::refresh_body_maps(&state, &client).await;
+                            });
+                        }
                         // 建图收尾可能晚于「新任务下发」：只清自己那条（见
                         // `clear_active_task_if`），否则会把新任务的上下文清掉
                         clear_active_task_if(&active, &state, &task_code).await;

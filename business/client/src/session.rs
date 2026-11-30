@@ -58,6 +58,14 @@ pub(crate) const HEALTHY_CONNECTION: Duration = Duration::from_secs(30);
 /// 平台侧看不到任何连接，只能人工重启进程）。超时后交给外层 1s→30s 退避重连。
 pub(crate) const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// 本体地图目录名快照（4013 列表）的刷新间隔。
+///
+/// 平台下发任务前拿这份快照判断「计划绑定的地图在不在狗体上」（见
+/// `business/server/src/dispatch.rs::map_block_reason`）：太长会让
+/// 「刚在遥控器上删了图」的现场继续把任务推过去，太短等于白问本体。
+/// 60s 与心跳同一个量级，代价可以忽略。
+pub(crate) const BODY_MAP_PROBE_INTERVAL: Duration = Duration::from_secs(60);
+
 /// 业务连接重连次数：连接稳定存活过 [`HEALTHY_CONNECTION`] 就重新从 1 开始退避。
 pub(crate) fn next_retry(previous: u64, elapsed: Duration) -> u64 {
     if elapsed >= HEALTHY_CONNECTION {
@@ -211,6 +219,13 @@ pub(crate) async fn run_client(
     }
     // 同一时间只跑一次：同步要拉几十兆地图包，并发会把本体文件服务压死
     let map_sync_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    // 本体地图目录名：60s 一次 4013 列表，随心跳 `maps` 上报（平台派单前据此判断
+    // 「计划要用的地图在不在狗体上」）。第一次 tick 立即就绪：客户端一起来就把列表
+    // 报给平台，不用等一分钟。
+    let mut body_map_timer = interval(BODY_MAP_PROBE_INTERVAL);
+    // 上一次还没回来就跳过：本体慢 / 刚重连时不要堆一堆 4013
+    let body_map_probe_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
     let local_runner: Shared<Option<Arc<RouteRunner>>> = Arc::new(Mutex::new(None));
     let ctrl_c = tokio::signal::ctrl_c();
@@ -617,6 +632,24 @@ pub(crate) async fn run_client(
                         Ok(done) => info!("定时地图同步结束: {}", done.summary),
                         Err(error) => warn!("定时地图同步失败: {error}"),
                     }
+                });
+            }
+
+            // 本体地图目录名快照（60s）：平台下发任务前据此判断「计划要用的地图在不在
+            // 狗体上」。抛到独立任务：4013 半天不回时不能拖住心跳 / 进度上报。
+            _ = body_map_timer.tick() => {
+                let Some(client) = body.client.clone() else {
+                    continue;
+                };
+                if body_map_probe_running.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    debug!("上一轮本体地图列表刷新还没回来，跳过本轮");
+                    continue;
+                }
+                let state = state.clone();
+                let flag = body_map_probe_running.clone();
+                tokio::spawn(async move {
+                    crate::maps::refresh_body_maps(&state, &client).await;
+                    flag.store(false, std::sync::atomic::Ordering::SeqCst);
                 });
             }
 

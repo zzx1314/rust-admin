@@ -55,6 +55,13 @@ pub(crate) struct HeartbeatPayload {
     /// 机器人当前生效地图
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) map_id: Option<String>,
+    /// 本体上现有的地图目录名（4013 `map_path_list[].path` 的最后一段）。
+    ///
+    /// 平台下发任务前据此判断「计划绑定的地图在不在狗体上」，不在就当场拦下并给出
+    /// 可照着做的提示。60s 刷一次就够（见 `maps::refresh_body_maps`）；
+    /// 还没读到过时不带该字段，平台当「不知道」处理，不拦任务。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) maps: Option<Vec<String>>,
     /// 1315 `ctrl_source`：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器）
     ///
     /// 平台据此判断「到底谁在控制」：拿到 1204 但 `ctrl_source=3` 说明遥控器还压着。

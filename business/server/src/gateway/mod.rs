@@ -503,6 +503,7 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
         robot_mode: None,
         loc_status: None,
         map_id: None,
+        maps: None,
         ctrl_source: None,
         motion_status: None,
         estop_software: None,

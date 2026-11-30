@@ -411,12 +411,35 @@ pub async fn create_task_core(
             return fetch_task(state, id).await;
         }
         let blocked = match task.device_id {
-            Some(device_pk) => crate::dispatch::device_block_reason(&state.db, device_pk).await?,
+            Some(device_pk) => {
+                match crate::dispatch::device_block_reason(&state.db, device_pk).await? {
+                    Some(reason) => Some(reason),
+                    // 设备就绪后再看地图：本体上没有这张图时也不推（保持待执行，
+                    // 地图同步上来后由扫描 / 补发自动接上），但**不让建计划本身失败**——
+                    // 现场常常是先把计划建好，再去下地图。要留一条时间线：否则「立即执行」
+                    // 的任务会静默躺在待执行里，只有点「开始执行」才能看到原因。
+                    None => match crate::dispatch::task_map_block_reason(&state.db, &task).await? {
+                        Some(reason) => {
+                            record_event(
+                                state,
+                                "dispatch",
+                                format!("任务 {} 暂不下发：地图不在本体上", task.task_code),
+                                reason.clone(),
+                                task.device_id,
+                                Some(id),
+                            )
+                            .await?;
+                            Some(reason)
+                        }
+                        None => None,
+                    },
+                }
+            }
             None => None,
         };
         if let Some(reason) = blocked {
             warn!(
-                "task {} 暂不下发（保持待执行，设备就绪后补发）：{reason}",
+                "task {} 暂不下发（保持待执行，设备就绪 / 地图同步后补发）：{reason}",
                 task.task_code
             );
         } else {
@@ -484,6 +507,15 @@ pub(crate) async fn push_task_dispatch(
             "任务 {} 绑定地图 {} → 本体目录 {}",
             task.task_code, map.map_id, map.map_dir
         );
+    }
+    // 地图在位门禁：计划要用的地图必须已经在狗体上（读客户端心跳带来的 4013 快照）。
+    // 不在就在这里拒下来——以前会把任务推到设备，客户端回一句「地图不在本体上」，
+    // 平台侧只看到「已下发 → 异常」，看不出是地图没同步。
+    if let Some(reason) =
+        crate::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref()).await?
+    {
+        warn!("任务 {} 拒绝下发：{reason}", task.task_code);
+        return Err(AppError::BadRequest(reason));
     }
     // 「原地待命」的停车位就是最后一个航点：净空不足时先在时间线留一行，
     // 别等客户端卡在最后一个点 150 s 才让现场知道终点可能停不进去。

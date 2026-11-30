@@ -433,6 +433,30 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `ingest_refresh_leaves_derived_map_versions_untouched`、
 `client mapupload::tests::summary_surfaces_meaningful_skip_reasons`。
 
+**下发前先确认「计划要用的地图在狗体上」（2026-12-02 起）**：客户端 60s 读一次本体
+4013 `map_path_list`，把目录名随心跳 `maps` 上报（`devices.body_maps` / `body_maps_at`，
+迁移 043），平台在 `dispatch::map_block_reason` 里核对，**不在就拦下来**：
+- 人工「开始执行 / 重新下发 / 从断点继续」→ 400，提示里写清「要找的本体目录 +
+  本体现有目录」，并给出下一步（设备管理 →「同步地图」/ 中台「下发到狗体」）；
+  任务**保持待执行**（以前会翻成「执行中」再等看门狗判异常，看起来像「已下发」）。
+- 到点自动下发（`schedule::sweep`）→ 只走 `report_waiting`，时间线上是「到点未下发 ·
+  原因：设备 X 的本体上没有计划要用的地图…」，窗口内持续重试；设备上线补发
+  （`gateway::dispatch_pending_tasks`）→ 只记日志（心跳 10s 一次，写事件会刷屏）。
+- 建计划立即下发（`create_task_core`）→ **不拦建计划**，只在时间线留一行
+  「暂不下发：地图不在本体上」（现场常常先建计划再下地图）。
+
+三条不能松：① **不知道 ≠ 没有**——老客户端不带 `maps` / 快照超过
+`dispatch::BODY_MAP_FRESH_SECS`（15 分钟）/ 没有绑定地图（建图这类无路线任务）
+一律放行，退回「客户端自己用 4013 核对」的老行为，升级平台不能把老现场全堵死；
+② **候选集合要跟客户端 `MapManager::resolve` 一致**（`mapDir` → `mapPath` 尾段 →
+业务 ID → 业务 ID 合成名，见 `dispatch::map_candidates`），少一个就会在「图其实在
+狗体上」时误拦；③ **本体此刻正载着这张图**（`devices.active_map_id`）直接放行——
+那是事实，比列表新（刚建完图 / 刚载过图时 4013 快照还没刷新）。
+客户端侧：`maps::refresh_body_maps` 由 60s 定时器与建图 4001 收尾两条路径刷新
+（新地图目录只会在建图时出现），失败保留旧值（退回「不知道」而不是「本体一张图都没有」）。
+回归：`tests/body_map_gate.rs`（含心跳 `maps` 链路）、`dispatch::tests::body_map_*` /
+`stale_body_map_snapshot_is_not_trusted`、`client state::battery_tests::heartbeat_carries_the_body_map_list`。
+
 **地图状态 / 版本只有中台一个主库（2026-11-27 起）**：`草稿 / 部分标定 / 已发布 / 已归档`
 全部由中台维护，业务平台只照搬（`sync_map_statuses`），不再自己发布 / 归档——
 以前两边各一套生命周期，才会出现「中台 7 张、业务 12 张」这种对不上（业务侧多的是

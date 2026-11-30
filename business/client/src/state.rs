@@ -41,6 +41,10 @@ pub(crate) struct RobotState {
     /// 1315 `ctrl_source`：谁在控制本体（遥控器 / APP / SDK）
     pub(crate) ctrl_source: Option<i64>,
     pub(crate) active_map: Option<String>,
+    /// 本体上现有的地图目录名（4013 列表，见 [`crate::maps::refresh_body_maps`]）
+    ///
+    /// 随心跳 `maps` 上报，平台派单前据此判断「计划要用的地图在不在狗体上」。
+    pub(crate) body_maps: Option<Vec<String>>,
     /// 最近一次收到本体 1315 的时刻：超过 `BODY_STATUS_FRESH` 视为本体掉线
     pub(crate) body_status_at: Option<Instant>,
     /// 工作模式：robot（接本体）/ sim（纯模拟）
@@ -95,6 +99,7 @@ impl RobotState {
             loc_fresh: false,
             ctrl_source: None,
             active_map: None,
+            body_maps: None,
             body_status_at: None,
             mode: "sim",
             charging: false,
@@ -406,6 +411,7 @@ impl RobotState {
             robot_mode: self.robot_mode.clone(),
             loc_status: Some(self.loc_status),
             map_id: self.active_map.clone(),
+            maps: self.body_maps.clone(),
             ctrl_source: self.ctrl_source,
             motion_status: self.motion_status.clone(),
             estop_software: self.estop_software,
@@ -778,5 +784,28 @@ mod battery_tests {
         assert_eq!(state.mode, "sim");
         assert_eq!(state.heartbeat().battery, Some(state.battery));
         assert!(state.battery_fresh());
+    }
+
+    /// 本体地图目录名随心跳 `maps` 上报：平台靠它判断「计划要用的地图在不在狗体上」。
+    ///
+    /// 还没读到过列表时**不带**这个字段：平台当「不知道」（不拦任务），不是「本体上一张
+    /// 图都没有」——后者会把所有计划都拦下来。
+    #[test]
+    fn heartbeat_carries_the_body_map_list() {
+        let mut state = robot();
+        let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
+        assert!(
+            serialized.get("maps").is_none(),
+            "没读到过列表时不能上报空数组：{serialized}"
+        );
+
+        state.body_maps = Some(vec!["2026_12_02_10_30_00".to_string()]);
+        let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
+        assert_eq!(serialized["maps"], json!(["2026_12_02_10_30_00"]));
+
+        // 本体上一张图都没有（真·列表为空）也要上报：平台据此提示「本体上一张地图都没有」
+        state.body_maps = Some(Vec::new());
+        let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
+        assert_eq!(serialized["maps"], json!([]));
     }
 }
