@@ -607,8 +607,15 @@ pub(crate) async fn dispatch(
             // 巡检（kind=4）由本体自己走 `load_localization_map` + `capture_origin_pose`，
             // 这里保留一次起步前定位守卫：地图不在本体上 / 载的不是这张图 / 定位丢失时
             // **自动**载图重定位，无需人工点「重新定位」。
-            if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(&client).await {
-                warn!("任务 {task_code} 切导航模式失败（继续尝试，但本体可能拒任务）: {e}");
+            //
+            // ⛔ 这里**不再**无条件切导航模式：`1302 cmd=62` 会把已收敛的定位上下文重置，
+            // 「同一张图 + 100」的现场于是每轮重新下发都要白花 10~30s 全量重定位一次，
+            // 设备页/任务监控一直挂着「重定位中」（2026-12 现场反馈）。切模式改由
+            // `ensure_localized` 在**确定要走 4030** 时才发，顺序仍是「先切模式、再载图定位」。
+            // 这里只补 1204（幂等）：4030 / 5000 都在 4000~5999 非白名单区间，
+            // 没控制权会被网关静默丢弃。
+            if let Err(e) = client.ensure_control().await {
+                warn!("任务 {task_code} 取 RoamerX 控制权失败（4030/5000 可能被网关丢弃）: {e}");
             }
             let map_path = plan.resolve_map_path(&config.map_root);
             let initial_pose = parse_initial_pose(msg.payload.get("initialPose"));
@@ -631,9 +638,13 @@ pub(crate) async fn dispatch(
             .await
             {
                 Ok((status, loaded)) => info!(
-                    "定位已就绪（status={status}，本次{}载图重定位，单次上限 {}s），开始下发巡检任务\
+                    "定位已就绪（status={status}，本次{}，单次上限 {}s），开始下发巡检任务\
                              （5000 kind=4：航点与到点动作由本体 nav_paths 里的路径执行）",
-                    if loaded { "" } else { "未" },
+                    if loaded {
+                        "载图重定位"
+                    } else {
+                        "未触发重定位（已是「本任务地图 + 100」，连 1302 cmd=62 一起跳过）"
+                    },
                     locate_timeout.as_secs()
                 ),
                 Err(e) => {

@@ -865,13 +865,19 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 `ensure_localized()` 判「这条路线绑的图 + loc 100」，缺一项就自己 4030 重定位、不收敛再
 重试一次，不依赖人工点「重新定位」；`state.active_map` 只在定位真的成功后更新，不要按计划里
 的 `mapId` 乐观写入（否则守卫会误判「已载好」而跳过自动重定位）。
-⛔ **`1302 cmd=62`（切导航模式）一条任务只发一次，且必须在 4030 之前**：切模式会重置已收敛的
+⛔ **`1302 cmd=62`（切导航模式）只在真要载图重定位时发，且必须在 4030 之前**：切模式会重置已收敛的
 定位上下文。2026-12 现场「下发后 5s 内定位准确一次 → 1~2s 后位姿飘走 → 再过半分钟才重新收敛、
 狗才动」就是 `run_patrol` 在守卫之后又补了一发 cmd=62 造成的（那半分钟全是白花的全量重定位）。
-现在 `run_patrol` 只补 `1204`（`ensure_control`，幂等）；`13897` 能力忙的**第 1 次重试也只补**
+现在派单链路（`handlers/task.rs`）只补 `1204`（`ensure_control`，幂等），**切模式挪进
+`body/locate.rs::ensure_localized`、只在确定要走 `4030` 时才发**——以前把 cmd=62 贴在守卫前面
+无条件发，等于先把刚收敛的定位重置再判「要不要重定位」，于是「本任务地图 + 100」的短路永远
+命中不了，每轮重新下发都全量重定位一次（设备页 / 任务监控一直挂着「重定位中」，2026-12 现场
+反馈）；`13897` 能力忙的**第 1 次重试也只补**
 `1204`、不切模式（2026-12-01 `TK-1201-24` 现场：4030 刚收敛到 100、5000 回 13897，重试前
 补的那发 cmd=62 又把定位重置成 0，白多花 19s，狗过半分钟才动），连续 2 次以上才怀疑本体停在
 通用模式、那时才切；`重新定位` / `下发地图` 两条链路同样是「先切模式再 4030」。回归
+`client body::locate::locate_guard_tests::ready_localization_on_the_same_map_needs_neither_mode_switch_nor_map_load` /
+`relocalizing_switches_navigation_mode_before_loading_the_map` /
 `client zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after` /
 `capability_busy_retry_does_not_reset_localization`
 （假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。

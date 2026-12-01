@@ -40,6 +40,14 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 ///   坐标系里跑完整条航线才报错；
 /// - 已经是「这张图 + 100」→ 直接放行，**不重载**（重载会把位姿重置回上一份位姿文件）。
 ///
+/// 切导航模式（`1302 cmd=62`）也只在**确定要走 4030** 时才发（见下面第 2 段）：切模式会
+/// 把已收敛的定位上下文重置，贴在前面无条件发的话，「这张图 + 100」这条短路永远命中不了——
+/// 现场表现就是每轮重新下发都全量重定位一次，设备页一直挂着「重定位中」（2026-12）。
+///
+/// `active_map` 是**我们自己最后一次成功载入的图**（5009 里没有地图字段可查）。若有人在
+/// 遥控器上换了图，这里看不出来——但巡检 `5000 kind=4` 起步时本体会按路线再
+/// `load_localization_map` 一次，所以那里才是最终保障，这层只负责「别在错图上秒失败」。
+///
 /// 重定位默认下发**零四元数**（[`Pose::unspecified`]），由 SLAM 读上一份位姿文件做完整
 /// 重定位——现场绝大多数「设备没动过，只是没载图 / 定位丢了」靠这条自愈。平台显式下发了
 /// `initialPose` 时以平台为准（设备被搬动过的场景）。
@@ -69,6 +77,10 @@ pub(crate) async fn ensure_localized(
     let same_map = map_matches(active_map.as_deref(), map_id, map_path);
     match crate::zhpro::mapping::latest_loc_status(client, Duration::from_secs(2)).await {
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
+            info!(
+                "定位已就绪（status={status}，本体载的就是 {}），跳过 1302 cmd=62 与 4030 载图重定位",
+                active_map.as_deref().unwrap_or(map_path)
+            );
             return Ok((status, false));
         }
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) => info!(
@@ -86,6 +98,11 @@ pub(crate) async fn ensure_localized(
             crate::zhpro::mapping::describe_loc_status(status)
         ),
         None => warn!("2s 内未收到 5009 定位状态，直接尝试自动载图重定位 map={map_path}"),
+    }
+    // 确定要重定位了，才切导航模式（`1302 cmd=62`）——顺序必须「先切模式、再 4030」，反过来
+    // 等于把刚定位好的位姿作废；而「同一张图 + 100」的现场在上面就返回了，那一发不会发出去。
+    if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(client).await {
+        warn!("重定位前切导航模式失败（本体可能停在通用模式，5000 会被拒）: {e}");
     }
     let mut last_error = String::new();
     for attempt in 1..=LOCATE_ATTEMPTS {
@@ -137,8 +154,32 @@ pub(crate) fn map_matches(active_map: Option<&str>, map_id: &str, map_path: &str
 #[cfg(test)]
 mod locate_guard_tests {
     use super::map_matches;
+    use super::*;
+    use crate::task::state::Shared;
+    use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
+    use std::sync::Arc;
+    use tokio::sync::Mutex;
 
+    const MAP_ID: &str = "MAP-ZJ-01@v2.1";
     const MAP_PATH: &str = "/ota/alg_data/map/history_map/MAP-ZJ-01_v2.1";
+
+    /// 测试用机器人状态：`active_map` 就是「本体此刻真的载着哪张图」
+    fn test_state(active_map: Option<&str>) -> Shared<RobotState> {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state.active_map = active_map.map(str::to_string);
+        Arc::new(Mutex::new(state))
+    }
 
     /// 业务地图 ID / 本体目录名两种写法都算「同一张图」
     #[test]
@@ -170,5 +211,88 @@ mod locate_guard_tests {
         ));
         assert!(!map_matches(None, "MAP-ZJ-01@v2.1", MAP_PATH));
         assert!(!map_matches(Some("  "), "MAP-ZJ-01@v2.1", MAP_PATH));
+    }
+
+    /// 已是「本任务地图 + 100」：**不切模式、不载图**，直接起步。
+    ///
+    /// 2026-12 现场：每轮重新下发都会出现「△ 定位状态「重定位中」」。根因不是定位坏了，
+    /// 而是派单链路无条件先发 `1302 cmd=62`（切模式会把已收敛的定位上下文重置），
+    /// 守卫每次都判「需要重定位」→ 全量重定位 10~30s。现在切模式只在真要走 4030 时发。
+    #[tokio::test]
+    async fn ready_localization_on_the_same_map_needs_neither_mode_switch_nor_map_load() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        // 本体此刻载着的就是这条路线绑的图，且假本体默认 `loc_state.status = 100`
+        let state = test_state(Some(MAP_ID));
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("已经定位好就不该报错");
+        assert_eq!(status, 100);
+        assert!(!loaded, "定位已就绪且是同图时不该载图重定位");
+
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "1302:62"),
+            "不该先切导航模式（会把已收敛的定位重置）：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "不该再载图定位：{log:?}"
+        );
+    }
+
+    /// 载的不是这张图（或定位没收敛）→ 仍然「先 `1302 cmd=62`、再 `4030`」
+    #[tokio::test]
+    async fn relocalizing_switches_navigation_mode_before_loading_the_map() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        // 不知道本体载的是哪张图 → 必须重定位
+        let state = test_state(None);
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("应该能自动载图重定位");
+        assert_eq!(status, 100);
+        assert!(loaded, "载了另一张图 / 不知道载的是哪张时必须重定位");
+
+        let log = events.lock().await.clone();
+        let mode = log
+            .iter()
+            .position(|event| event == "1302:62")
+            .unwrap_or_else(|| panic!("重定位前应该切导航模式：{log:?}"));
+        let locate = log
+            .iter()
+            .position(|event| event == "4030")
+            .expect("应该发 4030 载图定位");
+        assert!(mode < locate, "切模式必须在 4030 之前：{log:?}");
+        // 只有真的载进去了才写回 active_map
+        assert_eq!(state.lock().await.active_map.as_deref(), Some(MAP_ID));
     }
 }

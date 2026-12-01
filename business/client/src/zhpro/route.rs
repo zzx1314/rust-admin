@@ -2343,11 +2343,12 @@ mod tests {
         }
     }
 
-    /// 切导航模式（`1302 cmd=62`）必须在载图定位（`4030`）**之前**发出。
+    /// 切导航模式（`1302 cmd=62`）必须在载图定位（`4030`）**之前**发出（真要重定位时）。
     ///
     /// 反过来（定位收敛后再切模式）会把定位上下文重置掉，现场表现就是：
     /// 「下发后 5 s 内定位准确一次 → 1~2 s 后位姿飘走 → 再过半分钟才重新收敛、狗才动」。
-    /// 派单链路（`handlers/task.rs`）已经是「先切模式、再定位、最后 `runner.run()`」，
+    /// 切模式现在由 `handlers/task.rs` → `body/locate.rs::ensure_localized` 在**确定要走
+    /// 4030** 时才发（已是「本任务地图 + 100」时连它一起跳过，免得把好定位重置掉），
     /// 所以 runner 里**不许**再补一发 cmd=62。
     #[tokio::test]
     async fn navigation_mode_is_switched_before_locating_not_after() {
