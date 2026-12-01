@@ -647,6 +647,69 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261201-1447
 /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
 
+## 4.12 2026-12-01 19:00：航点红外测温上线（服务端 + 板端 Agent + 设备客户端）
+
+新功能：路线动作「红外测温」——到点由板端读热成像模组的区域温度，超阈值上报平台
+（告警中心 + 企业微信 + 自动建单），阈值是**数字输入框**（`thermalThreshold`，℃）。
+链路口径与排查见 `business/docs/waypoint-thermal.md`。
+
+### 线上服务端（中台 + 业务平台）
+
+`./deploy/external-hz/push.sh`（全量：前端 + musl 静态二进制）→ 19:00 完成。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 5b1e19bd…`（上一版 `f409cde3…`）；含 `gateway/thermal.rs`（`AL-THERM-` 告警码） | 二进制无备份（可重新发布） |
+| `/opt/hz/rust-admin/robodog/web/` | 新控制台产物（`routes-fnQRGdUh.js` 里可查到 `thermalThreshold`） | `--delete` 同步，无备份 |
+| `/opt/hz/rust-admin/robodog/server.toml`、`zentai/config/config.toml` | 版本未变（安装脚本照例备份） | `*.bak.20261201185441` |
+| `/opt/hz/rust-admin/zentai/x-rust` | **未变**（中台这次没有改动） | — |
+
+### 板端 `.246`（Agent + 设备客户端）
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `/opt/xjpt/backpack_dashboard/backend/thermal.py` | 新增（`md5 1a36d347…`）：调模组 `GET /setting/zoneTempInfo`，阈值 >150℃ 自动切高量程 | 新文件 |
+| `/opt/xjpt/backpack_dashboard/backend/agent.py` | `md5 5c1af3c4…`：`import thermal` + `GET /api/thermal/status` + `POST /api/thermal/measure` | `agent.py.bak-20261201-1857` |
+| `/opt/xjpt/backpack_dashboard/backend/config.py` | `md5 960ac46b…`：`THERMAL_*` 段（默认模组地址 `192.168.2.254`） | `config.py.bak-20261201-1857` |
+| `/opt/xjpt/backpack_dashboard/backend/tools/thermal_selftest.py` | 新增（现场无硬件也能自检：`python3 tools/thermal_selftest.py`） | 新文件 |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 4ed8e48d…`（上一版 `948e87e5…`）：到点测温 + 上报 `event(thermal)`；启动日志多一行「航点红外测温已启用」 | `robodog-device-client.bak-20261201-1900` |
+
+⚠️ **这次没有整目录 `rsync backend/`**：板上的 `agent.py` 里有仓库里当时还没有的
+`POST /api/led/off`（手动熄 LED，只关爆闪不碰补光灯）。做法是把仓库改动**增量补丁**到
+板上那份文件，并把该端点**补进仓库**（`business/backpack_dashboard/backend/agent.py`
+→ `control.led_off()`），现在两边 `agent.py` / `config.py` / `thermal.py` 的 md5 完全一致，
+下次可以直接 rsync。
+
+### 验证
+
+- `GET /api/thermal/status` → `{"enabled":true,"host":"http://192.168.2.254",...}`
+- `POST /api/thermal/measure`（阈值 65）→ `{"ok":false,"error":"连不上热成像模组 …（timed out）"}`
+  —— 现场**还没接热成像模组**，3.07s 超时兜底符合设计（巡检不受影响，客户端只记日志）。
+  接上模组后同一接口返回 `{ok:true, temperature, over}`。
+- 原有接口回归：`/api/photo/status`、`/api/lights`、`/api/led/off`、`/api/detect/status` 全部 200。
+- 客户端：`航点红外测温已启用：板端 Agent = http://127.0.0.1:8000` →
+  `设备注册成功: 0202222672400230（园区 13）`，4013 / 1315 正常，无 ERROR/panic。
+- 现场观察（**不是本次引入**）：17:54 开机起 USB 总线只枚举到 **1 台**摄像头
+  （`usbcam3`，`dmesg` 里 `Found UVC` 只有 1 次、18:50 之后没有 USB 事件），
+  `cam0`~`cam2` 没有设备节点；relay 仍会为这 3 路连平台房间，所以平台日志里的
+  「cam0/1/2 attached」**不代表有画面**。需要现场检查 USB 相机供电 / 线缆。
+
+### 回滚
+
+```bash
+# 板端 Agent
+cd /opt/xjpt/backpack_dashboard/backend
+install -m 0644 agent.py.bak-20261201-1857 agent.py
+install -m 0644 config.py.bak-20261201-1857 config.py
+rm -f thermal.py && systemctl restart backpack-agent
+
+# 设备客户端
+install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261201-1900 \
+  /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
+
+# 线上服务端：重新跑一次 ./deploy/external-hz/push.sh（用回滚后的仓库）
+```
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

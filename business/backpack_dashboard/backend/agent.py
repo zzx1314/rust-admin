@@ -45,6 +45,7 @@
 - POST /api/asr/start         -> 启动 asr 服务（后台触发 systemctl start）
 - POST /api/asr/stop          -> 关闭 asr 服务（后台触发 systemctl stop）
 - POST /api/led/blink         -> LED 灯带爆闪（手动按钮；与计划灯光共用同一套开关）
+- POST /api/led/off           -> LED 灯带熄灭（手动按钮；只关爆闪，不碰补光灯）
 - POST /api/filllight         -> 补光灯开关 {"state": true/false}（手动按钮）
 - GET  /api/lights            -> 灯光状态（补光/LED、是否计划点亮、当前是否夜间、夜间时间窗）
 - POST /api/lights            -> [航点] 开灯 {"fill":true,"led":true,"nightOnly":false,
@@ -688,6 +689,26 @@ async def location_refresh():
 @app.post("/api/led/blink")
 async def led_blink():
     return JSONResponse(control.led_blink())
+
+
+@app.post("/api/led/off")
+async def led_off():
+    """LED 灯带熄灭（手动按钮）。
+
+    不复用 `/api/lights/off`：那个是计划收尾用的「全收」，会把补光灯一起关掉，
+    还会清掉 managed / source / 夜间窗状态。这里现场只需要「把爆闪关掉、
+    补光继续亮」，所以只调 `control.led_off()`。
+
+    LED 状态走 systemd（`systemctl stop alarmlight`）时 unit 里 `KillSignal=SIGINT`，
+    厂商程序收到后先写全 0 + reset 再退出，灯珠才是真熄灭；兜底模式下
+    `_stop_proc()` 同样先发 SIGINT。
+    """
+    r = await asyncio.to_thread(control.led_off)
+    if not r.get("ok"):
+        return JSONResponse({"ok": False, "action": "off",
+                             "error": r.get("error") or "LED 灯带熄灭失败"})
+    return JSONResponse({"ok": True, "action": "off", "state": "off",
+                         "detail": "LED 灯带已熄灭"})
 
 
 @app.post("/api/filllight")
