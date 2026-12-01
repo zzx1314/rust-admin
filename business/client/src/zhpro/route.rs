@@ -1150,10 +1150,27 @@ impl RouteRunner {
                     BUSY_BACKOFF.as_secs()
                 );
                 tokio::time::sleep(BUSY_BACKOFF).await;
-                // 13897 也可能是「本体停在通用（手动）模式」：重试前再切一次导航模式。
-                // 放在**失败之后**，就不会像上面那样把刚收敛的定位重置掉。
-                if let Err(e) = super::teleop::enter_navigation_mode(&self.client).await {
-                    warn!("重试前切导航模式失败: {e}");
+                // ⛔ 第一次 13897 **不许**补 `1302 cmd=62`。
+                //
+                // 2026-12-01 `TK-1201-24` 现场：`4030` 刚在 11:46:05 收敛到
+                // `100`，11:46:06 的 `5000` 被回 13897（本体上一轮刚收尾，导航能力
+                // 还没释放）；重试前补的那发 cmd=62 在 11:46:11 把刚收敛的定位
+                // 又重置成 `0`，11:46:12→11:46:31 白做一次全量重定位，狗 11:46:33
+                // 才动——就是现场「定位准过一次 → 飘走 → 过半分钟才动」。
+                //
+                // 所以第一次重试只补控制权（1204），**不切模式**；连续 2 次以上
+                // 才当作「本体可能停在通用（手动）模式」，那时才切回导航。
+                if busy_waits == 1 {
+                    info!(
+                        "本体能力忙（13897）第 1 次重试：只补控制权，不切导航模式\
+                         （切模式会重置刚收敛的定位）"
+                    );
+                    if let Err(e) = self.client.ensure_control().await {
+                        warn!("重试前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+                    }
+                } else if let Err(e) = super::teleop::enter_navigation_mode(&self.client).await {
+                    // 连续 busy 才怀疑「本体停在通用（手动）模式」。
+                    warn!("连续能力忙，重试前切导航模式失败: {e}");
                 }
                 continue;
             }
@@ -2367,6 +2384,53 @@ mod tests {
         assert!(
             log.iter().skip(locate + 1).any(|event| event == "5000:4"),
             "定位之后仍要下发巡检任务：{log:?}"
+        );
+    }
+
+    /// `13897` 重试时**不许**补 `1302 cmd=62`：`4030` 刚收敛的定位会被它重置掉。
+    ///
+    /// 2026-12-01 `TK-1201-24` 现场：11:46:05 定位 100 → 11:46:06 5000 回 13897 →
+    /// 重试前补的 cmd=62 在 11:46:11 把定位重置成 0 → 11:46:12~11:46:31 白做一次
+    /// 全量重定位，狗 11:46:33 才动（「准过一次 → 飘走 → 过半分钟」）。
+    #[tokio::test]
+    async fn capability_busy_retry_does_not_reset_localization() {
+        let (host, events) = crate::body::mock_body::start_busy_patrol_once(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        // 照 `handlers/task.rs` 的真实顺序：切导航模式 → 4030 收敛 → 执行
+        crate::zhpro::teleop::enter_navigation_mode(&client)
+            .await
+            .expect("切导航模式失败");
+        crate::zhpro::mapping::relocalize(
+            &client,
+            "/ota/alg_data/map/history_map/2026_11_10_16_15_06",
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("载图定位失败");
+        let runner = RouteRunner::new(client.clone());
+        runner.prepare(plan("往返")).await;
+        runner.run().await.expect("13897 重试后巡检应该能跑完");
+
+        let log = events.lock().await.clone();
+        let locate = log
+            .iter()
+            .position(|event| event == "4030")
+            .unwrap_or_else(|| panic!("应该发过 4030：{log:?}"));
+        assert!(
+            !log.iter().skip(locate + 1).any(|event| event == "1302:62"),
+            "13897 重试时又切了导航模式，会把刚收敛的定位重置掉：{log:?}"
+        );
+        assert!(
+            log.iter().filter(|event| *event == "5000:4").count() >= 2,
+            "应该有一次 5000 被 13897 拒、重试后再发一次：{log:?}"
         );
     }
 }

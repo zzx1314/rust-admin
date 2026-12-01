@@ -1099,9 +1099,11 @@ ssh root@192.168.41.246 'mv /tmp/rdc.new /opt/robodog/client/robodog-device-clie
    ⛔ **不能在这里再补一发 `1302 cmd=62`**：切导航模式会把**已经收敛的定位上下文重置**，
    放在 4030 之后等于把刚定位好的位姿作废。2026-12 现场就是这样：
    「下发后 5 s 内定位准确一次 → 1~2 s 后位姿飘走 → 再过半分钟才重新收敛、狗才开始动」，
-   那半分钟全是白花的全量重定位。现在只有 `13897` 重试分支里才补 cmd=62
-   （那时任务已经失败，重置定位不亏）。回归：
-   `zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after`
+   那半分钟全是白花的全量重定位。现在 `13897` 的**第 1 次重试只补 `1204`、不切模式**
+   （2026-12-01 `TK-1201-24` 现场：4030 刚收敛到 100、5000 回 13897，重试前补的 cmd=62
+   又把定位重置成 0，11:46:12→11:46:31 白做一次全量重定位）；连续 2 次以上才切回导航。回归：
+   `zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after` /
+   `capability_busy_retry_does_not_reset_localization`
    （假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。
 
 所以「设备没动过、只是重启 / 定位丢了 / 载的是别的图」都会在派单时自愈，`active_map`

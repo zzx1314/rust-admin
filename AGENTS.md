@@ -868,9 +868,12 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 ⛔ **`1302 cmd=62`（切导航模式）一条任务只发一次，且必须在 4030 之前**：切模式会重置已收敛的
 定位上下文。2026-12 现场「下发后 5s 内定位准确一次 → 1~2s 后位姿飘走 → 再过半分钟才重新收敛、
 狗才动」就是 `run_patrol` 在守卫之后又补了一发 cmd=62 造成的（那半分钟全是白花的全量重定位）。
-现在 `run_patrol` 只补 `1204`（`ensure_control`，幂等），只有 `13897` 重试分支才再切模式；
-`重新定位` / `下发地图` 两条链路同样是「先切模式再 4030」。回归
-`client zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after`
+现在 `run_patrol` 只补 `1204`（`ensure_control`，幂等）；`13897` 能力忙的**第 1 次重试也只补**
+`1204`、不切模式（2026-12-01 `TK-1201-24` 现场：4030 刚收敛到 100、5000 回 13897，重试前
+补的那发 cmd=62 又把定位重置成 0，白多花 19s，狗过半分钟才动），连续 2 次以上才怀疑本体停在
+通用模式、那时才切；`重新定位` / `下发地图` 两条链路同样是「先切模式再 4030」。回归
+`client zhpro::route::tests::navigation_mode_is_switched_before_locating_not_after` /
+`capability_busy_retry_does_not_reset_localization`
 （假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。
 
 **航点灯光（补光灯 / LED）= 计划自动开灯（优先）或航点 / 航段动作 + 计划夜间开关**：

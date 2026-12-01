@@ -137,6 +137,9 @@ pub struct MockOptions {
     /// 这就是现场 2026-12 的症状：「定位已经收敛、手柄也能看到任务地图，狗就是不动、
     /// 尾巴灯停在普通遥控色（蓝）」，人工点一次「暂停 → 继续」立刻变绿运动。
     pub stall_patrol: bool,
+    /// 开头 N 次巡检 `5000 kind=4` 直接回 `13897 capability busy`（不看本体有没有
+    /// 任务），用来回归「能力忙重试时不许把刚收敛的定位重置掉」。
+    pub busy_patrol_creates: u32,
 }
 
 /// 起假本体：**巡检任务受理后不驱动底盘**，直到收到 `5006` 恢复才起步。
@@ -154,7 +157,33 @@ pub async fn start_stalled_patrol(
         step,
         map_dirs,
         route_exist,
-        MockOptions { stall_patrol: true },
+        MockOptions {
+            stall_patrol: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：开头一次巡检 `5000 kind=4` 回 `13897 capability busy`，重试才受理。
+///
+/// 用来回归「13897 重试时不许补 `1302 cmd=62`」（那会把刚收敛的定位重置掉）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_busy_patrol_once(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            busy_patrol_creates: 1,
+            ..Default::default()
+        },
     )
     .await
 }
@@ -179,6 +208,7 @@ async fn start_with_options(
         map_dirs,
         route_exist,
         options.stall_patrol,
+        options.busy_patrol_creates,
     )));
     let client_seq = Arc::new(AtomicU64::new(1));
     let events: EventLog = Arc::new(Mutex::new(Vec::new()));
@@ -289,6 +319,8 @@ struct MockState {
     /// 「巡检受理了但不动底盘」模式（见 [`MockOptions::stall_patrol`]），
     /// 收到 `5006` 后自动关掉（同一条链路上的后续任务按正常行为跑）。
     stall_patrol: bool,
+    /// 还要拒绝几次巡检 `5000 kind=4`（见 [`MockOptions::busy_patrol_creates`]）。
+    busy_patrol_left: u32,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -299,7 +331,13 @@ struct MockState {
 pub type EventLog = Arc<Mutex<Vec<String>>>;
 
 impl MockState {
-    fn new(step: Duration, map_dirs: Vec<String>, route_exist: bool, stall_patrol: bool) -> Self {
+    fn new(
+        step: Duration,
+        map_dirs: Vec<String>,
+        route_exist: bool,
+        stall_patrol: bool,
+        busy_patrol_creates: u32,
+    ) -> Self {
         Self {
             boot_id: format!("mock-boot-{}", now_ms()),
             snapshot_seq: 0,
@@ -318,6 +356,7 @@ impl MockState {
             odometer: 12.4,
             pose: (0.0, 0.0),
             stall_patrol,
+            busy_patrol_left: busy_patrol_creates,
         }
     }
 
@@ -782,7 +821,12 @@ async fn run_control<S>(
             T_TASK_CREATE => {
                 let kind = env.data.get("kind").and_then(Value::as_u64).unwrap_or(0) as u32;
                 // 真机上一条任务没结束就再下发会回 13897（capability busy）
-                if guard.current.as_ref().is_some_and(MockTask::is_running) {
+                // 回归用：先按 `MockOptions::busy_patrol_creates` 拒几次，不看本体状态。
+                let forced_busy = kind == 4 && guard.busy_patrol_left > 0;
+                if forced_busy {
+                    guard.busy_patrol_left -= 1;
+                }
+                if forced_busy || guard.current.as_ref().is_some_and(MockTask::is_running) {
                     let _ = tx
                         .send(response(
                             T_TASK_CREATE,
@@ -1024,6 +1068,7 @@ mod tests {
             vec![DEFAULT_MAP_DIR.to_string()],
             true,
             false,
+            0,
         )
     }
 
