@@ -79,6 +79,11 @@
                                  ffmpeg 从本机 mediamtx 抓 JPEG，落 PHOTO_DIR/<计划>/pt<n>/
 - GET  /api/photo/list        -> 待回传的照片清单（?planId= 只列该计划）
 - POST /api/photo/delete      -> 上传成功后删板端照片 {"names":["<planId>/pt<n>/<文件>.jpg"]}
+- GET  /api/thermal/status    -> 航点红外测温运行态（开关 / 模组地址 / 量程 / 最近一次读数）
+- POST /api/thermal/measure   -> [航点] 读热成像模组温度 {"threshold":65,"region":null,
+                                 "planId","pointIndex","pointName"}；
+                                 读 `GET /setting/zoneTempInfo`（区域最高/最低温），阈值超 150℃
+                                 时自动切高量程；模组不在线只回 ok=false，不影响巡检
 """
 import os
 import json
@@ -105,6 +110,7 @@ import photo
 import phone
 import record
 import speak
+import thermal
 
 FRONTEND_DIR = os.path.join(os.path.dirname(__file__), "..", "frontend")
 
@@ -899,6 +905,26 @@ async def photo_delete(request: Request):
     """上传成功后删板端照片（只认 `<planId>/pt<n>/<文件名>.jpg` 这种形状）。"""
     b = await _detect_body(request)
     r = await asyncio.to_thread(photo.delete, b)
+    return JSONResponse(r, status_code=200 if r.get("ok") else 400)
+
+
+@app.get("/api/thermal/status")
+async def thermal_status():
+    """航点红外测温运行态：开关 / 模组地址 / 当前量程 / 最近一次读数。"""
+    return JSONResponse(thermal.status(), headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/thermal/measure")
+async def thermal_measure(request: Request):
+    """[航点] 红外测温：读热成像模组的区域温度并与告警阈值比对。
+
+    由设备客户端在到达带「红外测温」动作的航点时调用（客户端与 Agent 同机）。
+    `threshold` = 路线动作的 `thermalThreshold`（℃），`region` 空 = 全屏最高温。
+    模组没上电 / 没有那个区域 / 阈值超量程切不过去，都只回 400 + 可读原因，
+    客户端只记日志，巡检继续。
+    """
+    b = await _detect_body(request)
+    r = await asyncio.to_thread(thermal.measure, b)
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

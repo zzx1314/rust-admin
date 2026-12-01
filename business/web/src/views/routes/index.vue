@@ -40,7 +40,15 @@ import {
   SPEAK_LEG_DEFAULT_SECS,
   SPEAK_MAX_CHARS,
   SPEAK_MAX_SECS,
-  SPEAK_PRESETS
+  SPEAK_PRESETS,
+  THERMAL_DEFAULT_THRESHOLD,
+  THERMAL_LOW_RANGE_MAX,
+  THERMAL_MAX_THRESHOLD,
+  THERMAL_MIN_THRESHOLD,
+  THERMAL_REGION_MAX,
+  clampThermalThreshold,
+  thermalRegionLabel,
+  thermalThresholdText
 } from "@/utils/constants";
 import { normalizeSpeakText } from "@/utils/speak";
 import {
@@ -244,7 +252,22 @@ const actionForm = reactive({
    * 多帧按板端 `PHOTO_FPS`（默认 2fps）拉开，用来避开运动模糊；
    * 张数越多上传越慢，一般 1 张够用。
    */
-  photoFrames: 1
+  photoFrames: 1,
+  /**
+   * 「红外测温」：告警阈值（℃，动作字段 `thermalThreshold`）。
+   *
+   * 板端读热成像模组的区域温度，读数 ≥ 阈值就上报（`over`）→ 平台落告警 + 推企业微信。
+   * 超过 150℃ 时板端自动把模组切到高量程（0~400℃）；表单里按数字输入框收集，
+   * 不再让操作员手写「> 65℃ 生成告警」这种文案（`threshold` 只是展示摘要）。
+   */
+  thermalThreshold: THERMAL_DEFAULT_THRESHOLD,
+  /**
+   * 「红外测温」：测温区域（动作字段 `thermalRegion`）。
+   *
+   * `null` = 全屏最高温（推荐，模组不需要额外配置）；`0`~`9` = 模组上已配好的
+   * 第 N 个测温区域（在热成像模组自己的页面上配，平台只按编号读）。
+   */
+  thermalRegion: null as number | null
 });
 
 /** 当前动作是不是录像类（航点 / 航段都叫「录像采集」；老数据是「全程录像」） */
@@ -338,6 +361,37 @@ function actionPhotoLabel(action: {
   return photoParamLabel(action.photoCamera, action.photoFrames);
 }
 
+/**
+ * 当前动作是不是「红外测温」（航点动作）。
+ *
+ * 与客户端 `thermal.rs::is_thermal_action` 同规则：含「测温」但**不含「连续」**
+ * （「连续测温」是航段动作，语义是行进中持续采样，不是到点单次测温）。
+ */
+const isThermalAction = computed(
+  () => String(actionForm.type).includes("测温") && !String(actionForm.type).includes("连续")
+);
+
+/** 从老动作里还原告警阈值：数字字段优先，老数据只有 `threshold` 文案（`> 65℃ 生成告警`） */
+function thermalThresholdOf(action: { thermalThreshold?: number; threshold?: string } | null) {
+  const number = Number(action?.thermalThreshold);
+  if (action?.thermalThreshold != null && Number.isFinite(number)) {
+    return clampThermalThreshold(number);
+  }
+  const match = /(\d*\.?\d+)/.exec(String(action?.threshold ?? ""));
+  return match ? clampThermalThreshold(Number(match[1])) : THERMAL_DEFAULT_THRESHOLD;
+}
+
+/** 从老动作里还原测温区域：只有 0~9 的整数才认，其它一律当全屏最高温 */
+function thermalRegionOf(action: { thermalRegion?: number | null } | null) {
+  const region = Number(action?.thermalRegion);
+  return Number.isInteger(region) && region >= 0 && region <= THERMAL_REGION_MAX ? region : null;
+}
+
+/** 测温参数文案：「全屏最高温 · 最高温 ≥ 65℃ 告警」 */
+function thermalParamLabel(threshold?: number | null, region?: number | null) {
+  return `${thermalRegionLabel(region)} · ${thermalThresholdText(threshold)}`;
+}
+
 /** 背包 AI 模型目录（场景 + 类别）：仅在配「AI 识别」动作时按需加载 */
 const aiCatalog = useAiCatalog();
 const isAiAction = computed(() => actionForm.type === "AI 识别");
@@ -353,6 +407,8 @@ const aiParamAuto = computed(
  */
 const showThresholdField = computed(() => {
   if (isAiAction.value) return true;
+  // 红外测温有自己的数字输入框（`thermalThreshold`），不再走这条文字阈值
+  if (isThermalAction.value) return false;
   const threshold = (ACTION_LIB[actionForm.type]?.threshold ?? "").trim();
   return !!threshold && threshold !== "—";
 });
@@ -2019,7 +2075,10 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       speakText: existing.speakText ?? "",
       speakSeconds: Number(existing.speakSeconds) || 0,
       photoCamera: existing.photoCamera ?? "dogcam",
-      photoFrames: Number(existing.photoFrames) || 1
+      photoFrames: Number(existing.photoFrames) || 1,
+      // 红外测温：老数据可能只有 `threshold` 文案（`> 65℃ 生成告警`），从里面抠回数字
+      thermalThreshold: thermalThresholdOf(existing),
+      thermalRegion: thermalRegionOf(existing)
     });
     actionEditIndex.value = index;
     if (actionForm.type === "AI 识别") void aiCatalog.load();
@@ -2053,7 +2112,9 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     // 航点动作默认只播一次（操作员要循环就自己填时长）
     speakSeconds: kind === "leg" ? SPEAK_LEG_DEFAULT_SECS : 0,
     photoCamera: "dogcam",
-    photoFrames: 1
+    photoFrames: 1,
+    thermalThreshold: THERMAL_DEFAULT_THRESHOLD,
+    thermalRegion: null
   });
   actionEditIndex.value = null;
   actionDialog.value = true;
@@ -2080,6 +2141,8 @@ function syncActionDefaults() {
   actionForm.speakSeconds = actionKind.value === "leg" ? SPEAK_LEG_DEFAULT_SECS : 0;
   actionForm.photoCamera = "dogcam";
   actionForm.photoFrames = 1;
+  actionForm.thermalThreshold = THERMAL_DEFAULT_THRESHOLD;
+  actionForm.thermalRegion = null;
   if (actionForm.type === "AI 识别") void aiCatalog.load();
 }
 
@@ -2149,7 +2212,11 @@ const actionParamPreview = computed(() => {
       lights.length ? lights.join(" + ") : "（未选灯光）"
     }`;
   }
-  // 其它动作（红外测温 / 二维码扫码 …）：动作库里那句统一的说明
+  // 红外测温：区域 + 告警阈值（阈值是数字输入框，不再手写文案）
+  if (isThermalAction.value) {
+    return thermalParamLabel(actionForm.thermalThreshold, actionForm.thermalRegion);
+  }
+  // 其它动作（二维码扫码 …）：动作库里那句统一的说明
   return actionForm.param;
 });
 
@@ -2179,6 +2246,12 @@ function saveAction() {
     return;
   }
   snapshot();
+  // 红外测温：告警阈值是数字输入框（`thermalThreshold`），展示文案由它生成——
+  // 动作卡片 / 列表读 `threshold`，别让人再手写「> 65℃ 生成告警」这种字符串。
+  const thermal = isThermalAction.value && actionKind.value === "point";
+  if (thermal) {
+    actionForm.threshold = thermalThresholdText(actionForm.thermalThreshold);
+  }
   // AI 识别：场景 / 类别来自实时视频模型目录，阈值走滑杆（后端按 `threshold` 解析置信度）
   const ai = isAiAction.value;
   const action = {
@@ -2242,6 +2315,13 @@ function saveAction() {
             PHOTO_MAX_FRAMES,
             Math.max(1, Math.round(Number(actionForm.photoFrames) || 1))
           )
+        }
+      : {}),
+    // 红外测温：读数 ≥ 阈值就上报；区域空 = 全屏最高温（模组上已配好的区域才按编号读）
+    ...(thermal
+      ? {
+          thermalThreshold: clampThermalThreshold(actionForm.thermalThreshold),
+          thermalRegion: actionForm.thermalRegion
         }
       : {}),
     // 语音播报：内容 + 循环时长（0 = 单次）。没有这个字段的旧动作不会念出任何东西
@@ -3546,6 +3626,46 @@ onBeforeUnmount(() => {
           <div v-if="!isAiAction && showThresholdField" class="field">
             <label>告警阈值</label>
             <input v-model="actionForm.threshold" class="input" />
+          </div>
+          <!-- 红外测温：告警阈值是数字输入框（℃，读数 ≥ 阈值就上报），区域可选 -->
+          <div v-if="isThermalAction" class="field">
+            <label>告警阈值（℃）</label>
+            <input
+              v-model.number="actionForm.thermalThreshold"
+              class="input mono"
+              type="number"
+              :min="THERMAL_MIN_THRESHOLD"
+              :max="THERMAL_MAX_THRESHOLD"
+              step="0.5"
+              placeholder="如 65"
+              title="板端读到的温度 ≥ 这个值就上报（平台落告警 + 推企业微信）"
+            />
+            <div class="rt-hint" style="margin: 4px 0 0">
+              默认 {{ THERMAL_DEFAULT_THRESHOLD }}℃：按被测物正常温度的 1.2~1.5 倍取。
+              超过 {{ THERMAL_LOW_RANGE_MAX }}℃ 时板端会把热成像模组自动切到高量程（0~400℃）。
+              范围 {{ THERMAL_MIN_THRESHOLD }}~{{ THERMAL_MAX_THRESHOLD }}℃。
+            </div>
+          </div>
+          <div v-if="isThermalAction" class="field">
+            <label>测温区域</label>
+            <select
+              v-model="actionForm.thermalRegion"
+              class="select"
+              title="全屏最高温不需要在模组上配区域；指定区域要先在热成像模组页面里画好"
+            >
+              <option :value="null">全屏最高温（推荐）</option>
+              <option
+                v-for="index in THERMAL_REGION_MAX + 1"
+                :key="index"
+                :value="index - 1"
+              >
+                测温区域 {{ index }}
+              </option>
+            </select>
+            <div class="rt-hint" style="margin: 4px 0 0">
+              到点由板端读热成像模组的区域温度（模组不在线只记日志，巡检继续）；
+              指定区域要先在热成像模组自己的页面上配好，平台只按编号读。
+            </div>
           </div>
           <!-- 录像：航点录多久 / 航段切多长（板端 ffmpeg，客户端到点 / 起步起停） -->
           <div v-if="isRecordAction && actionKind === 'point'" class="field">

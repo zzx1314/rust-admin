@@ -272,6 +272,24 @@ PHOTO_RETENTION_HOURS = int(os.getenv("PHOTO_RETENTION_HOURS", "72"))
 # ffmpeg 的 stderr 落这里（追加）：「拍出来是黑的 / 抓不到」先看它
 PHOTO_LOG = os.getenv("PHOTO_LOG", "/tmp/photo_ffmpeg.log")
 
+# ---- 航点红外测温（路线动作「红外测温」，客户端触发，见 thermal.py）----
+# 热成像模组自带一组 WEB API（见 business/docs/热成像文档.txt），板端经网口
+# 直接 HTTP 问它要「区域最高/最低温」。客户端在 5009 到点那一帧调
+# `/api/thermal/measure`，把读数与告警阈值比对后上报平台。
+# 模组默认地址（文档里的示例 IP）；现场接的是哪一路就在板端改这一项。
+THERMAL_ENABLED = os.getenv("THERMAL_ENABLED", "1") == "1"
+THERMAL_HOST = os.getenv("THERMAL_HOST", "192.168.2.254")
+# 单次 HTTP 超时（秒）：测温是到点同步做的，模组没上电时不能把 5009 拖住
+THERMAL_TIMEOUT_SECS = float(os.getenv("THERMAL_TIMEOUT_SECS", "3"))
+# 默认告警阈值（℃）：路线动作没配 `thermalThreshold` 时用它
+THERMAL_DEFAULT_THRESHOLD = float(os.getenv("THERMAL_DEFAULT_THRESHOLD", "65"))
+# 阈值允许范围（℃）：文档的测温范围是 -20~150（range=0）/ 0~400（range=1）
+THERMAL_MIN_THRESHOLD = float(os.getenv("THERMAL_MIN_THRESHOLD", "-20"))
+THERMAL_MAX_THRESHOLD = float(os.getenv("THERMAL_MAX_THRESHOLD", "400"))
+# 阈值超过 150℃ 时自动把模组切到高量程（`PUT /setting/thermal {"range":1}`）。
+# 低量程量不了高温，不切就会一直读到一个封顶的假值。
+THERMAL_SWITCH_RANGE = os.getenv("THERMAL_SWITCH_RANGE", "1") == "1"
+
 # ---- 航点 / 航段语音播报（聆思 TTS，客户端触发，见 speak.py）----
 # 巡检路线里的「语音播报」（航点动作 / 行进任务）由设备客户端在 5009 状态机上
 # 调 `/api/speak`，Agent 只往聆思命令 FIFO 写 `call 0|1 <内容>`。

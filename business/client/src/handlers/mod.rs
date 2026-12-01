@@ -10,6 +10,7 @@ use crate::actions::record::Recorder;
 use crate::task::report::clear_teleop_blocked;
 use crate::task::report::notify_teleop_blocked;
 use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
@@ -48,6 +49,7 @@ pub(crate) async fn handle_server_message(
     recorder: &Arc<Recorder>,
     speaker: &Arc<Speaker>,
     photographer: &Arc<Photographer>,
+    thermal: &Arc<Thermal>,
     relay: &Arc<AgentRelay>,
     phone_relay: &Arc<PhoneRelay>,
 ) {
@@ -227,6 +229,7 @@ pub(crate) async fn handle_server_message(
                 recorder,
                 speaker,
                 photographer,
+                thermal,
             )
             .await
         }
@@ -244,6 +247,7 @@ pub(crate) async fn handle_server_message(
                 recorder,
                 speaker,
                 photographer,
+                thermal,
             )
             .await
         }

@@ -49,6 +49,7 @@ backend/
 ├── speak.py          航点 / 航段语音播报（聆思 TTS：call 0/1 <内容> / call stop）
 ├── phone.py          模拟电话（板端 ⇄ 同网段 PC 的 UDP 双向对讲：phone <ip> <port> / phone stop）
 ├── photo.py          航点拍照（ffmpeg 从本机 mediamtx 抓 JPEG，客户端到点触发）
+├── thermal.py        航点红外测温（客户端到点读热成像模组的区域温度，见 docs/waypoint-thermal.md）
 ├── buttons.py        SOS/STOP evdev 监听
 ├── cjk_font.py       画框中文字模（由 backend/tools/gen_cjk_font.py 生成）
 ├── start.sh          板端启动：camera-init → 复用 snap mediamtx → Agent
@@ -91,6 +92,10 @@ python3 business/backpack_dashboard/backend/tools/phone_selftest.py
 
 # 航点拍照自检（抓拍 / 多帧 / 清单 / 删除 / 路径白名单 / 超期清盘，改 photo.py 后必跑）
 python3 business/backpack_dashboard/backend/tools/photo_selftest.py
+
+# 航点红外测温自检（读数解析 / 区域选择 / 量程切换 / 阈值夹取 / 模组掉线兜底，
+# 改 thermal.py 后必跑；起一个本地假模组，不需要热成像硬件）
+python3 business/backpack_dashboard/backend/tools/thermal_selftest.py
 
 # 本地接口链路（模拟 Agent，不需要板子）
 cd deploy/backpack-sim && python3 run.py up && python3 run.py smoke

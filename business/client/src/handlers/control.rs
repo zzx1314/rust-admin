@@ -6,6 +6,7 @@ use crate::actions::photo::Photographer;
 use crate::actions::record::Recorder;
 use crate::task::report::report_progress;
 use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
@@ -35,6 +36,7 @@ pub(crate) async fn apply(
     recorder: &Arc<Recorder>,
     speaker: &Arc<Speaker>,
     photographer: &Arc<Photographer>,
+    thermal: &Arc<Thermal>,
 ) {
     let action = msg.payload["action"].as_str().unwrap_or("unknown");
     let task_code = msg.payload["taskCode"].as_str().unwrap_or("");
@@ -123,6 +125,8 @@ pub(crate) async fn apply(
         speaker.finish_task(task_code, "任务已取消").await;
         // 照片：取消后不再抓拍，已拍到的照样回传（现场正是要回看取消前发生了什么）。
         photographer.finish_task(task_code, "任务已取消").await;
+        // 红外测温：取消后不再测温（迟到的到点帧不许再读模组）
+        thermal.finish_task(task_code, "任务已取消").await;
         // 只清自己那条：平台可能「先取消旧任务、再下发新任务」，取消的收尾
         // 晚到时把新任务的上下文清掉，平台就再也收不到这条新任务的进度了。
         if task_code.is_empty() {

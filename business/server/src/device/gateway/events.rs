@@ -56,6 +56,12 @@ pub(crate) async fn handle_device_event(
 
     // 根据事件类型处理
     match payload.event_type.as_str() {
+        // 航点红外测温：时间线总是留痕；超阈值才落告警 + 推群（见 `thermal` 模块）。
+        // 这里提前返回，不再写下面那条通用的 `device_event`（否则同一件事两条记录）。
+        "thermal" => {
+            handle_thermal_report(state, device_id, payload).await;
+            return;
+        }
         "error" | "fault" | "obstacle" => {
             // 告警白名单（`settings.alert_ignore_fault_codes`）：现场明确不关心的
             // 高频故障码（如 12608 RS/lidar 时间不同步、13440 导航指令非法）

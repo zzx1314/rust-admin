@@ -54,6 +54,7 @@ GET  /api/events            SSE：detect / plan_hit / detect_state / detect_erro
 | `SIM_WIFI_SIGNAL` | `66` | `/api/network` 的 WiFi 信号（0-100）；设备客户端随心跳上报，平台「设备管理」的「信号」列靠它验，`0` = 没连 WiFi（自动退 4G） |
 | `SIM_4G_DBM` | `-85` | 4G 的 RSSI（dBm），`SIM_WIFI_SIGNAL=0` 时按 CSQ 折算成 0-100 上报（`-85` → 45「中」） |
 | `SIM_4G_IP` | `10.64.3.21` | 4G 拨号拿到的 IP；设成空 = 4G 也没连，`/api/network` 返回 `signal=null` |
+| `SIM_THERMAL_C` | `72.5` | 航点红外测温的模拟读数（℃）：大于动作里的 `thermalThreshold` 就上报超阈值告警 |
 
 控制接口（只在本模拟里有，真 Agent 没有）：
 
@@ -68,6 +69,8 @@ curl -s -XPOST 127.0.0.1:8000/api/speak/call -d '{"text":"请避让"}'  # 任务
 curl -s -XPOST 127.0.0.1:8000/api/phone -d '{"peer":"192.168.234.101","peerPort":5000}'  # 电话（对讲）
 curl -s -XPOST 127.0.0.1:8000/api/phone/stop -d '{}'                 # 挂断
 curl -s 127.0.0.1:8000/api/photo/status   # 航点拍照（到点抓 JPEG → 客户端回传平台）
+curl -s 127.0.0.1:8000/api/thermal/status # 航点红外测温（到点读热成像模组）
+curl -s -XPOST 127.0.0.1:8000/api/thermal/measure -d '{"threshold":65}'  # 模拟读数 / 超阈值
 ```
 """
 
@@ -123,6 +126,8 @@ WIFI_SSID = os.environ.get("SIM_WIFI_SSID", "POE-2.4G")
 # `SIM_4G_DBM` 是 AT+CSQ 折算出的 RSSI，`SIM_4G_IP` 空 = 4G 没有数据连接。
 SIM_4G_DBM = int(os.environ.get("SIM_4G_DBM", "-85"))
 SIM_4G_IP = os.environ.get("SIM_4G_IP", "10.64.3.21").strip()
+# 航点红外测温的模拟读数（℃）：> 动作里的 `thermalThreshold` 就上报超阈值告警
+SIM_THERMAL_C = float(os.environ.get("SIM_THERMAL_C", "72.5"))
 
 
 def dbm_to_signal_pct(dbm):
@@ -259,6 +264,8 @@ class State:
                       "scope": "", "manual": False, "words": 0, "stops": 0}
         # 航点拍照（客户端在 5009 到点那一帧调的 /api/photo）
         self.photos = {}
+        # 航点红外测温（客户端在 5009 到点那一帧调的 /api/thermal/measure）
+        self.thermal = {"reads": 0, "over": 0, "last": None}
         # 模拟电话（平台任务详情「电话」/ 板端 Dashboard 的 phone 模式）
         self.phone = {"active": False, "peer": None, "peerPort": None,
                       "calls": 0, "hangups": 0}
@@ -372,6 +379,24 @@ class State:
             "sim": True,
         })
         return lights
+
+    def thermal_status(self):
+        """航点红外测温快照（GET /api/thermal/status）——字段与板端 `thermal.status` 对齐。"""
+        with self.lock:
+            last = dict(self.thermal["last"] or {})
+            return {
+                "enabled": True,
+                "host": "sim://thermal",
+                "range": 1 if SIM_THERMAL_C > 150 else 0,
+                "low_range_max": 150.0,
+                "default_threshold": 65,
+                "min_threshold": -20,
+                "max_threshold": 400,
+                "timeout_secs": 3,
+                "switch_range": True,
+                "last": last,
+                "sim": True,
+            }
 
     def photo_status(self):
         """航点拍照快照（GET /api/photo/status）——字段与板端 `photo.status` 对齐。"""
@@ -808,6 +833,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(STATE.speak_status())
         if path == "/api/phone/status":
             return self.json(STATE.phone_status())
+        if path == "/api/thermal/status":
+            return self.json(STATE.thermal_status())
         if path == "/api/photo/status":
             return self.json(STATE.photo_status())
         if path == "/api/photo/list":
@@ -829,6 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 "speak": STATE.speak,
                 "phone": STATE.phone_status(),
                 "photo": STATE.photo_status(),
+                "thermal": STATE.thermal_status(),
                 "events": STATE.seen_events,
             })
         if path == "/":
@@ -921,6 +949,40 @@ class Handler(BaseHTTPRequestHandler):
                 STATE.speak["words"] += 1
             return self.json({"ok": True, "changed": True, "cmd": text,
                               "speak": STATE.speak_status()})
+        # 航点红外测温（客户端在 5009 到点那一帧调；字段与真板端同一份）
+        if path == "/api/thermal/measure":
+            threshold = float(body.get("threshold") or 65)
+            over = SIM_THERMAL_C >= threshold
+            now_text = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+            with STATE.lock:
+                STATE.thermal["reads"] += 1
+                if over:
+                    STATE.thermal["over"] += 1
+                STATE.thermal["last"] = {
+                    "at": now_text,
+                    "temperature": SIM_THERMAL_C,
+                    "threshold": threshold,
+                    "over": over,
+                    "region": body.get("region"),
+                    "regionName": "全屏最高温",
+                    "error": "",
+                }
+            return self.json({
+                "ok": True,
+                "planId": str(body.get("planId") or ""),
+                "pointIndex": body.get("pointIndex"),
+                "pointName": str(body.get("pointName") or ""),
+                "temperature": SIM_THERMAL_C,
+                "threshold": threshold,
+                "over": over,
+                "region": body.get("region"),
+                "regionName": "全屏最高温",
+                "range": 1 if SIM_THERMAL_C > 150 else 0,
+                "measuredAt": now_text,
+                "message": "航点 %s 红外测温 全屏最高温 %.1f℃（阈值 %.1f℃）%s" % (
+                    body.get("pointName") or body.get("pointIndex", "-"),
+                    SIM_THERMAL_C, threshold, "超阈值" if over else "正常"),
+            })
         # 航点拍照（客户端在 5009 到点那一帧调；字段与真板端同一份）
         if path == "/api/photo":
             plan_id = str(body.get("planId") or body.get("taskCode") or "")

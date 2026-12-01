@@ -321,6 +321,19 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 `python3 business/backpack_dashboard/backend/tools/photo_selftest.py`、
 `client photo::tests` + `cargo test waypoint_photo`、`cargo test --test photos`（业务平台）。
 
+**航点红外测温（航点动作「红外测温」，2026-12-02 起）**：字段 `thermalThreshold`（**告警阈值 ℃，
+数字输入框**，-20~400 默认 65）+ `thermalRegion`（空 = 全屏最高温，0~9 = 热成像模组上已配好的
+第 N 个区域）。**热成像模组是独立设备**（默认 `192.168.2.254`，API 见 `business/docs/热成像文档.txt`），
+不是背包相机：红外 `dog-ipcam` 只出画面、读不到温度。链路：路线动作 → 设备客户端到点调板端
+`POST /api/thermal/measure`（`backend/thermal.py` 读 `GET /setting/zoneTempInfo`，阈值 >150℃ 先
+`PUT /setting/thermal {"range":1}` 切高量程）→ 客户端判 `over` 上报 `event(thermal)` → 业务平台
+`gateway/thermal.rs` **总是**写一条 `task_events`，**只有超阈值**才落 `alerts`（`严重`，去重键
+`thermal:<设备>:<任务号>:<航点下标>`）+ 企业微信 + 自动建单。三条红线：**模组不在线/区域没配只记日志，
+绝不影响巡检**；**读数正常不告警**（不是处置事项，半夜别叫人）；**阈值只认数字**（`threshold` 只是
+展示文案，老数据从里面抠数字兜底）。客户端 `--no-thermal` / `ROBODOG_THERMAL_ENABLED=0` 可整体关。
+板端 `THERMAL_*` 见 `business/backpack_dashboard/AGENTS.md`；设计/排查/回归见
+`business/docs/waypoint-thermal.md`。
+
 **语音播报（航点动作 / 行进任务）**：路线编辑器里两类动作都叫「语音播报」，字段
 `speakText` / `speakSeconds`（`0` = 只说一次，`>0` = 循环播这么久）。航点动作 = 到点播报；
 行进任务 = **起步（离开起点航点）才开播**（`legs[i]` 起点是航点 i，`returnLeg`

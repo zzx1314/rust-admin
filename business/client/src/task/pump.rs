@@ -15,6 +15,7 @@ use crate::task::report::ProgressReporter;
 use crate::task::report::report_progress;
 use crate::task::report::send_deduped_event;
 use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
@@ -59,6 +60,7 @@ pub(crate) fn spawn_zhpro_pump(
     recorder: Arc<Recorder>,
     speaker: Arc<Speaker>,
     photographer: Arc<Photographer>,
+    thermal: Arc<Thermal>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut rx = client.subscribe();
@@ -208,6 +210,7 @@ pub(crate) fn spawn_zhpro_pump(
                         &recorder,
                         &speaker,
                         &photographer,
+                        &thermal,
                     )
                     .await;
                     // 终态后本体没释放导航能力：后台补 5002 + 等 idle。
@@ -528,6 +531,7 @@ pub(crate) async fn handle_status_frame(
     recorder: &Arc<Recorder>,
     speaker: &Arc<Speaker>,
     photographer: &Arc<Photographer>,
+    thermal: &Arc<Thermal>,
 ) -> Option<TerminalCleanup> {
     // 文档 §2.6.10 第 5 条：即时终态可能已经在 `current_task` 里被回收，只留在
     // `recent_terminal_tasks` 里（最多 3 条 / 约 30s）。两处都要识别，否则
@@ -671,10 +675,13 @@ pub(crate) async fn handle_status_frame(
             speaker.finish_task(&plan_id, "任务终态").await;
             // 航点照片：停拍 + 把板端积压的图回传平台（回传在后台跑，弱网下要几分钟）。
             photographer.finish_task(&plan_id, "任务终态").await;
+            // 红外测温：没有积压要回传，只把本轮状态收掉（迟到的到点帧不再测温）
+            thermal.finish_task(&plan_id, "任务终态").await;
         } else {
             lights.leave("任务终态").await;
             speaker.finish_task("", "任务终态").await;
             photographer.finish_task("", "任务终态").await;
+            thermal.finish_task("", "任务终态").await;
         }
     } else {
         // 计划级自动开灯（`lightFill` / `lightLed`）：**全程开**，不跟航点动作。
@@ -757,6 +764,11 @@ pub(crate) async fn handle_status_frame(
                 }
                 // 航点拍照：这个点配了「可见光拍照」就抓一张（同步等：狗可能马上就走）
                 photographer.point_arrived(&current.task_code, index).await;
+                // 航点红外测温：这个点配了「红外测温」就读一次热成像模组（同步等，
+                // 模组没上电最多 3s 超时）；超阈值由平台按 `event(thermal)` 建告警。
+                thermal
+                    .point_arrived(out_tx, &current.task_code, index)
+                    .await;
             }
         } else if is_point_stage(&task.stage) {
             // 已经越过到点阶段（`photographing` / `point_completed`）但没等到
@@ -974,6 +986,7 @@ mod tests {
     use crate::actions::photo::Photographer;
     use crate::actions::record::Recorder;
     use crate::actions::speak::Speaker;
+    use crate::actions::thermal::Thermal;
     use crate::task::state::ActiveTask;
     use robodog_device_client::core::config::CliArgs;
     use robodog_device_client::core::config::EnvConfig;
@@ -1005,6 +1018,7 @@ mod tests {
         recorder: Arc<Recorder>,
         speaker: Arc<Speaker>,
         photographer: Arc<Photographer>,
+        thermal: Arc<Thermal>,
     }
 
     impl Harness {
@@ -1026,6 +1040,7 @@ mod tests {
                 recorder: Arc::new(Recorder::new(Arc::new(test_config()), false)),
                 speaker: Arc::new(Speaker::new("http://127.0.0.1:1", false)),
                 photographer: Arc::new(Photographer::new(Arc::new(test_config()), false)),
+                thermal: Arc::new(Thermal::new(&test_config(), false)),
             }
         }
 
@@ -1055,6 +1070,14 @@ mod tests {
             self
         }
 
+        /// 打开航点红外测温（指向一个假 Agent）：用来断言到点测温的时机
+        fn with_thermal(mut self, agent: String) -> Self {
+            let mut config = test_config();
+            config.ai_agent_url = agent;
+            self.thermal = Arc::new(Thermal::new(&config, true));
+            self
+        }
+
         /// 打开录像（指向一个假 Agent）：用来断言「什么时候起录、什么时候停」
         fn with_recorder(mut self, agent: String) -> Self {
             let mut config = test_config();
@@ -1076,6 +1099,7 @@ mod tests {
                 &self.recorder,
                 &self.speaker,
                 &self.photographer,
+                &self.thermal,
             )
             .await
         }
@@ -1975,6 +1999,88 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://127.0.0.1:{port}")
+    }
+
+    /// 航点「红外测温」：到点读一次模组，重复帧不重复读；终态后不再读。
+    #[tokio::test]
+    async fn thermal_measure_runs_once_on_arrival_and_not_after_terminal() {
+        use crate::actions::thermal::{ThermalPlan, ThermalPoint};
+
+        let timeline: Timeline = Arc::new(Mutex::new(Vec::new()));
+        let agent = {
+            let app = axum::Router::new()
+                .route(
+                    "/api/thermal/measure",
+                    axum::routing::post(
+                        |axum::extract::State(timeline): axum::extract::State<Timeline>,
+                         axum::Json(body): axum::Json<Value>| async move {
+                            timeline.lock().await.push(format!(
+                                "thermal:{}",
+                                body.get("pointIndex").and_then(Value::as_i64).unwrap_or(-1)
+                            ));
+                            axum::Json(json!({
+                                "ok": true,
+                                "temperature": 71.5,
+                                "threshold": 65.0,
+                                "over": true,
+                                "regionName": "全屏最高温",
+                                "message": "航点 P1 红外测温 全屏最高温 71.5℃（阈值 65.0℃）超阈值"
+                            }))
+                        },
+                    ),
+                )
+                .with_state(timeline.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("绑定假 Agent 失败");
+            let port = listener.local_addr().expect("取端口失败").port();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            format!("http://127.0.0.1:{port}")
+        };
+        let mut h = Harness::new(active_task("TK-1", Some("robot-1"))).with_thermal(agent);
+        h.thermal
+            .start_task(
+                "TK-1",
+                ThermalPlan {
+                    points: vec![ThermalPoint {
+                        index: 0,
+                        name: "P1".to_string(),
+                        threshold: 65.0,
+                        region: None,
+                    }],
+                },
+            )
+            .await;
+
+        // 5009 到点连发两帧（现场 500ms 一帧）：只测一次
+        h.feed(&frame(
+            task_at("robot-1", "running", "patrol.point_arrived", 0),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        h.feed(&frame(
+            task_at("robot-1", "running", "patrol.waiting", 0),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        assert_eq!(
+            timeline.lock().await.clone(),
+            ["thermal:0"],
+            "同一个航点只测一次"
+        );
+
+        // 终态之后迟到的到点帧不许再读模组
+        h.feed(&frame(
+            task_at("robot-1", "finished", "patrol.point_arrived", 0),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        assert_eq!(timeline.lock().await.len(), 1, "收尾后不再测温");
     }
 
     /// 假 Agent：`/api/record/stop` 故意**慢**（真机要等 ffmpeg 写完 moov，最长 8s），

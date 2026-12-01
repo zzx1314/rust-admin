@@ -22,6 +22,7 @@ mod commands;
 mod device;
 mod events;
 mod tasks;
+mod thermal;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +48,8 @@ pub(crate) use device::*;
 pub(crate) use events::*;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use tasks::*;
+#[allow(clippy::wildcard_imports)]
+pub(crate) use thermal::*;
 
 /// 共享的设备连接池：device_id → sender
 pub type DeviceConnections = Arc<RwLock<HashMap<String, broadcast::Sender<PendingCommand>>>>;

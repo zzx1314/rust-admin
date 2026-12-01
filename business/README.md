@@ -906,6 +906,41 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 - 设计 / 代码地图 / 排查：`business/docs/waypoint-photo.md`；
   板端参数见 `business/backpack_dashboard/AGENTS.md`「航点拍照」一节。
 
+## 航点红外测温（航点动作「红外测温」）
+
+路线编辑器里给航点配「红外测温」，跑到该点由**板端**向热成像模组要一次温度读数，
+超过告警阈值就上报平台（告警中心 + 企业微信 + 自动建单），正常读数只在任务时间线留一行。
+动作字段：
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `thermalThreshold` | `65` | **告警阈值（℃，数字输入框）**：读数 ≥ 它就算超阈值；范围 -20~400 |
+| `thermalRegion` | `null` | `null` = 全屏最高温（推荐）；`0`~`9` = 模组上已配好的第 N 个测温区域 |
+
+链路：
+
+```text
+路线动作 thermalThreshold / thermalRegion → task_dispatch 的 routeData（原样下发）
+  → 设备客户端在 5009 到点 → POST 板端 /api/thermal/measure（读 /setting/zoneTempInfo）
+    → 客户端判 over → event(eventType = "thermal")
+      → 业务平台：task_events 留一行；over 时落 alerts + 企业微信 + 自动建单
+```
+
+要点：
+
+- **热成像模组是独立设备**（默认 `192.168.2.254`），不是背包相机；红外相机
+  `dog-ipcam` 只出画面、读不到温度。模组 API 见 `business/docs/热成像文档.txt`。
+- **只报超阈值**：读数正常 / 测温失败都不落告警（模组没上电不该半夜叫人），
+  只在任务时间线留痕。
+- **阈值是数字**：`threshold` 只是展示文案（「最高温 ≥ 65℃ 告警」），由
+  `thermalThreshold` 生成；老数据的文案会被抠出数字兜底。
+- **阈值 > 150℃ 自动切高量程**（`PUT /setting/thermal {"range":1}`），否则读到的是低量程
+  封顶值。
+- **失败不影响巡检**：模组不在线 / 指定区域没配只记日志（客户端 `--no-thermal` 可整体关掉）。
+- 去重键 `thermal:<设备>:<任务号>:<航点下标>`：同一处过热 24h 内复用同一张工单。
+- 设计 / 排查 / 回归：`business/docs/waypoint-thermal.md`；
+  板端参数见 `business/backpack_dashboard/AGENTS.md`「红外测温」一节。
+
 ## 巡检语音播报（航点动作 / 行进任务）
 
 路线编辑器里可以配「语音播报」：航点动作 = **到点播报**（离开该航点停），
@@ -948,8 +983,9 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
   "points": [
     { "name": "配电柜测温点", "x": 212, "y": 294, "dwell": 15, "radius": 0.3,
       "must": true, "heading": 90, "headingMode": "manual", "onFail": "重试 2 次",
-      "actions": [{ "type": "红外测温", "param": "云台 P90", "trigger": "停留后执行",
-                    "threshold": "> 65℃ 生成告警", "retry": 2 },
+      "actions": [{ "type": "红外测温", "param": "全屏最高温 · 最高温 ≥ 65℃ 告警",
+                    "trigger": "到达即执行", "thermalThreshold": 65, "thermalRegion": null,
+                    "threshold": "最高温 ≥ 65℃ 告警", "retry": 2 },
                   { "type": "录像采集", "param": "1080P / 25fps / 15s",
                     "recordSeconds": 15 }] }
   ],

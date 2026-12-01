@@ -107,6 +107,8 @@ pub const ENV_RECORD_ENABLED: &str = "ROBODOG_RECORD_ENABLED";
 pub const ENV_SPEAK_ENABLED: &str = "ROBODOG_SPEAK_ENABLED";
 /// 航点拍照总开关（`0` / `false` 关闭）。拍照也走板端 Agent，默认开。
 pub const ENV_PHOTO_ENABLED: &str = "ROBODOG_PHOTO_ENABLED";
+/// 航点红外测温总开关（`0` / `false` 关闭）。测温也走板端 Agent，默认开。
+pub const ENV_THERMAL_ENABLED: &str = "ROBODOG_THERMAL_ENABLED";
 /// 航点 AI 识别：板端存证根目录（`detect_jobs`），命中帧在这里，检出告警靠它发证据图
 pub const ENV_AI_JOBS_DIR: &str = "ROBODOG_AI_JOBS_DIR";
 /// 航点 AI 识别：保留板端存证、不做任何自动清理（排查用，`1` / `true` 打开）
@@ -481,6 +483,8 @@ pub struct CliArgs {
     pub speak_enabled: Option<bool>,
     /// `--no-photo` → `Some(false)`
     pub photo_enabled: Option<bool>,
+    /// `--no-thermal` → `Some(false)`
+    pub thermal_enabled: Option<bool>,
     pub api_username: Option<String>,
     pub api_password: Option<String>,
     /// 打印脱敏后的生效配置后退出
@@ -534,6 +538,7 @@ impl CliArgs {
             record_enabled: args.contains("--no-record").then_some(false),
             speak_enabled: args.contains("--no-speak").then_some(false),
             photo_enabled: args.contains("--no-photo").then_some(false),
+            thermal_enabled: args.contains("--no-thermal").then_some(false),
             api_username: opt(&mut args, "--api-username")?,
             api_password: opt(&mut args, "--api-password")?,
             print_config: args.contains("--print-config"),
@@ -615,6 +620,7 @@ pub fn print_help() {
   --no-record            关闭航点 / 航段录像（到点不再调板端 Agent 录 mp4）
   --no-speak             关闭航点 / 航段语音播报（到点不再调板端 Agent 播音）
   --no-photo             关闭航点拍照（到点不再调板端 Agent 抓拍照片）
+  --no-thermal           关闭航点红外测温（到点不再调板端 Agent 读热成像温度）
   --api-base <URL>       业务服务 REST 地址 (默认由 --server 推导)
   --api-username <账号>  业务服务登录账号 (默认: {DEFAULT_API_USERNAME})
   --api-password <密码>  业务服务登录密码 (默认: {DEFAULT_API_PASSWORD}，线上必须覆盖)
@@ -686,6 +692,9 @@ pub struct Config {
     /// 航点拍照总开关（`--no-photo` / `ROBODOG_PHOTO_ENABLED=0`）：
     /// 关掉后不再调板端 `/api/photo*`，也不会回传照片。
     pub photo_enabled: bool,
+    /// 航点红外测温总开关（`--no-thermal` / `ROBODOG_THERMAL_ENABLED=0`）：
+    /// 关掉后不再调板端 `/api/thermal/*`（没接热成像模组的板子上省一次超时等待）。
+    pub thermal_enabled: bool,
     /// 运控机 `.1` 的 ssh 目标与重启命令（平台「重启算法服务」用）
     pub body_ssh_host: String,
     pub body_ssh_user: String,
@@ -943,6 +952,11 @@ impl Config {
             .photo_enabled
             .or_else(|| env.get(ENV_PHOTO_ENABLED).map(parse_bool))
             .unwrap_or(true);
+        // 测温：没接热成像模组的板子单独关（不影响其它动作）
+        let thermal_enabled = cli
+            .thermal_enabled
+            .or_else(|| env.get(ENV_THERMAL_ENABLED).map(parse_bool))
+            .unwrap_or(true);
         let env_jobs_dir = env.get_string(ENV_AI_JOBS_DIR);
         let ai_jobs_dir =
             pick_string([env_jobs_dir.as_deref(), file.ai.jobs_dir.as_deref()]).map(str::to_string);
@@ -1063,6 +1077,7 @@ impl Config {
             record_enabled,
             speak_enabled,
             photo_enabled,
+            thermal_enabled,
             body_ssh_host,
             body_ssh_user,
             body_ssh_password,
@@ -1129,6 +1144,7 @@ ai.enabled              = {ai_enabled}
 record.enabled          = {record_enabled}
 speak.enabled           = {speak_enabled}
 photo.enabled           = {photo_enabled}
+thermal.enabled         = {thermal_enabled}
 body.ssh_host           = {body_ssh_host}
 body.ssh_user           = {body_ssh_user}
 body.ssh_password       = {body_ssh_password}
@@ -1180,6 +1196,7 @@ log.filter              = {log_filter}",
             record_enabled = self.record_enabled,
             speak_enabled = self.speak_enabled,
             photo_enabled = self.photo_enabled,
+            thermal_enabled = self.thermal_enabled,
             body_ssh_host = self.body_ssh_host,
             body_ssh_user = self.body_ssh_user,
             body_ssh_password = mask(&self.body_ssh_password),

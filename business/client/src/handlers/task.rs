@@ -16,6 +16,7 @@ use crate::actions::record::{Recorder, parse_record_plan};
 use crate::task::report::report_abnormal;
 use crate::task::report::report_progress;
 use crate::actions::speak::Speaker;
+use crate::actions::thermal::{Thermal, parse_thermal_plan};
 use crate::actions::speak::parse_speak_plan;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
@@ -136,6 +137,7 @@ pub(crate) async fn dispatch(
     recorder: &Arc<Recorder>,
     speaker: &Arc<Speaker>,
     photographer: &Arc<Photographer>,
+    thermal: &Arc<Thermal>,
 ) {
     let task_code = msg.payload["taskCode"].as_str().unwrap_or("").to_string();
     let task_name = msg.payload["taskName"]
@@ -259,6 +261,16 @@ pub(crate) async fn dispatch(
         info!("任务 {task_code} 含 {} 个拍照航点", photo_plan.points.len());
     }
     photographer.start_task(&task_code, photo_plan).await;
+    // 航点「红外测温」：到点由客户端读板端热成像模组（`thermal` 模块），
+    // 超阈值上报平台告警；模组不在线只记日志，不影响巡检。
+    let thermal_plan = parse_thermal_plan(&msg.payload["routeData"]);
+    if !thermal_plan.is_empty() {
+        info!(
+            "任务 {task_code} 含 {} 个测温航点",
+            thermal_plan.points.len()
+        );
+    }
+    thermal.start_task(&task_code, thermal_plan).await;
     *active.lock().await = Some(ActiveTask {
         task_code: task_code.clone(),
         task_name: task_name.clone(),
@@ -726,6 +738,7 @@ pub(crate) async fn dispatch(
             let lights = lights.clone();
             let speaker = speaker.clone();
             let photographer = photographer.clone();
+            let thermal = thermal.clone();
             tokio::spawn(async move {
                 let outcome = runner.run().await;
                 // 已被同一 taskCode 的新一轮顶替：这一轮的结论、以及按 taskCode 共享的
@@ -785,6 +798,8 @@ pub(crate) async fn dispatch(
                 speaker.finish_task(&code, "本地任务结束").await;
                 // 照片：停拍 + 回传（本地跑不一定会走到 5009 的终态帧）
                 photographer.finish_task(&code, "本地任务结束").await;
+                // 红外测温：本轮状态收掉（没有积压要回传，只防迟到的到点帧再测）
+                thermal.finish_task(&code, "本地任务结束").await;
                 // 收尾必须把槽位里的 runner 摘掉：业务侧的下发地图 / 继续任务等
                 // 门禁都看这个槽位，残留的 runner 会让设备在任务早已结束（甚至
                 // 取消）之后仍报「设备正在执行任务」（2026-11-19 现场事故）。

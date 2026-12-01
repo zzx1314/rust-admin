@@ -5,6 +5,7 @@ use crate::actions::lights::PointLights;
 use crate::maps::upload_mapping_to_zentai;
 use crate::maps::mapupload::UploadOutcome;
 use crate::actions::photo::Photographer;
+use crate::actions::thermal::Thermal;
 use crate::task::pump::spawn_zhpro_pump;
 use crate::actions::record::Recorder;
 use crate::task::report::report_progress;
@@ -208,6 +209,8 @@ pub(crate) struct BodyContext {
     pub(crate) recorder: Arc<Recorder>,
     pub(crate) speaker: Arc<Speaker>,
     pub(crate) photographer: Arc<Photographer>,
+    /// 航点红外测温（到点读热成像模组，超阈值上报平台）
+    pub(crate) thermal: Arc<Thermal>,
     pub(crate) out_tx: mpsc::Sender<WsMessage>,
     pub(crate) state: Shared<RobotState>,
     pub(crate) active: Shared<Option<ActiveTask>>,
@@ -260,6 +263,7 @@ impl BodyLink {
             ctx.recorder.clone(),
             ctx.speaker.clone(),
             ctx.photographer.clone(),
+            ctx.thermal.clone(),
         ));
         // 摇杆重发（50Hz）：浏览器 ~10Hz 的离散帧需要在本体侧连续化，否则看着像点动
         self.republisher = Some(teleop::spawn_republisher(

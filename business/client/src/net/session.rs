@@ -17,6 +17,7 @@ use crate::task::report::ProgressReporter;
 use crate::task::report::progress_pct;
 use robodog_device_client::core::signal::SignalProbe;
 use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
@@ -303,6 +304,18 @@ pub(crate) async fn run_client(
         info!("航点拍照已关闭（--no-photo / ROBODOG_PHOTO_ENABLED=0）");
     }
 
+    // 航点红外测温：到点读热成像模组（`thermal` 模块），超阈值上报平台告警。
+    // 与 AI / 录像 / 播报 / 拍照共用板端 Agent，但开关独立（`--no-thermal`）。
+    let thermal = Arc::new(Thermal::new(config, config.thermal_enabled));
+    if config.thermal_enabled {
+        info!(
+            "航点红外测温已启用：板端 Agent = {}（到点读热成像模组的区域温度，超阈值上报告警）",
+            thermal.agent()
+        );
+    } else {
+        info!("航点红外测温已关闭（--no-thermal / ROBODOG_THERMAL_ENABLED=0）");
+    }
+
     // 航点 / 航段语音播报：起停同样在 5009 状态机上（`speak` 模块），
     // 与 AI / 录像共用板端 Agent，但开关独立（`--no-speak`）。
     let speaker = Arc::new(Speaker::new(
@@ -366,6 +379,7 @@ pub(crate) async fn run_client(
         recorder: recorder.clone(),
         speaker: speaker.clone(),
         photographer: photographer.clone(),
+        thermal: thermal.clone(),
         out_tx: out_tx.clone(),
         state: state.clone(),
         active: active.clone(),
@@ -468,6 +482,7 @@ pub(crate) async fn run_client(
                             &recorder,
                             &speaker,
                             &photographer,
+                            &thermal,
                             &relay,
                             &phone_relay,
                         ).await;

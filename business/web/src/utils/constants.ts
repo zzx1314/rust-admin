@@ -32,9 +32,11 @@ export const ACTION_LIB: Record<string, ActionMeta> = {
   红外测温: {
     icon: "thermo",
     tone: "orange",
-    param: "云台 P90 · ROI 中心",
+    // 真正读哪块区域、超过多少度告警，由动作上的 `thermalRegion` / `thermalThreshold`
+    // 决定（保存时按 `thermalThresholdText` 同步到 `param` / `threshold` 展示文案）
+    param: "全屏最高温 · 到点测温",
     trigger: "停留后执行",
-    threshold: "> 65℃ 生成告警",
+    threshold: "最高温 ≥ 65℃ 告警",
     kind: "point"
   },
   "AI 识别": {
@@ -137,6 +139,46 @@ export const PHOTO_CAMERAS = [
   { value: "cam3", label: "背包相机 · 左后" },
   { value: "dog-ipcam", label: "红外相机" }
 ];
+
+/**
+ * 红外测温的告警阈值（航点动作「红外测温」→ 动作字段 `thermalThreshold`，单位 ℃）。
+ *
+ * 板端调热成像模组的 `GET /setting/zoneTempInfo` 读区域温度，读数 ≥ 阈值就上报
+ * （客户端 `thermal.rs` 判 `over`，平台落告警 + 推企业微信）。默认 65℃ 是按配电柜
+ * / 电机这类设备「明显异常」取的，现场按被测物正常工作温度往上留 15~20℃ 更稳。
+ *
+ * 取值范围由模组的量程决定：低量程 -20~150℃、高量程 0~400℃；阈值超过 150℃ 时
+ * 板端会自动把模组切到高量程（`PUT /setting/thermal {"range":1}`）。
+ */
+export const THERMAL_DEFAULT_THRESHOLD = 65;
+export const THERMAL_MIN_THRESHOLD = -20;
+export const THERMAL_MAX_THRESHOLD = 400;
+/** 阈值超过这个温度就必须用高量程（-20~150℃ 量不了更高） */
+export const THERMAL_LOW_RANGE_MAX = 150;
+
+/** 测温区域：空 = 全屏最高温；0~9 = 热成像模组上已配好的第 N 个区域 */
+export const THERMAL_REGION_MAX = 9;
+
+/** 阈值夹回允许范围（编辑器保存 / 展示都用这一份，别各写一份） */
+export function clampThermalThreshold(value: unknown) {
+  // 输入框清空时 `v-model.number` 给的是空串：按「没填」回到默认值，
+  // 不能 `Number("") = 0` 把阈值悄悄存成 0℃（那就等于永远告警）
+  if (value === "" || value == null) return THERMAL_DEFAULT_THRESHOLD;
+  const number = Number(value);
+  if (!Number.isFinite(number)) return THERMAL_DEFAULT_THRESHOLD;
+  const rounded = Math.round(number * 10) / 10;
+  return Math.min(THERMAL_MAX_THRESHOLD, Math.max(THERMAL_MIN_THRESHOLD, rounded));
+}
+
+/** 告警阈值的展示文案（动作卡片 / 动作字段 `threshold` 用） */
+export function thermalThresholdText(value: unknown) {
+  return `最高温 ≥ ${clampThermalThreshold(value)}℃ 告警`;
+}
+
+/** 测温区域短名：`null` → 「全屏最高温」 */
+export function thermalRegionLabel(region?: number | null) {
+  return region == null ? "全屏最高温" : `测温区域 ${Number(region) + 1}`;
+}
 
 /** 航点一次最多抓几张（与板端 `PHOTO_MAX_FRAMES` / 客户端 `photo.rs` 一致） */
 export const PHOTO_MAX_FRAMES = 5;

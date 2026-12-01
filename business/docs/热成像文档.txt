@@ -1,0 +1,457 @@
+热成像 WEB API 说明
+一、视频流获取
+1、rtsp 访问：rtsp://ip 地址/live
+可以通过 vlc、mplayer、potplayer 等进行播放。
+2、通过 onvif 协议进行访问
+以上两种方式都可以通过设置 NVR，让 NVR 从热成像设备获取视频。
+3、websocket 访问：ws://ip 地址:8080
+ 请求网址: ws://192.168.2.254:8080/
+请求方法: GET
+视频流格式：{}mjpeg 数据，即以左右花括号开始后面紧跟 mjpeg 视频数据。
+ 4、开启 GB28181，视频将发送到国标平台。
+ 5、设置推流服务器地址，视频将推送到推流服务器。
+二、web api 接口
+1、用户管理
+1)、获取用户列表
+请求网址: http://192.168.2.254/setting/user
+请求方法: GET
+返回：
+[
+ {
+ "username": "admin",
+ "password": "js123456",
+ "role": []
+ }
+]
+2)、编辑用户
+PUT /setting/usr
+请求网址: http://192.168.2.254/setting/user
+请求方法: PUT
+载荷：
+[
+ {
+ "username": "admin",
+ "password": "js123456",
+ "role": []
+ },
+ {
+ "username": "aaaaa",
+ "password": "11111",
+ "role": []
+ }
+]
+注意点：每次都是提交所有的用户信息。
+添加用户的时候，将新用户的信息附加到原有用户信息后一起提交。
+删除用户的时候，从原有用户中删除指定用户信息后提交剩余的用户信息。
+返回：成功返回 200。
+TODO：目前密码以明文提交，后续将改为 md5 值提交。
+2、获取序列号/设备 id
+获取序列号/设备 id
+请求网址: http://192.168.2.254/private/serialNumber
+请求方法: GET
+响应：
+{"serial": "1234567890abcdef"}
+3、网络设置
+获取网络地址
+请求网址: http://192.168.2.254/setting/network
+请求方法: GET
+响应：
+{
+ "mode": 0, //0-静态 IP， 1-dhcp
+ "mac": "4a-53-d0-bc-fe-a0",
+ "ip": "192.168.2.254",
+ "mask": "255.255.255.0",
+ "gateway": "192.168.2.1",
+ "dns": "223.6.6.6"
+}
+设置网络地址
+请求网址: http://192.168.2.254/setting/network
+请求方法: PUT
+载荷：
+{
+ "mode": 0, //0-静态 IP， 1-dhcp
+ "dns": "223.6.6.6",
+ "ip": "192.168.2.254", //如果 mode 等于 1，可以不提交该信息
+ "mask": "255.255.255.0", //如果 mode 等于 1，可以不提交该信息
+ "gateway": "192.168.2.15" //如果 mode 等于 1，可以不提交该信息
+}
+返回 4G 网络状态
+GET /setting/4gStat
+返回：
+{
+"module_identified": 0, //0-模块未识别，1-已识别
+
+"module_linked": 0, //启动第一次获取到 IP 地址则置 1，表示模块已连接成功。
+ //后续"AT+RNDISCALL?\r\n"返回值。
+
+ "netstat": 0, //网络状态，ping 通则 1，否则 0。
+ "online_time": "", //在线时间
+ "sim_stat": 0, //sim 卡状态：0-未插卡，1-已插卡
+ "signal": "", //信号强度
+ "ipaddr": "",
+ "sim_regst": 0, //SIM 卡注册状态：0-未注册
+ "isp": 0, //运行商：0-未知，1-移动，2-联通，3-电信
+ "dns": "",
+ "imei": "", //IMEI 串号，通过"AT+CGSN\r\n"指令获取。
+ "iccid": "" //SIM 卡标识，通过"AT+ICCID\r\n"指令获取。
+}
+设置 4G 参数
+PUT /setting/4gConf
+载荷：
+{
+ "Enable": 1,
+ "ApnAuto": 1, //0-手动设置 APN 信息，1-自动
+ "DNSType": 0, //0-使用系统 DNS，1-使用 4G 获取的 DNS，
+ "HeartBeatAddr": "", //如”www.baidu.com”
+ "ApnName": "",
+ "ApnUser": "",
+ "ApnPasswd": "",
+ "Authentication": 0 //0-无，1-PAP，2-CHAP。
+}
+4、onvif 设置
+获取 onvif 设置
+请求网址: http://192.168.2.254/setting/onvif
+请求方法: GET
+响应：{"enable": false}
+开启/关闭 onvif
+请求网址: http://192.168.2.254/setting/onvif
+请求方法: PUT
+载荷：
+{
+ "enable": true
+}
+5、系统维护类接口
+1)、系统升级
+请求网址: http://192.168.2.254/setting/update
+请求方法: POST
+载荷：表单提交系统固件文件。
+2)、复位热成像模组
+请求网址: http://192.168.2.254/setting/restoreDefault
+请求方法: POST
+3)、重启设备
+请求网址: http://192.168.2.254/setting/restart
+请求方法: POST
+6、热成像设置
+1)、设置伪彩色和测温范围
+请求网址: http://192.168.2.254/setting/thermal
+请求方法: PUT
+载荷：
+{
+ "paletteMode": 0, //伪彩色颜色模式
+ "range": 0 //测温范围：0：-20℃ ~ 150℃， 1：0℃ ~ 400℃
+}
+paletteMode：伪彩色颜色模式：
+白热 0
+黑热 1
+融合 1 2
+彩虹 3
+融合 2 4
+铁红 1 5
+铁红 2 6
+深褐色 7
+色彩 1 8
+色彩 2 9
+冰火 10
+雨 11
+红热 12
+绿热 13
+深蓝 14
+2)、获取伪彩色和测温范围
+请求网址: http://192.168.2.254/setting/thermal
+请求方法: GET
+响应：
+{
+ "paletteMode": 0,
+ "range": 0
+}
+7、测温区域
+1)、获取测温区域
+请求网址: http://192.168.2.254/setting/objectTemperature
+请求方法: GET
+响应：
+{
+ "timingCaptureEnable": 0, //定时抓拍 0-关闭；1-开启
+ "tempfixvalue": 0, //全局温度补偿值 最小单位 0.1 度
+ "timingCaptureTime": 0, //定时抓拍时间：单位分钟>0
+ "rects": [ //测温区域数组，共 10 个区域。
+ {
+ "id": 0, //区域 id 号（0-9）
+ "name": "area", //区域名称
+ "rectType": 0, //区域类型：0-矩形 1-点 2-线
+ "alertMode": 2,
+ "temperatureL": 0,
+ "temperatureH": 50,
+ "distance": 1,
+ "regiontempfix": 0,
+ "enable": 1,
+ "infraredRectLeft": 22,
+ "infraredRectTop": 8,
+ "infraredRectWidth": 15,
+ "infraredRectHeight": 18,
+ "infraredPointLeft": 46,
+ "infraredPointTop": 61,
+ "infraredLineLeft1": 46,
+ "infraredLineTop1": 61,
+ "infraredLineLeft2": 46,
+ "infraredLineTop2": 61
+ },
+ ………
+ ],
+ "fixCaptureEnable": 0, //每天固定抓拍 0-关闭；1-开启
+ "fixCaptureTime": 600 /*每天固定抓拍时间，单位：分钟，600 代表 10:00 即 10
+点钟*/
+}
+rects 字段说明
+字段 类型 说明
+id int 区域 id 号（0-9）
+name float 当前区域名称
+alertMode float 报警方式：0-区域最高温;1-区域最低温;2-区
+域小于最低或者大于最高
+rectType int 区域类型：0-矩形 1-点 2-线
+temperatureL float 区域报警温度低温阈值
+temperatureH float 区域报警温度高温阈值
+distance int 目标距离，米，最小单位 0.1 米
+enable int 是否开启：0-关闭;1 开启
+infraredRectLeft int 矩形左上角距离红外区域左面的距离(按照百分
+比来传值 0~100 适应不同分辨率的红外)
+infraredRectTop int 矩形左上角距离红外区域上面的距离(按照百分
+比来传值 0~100 适应不同分辨率的红外)
+infraredRectWidth int 矩形宽度(按照百分比来传值 0~100 适应不同
+分辨率的红外)
+infraredRectHeight int 矩形高度(按照百分比来传值 0~100 适应不同
+2)、设置测温区域
+请求网址: http://192.168.2.254/setting/objectTemperature
+请求方法: PUT
+载荷：同上。
+8、网络推送配置
+1)、获取推送服务器信息
+请求网址: http://192.168.2.254/setting/streamUrl
+请求方法: GET
+返回：
+{
+ "enable": false,
+ "type": 0,
+ "ip": "",
+ "port": 0,
+ "interval": 0
+}
+2)、设置推送服务器信息
+请求网址: http://192.168.2.254/setting/streamUrl
+分辨率的红外)
+infraredPointLeft int 点左上角距离红外区域左面的距离(按照百分比
+来传值 0~100 适应不同分辨率的红外)
+infraredPointTop int 点左上角距离红外区域上面的距离(按照百分比
+来传值 0~100 适应不同分辨率的红外)
+infraredLineLeft1 int 线初始位置点左上角距离红外区域左面的距离
+(按照百分比来传值 0~100 适应不同分辨率的
+红外)
+infraredLineTop1 int 线初始位置点左上角距离红外区域上面的距离
+(按照百分比来传值 0~100 适应不同分辨率的
+红外)
+infraredLineLeft2 int 线结束位置点左上角距离红外区域左面的距离
+(按照百分比来传值 0~100 适应不同分辨率的
+红外)
+infraredLineTop2 int 线结束位置点左上角距离红外区域上面的距离
+(按照百分比来传值 0~100 适应不同分辨率的
+红外)
+请求方法: PUT
+载荷：
+{
+ "enable": true,
+ "type": 2,
+ "ip": "192.168.2.253",
+ "port": 0,
+ "interval": 0
+}
+9、RTMP 服务器配置
+1)、获取 rtmp 配置
+请求网址: http://192.168.2.254/setting/rtmp
+请求方法: GET
+响应：
+{
+ "enable": false,
+ "rtmp_url": "rtmp://192.168.2.153/live/test"
+}
+2)、设置 rtmp 地址
+请求网址: http://192.168.2.254/setting/rtmp
+请求方法: POST
+载荷：
+{
+ "enable": true,
+ "rtmp_url": "rtmp://192.168.2.153/live/test"
+}
+10、GB28181 配置
+1)、获取 GB28181 配置
+请求网址: http://192.168.2.254/setting/gb28181config
+请求方法: GET
+响应：
+{
+ "sip_status": 0, //是否已注册/上线，0-未上线，1-已上线
+ "sip_server_id": "34020000002000000001",//SIP 服务器 ID
+ "sip_server_addr": "111.0.123.166", //SIP 服务器 IP 地址
+ "sip_server_port": 15060, //SIP 服务器端口号
+ "sip_client_port": 15060, //SIP 客户端[本设备]端口号
+ "sip_username": "34020000002000099999", //SIP 用户认证 ID
+ "sip_password": "12345678", //SIP 用户认证密码
+ "sip_channel_id": "34020000002000099990", //媒体通道 id
+ "sip_alarm_id": "34020000002000099991", //报警通道 id
+ "sip_reg_effecttime": 3600, //注册有效期(单位秒)
+ "sip_active_time": 60, //心跳周期(单位秒)
+ "sip_active_count": 3, //最大心跳次数
+ "sip_mode": 0, //忽略
+ "enable": false, //是否启用 GB28181
+ "sip_channel_name": "thermal", //媒体通道名
+ "sip_alarm_name": "temp" //报警通道名
+}
+2)、设置 GB28181
+请求网址: http://192.168.2.254/setting/gb28181config
+请求方法: PUT
+载荷：
+{
+ "sip_status": 0,
+ "sip_server_id": "34020000002000000001",
+ "sip_server_addr": "111.0.123.166",
+ "sip_server_port": 15060,
+ "sip_client_port": 15060,
+ "sip_username": "34020000002000099999",
+ "sip_password": "12345678",
+ "sip_channel_id": "34020000002000099990",
+ "sip_alarm_id": "34020000002000099991",
+ "sip_reg_effecttime": 3600,
+ "sip_active_time": 60,
+ "sip_active_count": 3,
+ "sip_mode": 0,
+ "enable": true,
+ "sip_channel_name": "thermal",
+ "sip_alarm_name": "temp"
+}
+11、OSD 设置
+1)、获取 osd 配置
+请求网址: http://192.168.2.254/setting/osdconfig
+请求方法: GET
+响应：
+{
+ "FONT": 0,
+ "Color": "#00FFFFFF",
+ "TimeFormat": 0,
+ "Display": 5,
+ "Title": [
+ ""
+ ]
+}
+"FONT": 0-16x16 字体，1-24x24 字体，2-32x32 字体
+"Color": 颜色："#00RRGGBB"，
+这里的 RRGGBB 是红绿蓝颜色分量：RR 是红色分量，GG 是绿色分量，BB 是蓝色分量。
+如红色："#00FF0000"
+"TimeFormat": 0- 年-月-日，1- 月-日-年， 2- 日-月-年
+"Display": 值为整数，各个位说明如下：
+Bit0-显示时间：0-不显示，1-显示。
+Bit1-显示 4g 信号：0-不显示，1-显示。
+Bit2-显示标题 1：0-不显示，1-显示。
+Bit3-显示标题 2：0-不显示，1-显示。
+Bit4-显示标题 3：0-不显示，1-显示。
+Bit5-显示标题 4：0-不显示，1-显示。
+如：取值为 63=0x3f=0b00111111，代表显示所有内容。
+取值为 3=0b00000011，代表显示时间和 4g 信号。
+ 取值为 0，则关闭 OSD。
+"Title": 屏幕右下角显示的字符串数组，最多可以有四个字符串即 4 个标题。
+2)、设置 osd
+请求网址: http://192.168.2.254/setting/osdconfig
+请求方法: POST
+载荷：
+{
+ "FONT": 0,
+ "Color": "#00FFFFFF",
+ "TimeFormat": 0,
+ "Display": 1,
+ "Title": [
+ ""
+ ]
+}
+12、获取区域最高温最低温接口
+请求网址: http://192.168.2.254/setting/zoneTempInfo
+请求方法: GET
+返回：
+{ //全屏最高温度和它的坐标位置
+"fullscreen_max": {
+“temp”:25.6,
+“x”: 50,
+“y”: 50
+},
+//全屏最低温度和它的坐标位置
+fullscreen_min ": {
+“temp”:20.6,
+“x”: 30,
+“y”: 20
+},
+ "zones": [ //测温区域温度信息数组，共 10 个区域，若未设置则为空数组。
+ {
+“temp”:20.6,
+“x”: 30,
+“y”: 20
+},
+…
+ ]
+}
+13、获取当前红外全幅温度数据接口
+请求网址: http://192.168.2.254/setting/fullTemperature
+请求方法: GET
+返回：
+{
+“width”: 256, //热成像分辨率：宽
+“height”: 192, //热成像分辨率：高
+“full_temperature”: [20.5, 21.3, …]
+}
+注意事项：该接口不宜频繁调用，该操作设备开销较大。
+14、云台控制接口
+1)、基本控制接口
+POST /setting/ptzcontrol
+{
+ "speed_h": 10,
+ "speed_v": 10,
+ "ptz_cmd": 21
+}
+ptz_cmd： 21-停止，1-向上，2-向下，3-向左，4-向右，71-左上，72-左下，
+ 73-右上，74：右下， 69-重置位置，
+ 5-聚焦+,6-聚焦-,7-光圈+，8-光圈-，9-变倍+，10-变倍-，11-辅助聚焦
+ 13-灯光，
+
+2)、预置点设置接口
+POST /setting/ptzpreset
+{
+ "preset_id": 1, //1-246
+ "preset_cmd": 2
+}
+"preset_id": 预置点 id，取值范围：1-246
+"preset_cmd": 0-移动到预置点，1-清除预置点，2-设置预置点。
+15、存储相关接口
+1)、获取存储位置
+GET /setting/storageType
+返回：
+{
+ "type": 0 //0-内置存储，1-外置存储
+}
+2)、获取存储容量
+GET /setting/storage
+返回：
+{
+ "used": 20, //已使用容量
+ "size": 71, //总容量
+ "unit": 1 //单位：M。
+}
+3)、格式化
+POST /setting/formatting
+4)、获取格式化状态
+GET /setting/formatStatus
+返回：
+{
+"type":1, // 0-formatting, 1-success, 2-failed.
+"message":""
+}
+16、抓拍相关接口
+1、触发抓拍动作
+POST /setting/snapshot
+无负载
+2、获取最新抓拍图片
+GET /setting/lastSnapshot
+返回：{“url”: “http://192.168.2.254/snapshot_rt/123456.jpg”}
