@@ -95,7 +95,7 @@ pub async fn apply_push_map(
                     .to_string(),
             )
         })?;
-    let map_dir = crate::mapdir::dir_from_source_ref(source_ref)
+    let map_dir = crate::maps::mapdir::dir_from_source_ref(source_ref)
         .ok_or_else(|| AppError::BadRequest(format!("本体目录名无法解析：{source_ref}")))?;
 
     // 3) 刷新业务库副本：把中台最新包暂存到 ingest 目录，业务预览 / 下发都用它

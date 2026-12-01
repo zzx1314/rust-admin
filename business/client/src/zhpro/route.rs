@@ -81,11 +81,11 @@ impl Waypoint {
     pub fn record_seconds(&self) -> Option<u32> {
         self.actions
             .iter()
-            .filter(|action| crate::record::is_record_action(&action.action_type))
+            .filter(|action| crate::actions::record::is_record_action(&action.action_type))
             .find_map(|action| {
                 action
                     .record_seconds
-                    .or_else(|| crate::record::seconds_from_param(&action.param))
+                    .or_else(|| crate::actions::record::seconds_from_param(&action.param))
             })
             .map(|seconds| seconds.clamp(3, 300))
     }
@@ -910,9 +910,9 @@ impl RouteRunner {
                         }
                         Err(e) => {
                             // 链路断了：这条取消没送到本体，狗会继续跑。登记进补发队列，
-                            // 链路重建后由 `body::finish_relink` 补（见 [`crate::orphan`]）。
+                            // 链路重建后由 `body::finish_relink` 补（见 [`crate::body::orphan`]）。
                             if self.body_link_lost() {
-                                crate::orphan::remember(&task_id).await;
+                                crate::body::orphan::remember(&task_id).await;
                                 warn!("取消导航任务失败: {e}（已登记，链路恢复后补发 5002）");
                             }
                             return Err(e);
@@ -1495,7 +1495,7 @@ impl RouteRunner {
                 // 这条 5002 没送到本体，狗会继续跑这条任务。只打 warn 就等于
                 // 「平台判异常、狗还在跑」（2026-11-27 `TK-1127-22`）。
                 // 登记下来，`body::finish_relink` 拿到新链路后补发（按任务号，误伤不了新任务）。
-                crate::orphan::remember(&task_id).await;
+                crate::body::orphan::remember(&task_id).await;
                 warn!("取消导航任务失败: {e}（已登记任务号，本体链路恢复后补发 5002）");
             }
         }
@@ -1531,7 +1531,7 @@ impl RouteRunner {
     }
 }
 
-/// 补发断链期间没送出去的 `5002`（登记见 [`crate::orphan`]），返回实际补发的条数。
+/// 补发断链期间没送出去的 `5002`（登记见 [`crate::body::orphan`]），返回实际补发的条数。
 ///
 /// 做两件事：
 /// 1. 按**任务号**逐个 `5002`：本体上的任务号是 UUID、不会复用，补一条早就不在的
@@ -1541,7 +1541,7 @@ impl RouteRunner {
 ///
 /// 补发失败的重新登记，下一轮重连再试。
 pub async fn flush_pending_cancels(client: &ZhProClient, wait: Duration) -> usize {
-    let pending = crate::orphan::take_all().await;
+    let pending = crate::body::orphan::take_all().await;
     if pending.is_empty() {
         return 0;
     }
@@ -1560,7 +1560,7 @@ pub async fn flush_pending_cancels(client: &ZhProClient, wait: Duration) -> usiz
             }
             Err(e) => {
                 warn!("补发 5002 取消 {task_id} 失败: {e}（保留登记，下次重连再补）");
-                crate::orphan::remember(task_id).await;
+                crate::body::orphan::remember(task_id).await;
             }
         }
     }
@@ -2204,7 +2204,7 @@ mod tests {
     /// （2026-11-27 `TK-1127-22`：17:14:03 遥控器抢权断链，17:18:46 判超时，狗 17:22:23 还在跑）
     #[tokio::test]
     async fn body_link_loss_fails_fast_instead_of_waiting_for_the_deadline() {
-        let host = crate::mock_body::start(0, Duration::from_millis(100), vec![], true)
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
             .await
             .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
@@ -2231,7 +2231,7 @@ mod tests {
     /// 否则同一个 runner 被复用时新版永远不报终态
     #[tokio::test]
     async fn superseded_flag_is_per_round() {
-        let host = crate::mock_body::start(0, Duration::from_millis(100), vec![], true)
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
             .await
             .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
@@ -2252,7 +2252,7 @@ mod tests {
     #[tokio::test]
     async fn accepted_but_stalled_task_gets_an_automatic_pause_resume() {
         let (host, events) =
-            crate::mock_body::start_stalled_patrol(0, Duration::from_millis(50), vec![], true)
+            crate::body::mock_body::start_stalled_patrol(0, Duration::from_millis(50), vec![], true)
                 .await
                 .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
@@ -2335,7 +2335,7 @@ mod tests {
     #[tokio::test]
     async fn navigation_mode_is_switched_before_locating_not_after() {
         let (host, events) =
-            crate::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
                 .await
                 .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));

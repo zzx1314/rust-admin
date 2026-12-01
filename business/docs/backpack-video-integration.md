@@ -191,7 +191,7 @@ Chromium 的 **Local Network Access**（PNA 继任者）实测拦截，`Network.
 
 两条路都需要额外基础设施，任选其一：
 
-1. **WS 中继**（推荐，复用 `server/src/video.rs` 的 FLV 房间模型）：板端主动把 H264/FLV
+1. **WS 中继**（推荐，复用 `server/src/media/video.rs` 的 FLV 房间模型）：板端主动把 H264/FLV
    推到平台，浏览器同源播放。只需出站 443/3100，不受安全组与 PNA 限制，代价 1~2s 延时。
 2. **HTTPS + TURN**：平台上 HTTPS（页面变安全上下文，可走 PNA 预检），mediamtx 配
    `webrtcICEServers2` 指向 443/TLS 的 TURN。需要证书、开放端口与带宽预算。
@@ -200,7 +200,7 @@ Chromium 的 **Local Network Access**（PNA 继任者）实测拦截，`Network.
 
 ## 4. 平台现状与差距
 
-`business/server/src/video.rs` 已经有一套成熟的**按需推流 + WS 中继 + FLV 补头**：
+`business/server/src/media/video.rs` 已经有一套成熟的**按需推流 + WS 中继 + FLV 补头**：
 
 ```
 机器狗本体 RTSP ──ffmpeg──▶ 设备客户端 ──ws://平台/ws/device/video──▶ 平台 ──ws──▶ 浏览器(flv.js)
@@ -226,7 +226,7 @@ Chromium 的 **Local Network Access**（PNA 继任者）实测拦截，`Network.
   - ✅ 跨网段的**接口/AI** 另走设备客户端隧道（§6.8），不依赖中继。
 - **P2**：遥测 / 控制 / SOS 告警 / AI 事件入 `alerts` 与设备详情。
   - ✅ 已落地「**航点到点 AI 识别**」：巡检走到带 `AI 识别` 动作的航点时自动开识别窗口，
-    检出的目标写进 `alerts` + `task_events`（`server/src/ai_patrol.rs`，
+    检出的目标写进 `alerts` + `task_events`（`server/src/ai_patrol/`，
     状态见 `GET /api/backpack/ai-window`，决策与边界见
     [`official-app-parity.md`](official-app-parity.md) §5.6）；窗口时长跟着停留时间走
     （停留 + 8s，离开航点立即结束）；正式环境因平台在公网连不到板端，改由**设备客户端
@@ -247,7 +247,7 @@ Chromium 的 **Local Network Access**（PNA 继任者）实测拦截，`Network.
 
 ## 5. P0 设计（本次落地）
 
-### 5.1 后端：`business/server/src/backpack.rs`
+### 5.1 后端：`business/server/src/media/backpack.rs`
 
 配置（环境变量 > `server.toml > 默认空`）：
 
@@ -298,8 +298,8 @@ POST /api/backpack/detect/config
 | 层 | 文件 |
 | --- | --- |
 | 路由装配 | `server/src/app.rs`（`/api/backpack/*`，统一走 `require_auth`） |
-| 代理 | `server/src/backpack.rs`（聚合 / SSE 透传 / AI 启停转发） |
-| 配置 | `server/src/config.rs`（`[backpack] base_url` / `webrtc_url`） |
+| 代理 | `server/src/media/backpack.rs`（聚合 / SSE 透传 / AI 启停转发） |
+| 配置 | `server/src/core/config.rs`（`[backpack] base_url` / `webrtc_url`） |
 | 播放器 | `web/src/lib/whep.ts`（WHEP，非 trickle，指数退避重连） |
 | 页面 | `web/src/views/monitor/index.vue` |
 | 组件 | `web/src/components/backpack/{VideoStage,SourceRail,AiPanel}.vue` |
@@ -379,7 +379,7 @@ POST /api/backpack/detect/config
                  GET /api/backpack/video/ws?stream=<stream>&token=…
 ```
 
-- 服务端：`business/server/src/video.rs`（`BACKPACK_ROOM_PREFIX = "bp:"`、`backpack_viewer_ws`）
+- 服务端：`business/server/src/media/video.rs`（`BACKPACK_ROOM_PREFIX = "bp:"`、`backpack_viewer_ws`）
   + `app.rs` 路由 `/api/backpack/video/ws`（在 `require_auth` 层内，`?token=` 鉴权）。
 - 板端：`deploy/backpack-relay/relay_push.py` + `backpack-relay.service`。
 - 前端：`business/web/src/views/monitor/index.vue`（顶部「现场直连 / 平台中继」切换，
@@ -487,7 +487,7 @@ curl -s -H "Authorization: Bearer $TOKEN" http://39.107.55.13:3008/api/backpack/
 | 位置 | 改动 |
 | --- | --- |
 | `business/client/src/video.rs`（已删除） | RTSP 输入加 `-timeout 8000000`（8s socket 读超时，卡住就报错让外层重启）；`RETRY_DELAY` 3s → 1s |
-| `business/server/src/video.rs` | `STREAM_IDLE_GRACE = 15s`：最后一个观看者离开后留 15s 宽限才停流，期间新观看者立刻拿到缓存流头 + 关键帧 |
+| `business/server/src/media/video.rs` | `STREAM_IDLE_GRACE = 15s`：最后一个观看者离开后留 15s 宽限才停流，期间新观看者立刻拿到缓存流头 + 关键帧 |
 | `business/web/src/components/VideoPlayer.vue` | `STALL_MS` 3s → 8s |
 
 复用排查手法：
@@ -584,10 +584,10 @@ paths:
 
 | 环节 | 代码 | 说明 |
 | --- | --- | --- |
-| 通道选择 | `server/src/backpack.rs::status` | `direct`（浏览器直连）→ `proxy`（服务端直连）→ `tunnel`（客户端代调）依次退让；`?transport=tunnel` 强制走隧道 |
-| 服务端隧道 | `server/src/agent_tunnel.rs` | 设备登记（`agent_hello`）、请求表（`requestId` + oneshot，超时清理）、检出事件广播 |
-| 消息收发 | `server/src/gateway.rs` | `agent_hello` / `agent_result` / `agent_event` 三类 |
-| 客户端代调 | `client/src/agent_relay.rs` | 白名单转发 + 常驻订阅 Agent `/api/events`（只转 detect 四类） |
+| 通道选择 | `server/src/media/backpack.rs::status` | `direct`（浏览器直连）→ `proxy`（服务端直连）→ `tunnel`（客户端代调）依次退让；`?transport=tunnel` 强制走隧道 |
+| 服务端隧道 | `server/src/device/agent_tunnel.rs` | 设备登记（`agent_hello`）、请求表（`requestId` + oneshot，超时清理）、检出事件广播 |
+| 消息收发 | `server/src/device/gateway/` | `agent_hello` / `agent_result` / `agent_event` 三类 |
+| 客户端代调 | `client/src/media/agent_relay.rs` | 白名单转发 + 常驻订阅 Agent `/api/events`（只转 detect 四类） |
 | 页面回退 | `web/src/views/monitor/index.vue` | 直连探测失败且 `tunnel.available` → 带 `transport=tunnel` 重拉 |
 
 **白名单**：4 个只读接口（`/api/cameras`、`/api/relay/status`、`/api/detect/tasks`、
@@ -669,7 +669,7 @@ Agent 挂了」立刻表现为 `reachable=false`，没有一份迟早过期的�
   「`first && (!has_init || !has_publisher)` 才发 `video_start`」，
   于是新观看者看到「有 init + publisher 在线」→ 永远不重新起流 → 只能收到 40KB 旧流头。
   `GET /api/backpack/video/state` 可直接看到 `initBytes: 41361` + `publisher: true` 但没有新字节。
-- 修复（`server/src/video.rs`）：**每个「第一个观看者」都发 `video_start`**
+- 修复（`server/src/media/video.rs`）：**每个「第一个观看者」都发 `video_start`**
   （板端 `StreamSession.start()` 幂等，已在推的流不会被重启）；看门狗停流时
   `reset_stream()` 清掉上一轮 init。
 - 回归：`server/tests/video_relay.rs::stale_stream_header_does_not_block_video_start`。
@@ -772,7 +772,7 @@ WHEP 拿到 404。处理（已按此配置）：
 | `relay_push.py` 回档 | 降档后 `RELAY_DEGRADE_TTL`（默认 300s）到期**不盲目回配置档**：还要 `send` 占用低于 `RELAY_RECOVER_DUTY` 并持续 `RELAY_RECOVER_STABLE`（20s）才升回；链路仍拥塞就继续省流。刚回档又拥塞（`RELAY_FLAP_WINDOW` 内）= 链路没真恢复，窗口翻倍（上限 `RELAY_DEGRADE_TTL_MAX`），避免反复升降。 |
 | `relay_push.py` RTSP 输入 | 加 `-timeout 8000000`（8s socket 读超时）：源侧不吐数据时让 `ffmpeg` 报错退出，配合上面的看门狗。 |
 | `50-platform-route.sh` | 平台 /32 路由**真的变了**才 `systemctl try-restart backpack-relay`（不变不动，避免 dhcp4-change 抖动断流）。Wi-Fi 回来立即切回快链路。 |
-| `server/src/video.rs` | 推流端静默判定 60s → `PUBLISHER_SILENCE` 30s（板端 10s 一次心跳，3 次没到即判死）；`/api/backpack/video/state` 新增 `lastFrameAgeSecs`。 |
+| `server/src/media/video.rs` | 推流端静默判定 60s → `PUBLISHER_SILENCE` 30s（板端 10s 一次心跳，3 次没到即判死）；`/api/backpack/video/state` 新增 `lastFrameAgeSecs`。 |
 
 **排障顺序**（画面又冻住时）：
 
@@ -807,7 +807,7 @@ python3 deploy/backpack-relay/measure_bitrate.py --stream dogcam --seconds 20
 | 环节 | 原来的行为 |
 | --- | --- |
 | 板端 `relay_push.py` | 档位只在起流时算一次；唯一的降档路径是 `ws.send` **超时**（10s 一个分片都写不出去）→ 断连 → 重连，重连后才用省流档 |
-| 平台 `server/src/video.rs` | 房间只有一路流（推流端给多少就转多少），没有多码率层/`quality` 参数；观看端追不上就 `lagged` → **关连接**重连（FLV 不能从中途丢帧，注释里有原因） |
+| 平台 `server/src/media/video.rs` | 房间只有一路流（推流端给多少就转多少），没有多码率层/`quality` 参数；观看端追不上就 `lagged` → **关连接**重连（FLV 不能从中途丢帧，注释里有原因） |
 | 浏览器 `VideoPlayer.vue` | flv.js 单码率，没有 ABR（无 buffer 感知掉档） |
 
 所以「卡但还能出图」时只有 TCP 反压：上行吃不下 → `ws.send` 阻塞 → `ffmpeg`
@@ -1154,7 +1154,7 @@ python3 deploy/backpack-relay/measure_bitrate.py --stream dogcam --seconds 20
 没有**；积压也不会自己消失（推流码率 = 播放码率，落后多少就一直落后多少）。所以用户
 看到的是「很流畅，但比现场晚十几秒」，平台日志一片安静，`video/state` 也看不出来。
 
-修法（`business/server/src/video.rs`）：
+修法（`business/server/src/media/video.rs`）：
 
 | 位置 | 改动 |
 | --- | --- |
@@ -1165,7 +1165,7 @@ python3 deploy/backpack-relay/measure_bitrate.py --stream dogcam --seconds 20
 | `video/state` | 新增 `viewerLagSecs`：观看端落后直播多少秒（0 = 没观看者或还没量到）。以前这个值根本不存在，只能靠翻板端日志猜 |
 | `relay_push.py` | `RELAY_SEND_TIMEOUT` 10s → 5s：这十秒里 ffmpeg 仍在往管道里塞帧，链路一恢复就变上面那种「2~3 倍速倾泻」 |
 
-回归：`server/src/video.rs` 单测（`flv_scanner_reports_video_timestamps_across_chunks`、
+回归：`server/src/media/video.rs` 单测（`flv_scanner_reports_video_timestamps_across_chunks`、
 `publisher_reconnect_keeps_the_room_and_signals_a_new_stream`、
 `backpack_rooms_get_a_shallower_viewer_buffer`）、
 `server/tests/video_relay.rs::viewer_falling_behind_live_is_disconnected`。
@@ -1198,7 +1198,7 @@ python3 deploy/backpack-relay/measure_bitrate.py --stream dogcam --seconds 20
 2. 紧跟在补的关键帧后面的是**缺参考帧的 P 帧**（这些帧参考的中间帧从来没发出去），
    画面要么花要么冻，要等下一个关键帧（2s）才自愈。
 
-修法（`business/server/src/video.rs`，补**当前 GOP** 而不是本轮第一个关键帧）：
+修法（`business/server/src/media/video.rs`，补**当前 GOP** 而不是本轮第一个关键帧）：
 
 | 改动 | 说明 |
 | --- | --- |
@@ -1251,7 +1251,7 @@ Wi-Fi 掉 → ws.send 反压 → 5s 超时 → 断连重连（这时才降一档
 压到极省流档」「锁定档位时不强压」「回快链路缩短窗口」「send 超时一步到底」「软拥塞仍
 一次只降一档」）。
 
-顺带把 `STREAM_IDLE_GRACE` 从 60s 收到 **15s**（`business/server/src/video.rs`）：没人在看还
+顺带把 `STREAM_IDLE_GRACE` 从 60s 收到 **15s**（`business/server/src/media/video.rs`）：没人在看还
 一直编码，电池 / CPU / 4G 流量都在白烧；15s 足够盖住「刷新页面 / 切页签 / 断一两秒」，而
 重连能否秒开已经由 `Room::catch_up()`（⑬）保证，不再依赖这个宽限。
 
@@ -1358,8 +1358,8 @@ EOF
 | # | 位置 | 问题 | 修法 |
 | --- | --- | --- | --- |
 | 1 | `business/web/src/components/VideoPlayer.vue` | 静帧 6s 后撤掉 → 纯黑；观众看不出「在起流」还是「卡死了」 | 静帧顶到一次连接超时（`POSTER_MAX_MS` / `useVideoPoster.MAX_AGE_MS` 都改成 20s），并在上面盖一层「起流中 · 已等 Ns / 重连中（第 N 次）· 已等 Ns」遮罩 + 「板端起 ffmpeg + 等关键帧约 1~7s，超过 20s 自动重连」。静帧只陪跑，不冒充直播（遮罩一直在） |
-| 2 | `business/server/src/video.rs` `handle_publisher` | 观看者若在「推流连接已死、平台还没判死」的空窗里进来，它的 `video_start` 打在僵尸通道上丢了（`send_control` 看到 sender 还在就返回成功），板端根本没收到；新连接登记后没人补发 → 观众黑到前端 20s 超时 | 推流端登记控制通道时若 `viewers_waiting()`（有人看 + `init` 为空）就**补发** `video_start`（带平台配置的档位）。板端 `StreamSession.start()` 幂等，真有流时重复下发不会重启 ffmpeg |
-| 3 | `business/server/src/video.rs` `STREAM_IDLE_GRACE` | 15s 偏紧：切页 / 翻屏 / 网络抖一下回来就是冷启动 | 回调到 30s |
+| 2 | `business/server/src/media/video.rs` `handle_publisher` | 观看者若在「推流连接已死、平台还没判死」的空窗里进来，它的 `video_start` 打在僵尸通道上丢了（`send_control` 看到 sender 还在就返回成功），板端根本没收到；新连接登记后没人补发 → 观众黑到前端 20s 超时 | 推流端登记控制通道时若 `viewers_waiting()`（有人看 + `init` 为空）就**补发** `video_start`（带平台配置的档位）。板端 `StreamSession.start()` 幂等，真有流时重复下发不会重启 ffmpeg |
+| 3 | `business/server/src/media/video.rs` `STREAM_IDLE_GRACE` | 15s 偏紧：切页 / 翻屏 / 网络抖一下回来就是冷启动 | 回调到 30s |
 
 现场判定口诀（顺序照这个走）：
 
@@ -1414,7 +1414,7 @@ ssh root@<背包IP> 'python3 /tmp/bw.py'              # 见 §6.10② 的量法�
    打给错的那台，观看者看到的是另一只狗的画面，而被顶掉的那台永远不起流；
 3. 前端只有一个设备、一套通道，页面根本没法表达「看哪一台」。
 
-**命名规则**（唯一实现：`server/src/video.rs::room_of` / `mediamtx_path_of`，
+**命名规则**（唯一实现：`server/src/media/video.rs::room_of` / `mediamtx_path_of`，
 前端 `web/src/lib/videoNaming.ts` 与之逐字对应）：
 
 | | 默认设备（没配编号） | 多设备 |
@@ -1442,7 +1442,7 @@ ssh root@<背包IP> 'python3 /tmp/bw.py'              # 见 §6.10② 的量法�
 **部署：两边都不用配。**
 
 1. **板端**：relay 启动时自己读本体 SN 分区（`/dev/mmcblk0p5`，与设备客户端
-   `business/client/src/device_sn.rs` **同一套读法**，`RELAY_SN_PATH` /
+   `business/client/src/core/device_sn.rs` **同一套读法**，`RELAY_SN_PATH` /
    `ROBODOG_SN_PATH` 可改路径）—— 设备编号是资产级身份（一台狗一个），
    抄配置文件最容易抄错、换狗还得改配置，所以两边都不要求配置。
    `RELAY_DEVICE_ID` / `ROBODOG_DEVICE_ID` 只在调试 / 非真机上覆盖。
@@ -1462,7 +1462,7 @@ ssh root@<背包IP> 'python3 /tmp/bw.py'              # 见 §6.10② 的量法�
    **「现场直连」只对默认设备成立**：多设备时页面禁用该按钮（直播走平台中继），
    否则「直连」打到的是部署里那台板子 —— 看到另一只狗的画面比黑屏更糟。
 
-回归：`server/src/video.rs`（命名 / 两设备隔离 / 设备快照）、
+回归：`server/src/media/video.rs`（命名 / 两设备隔离 / 设备快照）、
 `server/tests/video_relay.rs::two_backpacks_keep_their_own_rooms_and_control_channels`、
 `server/tests/backpack_proxy.rs::device_query_switches_target_without_falling_back_to_the_default`、
 `deploy/backpack-relay/test_relay_push.py::test_device_id_scopes_the_rtsp_path_and_room`。

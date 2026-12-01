@@ -7,7 +7,7 @@
  * `x=335` 当成 335 米下发给本体，整条航线落在图外。
  *
  * 存储约定：`RouteData.points[].x/y` 一律是地图米，并带 `coordFrame: "map"`。
- * 公式与 `server/src/coords.rs` 必须保持一致：
+ * 公式与 `server/src/domain/coords.rs` 必须保持一致：
  *
  * ```text
  * scale = min(800 / width, 460 / height)      // 底图等比铺进画布

@@ -1,12 +1,12 @@
 use crate::app::AppState;
-use crate::auth::{self, Claims};
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::gateway;
-use crate::models::{
+use crate::core::auth::{self, Claims};
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::gateway;
+use crate::domain::models::{
     BindParkRequest, CommandRequest, Device, DeviceQuery, DeviceRequest, LocateRequest,
 };
-use crate::zentai;
+use crate::device::zentai;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use serde_json::{Value, json};
@@ -684,7 +684,7 @@ pub async fn locate_device(
     };
 
     // 本体目录名必须与业务 ID 区分：目录名由建图会话决定，客户端会用 4013 核对
-    let map_dir = crate::mapdir::map_dir(&state.db, &map_id).await?;
+    let map_dir = crate::maps::mapdir::map_dir(&state.db, &map_id).await?;
     let result = push_command(
         &state,
         &device,
@@ -726,10 +726,10 @@ pub async fn list_device_events(
     State(state): State<AppState>,
     Extension(claims): Extension<Claims>,
     Path(id): Path<i64>,
-) -> Result<Json<ApiResponse<Vec<crate::models::TaskEvent>>>, AppError> {
+) -> Result<Json<ApiResponse<Vec<crate::domain::models::TaskEvent>>>, AppError> {
     let device = fetch_device(&state, id).await?;
     auth::ensure_device_access(&state, &claims, &device.device_id).await?;
-    let events = sqlx::query_as::<_, crate::models::TaskEvent>(
+    let events = sqlx::query_as::<_, crate::domain::models::TaskEvent>(
         "SELECT e.id, e.event_type, e.title, e.description, e.actor,
             d.device_id AS device_code, t.task_code, e.created_at
          FROM task_events e

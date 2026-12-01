@@ -387,7 +387,7 @@ export interface RoutePointAction {
    * 「语音播报」专用：要说的话（**真正被念出来的文本**，不是动作参数）。
    *
    * 板端聆思 TTS 的固件限制：不能有空格，只认中文汉字 + 中文标点 + 数字，
-   * 中文 ≤30 字、总长 ≤40（与 `backend/speak.py`、`client/src/speak.rs` 同一份规则）。
+   * 中文 ≤30 字、总长 ≤40（与 `backend/speak.py`、`client/src/actions/speak.rs` 同一份规则）。
    * 为空时不会播报（老数据的 `param` 只是动作库占位名，不会被念出来）。
    */
   speakText?: string;
@@ -691,7 +691,7 @@ export interface Alert {
   occurredAt: string;
   handledAt: string | null;
   createdAt: string;
-  /** 派单到的责任人（按当班排班匹配，见 server/src/alert_flow.rs） */
+  /** 派单到的责任人（按当班排班匹配，见 server/src/alert/alert_flow.rs） */
   staffId: number | null;
   assignee: string | null;
   /** 自动生成的工单；非空表示这条告警已经派过单 */

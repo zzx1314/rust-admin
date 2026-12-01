@@ -227,7 +227,7 @@ pub(crate) async fn insert_alert(
     content: &str,
     dedup_key: &str,
 ) -> Result<String, sqlx::Error> {
-    let next_id = crate::ids::next_id(db, "alerts", "alerts").await?;
+    let next_id = crate::core::ids::next_id(db, "alerts", "alerts").await?;
     let timestamp = now();
     let alert_code = format!("AL-{next_id:03}");
     sqlx::query(

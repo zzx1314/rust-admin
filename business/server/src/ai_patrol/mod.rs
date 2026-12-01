@@ -4,7 +4,7 @@
 //! 为什么放在服务端而不是客户端：
 //!
 //! - 背包 Agent 的 AI 是**推流旁路抽帧**（RTSP → RKNN），事件走 SSE（`/api/events`），
-//!   服务端已经在代理这条流（[`crate::backpack::events`]），复用现成通道最省事；
+//!   服务端已经在代理这条流（[`crate::media::backpack::events`]），复用现成通道最省事；
 //! - 告警落库、去重、与任务/园区/设备的关联都在服务端有现成上下文；
 //! - 客户端只报「到点了、第几个点」（`task_progress` 的 `stage` + `pointIndex`），
 //!   不引入任何客户端侧状态机，任务执行与识别解耦：AI 挂了巡检照样跑完。
@@ -88,13 +88,13 @@
 //!   窗口会立刻收掉并打 WARN——现场「配了 AI 识别却没告警」先查这一点。
 
 use crate::app::AppState;
-use crate::backpack;
-use crate::db::now;
-use crate::gateway_types::{
+use crate::media::backpack;
+use crate::core::db::now;
+use crate::domain::gateway_types::{
     AiAlertPayload, AiCountPayload, AiDetectPayload, AiEndPayload, AiEvidencePayload,
     AiPointPayload, TaskProgressPayload,
 };
-use crate::notify::NoticeImage;
+use crate::alert::notify::NoticeImage;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -229,7 +229,7 @@ pub enum PointAiSource {
 }
 
 /// 按配置解析调用方：`auto` 看有没有配服务端可达的 Agent 地址。
-pub fn source_for(config: &crate::config::Config) -> PointAiSource {
+pub fn source_for(config: &crate::core::config::Config) -> PointAiSource {
     resolve_source(&config.point_ai, config.backpack_base_url.is_some())
 }
 
@@ -682,7 +682,7 @@ impl AiPatrol {
             );
             window.stop.clone()
         };
-        let _ = crate::gateway::send_message_to_device(
+        let _ = crate::device::gateway::send_message_to_device(
             &state.device_connections,
             device_code,
             "ai_stop",

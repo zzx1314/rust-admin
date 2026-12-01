@@ -48,7 +48,7 @@
 | `RELAY_RTSP_CONNECT_TIMEOUT` | `10` | 等 ffmpeg 连上本地中转端口的时限（秒） |
 | `RELAY_RTSP_BATCH_BYTES` / `_SECS` | `24576` / `0.06` | rtsp 通路攒这么多字节 / 这么久再写。**别关**：逐包转发会把上行 TCP 卡在 cwnd=10，高 RTT 下吞吐只有 ~0.5Mbps（实测聚合后 0.55 → 1.03Mbps） |
 | `RELAY_ROOM_PREFIX` | `bp:` | 房间前缀，必须与服务端 `video.rs::BACKPACK_ROOM_PREFIX` 一致 |
-| `RELAY_DEVICE_ID` | 自动 | 设备编号。**默认自动读本体 SN 分区**（与设备客户端同一套规则，`business/client/src/device_sn.rs`），只在调试 / 非真机上才需要显式指定。配了之后推流 path 是 `bp_<device>_<stream>`、房间是 `bp:<device>:<stream>` |
+| `RELAY_DEVICE_ID` | 自动 | 设备编号。**默认自动读本体 SN 分区**（与设备客户端同一套规则，`business/client/src/core/device_sn.rs`），只在调试 / 非真机上才需要显式指定。配了之后推流 path 是 `bp_<device>_<stream>`、房间是 `bp:<device>:<stream>` |
 | `RELAY_SN_PATH` | `/dev/mmcblk0p5` | 本体 SN 分区（与客户端的 `ROBODOG_SN_PATH` 同一个值）；读不到时退回旧命名 `bp_<stream>` |
 | `RELAY_FFMPEG` | `ffmpeg` | ffmpeg 路径 |
 | `RELAY_PROFILE` | `light` | 输出档位：`light`（默认，缩到 720p20 / 1.2Mbps）/ `copy`（只换容器）/ `transcode`（同 light）。**平台页面「系统设置 → 视频中继」下发默认档位后以平台为准**（见下面「平台默认档位」） |
@@ -187,7 +187,7 @@ def room_name(stream: str) -> str:
 
 # 本体 SN 分区（= 业务平台的设备编号）
 #
-# 与设备客户端 `business/client/src/device_sn.rs` **同一套读法**：真机上编号是资产级
+# 与设备客户端 `business/client/src/core/device_sn.rs` **同一套读法**：真机上编号是资产级
 # 身份（一台狗一个），抄配置文件最容易抄错，换狗还得改配置 —— 所以两边都不要求配置，
 # 直接读分区。`RELAY_DEVICE_ID` / `ROBODOG_DEVICE_ID` 只是调试 / 非真机上的覆盖。
 SN_PATH = (
@@ -425,7 +425,7 @@ DEGRADE2_BITRATE = os.environ.get("RELAY_DEGRADE2_BITRATE", "200k")
 DEGRADE2_BPS = parse_bitrate(DEGRADE2_BITRATE)
 
 # 档位名 → 内部档位序号（0 配置 / 1 省流 / 2 极省流）。名字与平台
-# `server/src/video.rs::RELAY_TIERS` 一致：平台页面选什么，`video_start` 就下发什么。
+# `server/src/media/video.rs::RELAY_TIERS` 一致：平台页面选什么，`video_start` 就下发什么。
 TIER_LEVELS = {"light": 0, "degrade": 1, "degrade2": 2}
 
 # 平台下发的默认档位（`video_start` / `video_config` 的 payload.profile.tier）：

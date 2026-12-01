@@ -1,7 +1,7 @@
 use crate::app::AppState;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::models::{Alert, AlertQuery, AlertRequest, Paged};
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{Alert, AlertQuery, AlertRequest, Paged};
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde_json::{Value, json};
@@ -114,7 +114,7 @@ pub async fn create_alert(
     if payload.content.trim().is_empty() {
         return Err(AppError::BadRequest("告警内容不能为空".to_string()));
     }
-    let next_id = crate::ids::next_id(&state.db, "alerts", "alerts").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "alerts", "alerts").await?;
     let alert_code = payload
         .alert_code
         .filter(|value| !value.trim().is_empty())
@@ -144,7 +144,7 @@ pub async fn create_alert(
     // 手动新建的告警**默认只落库**：现行口径（`alert_only_in_task`）只有「执行计划期间」
     // 的告警才会自动建单 + 推企业微信（判据见 `alert_flow::in_task_execution`）。
     // 想当着群里报一句的场合，请先把对应任务置为执行中，或在设置页关掉那个开关。
-    crate::notify::alert_created(&state.notify(), &alert_code).await;
+    crate::alert::notify::alert_created(&state.notify(), &alert_code).await;
     Ok(ApiResponse::ok(
         fetch_alert(&state, result.last_insert_rowid()).await?,
     ))

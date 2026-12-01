@@ -5,9 +5,9 @@
 //! 令牌只在两个服务端之间配置，不下发到浏览器或设备。
 
 use crate::app::AppState;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::gateway;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::gateway;
 use crate::handlers::maps;
 use axum::Json;
 use axum::extract::{Path, State};
@@ -176,8 +176,8 @@ pub async fn apply_sync_maps(
 //   3. 设备离线时显式报错，不把「未送达」记成成功。
 
 use super::{devices, tasks};
-use crate::models::TaskRequest;
-use crate::zentai;
+use crate::domain::models::TaskRequest;
+use crate::device::zentai;
 use tracing::warn;
 
 const OPERATOR_HEADER: &str = "x-operator-id";
@@ -465,7 +465,7 @@ pub async fn apply_task(
             schedule_days: None,
             // 中台控制面「一键下发」建出来的任务必须立刻生效：它就是一次人工派单，
             // 存成草稿会让设备永远等不到这条任务
-            publish_status: Some(crate::schedule::PUBLISHED.to_string()),
+            publish_status: Some(crate::device::schedule::PUBLISHED.to_string()),
             task_status: Some("待执行".to_string()),
             progress: None,
             dispatch_policy: None,

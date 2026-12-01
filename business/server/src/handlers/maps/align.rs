@@ -328,7 +328,7 @@ async fn insert_aligned_row(
     let source_ref = match sibling_row.source_ref.map(|value| value.trim().to_string()) {
         Some(value) if !value.is_empty() => Some(value),
         _ => {
-            crate::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref()).await?
+            crate::maps::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref()).await?
         }
     };
     let frame_id = source
@@ -600,7 +600,7 @@ async fn find_same_body_row(
         .filter(|value| !value.is_empty())
         .map(str::to_string);
     // 包名 → 本体目录名（`<目录名>.zip`；`model.zip` 这类 ROS 通用名会返回 None）
-    let dir = file_name.and_then(crate::mapdir::dir_from_file_name);
+    let dir = file_name.and_then(crate::maps::mapdir::dir_from_file_name);
     if device_code.is_none() && dir.is_none() {
         return Ok(None);
     }

@@ -1,10 +1,10 @@
 use crate::app::AppState;
-use crate::auth::{self, Claims};
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::gateway;
-use crate::ingest;
-use crate::models::{
+use crate::core::auth::{self, Claims};
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::gateway;
+use crate::maps::ingest;
+use crate::domain::models::{
     BackendMap, BackendMapQuery, ImportBackendMapRequest, MapQuery, MapRaster, MapRefRoute,
     MapRefTask, MapRefs, MapVersion, MapVersionRequest,
 };

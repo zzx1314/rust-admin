@@ -1,7 +1,7 @@
 # 企业微信群机器人告警推送
 
 > 状态：已上线（2026-11 落地并端到端验证；告警自动派单 2026-11 追加）
-> 代码：`server/src/notify.rs`（核心）、`server/src/alert_flow.rs`（告警 → 责任人 → 工单）、
+> 代码：`server/src/alert/notify/`（核心）、`server/src/alert/alert_flow.rs`（告警 → 责任人 → 工单）、
 > `server/src/handlers/notifications.rs`（接口）、
 > `server/migrations/019_notifications.sql`（推送记录表）、
 > `server/migrations/021_alert_dispatch.sql`（告警派单列）
@@ -147,11 +147,11 @@
 | `client/src/ai_patrol/{window,evidence}.rs` `window_evidence()` / `newest_evidence_file()` | 实时检出：扫 `<jobs_dir>/<plan>/pt<n>/` 取本轮最新命中帧（退路）+ 窗口收尾时补扫 |
 | `client/src/ai_patrol/{evidence,agent}.rs` `plan_hit_evidence()` / `send_detect()` | 实时检出：挂起命中 → `plan_hit.evidence` 一到就读图带 `ai_detect.evidenceImage` 上报 |
 | `client/src/ai_patrol/window.rs` `Leftover` + `client/src/ai_patrol/agent.rs` `send_evidence()` | 卡片已发、图晚到：停识别扫到图后补一条 `ai_evidence` |
-| `server/src/ai_patrol.rs` `on_client_evidence()` | `ai_evidence` 入口：本窗口还没带过图的那条告警 → `notify::alert_evidence` |
+| `server/src/ai_patrol/` `on_client_evidence()` | `ai_evidence` 入口：本窗口还没带过图的那条告警 → `notify::alert_evidence` |
 | `notify.rs` `alert_evidence()` / `Notice.image_only` | 只补一张 `msgtype=image`（不重发卡片、不写 notifications） |
 | `notify.rs` `count_matched()` | **数量核对一致**的回执：只推群，**不落告警、不建工单**（`ref_type=count`，不走 `alert_flow`）；航点动作 `notifyWhenCountOk` 才开 |
-| `server/src/ai_patrol.rs` `on_client_count()` / `record_count_ok()` / `plan_hit_count_ok()` | `ai_count` / 直连 SSE 的「一致」结论 → `notify::count_matched` + 任务时间线 |
-| `server/src/ai_patrol.rs` `record_hit()` | 检出告警入口：告警正文带「（证据：路径）」，有字节就走 `alert_created_with_image`（群卡片正文会去掉路径，见 `notify::without_evidence_path`） |
+| `server/src/ai_patrol/` `on_client_count()` / `record_count_ok()` / `plan_hit_count_ok()` | `ai_count` / 直连 SSE 的「一致」结论 → `notify::count_matched` + 任务时间线 |
+| `server/src/ai_patrol/` `record_hit()` | 检出告警入口：告警正文带「（证据：路径）」，有字节就走 `alert_created_with_image`（群卡片正文会去掉路径，见 `notify::without_evidence_path`） |
 | `notify.rs` `task_abnormal()` | 任务异常入口：同样带「当班责任人」并 @ 到人 |
 | `alert_flow.rs` `should_dispatch()` | 第一道门：只有「执行计划期间」的告警才建单 + 推群（`alert_only_in_task`） |
 | `alert_flow.rs` `IGNORE_CODES_SETTING` / `parse_ignored_codes()` / `fault_code_ignored()` / `message_ignored()` | 告警白名单：读 `alert_ignore_fault_codes`，命中的故障码**连告警都不落**（见下面「告警白名单」） |

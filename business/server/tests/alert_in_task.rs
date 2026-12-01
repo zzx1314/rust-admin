@@ -7,12 +7,12 @@
 //! 判据是 `alert_flow::in_task_execution`：告警绑定的设备当时有 `执行中` 的任务。
 //! 这些用例同时钉住开关打开（默认）与关掉（老口径）两侧。
 
-use robodog_ops_server::alert_flow;
+use robodog_ops_server::alert::alert_flow;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::Notice;
-use robodog_ops_server::notify::Notifier;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::Notice;
+use robodog_ops_server::alert::notify::Notifier;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -173,7 +173,7 @@ async fn alert_outside_task_creates_no_order_and_no_push() {
         !alert_flow::in_task_execution(&state.db, "AL-HB-1").await,
         "空闲设备上的告警不算执行计划期间的告警"
     );
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-HB-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-HB-1").await;
 
     assert_eq!(auto_order_count(&state).await, 0, "不该自动建工单");
     assert!(rx.try_recv().is_err(), "不该推企业微信");
@@ -196,7 +196,7 @@ async fn alert_during_task_creates_order_and_pushes() {
     insert_alert(&state, "AL-TASK-1", Some(device), "fault:1:12608").await;
 
     assert!(alert_flow::in_task_execution(&state.db, "AL-TASK-1").await);
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-TASK-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-TASK-1").await;
 
     assert_eq!(auto_order_count(&state).await, 1, "执行计划期间应自动建单");
     let notice = rx.try_recv().expect("执行计划期间应推企业微信");
@@ -220,7 +220,7 @@ async fn unbound_alert_is_skipped() {
     insert_alert(&state, "AL-NONE-1", None, "").await;
 
     assert!(!alert_flow::in_task_execution(&state.db, "AL-NONE-1").await);
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-NONE-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-NONE-1").await;
 
     assert_eq!(auto_order_count(&state).await, 0);
     assert!(rx.try_recv().is_err());
@@ -245,7 +245,7 @@ async fn switch_off_restores_dispatch_for_every_alert() {
         "关掉开关后不再按「执行计划期间」过滤"
     );
 
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-HB-2").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-HB-2").await;
     assert_eq!(auto_order_count(&state).await, 1, "老口径下应建单");
     assert!(rx.try_recv().is_ok(), "老口径下应推企业微信");
 }

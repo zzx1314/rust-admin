@@ -22,8 +22,8 @@
 //! 客户端只删 `ok` 的条目（`created=false` 也算成功）。
 
 use crate::app::AppState;
-use crate::error::{ApiResponse, AppError};
-use crate::zentai::{self, Auth};
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::zentai::{self, Auth};
 use axum::Json;
 use axum::extract::{Multipart, State};
 use serde_json::Value;

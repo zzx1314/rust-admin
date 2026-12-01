@@ -84,7 +84,7 @@ root@ubuntu-arm64:~# hexdump -C /dev/mmcblk0p5 2>/dev/null \
 0202222672400230
 ```
 
-**客户端不再把这个值写进配置或常量**：`client/src/device_sn.rs` 在启动时直接读
+**客户端不再把这个值写进配置或常量**：`client/src/core/device_sn.rs` 在启动时直接读
 `/dev/mmcblk0p5` 现算（需要 root，systemd 单元就是 root 运行），换机器狗不用改任何
 文件；读不到时报错并提示用 `--device-id` / `ROBODOG_DEVICE_ID` 覆盖。
 
@@ -360,11 +360,11 @@ robodog-ops-server (ws://server:3100/ws/device)     智航 Pro (ws://192.168.168
 | 网关心跳 5s、请求超时 8s、绑定超时 10s | `business/client/src/zhpro/client.rs`（`GATEWAY_HEARTBEAT` / `REQUEST_TIMEOUT` / `BIND_TIMEOUT`） |
 | 端地址推导（裸 IP / `ws://ip:10010` / 带 path 均可） | `client.rs::endpoint_urls` / `host_base` |
 | 遥控看门狗（1s 无新帧自动停车） | `business/client/src/zhpro/teleop.rs` |
-| 业务服务注册 / 心跳 / 定时器主循环 | `business/client/src/session.rs`（`main.rs` 只做进程装配） |
+| 业务服务注册 / 心跳 / 定时器主循环 | `business/client/src/net/session.rs`（`main.rs` 只做进程装配） |
 | 业务下行消息分发 / 任务编排 | `business/client/src/handlers/`（`mod.rs` 分发 + `task` / `control` / `command`） |
-| 地图包下载与回传 | `business/client/src/mapupload.rs`（文件服务默认端口 12000） |
+| 地图包下载与回传 | `business/client/src/maps/mapupload.rs`（文件服务默认端口 12000） |
 | 默认地图根目录 | `config.rs` → `/ota/alg_data/map`（`zhpro/mapping.rs` 转导出） |
-| 配置解析（CLI / 环境变量 / TOML 三层） | `business/client/src/config.rs`，模板 `client.toml.example` |
+| 配置解析（CLI / 环境变量 / TOML 三层） | `business/client/src/core/config.rs`，模板 `client.toml.example` |
 
 当前连接参数全部来自命令行（`pico-args`，见 `Config::from_args` 与 `print_help`）。
 
@@ -372,7 +372,7 @@ robodog-ops-server (ws://server:3100/ws/device)     智航 Pro (ws://192.168.168
 
 ### 11.1 结论
 
-需要，并且已落地：`business/client/src/config.rs` 支持 TOML 配置文件，
+需要，并且已落地：`business/client/src/core/config.rs` 支持 TOML 配置文件，
 模板见 `business/client/client.toml.example`，现场复制成 `client.toml` 即可
 （`client.toml` 已加入 `.gitignore`，避免设备编号与密钥引用入库）。
 

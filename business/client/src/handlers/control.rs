@@ -1,18 +1,17 @@
 //! 任务控制：暂停 / 继续 / 取消。
 
-use crate::ai_patrol::AiPatrol;
-use crate::lights;
-use crate::photo::Photographer;
-use crate::record::Recorder;
-use crate::report::report_progress;
-use crate::speak::Speaker;
-use crate::state::ActiveTask;
-use crate::state::RobotState;
-use crate::state::Shared;
-use crate::state::clear_active_task;
-use crate::state::clear_active_task_if;
-use crate::wire::WsMessage;
-use crate::zhpro;
+use crate::actions::ai_patrol::AiPatrol;
+use crate::actions::lights;
+use crate::actions::photo::Photographer;
+use crate::actions::record::Recorder;
+use crate::task::report::report_progress;
+use crate::actions::speak::Speaker;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::task::state::clear_active_task;
+use crate::task::state::clear_active_task_if;
+use crate::net::wire::WsMessage;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
 use lights::PointLights;
@@ -21,7 +20,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
-use zhpro::route::Control;
+use crate::zhpro::route::Control;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply(

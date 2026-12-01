@@ -14,8 +14,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -116,7 +116,7 @@ async fn test_state_with_wecom(
 ) -> (
     AppState,
     TempDb,
-    Option<tokio::sync::mpsc::Receiver<robodog_ops_server::notify::Notice>>,
+    Option<tokio::sync::mpsc::Receiver<robodog_ops_server::alert::notify::Notice>>,
 ) {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
@@ -131,10 +131,10 @@ async fn test_state_with_wecom(
     db::migrate(&pool).await.expect("迁移失败");
     seed::seed(&pool).await.expect("播种失败");
     let (notifier, rx) = if wecom {
-        let (notifier, rx) = robodog_ops_server::notify::Notifier::channel(&config, None);
+        let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
         (notifier, rx)
     } else {
-        (robodog_ops_server::notify::Notifier::disabled(), None)
+        (robodog_ops_server::alert::notify::Notifier::disabled(), None)
     };
     let state = AppState {
         db: pool,
@@ -189,7 +189,7 @@ async fn state_with_live_wecom(point_ai: &str, webhook: String) -> (AppState, Te
     let pool = db::connect(&config).await.expect("连接测试库失败");
     db::migrate(&pool).await.expect("迁移失败");
     seed::seed(&pool).await.expect("播种失败");
-    let (notifier, rx) = robodog_ops_server::notify::Notifier::channel(&config, None);
+    let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
     let state = AppState {
         db: pool,
         notifier,
@@ -202,7 +202,7 @@ async fn state_with_live_wecom(point_ai: &str, webhook: String) -> (AppState, Te
         ai_patrol: Default::default(),
         caches: Default::default(),
     };
-    robodog_ops_server::notify::spawn(state.notify(), rx.expect("开了企微就该有消费端"));
+    robodog_ops_server::alert::notify::spawn(state.notify(), rx.expect("开了企微就该有消费端"));
     (state, temp)
 }
 
@@ -2239,8 +2239,8 @@ async fn wait_for_task_status(state: &AppState, task_code: &str, expected: &str)
 
 /// 取下一条**告警**消息（取消任务本身会先入队一条 `task:` 任务异常通知，跳过）
 async fn next_alert_notice(
-    rx: &mut tokio::sync::mpsc::Receiver<robodog_ops_server::notify::Notice>,
-) -> robodog_ops_server::notify::Notice {
+    rx: &mut tokio::sync::mpsc::Receiver<robodog_ops_server::alert::notify::Notice>,
+) -> robodog_ops_server::alert::notify::Notice {
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match rx.recv().await {

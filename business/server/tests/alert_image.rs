@@ -10,12 +10,12 @@
 //! 2. 开关 `wecom_alert_image = false` → 只发卡片；
 //! 3. 图不合法（非图片/超 2MB）→ 校验层拒绝，卡片照发（告警不能因为图丢掉）。
 
-use robodog_ops_server::alert_flow;
+use robodog_ops_server::alert::alert_flow;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::Notifier;
-use robodog_ops_server::notify::{self, Notice};
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::Notifier;
+use robodog_ops_server::alert::notify::{self, Notice};
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

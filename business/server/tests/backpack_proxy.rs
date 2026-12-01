@@ -18,8 +18,8 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -109,7 +109,7 @@ async fn state_with_browser(
     seed::seed(&pool).await.expect("播种失败");
     AppState {
         db: pool,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config,
         device_connections: gateway::new_device_connections(),
         command_results: gateway::new_command_result_waiters(),
@@ -446,7 +446,7 @@ async fn unconfigured_deployment_reports_configured_false() {
 /// 3. AI 动作同样拒绝落回默认设备（否则「看 RD-002、AI 控 RD-001」）。
 #[tokio::test]
 async fn device_query_switches_target_without_falling_back_to_the_default() {
-    use robodog_ops_server::config::BackpackDevice;
+    use robodog_ops_server::core::config::BackpackDevice;
 
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };

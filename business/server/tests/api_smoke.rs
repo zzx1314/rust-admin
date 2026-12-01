@@ -12,8 +12,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -101,7 +101,7 @@ async fn test_state_with_token(service_token: Option<&str>) -> (AppState, TempDb
 
     let state = AppState {
         db: pool,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config,
         device_connections: gateway::new_device_connections(),
         command_results: gateway::new_command_result_waiters(),
@@ -787,7 +787,7 @@ async fn reclaiming_another_park_map_requires_device_access() {
          VALUES ('operator', ?1, '运营', 'operator', ?2)",
     )
     .bind(password_hash)
-    .bind(robodog_ops_server::db::now())
+    .bind(robodog_ops_server::core::db::now())
     .execute(&pool)
     .await
     .unwrap();
@@ -956,7 +956,7 @@ async fn legacy_robot_maps_get_device_code_from_zentai() {
         .unwrap();
     zentai.close().await;
 
-    let updated = robodog_ops_server::db::backfill_map_device_codes(&state.db, &zentai_path)
+    let updated = robodog_ops_server::core::db::backfill_map_device_codes(&state.db, &zentai_path)
         .await
         .expect("回填不应失败");
     assert_eq!(updated, 1, "应回填 1 行历史地图");
@@ -969,7 +969,7 @@ async fn legacy_robot_maps_get_device_code_from_zentai() {
     assert_eq!(device_code.as_deref(), Some("RD-0202222672400230"));
 
     // 幂等：第二次跑不会再改任何行
-    let again = robodog_ops_server::db::backfill_map_device_codes(&state.db, &zentai_path)
+    let again = robodog_ops_server::core::db::backfill_map_device_codes(&state.db, &zentai_path)
         .await
         .unwrap();
     assert_eq!(again, 0);
@@ -1188,7 +1188,7 @@ async fn dashboard_is_scoped_to_current_user() {
          VALUES ('operator', ?1, '运营', 'operator', ?2)",
     )
     .bind(password_hash)
-    .bind(robodog_ops_server::db::now())
+    .bind(robodog_ops_server::core::db::now())
     .execute(&state.db)
     .await
     .unwrap();
@@ -1248,7 +1248,7 @@ async fn dashboard_trend_and_timeline_use_live_data() {
         "INSERT INTO alerts (alert_code, level, content, status, occurred_at, created_at)
          VALUES ('AL-TREND-01', '警告', '趋势回归告警', '未处理', '2099-01-01 00:00:00', ?1)",
     )
-    .bind(robodog_ops_server::db::now())
+    .bind(robodog_ops_server::core::db::now())
     .execute(&state.db)
     .await
     .unwrap();
@@ -1503,7 +1503,7 @@ async fn dispatch_gate_explains_capability_busy_instead_of_blaming_remote() {
                  ?1, NULL, ?2)",
     )
     .bind(device_pk)
-    .bind(robodog_ops_server::db::now())
+    .bind(robodog_ops_server::core::db::now())
     .execute(&pool)
     .await
     .unwrap();
@@ -1853,7 +1853,7 @@ async fn task_call_dispatches_speak_to_the_device() {
 /// 重新定位的入参校验：坐标必须成对出现，heading 缺省按 0 度
 #[test]
 fn locate_request_requires_paired_coordinates() {
-    use robodog_ops_server::models::LocateRequest;
+    use robodog_ops_server::domain::models::LocateRequest;
 
     let full = LocateRequest {
         map_id: None,
@@ -2038,7 +2038,7 @@ mod control_plane_channel {
     use axum::extract::ws::{Message, WebSocketUpgrade};
     use axum::routing::get;
     use futures_util::{SinkExt, StreamExt};
-    use robodog_ops_server::control_plane;
+    use robodog_ops_server::device::control_plane;
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -2127,7 +2127,7 @@ mod control_plane_channel {
             device_connections: state.device_connections,
             command_results: state.command_results,
             video_hub: state.video_hub,
-            notifier: robodog_ops_server::notify::Notifier::disabled(),
+            notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
             agent_tunnel: Default::default(),
             phone_audio: Default::default(),
             ai_patrol: Default::default(),
@@ -2220,9 +2220,9 @@ mod zentai_service_token {
     use axum::extract::Multipart;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
-    use robodog_ops_server::config::Config;
-    use robodog_ops_server::ingest::{self, IngestMode, IngestRequest, ParkRef};
-    use robodog_ops_server::zentai::{self, DeviceUpsert};
+    use robodog_ops_server::core::config::Config;
+    use robodog_ops_server::maps::ingest::{self, IngestMode, IngestRequest, ParkRef};
+    use robodog_ops_server::device::zentai::{self, DeviceUpsert};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3091,7 +3091,7 @@ async fn legacy_route_coordinates_are_migrated_once() {
     )
     .await;
 
-    let converted = robodog_ops_server::coords::migrate_route_coordinates(&pool)
+    let converted = robodog_ops_server::domain::coords::migrate_route_coordinates(&pool)
         .await
         .unwrap();
     assert!(converted >= 1, "至少应迁移本条路线");
@@ -3120,7 +3120,7 @@ async fn legacy_route_coordinates_are_migrated_once() {
     assert!(distance < 30.0, "里程应按米重算，实际 {distance}");
 
     // 幂等：已带 coordFrame=map 的路线不再换算
-    let again = robodog_ops_server::coords::migrate_route_coordinates(&pool)
+    let again = robodog_ops_server::domain::coords::migrate_route_coordinates(&pool)
         .await
         .unwrap();
     assert_eq!(again, 0, "迁移必须幂等");
@@ -3129,8 +3129,8 @@ async fn legacy_route_coordinates_are_migrated_once() {
 /// 取一条任务（与 `handlers::tasks::TASK_SELECT` 同列），用于组装下发载荷。
 ///
 /// 走 `TaskRow`（持久化投影）再转 `Task`（对外形状），和服务端同一条路径。
-async fn fetch_task_row(pool: &sqlx::SqlitePool, id: i64) -> robodog_ops_server::models::Task {
-    let row: robodog_ops_server::models::TaskRow = sqlx::query_as(&format!(
+async fn fetch_task_row(pool: &sqlx::SqlitePool, id: i64) -> robodog_ops_server::domain::models::Task {
+    let row: robodog_ops_server::domain::models::TaskRow = sqlx::query_as(&format!(
         "{} WHERE t.id = ?1",
         robodog_ops_server::handlers::tasks::TASK_SELECT
     ))
@@ -3174,7 +3174,7 @@ async fn dispatch_payload_prefers_robot_map_dir() {
     .unwrap();
 
     let task = fetch_task_row(&pool, task_id).await;
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("坐标合法时应能组装载荷");
     let map = payload.map.expect("应带地图绑定");
@@ -3208,13 +3208,13 @@ async fn dispatch_payload_falls_back_to_synthetic_map_dir() {
     .unwrap();
 
     let task = fetch_task_row(&pool, task_id).await;
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .unwrap();
     let map = payload.map.unwrap();
     assert_eq!(
         map.map_dir,
-        robodog_ops_server::mapdir::synthetic_dir(&map_id)
+        robodog_ops_server::maps::mapdir::synthetic_dir(&map_id)
     );
 }
 
@@ -3401,7 +3401,7 @@ async fn task_end_action_drives_dispatch_payload() {
     assert_eq!(body["data"]["endTask"], "none");
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("应能组装载荷");
     assert_eq!(payload.end_task.as_deref(), Some("none"));
@@ -3424,7 +3424,7 @@ async fn task_end_action_drives_dispatch_payload() {
     assert!(body["data"]["endTask"].is_null());
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .unwrap();
     assert!(payload.end_task_mode.is_none(), "没配置就不应该下发");
@@ -3515,7 +3515,7 @@ async fn auto_heading_points_face_the_next_waypoint_in_the_payload() {
     let body = json_body(response).await;
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("应能组装载荷");
     let points = payload.route_data.as_ref().unwrap()["points"]
@@ -3623,7 +3623,7 @@ async fn task_light_night_only_reaches_dispatch_payload() {
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
     assert!(task.light_night_only);
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("应能组装载荷");
     assert!(
@@ -3645,7 +3645,7 @@ async fn task_light_night_only_reaches_dispatch_payload() {
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
     assert!(!task.light_night_only);
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .unwrap();
     assert!(!payload.light_night_only);
@@ -3743,7 +3743,7 @@ async fn plan_lights_reach_dispatch_payload_and_default_to_waypoint_actions() {
     let task_id = body["data"]["id"].as_i64().expect("应返回任务 id");
     let task = fetch_task_row(&pool, task_id).await;
     assert!(task.light_fill && !task.light_led);
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("应能组装载荷");
     assert!(
@@ -3792,7 +3792,7 @@ async fn plan_lights_reach_dispatch_payload_and_default_to_waypoint_actions() {
     .await;
     let task = fetch_task_row(&pool, task_id).await;
     assert!(task.light_fill && task.light_led, "没传的那盏保持原值");
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .unwrap();
     assert!(payload.light_fill && payload.light_led);
@@ -3858,7 +3858,7 @@ async fn plan_night_window_is_configurable_and_reaches_dispatch_payload() {
     let task = fetch_task_row(&pool, task_id).await;
     assert_eq!(task.light_night_start.as_deref(), Some("19:00"));
     assert_eq!(task.light_night_end.as_deref(), Some("06:00"));
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .expect("应能组装载荷");
     assert_eq!(payload.light_night_start.as_deref(), Some("19:00"));
@@ -3931,7 +3931,7 @@ async fn plan_night_window_is_configurable_and_reaches_dispatch_payload() {
     assert_eq!(status, StatusCode::OK);
     let task = fetch_task_row(&pool, task_id).await;
     assert!(task.light_night_start.is_none() && task.light_night_end.is_none());
-    let payload = robodog_ops_server::dispatch::build_dispatch_payload(&pool, &task)
+    let payload = robodog_ops_server::device::dispatch::build_dispatch_payload(&pool, &task)
         .await
         .unwrap();
     assert!(payload.light_night_start.is_none() && payload.light_night_end.is_none());
@@ -3975,7 +3975,7 @@ async fn map_source_ref_backfills_from_same_package_name() {
     .await
     .unwrap();
 
-    let filled = robodog_ops_server::mapdir::backfill_source_refs(&pool)
+    let filled = robodog_ops_server::maps::mapdir::backfill_source_refs(&pool)
         .await
         .unwrap();
     assert_eq!(filled, 1, "只应回填同名 zip 的那条");
@@ -3998,7 +3998,7 @@ async fn map_source_ref_backfills_from_same_package_name() {
     assert_eq!(model_ref, None, "model.zip 不是本体目录名");
 
     // 幂等
-    let again = robodog_ops_server::mapdir::backfill_source_refs(&pool)
+    let again = robodog_ops_server::maps::mapdir::backfill_source_refs(&pool)
         .await
         .unwrap();
     assert_eq!(again, 0);
@@ -4230,7 +4230,7 @@ async fn ingest_refresh_overwrites_existing_map_only_when_content_changes() {
     use axum::extract::Multipart;
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
-    use robodog_ops_server::ingest::sha256_hex;
+    use robodog_ops_server::maps::ingest::sha256_hex;
     use std::sync::Mutex as StdMutex;
 
     const TOKEN: &str = "test-service-token";
@@ -4310,7 +4310,7 @@ async fn ingest_refresh_overwrites_existing_map_only_when_content_changes() {
     config.zentai_base_url = Some(format!("http://{addr}"));
     let state = AppState {
         db: state.db,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config: Arc::new(config),
         device_connections: state.device_connections,
         command_results: state.command_results,
@@ -4485,7 +4485,7 @@ async fn ingest_state(
     config.zentai_base_url = Some(zentai_base.to_string());
     let state = AppState {
         db: state.db,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config: Arc::new(config),
         device_connections: state.device_connections,
         command_results: state.command_results,
@@ -5395,7 +5395,7 @@ async fn alert_auto_dispatches_to_duty_owner() {
     assert_eq!(status, StatusCode::OK, "建责任人失败: {staff}");
     let staff_id = staff["data"]["id"].as_i64().unwrap();
 
-    let today = robodog_ops_server::db::today();
+    let today = robodog_ops_server::core::db::today();
     let (status, shift) = send(post(
         "/api/shifts",
         format!(
@@ -5852,7 +5852,7 @@ officedocument.spreadsheetml.sheet\r\n\r\n"
     );
 
     // 4) 坏行只影响自己：重名跳过、状态不认识的报失败、好行照常入库
-    let sheet = robodog_ops_server::xlsx::Sheet {
+    let sheet = robodog_ops_server::support::xlsx::Sheet {
         name: "责任人".to_string(),
         headers: vec![
             "姓名".into(),
@@ -5878,7 +5878,7 @@ officedocument.spreadsheetml.sheet\r\n\r\n"
         .collect(),
         widths: vec![],
     };
-    let bytes = robodog_ops_server::xlsx::write_workbook(&[sheet]).expect("构造测试 xlsx 失败");
+    let bytes = robodog_ops_server::support::xlsx::write_workbook(&[sheet]).expect("构造测试 xlsx 失败");
     let request = upload(bytes, "staff2.xlsx");
     let (status, _, _, raw) = send(request).await;
     let body: Value = serde_json::from_slice(&raw).unwrap();

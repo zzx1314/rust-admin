@@ -257,7 +257,7 @@ const isTaskRecordAction = computed(
 /**
  * 当前动作是不是「语音播报」（航点动作 / 行进任务都算）。
  *
- * 与后端 `client/src/speak.rs::is_speak_action` 同规则：类型名含「语音/播报」，
+ * 与后端 `client/src/actions/speak.rs::is_speak_action` 同规则：类型名含「语音/播报」，
  * 但「静默通行」这类反义动作不算。
  */
 const isSpeakAction = computed(
@@ -2220,7 +2220,7 @@ function saveAction() {
         }
       : {}),
     // 灯光：航点动作 = 到点开 / 离开航点关；航段动作 = 起步开（离开起点航点）/ 走完这一段关
-    // （客户端的灯怎么收口见 `client/src/lights.rs` 的 `leave_point` / `keep_alive`）
+    // （客户端的灯怎么收口见 `client/src/actions/lights.rs` 的 `leave_point` / `keep_alive`）
     ...(actionForm.lightFill ? { lightFill: true } : {}),
     ...(actionForm.lightLed ? { lightLed: true } : {}),
     // 录像：航点录像写时长秒数，航段录像写切片长度（板端同样有上下限，这里是入口校验）

@@ -6,40 +6,29 @@
 //! - 单元测试（`#[cfg(test)]`）继续跟被测代码同文件，编译器在 release 下剔除；
 //! - 集成测试放在 `tests/`，像外部调用方一样通过 HTTP 路由验证接口契约。
 //!
-//! 目前 `tests/api_smoke.rs` 覆盖健康检查、鉴权与驾驶舱接口的冒烟路径。
+//! # 模块布局
+//!
+//! ```text
+//! src/
+//! ├── app.rs          路由装配 / AppState
+//! ├── core/           基础设施：配置、数据库、错误、鉴权、缓存、TLS、ID、状态
+//! ├── domain/         领域模型与纯计算：models、协议类型、坐标、路线几何、异常策略
+//! ├── maps/           地图领域：本体目录名、建图回传
+//! ├── device/         设备接入与任务运行时：WS 网关、下发、调度、Agent 隧道、中台对接
+//! ├── media/          媒体：实时视频、WHEP、背包、对讲、照片、录像
+//! ├── alert/          告警流与企业微信通知
+//! ├── ai_patrol/      航点到点 AI 识别（窗口 / 证据 / Agent 调用）
+//! ├── handlers/       HTTP 接口层（一个业务域一个子模块）
+//! └── support/        通用工具：Excel、责任人导入、默认数据播种
+//! ```
 
-pub mod agent_tunnel;
 pub mod ai_patrol;
-pub mod alert_flow;
+pub mod alert;
 pub mod app;
-pub mod auth;
-pub mod backpack;
-pub mod cache;
-pub mod config;
-pub mod control_plane;
-pub mod coords;
-pub mod db;
-pub mod dispatch;
-pub mod error;
-pub mod gateway;
-pub mod gateway_types;
-pub mod geo;
+pub mod core;
+pub mod device;
+pub mod domain;
 pub mod handlers;
-pub mod ids;
-pub mod ingest;
-pub mod mapdir;
-pub mod models;
-pub mod notify;
-pub mod phone_audio;
-pub mod photos;
-pub mod recordings;
-pub mod schedule;
-pub mod seed;
-pub mod staff_import;
-pub mod status;
-pub mod tls;
-pub mod video;
-pub mod waypoint;
-pub mod whep;
-pub mod xlsx;
-pub mod zentai;
+pub mod maps;
+pub mod media;
+pub mod support;

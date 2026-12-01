@@ -10,9 +10,9 @@
 //! 管理员 / 本地服务账号（没有中台归属）保持全局视角。
 
 use crate::app::AppState;
-use crate::auth::{self, Claims};
-use crate::error::{ApiResponse, AppError};
-use crate::models::{Alert, Device, Park, TaskEvent};
+use crate::core::auth::{self, Claims};
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{Alert, Device, Park, TaskEvent};
 use axum::Extension;
 use axum::Json;
 use axum::extract::State;

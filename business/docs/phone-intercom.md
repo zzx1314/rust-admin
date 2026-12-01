@@ -9,8 +9,8 @@
 | 在哪 | 文件 | 职责 |
 |---|---|---|
 | 页面 | `business/web/src/composables/usePhoneCall.ts`、`views/tasks/index.vue` | AudioWorklet 采集/播放 + 抖动缓冲，WS 连接与状态展示 |
-| 业务平台 | `business/server/src/phone_audio.rs` | 浏览器 WS 会话、一次一路、把帧转给客户端 |
-| 设备客户端 | `business/client/src/phone_relay.rs`（+`phone.rs`） | 本机当**板端 UDP 对端**，UDP ⇄ 设备 WS 双向搬运 |
+| 业务平台 | `business/server/src/media/phone_audio.rs` | 浏览器 WS 会话、一次一路、把帧转给客户端 |
+| 设备客户端 | `business/client/src/media/phone_relay.rs`（+`phone.rs`） | 本机当**板端 UDP 对端**，UDP ⇄ 设备 WS 双向搬运 |
 | 板端 Agent | `business/backpack_dashboard/backend/phone.py` | 严格的 IPv4/端口校验 + 写成聆思 FIFO 命令 |
 | 板端语音模块 | `asr.service`（厂商 `voice_call`） | 麦克风/喇叭 + 16kHz PCM 收发 |
 
@@ -49,7 +49,7 @@
 
 1. **地址白名单**：客户端当「对端」时把 `127.0.0.1:<本机端口>` 写进 `phone <ip> <port>`，
    而这条命令在板端是 shell `echo`。所以 `phone.py::normalize_peer` /
-   `client/src/phone.rs::normalize_peer` 都只认「点分十进制 IPv4 + 1~65535」，
+   `client/src/media/phone.rs::normalize_peer` 都只认「点分十进制 IPv4 + 1~65535」，
    不做 trim，带空格/换行一律拒。回归：`phone_selftest.py` 的注入用例、
    `client phone::tests::peer_must_be_a_plain_ipv4_with_a_real_port`。
 2. **收尾是硬要求**：任何退出路径都要 `phone stop`，否则板子停在 phone 模式

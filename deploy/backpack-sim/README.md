@@ -183,7 +183,7 @@ curl -s -XPOST 127.0.0.1:8000/api/sim/flush                                     
 - 企业微信群真推（默认被剥掉）、中台（:3000）联动。
 
 另外**任务派单到「航点 AI」的完整链路**还差一块：派单要求路线绑定的地图有真实 ROS 地图包
-（`business/server/src/coords.rs`、`dispatch.rs::check_route_data`），本模拟不造地图包，
+（`business/server/src/domain/coords.rs`、`dispatch.rs::check_route_data`），本模拟不造地图包，
 所以 `up` 起来后**手动**在路线编辑器里给地图基线发布一张真实地图、再给航点加「AI 识别」动作，
 才能看到平台真的下发 `ai_start`。只想验 Agent 侧，直接用上面的
 `detect/start(plan_id)` 或 `run.py smoke`。

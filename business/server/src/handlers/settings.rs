@@ -1,8 +1,8 @@
 use crate::app::AppState;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::models::{Setting, SettingItem};
-use crate::video;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{Setting, SettingItem};
+use crate::media::video;
 use axum::Json;
 use axum::extract::State;
 
@@ -65,8 +65,8 @@ pub async fn update_settings(
         }
         // 告警白名单：错项**当场拒收**。静默丢掉就等于「填了却不生效」，
         // 现场看到告警还在刷也查不出原因。
-        if item.setting_key == crate::alert_flow::IGNORE_CODES_SETTING {
-            let invalid = crate::alert_flow::invalid_code_tokens(&value);
+        if item.setting_key == crate::alert::alert_flow::IGNORE_CODES_SETTING {
+            let invalid = crate::alert::alert_flow::invalid_code_tokens(&value);
             if !invalid.is_empty() {
                 return Err(AppError::BadRequest(format!(
                     "告警白名单只能填本体故障码（纯数字），逗号分隔，如 12608,13440；

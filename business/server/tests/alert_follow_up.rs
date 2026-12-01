@@ -12,12 +12,12 @@
 //! 这些用例同时钉住 `alert_flow::on_alert` 返回的 `repeated` / `follow_up` 两个标志
 //! 和 `notify::alert_created` 的入队行为（用假 webhook 只验入队，不发外网）。
 
-use robodog_ops_server::alert_flow::CountChange;
+use robodog_ops_server::alert::alert_flow::CountChange;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::Notice;
-use robodog_ops_server::notify::Notifier;
-use robodog_ops_server::{alert_flow, db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::Notice;
+use robodog_ops_server::alert::notify::Notifier;
+use robodog_ops_server::{alert::alert_flow, core::db, device::gateway, support::seed};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -291,7 +291,7 @@ async fn ai_hit_is_pushed_on_the_structural_key_with_a_short_window() {
     let (state, mut rx, _temp) = test_state_with_webhook().await;
 
     insert_detect_alert(&state, "AL-RP-1", "0.81").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-RP-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-RP-1").await;
     let first = rx.try_recv().expect("第一条应入队");
     assert!(
         first.title.contains("已自动派单"),
@@ -310,7 +310,7 @@ async fn ai_hit_is_pushed_on_the_structural_key_with_a_short_window() {
 
     // 同一航点一分钟内的重复上报：告警照常入库并挂回原单，只是不再推第二条
     insert_detect_alert(&state, "AL-RP-2", "0.88").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-RP-2").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-RP-2").await;
     assert!(
         rx.try_recv().is_err(),
         "同一航点 1 分钟内的重复上报要合并（不刷屏）"
@@ -341,7 +341,7 @@ async fn device_fault_repeats_still_merge_inside_the_window() {
     }
 
     insert_fault(&state, device, "AL-FT-1", "12608").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-FT-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-FT-1").await;
     let first = rx.try_recv().expect("第一条故障告警要推");
     assert_eq!(
         first.dedupe_key, "alert:AL-FT-1",
@@ -352,7 +352,7 @@ async fn device_fault_repeats_still_merge_inside_the_window() {
 
     // 第二次（挂回原单）→ 换成「按工单」的键，仍要推一条（"第 2 次"）
     insert_fault(&state, device, "AL-FT-2", "12608").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-FT-2").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-FT-2").await;
     let second = rx.try_recv().expect("跟单第一条要推");
     assert!(
         second.dedupe_key.starts_with("alert-repeat:"),
@@ -362,7 +362,7 @@ async fn device_fault_repeats_still_merge_inside_the_window() {
 
     // 第三次（同一故障 90s 内再次）→ 被 5 分钟窗口合并
     insert_fault(&state, device, "AL-FT-3", "12608").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-FT-3").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-FT-3").await;
     assert!(
         rx.try_recv().is_err(),
         "90s 内同一个故障码连刷仍要合并成一条（机器人不会把群刷爆）"
@@ -381,11 +381,11 @@ async fn repeat_push_can_be_switched_off() {
     .expect("关掉重复推送开关失败");
 
     insert_detect_alert(&state, "AL-OFF-1", "0.81").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-OFF-1").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-OFF-1").await;
     assert!(rx.try_recv().is_ok(), "第一条仍要推");
 
     insert_detect_alert(&state, "AL-OFF-2", "0.83").await;
-    robodog_ops_server::notify::alert_created(&state.notify(), "AL-OFF-2").await;
+    robodog_ops_server::alert::notify::alert_created(&state.notify(), "AL-OFF-2").await;
     assert!(rx.try_recv().is_err(), "关掉开关后跟单不推（老口径）");
     assert_eq!(open_order_count(&state).await, 1);
 }

@@ -8,17 +8,17 @@
 //! - `file`：地图 `.zip` 包（必填）
 //! - `mapInfo`：`{ mapName, parkId, bind, mapType, remarks, source, sourceRef, mode }`
 //!
-//! `mode` 决定去重语义（见 [`crate::ingest::IngestMode`]）：
+//! `mode` 决定去重语义（见 [`crate::maps::ingest::IngestMode`]）：
 //! - `incremental`（默认）：命中 `sourceRef` 直接跳过，只补平台没有的图；
 //! - `refresh`：中台/控制台显式「同步地图」时用，内容指纹变了就原地覆盖中台
 //!   同一条 `dog_map`（`mapInfo.mapId`），内容没变仍然跳过。中台的不可变版本
 //!   （已发布 / 部分标定 / 已归档）会拒绝覆盖，错误原样带回同步报告。
 
 use crate::app::AppState;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::ingest::{self, IngestRequest};
-use crate::zentai;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::maps::ingest::{self, IngestRequest};
+use crate::device::zentai;
 use axum::Json;
 use axum::extract::{Multipart, State};
 use serde_json::{Value, json};

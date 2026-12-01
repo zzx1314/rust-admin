@@ -185,7 +185,7 @@ def dbm_to_signal_pct(dbm):
 def network_signal(snap=None):
     """当前联网信号：**WiFi 优先，未连 WiFi 时退回 4G CSQ**。
 
-    设备客户端（`business/client/src/signal.rs`）随心跳把它上报给业务平台，
+    设备客户端（`business/client/src/core/signal.rs`）随心跳把它上报给业务平台，
     「设备管理」的「信号」列就是这个值（0-100，优/良/中/差 80/60/40 分档）。
 
     只用**遥测快照**（5s 一轮）：不额外跑 `nmcli` 扫描、不读 AT 串口，

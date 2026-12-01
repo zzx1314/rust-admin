@@ -208,7 +208,7 @@ impl AiPatrol {
         // 板端媒体目录 / 固定帧数：中台参数配置是唯一真源（带 60s 缓存），
         // 客户端原样转给板端 Agent 决定「存哪、存几张」，「同步媒体」按同一目录回传。
         let media =
-            crate::zentai::media_capture_config(&state.config, &state.caches.media_config).await;
+            crate::device::zentai::media_capture_config(&state.config, &state.caches.media_config).await;
         let mut body = json!({
             "windowId": window_id,
             "action": if was_running { "config" } else { "start" },
@@ -241,7 +241,7 @@ impl AiPatrol {
             body["cams"] = json!(cameras);
             body["cam"] = json!(cameras[0]);
         }
-        if !crate::gateway::send_message_to_device(
+        if !crate::device::gateway::send_message_to_device(
             &state.device_connections,
             device_code,
             "ai_start",
@@ -335,7 +335,7 @@ impl AiPatrol {
         }
         // 客户端随检出带上来的命中帧（路径 + base64）：读不到图就只发卡片
         let image = payload.evidence_image.as_deref().and_then(|raw| {
-            match crate::notify::evidence_image(raw) {
+            match crate::alert::notify::evidence_image(raw) {
                 Ok(image) => Some(image),
                 Err(error) => {
                     warn!("AI 识别：客户端上报的检出证据图不可用，只发卡片: {error}");
@@ -463,7 +463,7 @@ impl AiPatrol {
         let found = payload.found_count.unwrap_or(0).max(0);
         // 客户端随告警带上来的证据图（base64）；校验不过就只发卡片
         let image = payload.evidence_image.as_deref().and_then(|raw| {
-            match crate::notify::evidence_image(raw) {
+            match crate::alert::notify::evidence_image(raw) {
                 Ok(image) => Some(image),
                 Err(error) => {
                     warn!("AI 识别：客户端上报的证据图不可用，只发卡片: {error}");
@@ -478,7 +478,7 @@ impl AiPatrol {
     ///
     /// 数量任务默认只有「不一致」才出声（[`record_count_alert`]）；有的现场想把
     /// 「这轮核对上了」也留在群里，动作里勾了 `notifyWhenCountOk` 才走到这里。
-    /// 这类消息不是告警：不落 `alerts`、不派单、不建工单（见 [`crate::notify::count_matched`]）。
+    /// 这类消息不是告警：不落 `alerts`、不派单、不建工单（见 [`crate::alert::notify::count_matched`]）。
     pub async fn on_client_count(
         &self,
         state: &AppState,
@@ -541,7 +541,7 @@ impl AiPatrol {
             return;
         }
         let image = payload.evidence_image.as_deref().and_then(|raw| {
-            match crate::notify::evidence_image(raw) {
+            match crate::alert::notify::evidence_image(raw) {
                 Ok(image) => Some(image),
                 Err(error) => {
                     warn!("AI 识别：数量一致通知的证据图不可用，只发卡片: {error}");
@@ -568,7 +568,7 @@ impl AiPatrol {
         payload: &AiEvidencePayload,
     ) {
         let Some(image) = payload.evidence_image.as_deref().and_then(|raw| {
-            match crate::notify::evidence_image(raw) {
+            match crate::alert::notify::evidence_image(raw) {
                 Ok(image) => Some(image),
                 Err(error) => {
                     warn!("AI 识别：补发的证据图不可用，跳过: {error}");
@@ -597,6 +597,6 @@ impl AiPatrol {
             payload.point_index,
             payload.evidence.trim()
         );
-        crate::notify::alert_evidence(&state.notify(), &alert_code, image).await;
+        crate::alert::notify::alert_evidence(&state.notify(), &alert_code, image).await;
     }
 }

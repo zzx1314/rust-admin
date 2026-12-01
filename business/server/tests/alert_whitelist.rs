@@ -15,9 +15,9 @@
 
 use futures_util::SinkExt;
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::Notifier;
-use robodog_ops_server::{alert_flow, db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::Notifier;
+use robodog_ops_server::{alert::alert_flow, core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -45,7 +45,7 @@ impl Drop for TempDb {
 /// 有 webhook 但**不启动消费端**：只看「入没入队」，不发外网。
 async fn build_state() -> (
     AppState,
-    mpsc::Receiver<robodog_ops_server::notify::Notice>,
+    mpsc::Receiver<robodog_ops_server::alert::notify::Notice>,
     TempDb,
 ) {
     let dir = std::env::temp_dir().join(format!(

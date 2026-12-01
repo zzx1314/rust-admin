@@ -145,7 +145,7 @@ pub async fn create_shift(
 
     ensure_slot_free(&state, &shift_date, &slot, &owner_name, None).await?;
 
-    let next_id = crate::ids::next_id(&state.db, "shifts", "shifts").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "shifts", "shifts").await?;
     let shift_code = format!("SH-{next_id:03}");
     let timestamp = now();
     let result = sqlx::query(
@@ -277,7 +277,7 @@ pub async fn duplicate_shift(
     // 同一个人同一天同一班次只能一条：拖重了就直接说清是谁冲突
     ensure_slot_free(&state, &shift_date, &slot, &source.owner_name, None).await?;
 
-    let next_id = crate::ids::next_id(&state.db, "shifts", "shifts").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "shifts", "shifts").await?;
     let timestamp = now();
     let result = sqlx::query(
         "INSERT INTO shifts (shift_code, shift_date, slot, time_range, staff_id, owner_name,

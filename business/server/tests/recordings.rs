@@ -11,8 +11,8 @@
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -89,7 +89,7 @@ async fn test_state() -> (AppState, TempDir) {
 
     let state = AppState {
         db: pool,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config,
         device_connections: gateway::new_device_connections(),
         command_results: gateway::new_command_result_waiters(),

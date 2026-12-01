@@ -8,7 +8,7 @@ use super::*;
 /* ------------------------------- 纯函数 ------------------------------- */
 
 pub(crate) fn is_terminal_status(status: &str) -> bool {
-    crate::status::is_terminal(status)
+    crate::core::status::is_terminal(status)
 }
 
 pub(crate) fn is_arrival_stage(stage: &str) -> bool {

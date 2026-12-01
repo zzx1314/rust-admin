@@ -5,9 +5,9 @@
 | 在哪 | 文件 | 职责 |
 |---|---|---|
 | 平台编辑器 | `business/web/src/views/routes/index.vue`（`isPhotoAction` 那一段） | 配抓拍源 + 张数 |
-| 设备客户端 | `business/client/src/photo.rs` | 跟 5009 到点抓拍、任务收尾回传 |
+| 设备客户端 | `business/client/src/actions/photo.rs` | 跟 5009 到点抓拍、任务收尾回传 |
 | 板端 Agent | `business/backpack_dashboard/backend/photo.py` | ffmpeg 从本机 mediamtx 抓 JPEG、落盘、清单、删除 |
-| 平台服务端 | `business/server/src/photos.rs` | 入库（`task_photos`）、任务详情列表、原图、留存清理 |
+| 平台服务端 | `business/server/src/media/photos.rs` | 入库（`task_photos`）、任务详情列表、原图、留存清理 |
 
 ---
 
@@ -85,11 +85,11 @@ routeData.points[i].actions[] = 可见光拍照（photoCamera / photoFrames）
 | `web/src/api/types.ts` | `RoutePointAction.photoCamera` / `photoFrames`、`TaskPhoto` |
 | `web/src/api/ops.ts` | `photoApi.list / blob / remove` |
 | `web/src/views/tasks/index.vue` | 「任务照片」网格（按需加载缩略图）+ 大图弹窗（下载 / 删除） |
-| `client/src/photo.rs` | `parse_photo_plan`、`Photographer::{start_task, point_arrived, finish_task, sync_pending}` |
-| `client/src/pump.rs` | 5009 到点 / 终态两处调用（与 AI、灯光、录像、播报同一处收口） |
+| `client/src/actions/photo.rs` | `parse_photo_plan`、`Photographer::{start_task, point_arrived, finish_task, sync_pending}` |
+| `client/src/task/pump.rs` | 5009 到点 / 终态两处调用（与 AI、灯光、录像、播报同一处收口） |
 | `client/src/handlers/{task,control}.rs` | 下发时 `start_task`、本地收尾 / 取消时 `finish_task` |
-| `client/src/config.rs` | `--no-photo` / `ROBODOG_PHOTO_ENABLED=0` |
-| `server/src/photos.rs` | `POST /api/photos/ingest`、`GET /api/tasks/{id}/photos`、`GET /api/photos/{id}/file[?download=1]`、`DELETE /api/photos/{id}`、`sweep_expired` |
+| `client/src/core/config.rs` | `--no-photo` / `ROBODOG_PHOTO_ENABLED=0` |
+| `server/src/media/photos.rs` | `POST /api/photos/ingest`、`GET /api/tasks/{id}/photos`、`GET /api/photos/{id}/file[?download=1]`、`DELETE /api/photos/{id}`、`sweep_expired` |
 | `server/migrations/035_task_photos.sql` | `task_photos` 表（`sha256` 唯一 = 重传去重） |
 | `backpack_dashboard/backend/photo.py` | `capture` / `list_files` / `delete` / `status` / `sweep` |
 | `deploy/backpack-sim/mock_agent.py` | 同四个接口的模拟实现（`/api/sim/state` 里的 `photo`） |

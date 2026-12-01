@@ -5,7 +5,7 @@
 | 在哪 | 文件 | 职责 |
 |---|---|---|
 | 平台编辑器 | `business/web/src/views/routes/index.vue`（`isSpeakAction` 一段） | 配话术 + 循环时长，按板端白名单校验 |
-| 设备客户端 | `business/client/src/speak.rs` | 跟 5009 状态机起停（到点 / 起步 / 走完整段 / 终态） |
+| 设备客户端 | `business/client/src/actions/speak.rs` | 跟 5009 状态机起停（到点 / 起步 / 走完整段 / 终态） |
 | 板端 Agent | `business/backpack_dashboard/backend/speak.py` | 写聆思命令 FIFO（`call 0/1 <内容>` / `call stop`） |
 
 ---
@@ -41,7 +41,7 @@
 ```text
 路线动作 speakText / speakSeconds
   → task_dispatch 的 routeData（原样下发，服务端不加工）
-    → 设备客户端（5009 状态机，`client/src/speak.rs`）
+    → 设备客户端（5009 状态机，`client/src/actions/speak.rs`）
         航点播报到点 / 航段播报起步（离开起点航点）: POST 板端 /api/speak {..., scope}
         航点播报离开航点 / 航段播报到达下一个航点 / 终态 / 取消: POST 板端 /api/speak/stop {reason}
       → 板端 Agent（`speak.py`）
@@ -131,10 +131,10 @@ web 任务详情「呼叫」
 | `web/src/views/routes/index.vue` | `isSpeakAction`、`actionSpeakLabel`、对话框「播报内容 / 循环播报时长」 |
 | `web/src/views/tasks/index.vue` | 任务详情「远程呼叫（喊话）」`sendCall` / `stopCall` |
 | `web/src/api/types.ts` | `RoutePointAction.speakText` / `speakSeconds`、`DeviceCommandResult` |
-| `client/src/speak.rs` | `parse_speak_plan`、`sanitize_text`、`Speaker::{start_task, point_arrived, leave_point, finish_task}`、`manual_call` / `manual_stop` |
-| `client/src/pump.rs` | 5009 到点 / 离开 / 终态三处调用（与 AI、灯光、录像同一处收口） |
+| `client/src/actions/speak.rs` | `parse_speak_plan`、`sanitize_text`、`Speaker::{start_task, point_arrived, leave_point, finish_task}`、`manual_call` / `manual_stop` |
+| `client/src/task/pump.rs` | 5009 到点 / 离开 / 终态三处调用（与 AI、灯光、录像同一处收口） |
 | `client/src/handlers/command.rs` | 下发时 `start_task`、本地任务收尾 / 取消时 `finish_task`；`呼叫` / `停止呼叫` 指令 |
-| `client/src/config.rs` | `--no-speak` / `ROBODOG_SPEAK_ENABLED=0` |
+| `client/src/core/config.rs` | `--no-speak` / `ROBODOG_SPEAK_ENABLED=0` |
 | `backpack_dashboard/backend/speak.py` | `normalize` / `start` / `stop` / `status` + 看门狗（`manual=true` = 人工呼叫） |
 | `backpack_dashboard/backend/agent.py` | `POST /api/speak`、`POST /api/speak/call`、`POST /api/speak/stop`、`GET /api/speak/status` |
 | `deploy/backpack-sim/mock_agent.py` | 同四个接口的模拟实现（`/api/sim/state` 里也能看到） |

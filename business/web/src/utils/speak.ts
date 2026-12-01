@@ -5,7 +5,7 @@
  *
  * ```text
  * 板端固件      backpack_dashboard/backend/speak.py::normalize
- * 设备客户端    client/src/speak.rs::sanitize_text
+ * 设备客户端    client/src/actions/speak.rs::sanitize_text
  * 平台前端      这里（路线编辑器「语音播报」+ 任务详情「呼叫」共用）
  * ```
  *

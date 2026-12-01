@@ -230,7 +230,7 @@ export function isAutoHeading(point: RoutePoint): boolean {
 /**
  * 航点 `index` 在自动模式下应使用的偏航角（度）；算不出来（点重合 / 只有一个点）返回 `null`。
  *
- * 规则与 `business/server/src/geo.rs::auto_heading` 完全一致：
+ * 规则与 `business/server/src/domain/geo.rs::auto_heading` 完全一致：
  * - 有下一个航点 → 面向下一个航点（顺着航线往前走）；
  * - 闭环的最后一个点 → 面向首点（返航起点）；
  * - 开放路线（往返 / 单向）的最后一个点 → 没有「下一个」，保持进站方向（上一段）。

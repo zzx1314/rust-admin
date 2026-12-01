@@ -255,7 +255,7 @@ fn wait_task_count(dwell: i64) -> usize // ceil(dwell / 2)，dwell<=0 → 0
 
 ### 5.6 航点到点 AI 识别（已落地，2026-11-15；2026-11-16 加客户端代调）
 
-决策逻辑在 `business/server/src/ai_patrol.rs`，**调用方有两种**（`[backpack] point_ai`
+决策逻辑在 `business/server/src/ai_patrol/`，**调用方有两种**（`[backpack] point_ai`
 / `ROBODOG_POINT_AI` = `auto`(默认) / `client` / `server`）：
 
 ```text
@@ -522,7 +522,7 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
   用 `stop()` 会把刚开的航段窗口掐掉、还会清掉「已请求」让同一段被反复上报。
 
 **回归**：`business/client/src/ai_patrol/tests.rs::ai_legs_read_from_route_data`、
-`business/client/src/pump.rs::leg_ai_opens_on_departure_not_on_arrival`、
+`business/client/src/task/pump.rs::leg_ai_opens_on_departure_not_on_arrival`、
 `business/client/src/ai_patrol/agent_flow.rs::leg_window_starts_with_the_plan_without_the_settle_round_trip`、
 `business/server/tests/ai_client_mode.rs::leg_window_survives_travel_and_settles_at_the_next_point` /
 `replacing_a_leg_window_settles_its_count_conclusion`。

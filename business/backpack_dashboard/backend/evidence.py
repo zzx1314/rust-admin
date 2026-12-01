@@ -182,7 +182,7 @@ def media_root(root=None):
 def media_plan_dir(plan_id, point_index=None, root=None):
     """媒体归档目录：<MEDIA_DATA_DIR>/<plan_id>/pt<航点下标>/。
 
-    客户端「同步媒体」按同一布局扫描（见 `business/client/src/media_sync.rs`），
+    客户端「同步媒体」按同一布局扫描（见 `business/client/src/media/media_sync.rs`），
     改这里要同步改它和 `deploy/backpack-sim/mock_agent.py`。
     """
     return _point_dir(os.path.join(media_root(root), _safe_job_id(plan_id)),

@@ -1,30 +1,29 @@
 //! 任务下发：按 `task_dispatch` 载荷建图 / 巡检 / 回充。
 
-use crate::ai_patrol::AiPatrol;
-use crate::ai_patrol::parse_ai_legs;
-use crate::ai_patrol::parse_ai_points;
-use crate::dispatch;
-use crate::lights;
-use crate::locate::LOCATE_ATTEMPTS;
-use crate::locate::ensure_localized;
-use crate::locate::parse_initial_pose;
+use crate::actions::ai_patrol::AiPatrol;
+use crate::actions::ai_patrol::parse_ai_legs;
+use crate::actions::ai_patrol::parse_ai_points;
+use crate::task::dispatch;
+use crate::actions::lights;
+use crate::body::locate::LOCATE_ATTEMPTS;
+use crate::body::locate::ensure_localized;
+use crate::body::locate::parse_initial_pose;
 use crate::maps::clear_local_runner;
 use crate::maps::is_current_runner;
-use crate::photo::Photographer;
-use crate::photo::parse_photo_plan;
-use crate::record::{Recorder, parse_record_plan};
-use crate::report::report_abnormal;
-use crate::report::report_progress;
-use crate::speak::Speaker;
-use crate::speak::parse_speak_plan;
-use crate::state::ActiveTask;
-use crate::state::RobotState;
-use crate::state::Shared;
-use crate::state::bind_nav_task;
-use crate::state::clear_active_task;
-use crate::state::clear_active_task_if;
-use crate::wire::WsMessage;
-use crate::zhpro;
+use crate::actions::photo::Photographer;
+use crate::actions::photo::parse_photo_plan;
+use crate::actions::record::{Recorder, parse_record_plan};
+use crate::task::report::report_abnormal;
+use crate::task::report::report_progress;
+use crate::actions::speak::Speaker;
+use crate::actions::speak::parse_speak_plan;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::task::state::bind_nav_task;
+use crate::task::state::clear_active_task;
+use crate::task::state::clear_active_task_if;
+use crate::net::wire::WsMessage;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
@@ -33,8 +32,8 @@ use dispatch::parse_flight_plan;
 use dispatch::parse_map_binding;
 use lights::PointLights;
 use lights::parse_light_points;
-use robodog_device_client::config::Config;
-use robodog_device_client::config::RoadNetworkMode;
+use robodog_device_client::core::config::Config;
+use robodog_device_client::core::config::RoadNetworkMode;
 use serde_json::Value;
 use serde_json::json;
 use std::sync::Arc;
@@ -43,10 +42,10 @@ use tokio::sync::mpsc;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
-use zhpro::mapping::MapManager;
-use zhpro::route::Control;
+use crate::zhpro::mapping::MapManager;
+use crate::zhpro::route::Control;
 
-use zhpro::protocol::*;
+use crate::zhpro::protocol::*;
 
 /// `ctrl_source = 3` 的等待窗口与轮询步长（见 [`wait_only_ctrl_preempt`]）
 const CTRL_PREEMPT_GRACE: Duration = Duration::from_secs(5);
@@ -331,8 +330,8 @@ pub(crate) async fn dispatch(
             let session = Arc::new(MappingSession::new(client.clone()));
             *local_mapping.lock().await = Some(session.clone());
             let kind = match config.map_kind.as_str() {
-                "indoor" => zhpro::protocol::MappingType::Indoor,
-                _ => zhpro::protocol::MappingType::Outdoor,
+                "indoor" => crate::zhpro::protocol::MappingType::Indoor,
+                _ => crate::zhpro::protocol::MappingType::Outdoor,
             };
             match session.start(&task_name, kind).await {
                 Ok(task_id) => {
@@ -545,7 +544,7 @@ pub(crate) async fn dispatch(
                 "机器人地图就绪: {} 目录={} 路网={} 回充点={}",
                 plan.map_id, robot_map.map_id, robot_map.route_exist, robot_map.charge_point_exist
             );
-            if plan.end_task() == zhpro::route::EndTask::ReturnToCharge
+            if plan.end_task() == crate::zhpro::route::EndTask::ReturnToCharge
                 && !robot_map.charge_point_exist
             {
                 // 官方 App 在 charge_point_exist=false 时直接置灰返充入口；
@@ -608,7 +607,7 @@ pub(crate) async fn dispatch(
             // 巡检（kind=4）由本体自己走 `load_localization_map` + `capture_origin_pose`，
             // 这里保留一次起步前定位守卫：地图不在本体上 / 载的不是这张图 / 定位丢失时
             // **自动**载图重定位，无需人工点「重新定位」。
-            if let Err(e) = zhpro::teleop::enter_navigation_mode(&client).await {
+            if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(&client).await {
                 warn!("任务 {task_code} 切导航模式失败（继续尝试，但本体可能拒任务）: {e}");
             }
             let map_path = plan.resolve_map_path(&config.map_root);
@@ -744,7 +743,7 @@ pub(crate) async fn dispatch(
                 // 定位类失败：只发一条带 `failureKind` 的异常上报，平台据此按计划级
                 // 「定位重试」预算自动从断点重派（见服务端
                 // `gateway::tasks::is_localization_failure`）。老平台忽略这个字段。
-                if status == "异常" && zhpro::route::is_localization_failure(&message) {
+                if status == "异常" && crate::zhpro::route::is_localization_failure(&message) {
                     report_abnormal(
                         &out,
                         &code,

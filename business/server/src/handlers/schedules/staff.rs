@@ -34,7 +34,7 @@ pub async fn create_staff(
     if name.is_empty() {
         return Err(AppError::BadRequest("责任人姓名不能为空".to_string()));
     }
-    let next_id = crate::ids::next_id(&state.db, "staff", "staff").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "staff", "staff").await?;
     let staff_code = payload
         .staff_code
         .filter(|value| !value.trim().is_empty())
@@ -127,7 +127,7 @@ pub async fn delete_staff(
     let upcoming: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM shifts WHERE staff_id = ?1 AND shift_date >= ?2")
             .bind(id)
-            .bind(crate::db::today())
+            .bind(crate::core::db::today())
             .fetch_one(&state.db)
             .await?;
     let open_orders: i64 = sqlx::query_scalar(
@@ -167,10 +167,10 @@ pub async fn delete_staff(
 /// 模板里两张表：`责任人`（表头 + 列宽 + 冻结首行，由用户填）与 `填写说明`。
 /// 中文文件名同时给 `filename`（老浏览器）与 `filename*`（RFC 5987）。
 pub async fn staff_import_template() -> Result<Response, AppError> {
-    let bytes = crate::staff_import::template().map_err(AppError::Internal)?;
+    let bytes = crate::support::staff_import::template().map_err(AppError::Internal)?;
     let disposition = format!(
         "attachment; filename=\"staff-import-template.xlsx\"; filename*=UTF-8''{}",
-        urlencoding::encode(crate::staff_import::TEMPLATE_FILENAME)
+        urlencoding::encode(crate::support::staff_import::TEMPLATE_FILENAME)
     );
     Response::builder()
         .status(StatusCode::OK)
@@ -220,14 +220,14 @@ pub async fn import_staff(
             "只支持 .xlsx（Excel 2007 及以上）；旧版 .xls 请先另存为 .xlsx".to_string(),
         ));
     }
-    if bytes.len() > crate::staff_import::MAX_FILE_BYTES {
+    if bytes.len() > crate::support::staff_import::MAX_FILE_BYTES {
         return Err(AppError::BadRequest(format!(
             "文件超过 {}MB，请拆分后再导入",
-            crate::staff_import::MAX_FILE_BYTES / 1024 / 1024
+            crate::support::staff_import::MAX_FILE_BYTES / 1024 / 1024
         )));
     }
 
-    let outcome = crate::staff_import::parse_workbook(&bytes).map_err(AppError::BadRequest)?;
+    let outcome = crate::support::staff_import::parse_workbook(&bytes).map_err(AppError::BadRequest)?;
     if outcome.total() == 0 {
         return Err(AppError::BadRequest(
             "文件里没有可导入的数据行：表头下面至少要填一行".to_string(),
@@ -360,7 +360,7 @@ pub async fn import_staff(
 /// 导入时给新责任人分配的编号：跟着分配器走（与手动新增一致），
 /// 遇到已被手填占用的编号就往后顺延。
 pub(crate) async fn allocate_staff_code(state: &AppState) -> Result<String, AppError> {
-    let mut next = crate::ids::next_id(&state.db, "staff", "staff").await?;
+    let mut next = crate::core::ids::next_id(&state.db, "staff", "staff").await?;
     loop {
         let code = format!("EMP-{next:02}");
         let taken: Option<i64> = sqlx::query_scalar("SELECT id FROM staff WHERE staff_code = ?1")

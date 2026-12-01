@@ -1,9 +1,9 @@
 use crate::app::AppState;
-use crate::auth::Claims;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::geo::{nearest_neighbor_order, route_metrics};
-use crate::models::{Route, RouteQuery, RouteRequest};
+use crate::core::auth::Claims;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::geo::{nearest_neighbor_order, route_metrics};
+use crate::domain::models::{Route, RouteQuery, RouteRequest};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -78,7 +78,7 @@ pub async fn create_route(
     if payload.route_name.trim().is_empty() {
         return Err(AppError::BadRequest("路线名称不能为空".to_string()));
     }
-    let next_id = crate::ids::next_id(&state.db, "routes", "routes").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "routes", "routes").await?;
     let route_code = payload
         .route_code
         .filter(|value| !value.trim().is_empty())
@@ -90,9 +90,9 @@ pub async fn create_route(
         .unwrap_or_else(|| empty_route_data(&loop_mode));
     // 自动朝向（`headingMode = auto`）落库前先按几何算好，库里存的 `heading`
     // 就是实际下发值；缺省 / 手动点位原样保留。
-    crate::geo::apply_auto_headings(&mut route_data);
+    crate::domain::geo::apply_auto_headings(&mut route_data);
     // 航点异常策略归一成三个规范值（老数据里有「中止路线」「重试3次」这类写法）
-    crate::waypoint::normalize_on_fail(&mut route_data);
+    crate::domain::waypoint::normalize_on_fail(&mut route_data);
     let metrics = route_metrics(&route_data, speed);
     let timestamp = now();
     let map = resolve_route_map(&state, payload.park_id, payload.map_version_id.as_deref()).await?;
@@ -147,9 +147,9 @@ pub async fn update_route(
         .or_else(|| existing.route_data.as_deref().map(parse_route_data))
         .unwrap_or_else(|| empty_route_data(&loop_mode));
     // 同上：拖点 / 改下一个航点之后，自动朝向要跟着重算
-    crate::geo::apply_auto_headings(&mut route_data);
+    crate::domain::geo::apply_auto_headings(&mut route_data);
     // 航点异常策略归一成三个规范值（老数据里有「中止路线」「重试3次」这类写法）
-    crate::waypoint::normalize_on_fail(&mut route_data);
+    crate::domain::waypoint::normalize_on_fail(&mut route_data);
     let metrics = route_metrics(&route_data, speed);
     let park_id = payload.park_id.or(existing.park_id);
     let map_version_id = if let Some(requested) = payload.map_version_id.as_deref() {
@@ -271,16 +271,16 @@ pub async fn validate_route(
         .unwrap_or(false);
 
     // 坐标语义与地图范围：智航 5000 的 goals 是地图米制，画布像素 / 示意坐标不能下发
-    let frame = crate::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
-    let map_frame_ok = crate::coords::is_map_frame(&data) && !frame.schematic;
-    let outside = crate::coords::points_outside(&data, &frame);
+    let frame = crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
+    let map_frame_ok = crate::domain::coords::is_map_frame(&data) && !frame.schematic;
+    let outside = crate::domain::coords::points_outside(&data, &frame);
     let bounds_ok = map_frame_ok && outside.is_empty();
-    let bounds_description = if !crate::coords::is_map_frame(&data) {
+    let bounds_description = if !crate::domain::coords::is_map_frame(&data) {
         "航点仍是画布像素坐标（缺 coordFrame=map），请在编辑器里重新保存一次".to_string()
     } else if frame.schematic {
         format!(
             "绑定的地图没有真实 ROS 地图包，按 {:.1} m/px 的示意坐标系估算，不能下发",
-            crate::coords::SCHEMATIC_RESOLUTION
+            crate::domain::coords::SCHEMATIC_RESOLUTION
         )
     } else if outside.is_empty() {
         let (min_x, min_y, max_x, max_y) = frame.extents();
@@ -425,8 +425,8 @@ pub async fn publish_route(
         .as_deref()
         .map(parse_route_data)
         .unwrap_or_else(|| empty_route_data(&route.loop_mode));
-    let frame = crate::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
-    if !crate::coords::is_map_frame(&data) {
+    let frame = crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
+    if !crate::domain::coords::is_map_frame(&data) {
         return Err(AppError::BadRequest(
             "航点还是画布像素坐标（缺 coordFrame=map），不能发布；请在编辑器里重新保存一次完成米制换算"
                 .to_string(),
@@ -438,7 +438,7 @@ pub async fn publish_route(
                 .to_string(),
         ));
     }
-    if let Some((index, x, y)) = crate::coords::points_outside(&data, &frame).first() {
+    if let Some((index, x, y)) = crate::domain::coords::points_outside(&data, &frame).first() {
         return Err(AppError::BadRequest(format!(
             "第 {index} 个航点 ({x:.2}, {y:.2}) 超出地图范围，不能发布"
         )));
@@ -579,8 +579,8 @@ pub async fn optimize_route(
     let mut optimized = nearest_neighbor_order(&data)
         .ok_or_else(|| AppError::BadRequest("航点不足 3 个，无需优化".to_string()))?;
     // 重排会改变「下一个航点」，自动朝向必须跟着重算（否则狗到点还按旧方向转头）
-    crate::geo::apply_auto_headings(&mut optimized);
-    crate::waypoint::normalize_on_fail(&mut optimized);
+    crate::domain::geo::apply_auto_headings(&mut optimized);
+    crate::domain::waypoint::normalize_on_fail(&mut optimized);
     let metrics = route_metrics(&optimized, route.default_speed);
     sqlx::query(
         "UPDATE routes SET route_data = ?1, point_count = ?2, distance_m = ?3,

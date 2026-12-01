@@ -20,7 +20,7 @@ import AppIcon from "./AppIcon.vue";
  *
  * - 实时视频页的「平台中继」、设备管理 / 计划管理的前置摄像头（`FrontCameraVideo.vue`）
  *   在跨网段 / 公网入口时都走这里；
- * - 板端 relay 常驻推流，服务端按需下发 `video_start` / `video_stop`（见 `server/src/video.rs`）；
+ * - 板端 relay 常驻推流，服务端按需下发 `video_start` / `video_stop`（见 `server/src/media/video.rs`）；
  * - 平台只有一个进程：WHEP 信令同源反代，**媒体不过后端**（浏览器 ⇄ mediamtx UDP 8189）。
  *
  * 设备档案里的 RTSP / HLS 地址已不再播放（2026-11-18 起统一到背包前置 `dogcam`）；

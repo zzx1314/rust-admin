@@ -120,7 +120,7 @@ pub async fn copy_shifts(
 
         // 取号也走事务里的同一条连接：用池子取号会拿另一条连接，
         // 事务已持有写锁时直接 `SQLITE_BUSY`。
-        let shift_code = crate::ids::next_id_on(&mut tx, "shifts", "shifts").await?;
+        let shift_code = crate::core::ids::next_id_on(&mut tx, "shifts", "shifts").await?;
         sqlx::query(
             "INSERT INTO shifts (shift_code, shift_date, slot, time_range, staff_id, owner_name,
                 park_id, zone_id, task_id, task_name, status, note, created_at, updated_at,

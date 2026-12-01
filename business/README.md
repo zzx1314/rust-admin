@@ -17,34 +17,33 @@ business/
 ├── docs/                          # 接入与设计文档（背包视频、客户端协议、企微告警）
 ├── server/                        # 独立 Rust 服务（axum + sqlx + SQLite）
 │   ├── src/
-│   │   ├── auth.rs                # JWT 登录、鉴权中间件
-│   │   ├── db.rs                  # 连接池、SQL 迁移
-│   │   ├── seed.rs                # 默认管理员与演示数据
-│   │   ├── geo.rs                 # 路线里程/耗时/耗电计算、顺序优化
-│   │   ├── gateway.rs             # 设备 WebSocket 网关（注册/心跳/下发/控制）
-│   │   ├── gateway_types.rs       # 网关消息协议类型
-│   │   ├── dispatch.rs            # 任务下发载荷组装（地图绑定/速度/结束动作）
-│   │   ├── ai_patrol.rs           # 航点到点 AI 识别（算场景/阈值 → 直连或经客户端调 Agent → 写告警）
-│   │   ├── notify.rs              # 企业微信告警推送（去重/限流/截断/重试）
-│   │   ├── handlers/              # 园区、区域、设备、任务、路线、排班、工单、告警、设置、驾驶舱
-│   │   └── app.rs                 # 路由装配、CORS、静态资源
+│   │   ├── main.rs                # 进程装配（读配置 → 连库 → 迁移 → 播种 → 监听）
+│   │   ├── lib.rs                 # 模块总览（按下面的分组导出）
+│   │   ├── app.rs                 # 路由装配、AppState、CORS、静态资源
+│   │   ├── core/                  # 基础设施：配置 / 数据库 / 错误 / 鉴权 / 缓存 / TLS / ID / 状态
+│   │   ├── domain/                # 领域模型与纯计算：models、网关协议、坐标、路线几何、异常策略
+│   │   ├── maps/                  # 地图领域：本体目录名解析、建图回传
+│   │   ├── device/                # 设备接入与任务运行时：WS 网关 / 下发 / 调度 / Agent 隧道 / 中台对接
+│   │   ├── media/                 # 媒体：实时视频、WHEP、背包页、对讲、照片、录像
+│   │   ├── alert/                 # 告警流（自动建单/去重）+ 企业微信通知（限流/重试）
+│   │   ├── ai_patrol/             # 航点到点 AI 识别（窗口 / 证据 / Agent 调用）
+│   │   ├── handlers/              # HTTP 接口层：园区、区域、设备、任务、路线、排班、工单、告警、设置、驾驶舱
+│   │   └── support/               # 通用工具：Excel 读写、责任人导入、默认数据播种
 │   ├── migrations/                # 001 建表 / 002 地图基线 / … / 020 排班与工单 / 023 自定义班次
 │   ├── seed/routes.json           # 演示路线（航点/航段/动作）
 │   └── data/robodog.db            # 运行时生成，删除后自动重建并重新播种
 ├── client/                        # 设备客户端：业务协议 + 智航 Pro 本体驱动
 │   ├── src/main.rs                # 只做进程装配（配置 → 日志 → 连本体 → 连业务）
-│   ├── src/session.rs             # 业务连接主循环：注册/心跳/进度/事件定时器
-│   ├── src/body.rs                # 本体链路：建链、断线原地重连、一次性建图
-│   ├── src/pump.rs                # 本体推送泵：5009/1315/4001 分发与状态帧处理
+│   ├── src/lib.rs                 # 库入口（对外暴露 core，供集成测试引用）
+│   ├── src/core/                  # 配置解析、设备 SN、TLS 信任、信号处理
 │   ├── src/handlers/              # 下行消息：mod.rs 分发 + task/control/command 三个业务分支
-│   ├── src/wire.rs                # 业务 WS 线协议（信封 / 心跳 / 进度 / 事件 / 发送）
-│   ├── src/state.rs               # 运行时状态与运动门禁（RobotState / ActiveTask）
-│   ├── src/maps.rs                # 地图推送/回读、增量同步、中台上传
-│   ├── src/locate.rs              # 定位门禁：载图定位、初始位姿、地图匹配
-│   ├── src/report.rs              # 上报合流与限频（事件去重 / 进度降频）
-│   ├── src/ai_patrol/             # 航点 AI 识别：mod / window / evidence / agent（+ tests）
-│   ├── src/dispatch.rs            # 业务载荷 → FlightPlan
-│   └── src/zhpro/                 # 智航 Pro 协议层、建图、地图管理、航线执行
+│   ├── src/net/                   # 平台连接：业务主循环（session）、WS 线协议（wire）
+│   ├── src/body/                  # 本体链路：建链/重连（link）、算法服务重启、定位、未送达取消
+│   ├── src/zhpro/                 # 智航 Pro 协议层、建图、地图管理、航线执行
+│   ├── src/task/                  # 任务运行时：状态、推送泵（pump）、载荷翻译、上报合流
+│   ├── src/actions/               # 航点 / 航段动作：灯光、播报、录像、拍照、AI 识别
+│   ├── src/maps/                  # 地图推送/回读、增量同步、中台上传（mod + mapupload）
+│   └── src/media/                 # 媒体同步、电话对讲、板端 Agent 隧道
 └── web/                           # 独立 Vue 3 控制台
     ├── src/api/                   # 请求封装与类型
     ├── src/components/            # 图表、状态徽标、设备抽屉、园区态势图等
@@ -348,7 +347,7 @@ GET    /api/zentai/devices/{deviceId}/runtime     # 中台读取设备运行态�
 客户端调同机 Agent 的 `GET /api/network`（**WiFi 优先，没连 WiFi 时退回 4G**：
 WiFi 是 `nmcli` 的 SIGNAL，4G 是 `AT+CSQ` 按 −113~−51 dBm 线性折算，都统一成 0-100），
 把 `signal` + `signalSource`（`wifi` / `cellular`）随心跳上报（见
-`business/client/src/signal.rs`），页面按 80/60/40 分 优/良/中/差 并标明来源。
+`business/client/src/core/signal.rs`），页面按 80/60/40 分 优/良/中/差 并标明来源。
 **没连 WiFi 也没拿到 4G IP、Agent 没起、老客户端不带该字段时保留库里原值，显示 `—`**：
 宁可空着，也不要拿假数字误导「是不是信号差导致掉线」的排查。
 充电状态以前是按「电量 ≤ 10% 就判充电中」猜的，现在以本体上报为准
@@ -618,7 +617,7 @@ HTTP 链路（②）的三个约定：
   米制坐标**——所有「屏幕 → 画布」的换算在 `svgCoords` 里先还原这个变换再套下面的
   公式。给新交互加换算时漏还原，放大后落点就会偏。
 - 编辑器画布是 800×460 的 viewBox，点击/拖拽只在画布与米制之间换算，
-  换算公式集中在 `server/src/coords.rs` 与 `web/src/utils/coords.ts`（两份必须一致）：
+  换算公式集中在 `server/src/domain/coords.rs` 与 `web/src/utils/coords.ts`（两份必须一致）：
 
 ```text
 scale = min(800 / width, 460 / height)      // 底图等比铺进画布
@@ -782,7 +781,7 @@ RT-001 ~ RT-004 写入对应的冻结版本引用。
 
 ```text
 路线动作 → task_dispatch 的 routeData（原样下发）
-  → 设备客户端在 5009 状态机上起停（`client/src/record.rs`）
+  → 设备客户端在 5009 状态机上起停（`client/src/actions/record.rs`）
     → 板端 Agent POST /api/record/start|stop（`backpack_dashboard/backend/record.py`）
       → 每选一路一个 ffmpeg，从本机 mediamtx 对应流拉流（-c copy，不重编码）
         → RECORD_DIR/<计划>/<pt<n>|leg<n>|task>-相机-时间戳[-片段].mp4（文件名带相机名）
@@ -828,7 +827,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
   边车 `durationSec` 同改以文件自己的 `mvhd` 为准（`record._mp4_duration`），
   不再用 job 墙钟 / csv 窗口，否则「任务录像」显示的时长比能播的长一截。
 - **每一段各录一份**：`legs[i]` 从 P{i+1} 出发、`returnLeg` 从最后一个点出发，
-  切片长度与相机各取各的（`client/src/record.rs::RecordPlan.legs`）；同一个点既有
+  切片长度与相机各取各的（`client/src/actions/record.rs::RecordPlan.legs`）；同一个点既有
   出发段又有返航段时出发段优先（客户端日志会说明另一条被忽略）。
   板端 `scope=leg`、`pointIndex` = **起点航点下标**，文件名 `leg<n>-…mp4`，
   任务详情「任务录像」里显示成「航段 3→4 录像 · 相机」。
@@ -917,7 +916,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 
 ```text
 路线动作 speakText / speakSeconds → task_dispatch 的 routeData（原样下发）
-  → 设备客户端在 5009 状态机上起停（`client/src/speak.rs`）
+  → 设备客户端在 5009 状态机上起停（`client/src/actions/speak.rs`）
     → 板端 Agent POST /api/speak|/api/speak/stop（`backend/speak.py`）
       → 聆思 TTS：call 0 <内容> 单次 / call 1 <内容> 循环 / call stop 回到 voice
 ```
@@ -988,7 +987,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 | `auto`（新点在控制台里默认） | 保存 / 顺序优化 / 下发时按几何**朝向下一个航点**重算 `heading` |
 | 缺省 / `manual` | 手动填写的绝对角度（历史路线就是这个行为，升级后不会被改写） |
 
-自动口径（`server/src/geo.rs::auto_heading`，前端 `web/src/utils/format.ts::autoHeadingOf`
+自动口径（`server/src/domain/geo.rs::auto_heading`，前端 `web/src/utils/format.ts::autoHeadingOf`
 是同一份规则，只用于界面预览）：
 
 - 有下一个航点 → `bearing(当前 → 下一个)`，就是「顺着航线往前走」；
@@ -1018,7 +1017,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 | `终止任务` | 报「异常」等人工处理（**缺省 / 历史数据 / 新航点默认**，升级不改场上表现） |
 
 执行方是**平台**（`server/src/gateway/tasks.rs::maybe_auto_retry_waypoint`，策略解析在
-`server/src/waypoint.rs`），不是客户端：
+`server/src/domain/waypoint.rs`），不是客户端：
 
 - 本体协议里**没有**「按点失败策略」的字段（`4024` 路径点只认
   `position/orientation/properties{type,tasks}`），能表达「跳过」的只有「重派一条更短的
@@ -1101,8 +1100,8 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 
 | 文件 | 职责 |
 | --- | --- |
-| `server/src/xlsx.rs` | 极简 xlsx 读写（写模板 / 读上传件），只依赖已有的 `zip` crate |
-| `server/src/staff_import.rs` | 模板列定义 + 表头别名识别 + 行级校验 |
+| `server/src/support/xlsx.rs` | 极简 xlsx 读写（写模板 / 读上传件），只依赖已有的 `zip` crate |
+| `server/src/support/staff_import.rs` | 模板列定义 + 表头别名识别 + 行级校验 |
 | `server/src/handlers/schedules.rs` | `import_staff`：查重（库里 + 文件内）、自动编号、逐行落库 |
 | `web/src/views/schedules/index.vue` | 导入弹窗：下载模板 → 选文件 → 逐行结果 |
 
@@ -1137,7 +1136,7 @@ axios 还有 120s 硬超时，现场表现就是「点回放没反应」（2026-
 
 **执行计划期间**（设备有执行中的任务）的告警——本体故障/障碍、AI 识别检出/数量核对、
 以及任务被判「异常」——推到企业微信群机器人。掉线、控制权被抢、页面手动新建的告警
-**只落库不进群**（告警中心照常可见）。实现见 `server/src/notify.rs`，记录落 `notifications` 表。
+**只落库不进群**（告警中心照常可见）。实现见 `server/src/alert/notify/`，记录落 `notifications` 表。
 
 **低电量是唯一例外**：电量掉到「系统设置 → 低电量阈值」（`battery_threshold`，默认 20%）
 以下时，不管有没有计划在跑都会建单 + 推群（狗闲置时电量掉光，下一次派单直接失败）；
@@ -1283,7 +1282,7 @@ SELECT created_at, status, level, ref_type, ref_id, attempts, last_error
 
 计划（`tasks`）本身没有「谁负责」，责任人只存在于计划层的排班里
 （`shifts.task_id / park_id / zone_id → staff_id`）。所以告警落库后按**当天**排班找
-最匹配的那一条，再建单、再推群，链路只在一处：`server/src/alert_flow.rs`
+最匹配的那一条，再建单、再推群，链路只在一处：`server/src/alert/alert_flow.rs`
 （由 `notify::alert_created` 统一调用）。
 
 ### 只有「执行计划期间」的告警才建单 + 推群
@@ -1451,7 +1450,7 @@ service_token = "change-me"
 ## 任务下发与本体对接
 
 任务通过 `devices.device_id` 关联设备，设备上线后由
-`server/src/gateway.rs::dispatch_pending_tasks` 补发**已到窗口**的 `待执行` 任务；
+`server/src/device/gateway/::dispatch_pending_tasks` 补发**已到窗口**的 `待执行` 任务；
 `POST /api/tasks`（带 `deviceId`）也只在窗口内才会立即推送（见下一节）。
 
 ### 计划发布状态：只有已发布的计划才会自动执行（迁移 029）
@@ -1484,7 +1483,7 @@ service_token = "change-me"
 `plan_start` / `plan_end` 是**每天的执行窗口**（`HH:MM`，允许跨零点，
 如 `23:30-00:30`），`schedule_days` 是执行日（`1,2,3,4,5`，1=周一 … 7=周日，
 空 = 每天），`last_dispatched_on` 记最近一次到点下发的日期。判定与扫描都在
-`server/src/schedule.rs`：
+`server/src/device/schedule.rs`：
 
 | 场景 | 行为 |
 | --- | --- |
@@ -1510,7 +1509,7 @@ service_token = "change-me"
 异常的任务需先在看板里拖回 `待执行`；字段缺省表示保持原值，`routeId: null` 表示显式
 解除路线关联（改为临时路径）。修改会写入 `task_events`（`event_type = 'updated'`）。
 
-下发载荷由 `server/src/dispatch.rs::build_dispatch_payload` 统一组装：
+下发载荷由 `server/src/device/dispatch.rs::build_dispatch_payload` 统一组装：
 
 | 字段 | 来源 | 说明 |
 | --- | --- | --- |
@@ -1864,7 +1863,7 @@ curl -X POST /api/devices/12/locate -H 'Content-Type: application/json' \
 | 跑完 | 报「已完成」时清空断点：下一个执行日 / 下次下发从起点开始 |
 | 没有可续跑的点 | 最后一个点之后（返程失败）时 `resume_index = NULL`；此时 `{"resume": true}` 直接 **400**（不能静默从头跑，也不能偷偷只跑最后一点），要重跑请不带参数 |
 
-客户端（`client/src/zhpro/route.rs` / `client/src/pump.rs`）：`FlightPlan.start_index` 把
+客户端（`client/src/zhpro/route.rs` / `client/src/task/pump.rs`）：`FlightPlan.start_index` 把
 航点切片，`RouteRunner.completed` 从断点下标起算（进度条直接体现「已完成 N/总数」），
 5009 的 `detail_index` 是本轮下标，一切按航点下标查表的地方（AI / 灯光 / 录像 / 播报 /
 拍照）与上报平台的 `waypointIndex` 都加回偏移（`ActiveTask.start_index`）——**不加偏移
@@ -2205,7 +2204,7 @@ mediamtx，同样是 WHEP）。
 3. 本体当前载图（`devices.active_map_id`）与路线地图一致，否则点位会画歪，
    面板会直接给出「载图不一致」的提示。
 
-位置的对齐方式与下发一致：都在 `utils/coords.ts` / `server/src/coords.rs` 里换算
+位置的对齐方式与下发一致：都在 `utils/coords.ts` / `server/src/domain/coords.rs` 里换算
 （`goals[].position` 的米制坐标），不要再引入第二套坐标公式。
 
 ### 遥控：1302 本体命令 + 1304 摇杆
@@ -2265,7 +2264,7 @@ mediamtx，同样是 WHEP）。
 ## 当前边界
 
 - 设备状态、电量、心跳来自本服务数据库；演示数据由启动播种生成。
-- 设备网关（`server/src/gateway.rs`）已接入：注册、心跳、任务下发、任务控制、
+- 设备网关（`server/src/device/gateway/`）已接入：注册、心跳、任务下发、任务控制、
   远程指令、进度与事件回传。客户端在 `client/`，接入真实本体需传 `--robot`。
 - 智航 v1.0.3 的 `kind=4`（原生巡检）尚未开放，巡检采用
   「分段导航任务（一段 = 一条 `5000`，`params.goals` 放该段全部航点）+ 客户端侧点位动作」

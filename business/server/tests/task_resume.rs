@@ -12,8 +12,8 @@
 
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -102,7 +102,7 @@ async fn test_state() -> (AppState, TempDb) {
 
     let state = AppState {
         db: pool,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config,
         device_connections: gateway::new_device_connections(),
         command_results: gateway::new_command_result_waiters(),
@@ -254,7 +254,7 @@ async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap();
-    let stamp = robodog_ops_server::db::now();
+    let stamp = robodog_ops_server::core::db::now();
     sqlx::query_scalar(
         "INSERT INTO tasks (task_code, task_name, task_type, execute_mode, level, device_id,
             park_id, route_id, plan_start, plan_end, task_status, progress, publish_status,

@@ -63,7 +63,7 @@ pub async fn list_synced_sources(
         .iter()
         .filter_map(|(_, source_id)| zentai_id(source_id.as_deref()))
         .collect();
-    let alive = match crate::zentai::alive_map_ids(&state.config, &zentai_ids).await {
+    let alive = match crate::device::zentai::alive_map_ids(&state.config, &zentai_ids).await {
         Ok(alive) => Some(alive),
         Err(error) => {
             tracing::warn!("校验中台地图是否仍存在失败，按业务库记录判定已同步（{error}）");

@@ -1,8 +1,8 @@
 use crate::app::AppState;
-use crate::auth::{self, Claims};
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::models::{Park, ParkQuery, ParkRequest};
+use crate::core::auth::{self, Claims};
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{Park, ParkQuery, ParkRequest};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -74,7 +74,7 @@ pub async fn create_park(
     if payload.park_name.trim().is_empty() {
         return Err(AppError::BadRequest("园区名称不能为空".to_string()));
     }
-    let next_id = crate::ids::next_id(&state.db, "parks", "parks").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "parks", "parks").await?;
     let park_code = payload
         .park_code
         .filter(|value| !value.trim().is_empty())

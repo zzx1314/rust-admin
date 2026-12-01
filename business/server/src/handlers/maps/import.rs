@@ -164,7 +164,7 @@ pub async fn import_backend_map(
     let file_size = source.file_size;
     // 本体目录名：同名包已经登记过（设备回传过）就沿用，避免导入出一张本体上找不到的重复地图
     let source_ref =
-        crate::mapdir::source_ref_for_file_name(&state.db, file_name.as_deref()).await?;
+        crate::maps::mapdir::source_ref_for_file_name(&state.db, file_name.as_deref()).await?;
     let note = format!(
         "从 backend 地图库导入「{}」{} · 园区：{}",
         source.map_name,

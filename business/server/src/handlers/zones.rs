@@ -1,8 +1,8 @@
 use crate::app::AppState;
-use crate::auth::Claims;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::models::{Zone, ZoneQuery, ZoneRequest};
+use crate::core::auth::Claims;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{Zone, ZoneQuery, ZoneRequest};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};

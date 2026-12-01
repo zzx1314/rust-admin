@@ -1,8 +1,8 @@
 use crate::app::AppState;
-use crate::auth::Claims;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::models::{
+use crate::core::auth::Claims;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::domain::models::{
     WorkOrder, WorkOrderAlert, WorkOrderDetail, WorkOrderLog, WorkOrderLogRequest, WorkOrderQuery,
     WorkOrderRequest, WorkOrderStatusRequest,
 };
@@ -256,7 +256,7 @@ pub(crate) async fn create_order_core(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or_else(|| "手动创建".to_string());
 
-    let next_id = crate::ids::next_id(db, "work_orders", "work_orders").await?;
+    let next_id = crate::core::ids::next_id(db, "work_orders", "work_orders").await?;
     let order_code = format!("WO-{}-{next_id:02}", chrono::Local::now().format("%m%d"));
     let timestamp = now();
     let status = "待接单";

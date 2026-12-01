@@ -15,22 +15,21 @@
 //!
 //! # 模块划分
 //!
-//! `main.rs` 只做进程装配（配置 → 日志 → 连本体 → 连业务），其余按职责分文件：
+//! `main.rs` 只做进程装配（配置 → 日志 → 连本体 → 连业务），其余按职责分目录：
 //!
-//! | 文件 | 职责 |
+//! | 目录 / 文件 | 职责 |
 //! |------|------|
-//! | [`session`] | 业务连接主循环：注册、心跳 / 进度 / 事件定时器、本体链路的 `select` 调度 |
+//! | `core/`（库） | 配置解析、设备 SN、TLS 信任、信号处理（见 `lib.rs`） |
 //! | [`handlers`] | 下行消息分发（`handle_server_message`）+ `task` / `control` / `command` 三个业务分支 |
-//! | [`body`] | 本体建链与断线原地重连、链路句柄、一次性建图 |
-//! | [`pump`] | 本体推送泵：5009 / 1315 / 4001 分发与状态帧处理 |
-//! | [`state`] | `RobotState` / `ActiveTask` 与运动门禁判定 |
-//! | [`wire`] | 业务 WS 线协议：信封、心跳 / 进度 / 事件载荷、发送辅助 |
-//! | [`maps`] | 地图推送 / 回读、增量同步、中台上传 |
-//! | [`locate`] | 载图定位、初始位姿解析、地图匹配 |
-//! | [`report`] | 上报合流：事件去重、进度降频、摇杆门禁提示 |
-//! | [`ai_patrol`] | 航点 AI 识别（`window` / `evidence` / `agent` 三个子模块） |
+//! | [`net`] | 业务连接主循环（`session`）与 WS 线协议（`wire`） |
+//! | [`body`] | 本体建链与断线原地重连（`link`）、算法服务重启、载图定位、未送达取消 |
+//! | [`zhpro`] | 智航 Pro 协议层、建图、地图管理、航线执行 |
+//! | [`task`] | 任务运行时：`state` / `pump` / `dispatch` / `report` |
+//! | [`actions`] | 航点动作：`lights` / `speak` / `record` / `photo` / `ai_patrol` |
+//! | [`maps`] | 地图推送 / 回读、增量同步、中台上传（`mod` + `mapupload`） |
+//! | [`media`] | 媒体回传、电话对讲、板端 Agent 隧道 |
 //!
-//! 新增下行消息请加到 `handlers` 对应的业务分支，不要在 `session` 里写业务逻辑：
+//! 新增下行消息请加到 `handlers` 对应的业务分支，不要在 `net::session` 里写业务逻辑：
 //! 主循环只负责「等事件 → 分发」。
 //!
 //! # 运行
@@ -50,39 +49,26 @@
 //! cargo run -- --robot 192.168.234.234 --map-only --map-name A区新图
 //! ```
 
-mod agent_relay;
-mod ai_patrol;
-mod body;
-mod body_restart;
-mod dispatch;
+// 业务平台连接与下行消息
 mod handlers;
-mod lights;
-mod locate;
-mod maps;
-mod mapupload;
-mod media_sync;
-/// 联调用「假本体」：`--robot mock` 时在进程内起一个智航 Pro 网关模拟器
-mod mock_body;
-/// 断链时没送出去的 `5002`（重连后补发）
-mod orphan;
-mod phone;
-mod phone_relay;
-mod photo;
-mod pump;
-mod record;
-mod report;
-mod session;
-mod signal;
-mod speak;
-mod state;
-/// 平台链路的 TLS 信任（`server.url = wss://…` + 自签证书）
-mod tls;
-mod wire;
+mod net;
+// 本体链路与智航 Pro 协议
+mod body;
 mod zhpro;
+// 任务运行时
+mod task;
+// 航点动作
+mod actions;
+// 地图
+mod maps;
+// 媒体与语音
+mod media;
+// 内部依赖（顺序无关，rustfmt 会保持字母序）
 
-use crate::body::{connect_body, run_mapping_once};
-use crate::session::{next_retry, run_client};
-use robodog_device_client::config::{CliArgs, Config, EnvConfig, print_help};
+
+use crate::body::link::{connect_body, run_mapping_once};
+use crate::net::session::{next_retry, run_client};
+use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, print_help};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
 
@@ -136,7 +122,7 @@ async fn main() {
     // 平台只开 https 入口（公网明文端口关掉）时设备走 wss://，而现场证书是自签的：
     // 必须在连之前把 `server.tls_ca` 钉成根。读不到 / 不是 PEM 就**直接起不来**——
     // 否则现场只看到「一直重连 timed out」，根本想不到是证书没拷过来。
-    if let Err(error) = tls::init(config.tls_ca.as_deref()) {
+    if let Err(error) = robodog_device_client::core::tls::init(config.tls_ca.as_deref()) {
         eprintln!("TLS 配置错误: {error}");
         std::process::exit(1);
     }

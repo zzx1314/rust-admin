@@ -24,8 +24,8 @@ business/server（平台 :3100）── /api/backpack/* 聚合、AI 启停、企
 ```
 
 契约是谁在消费：`business/web/src/api/backpack.ts`（页面类型）、
-`business/server/src/backpack.rs`（聚合/白名单）、`business/server/src/agent_tunnel.rs`
-与 `business/client/src/agent_relay.rs`（隧道白名单：4 个只读 + `start/stop/config`）。
+`business/server/src/media/backpack.rs`（聚合/白名单）、`business/server/src/device/agent_tunnel.rs`
+与 `business/client/src/media/agent_relay.rs`（隧道白名单：4 个只读 + `start/stop/config`）。
 **改字段先改这三处 + `business/docs/backpack-video-integration.md` §2.1。**
 航点 AI 的完整协议（`ai_point/ai_start/ai_detect/ai_alert/ai_end/ai_stop`、`plan_hit`、
 `check_type`、证据图）见 `business/docs/official-app-parity.md` §5.6。
@@ -134,7 +134,7 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 板端只负责「按客户端的指令起停 ffmpeg」和「落盘」，起停时机全在设备客户端
 （5009 状态机）：`POST /api/record/start|stop`、`GET /api/record/list|status`、
 `POST /api/record/delete`，实现在 `backend/record.py`，客户端在
-`business/client/src/record.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
+`business/client/src/actions/record.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
 
 | 环境变量 | 默认 | 说明 |
 |---|---|---|
@@ -217,7 +217,7 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 
 板端只负责「按客户端的指令说话」：`POST /api/speak`、`POST /api/speak/call`、
 `POST /api/speak/stop`、`GET /api/speak/status`，实现在 `backend/speak.py`，客户端在
-`business/client/src/speak.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
+`business/client/src/actions/speak.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
 起停时机同样在 5009（航点播报 = 到点 / 离开，航段播报 = 起步 / 到达下一个航点），
 平台只下发路线动作——板端不要自己按时序猜。
 
@@ -281,7 +281,7 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 
 板端只负责「按客户端的指令抓一张图 + 落盘」：`POST /api/photo`、`GET /api/photo/list`、
 `POST /api/photo/delete`、`GET /api/photo/status`，实现在 `backend/photo.py`，
-客户端在 `business/client/src/photo.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
+客户端在 `business/client/src/actions/photo.rs`（同机 `127.0.0.1:8000` 调用，**不经平台隧道**）。
 起停时机在 5009（到点抓拍、任务终态回传），平台只下发路线动作。
 
 | 环境变量 | 默认 | 说明 |

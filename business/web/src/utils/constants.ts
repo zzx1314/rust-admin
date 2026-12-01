@@ -186,7 +186,7 @@ export function aiCamerasLabel(values?: string[] | null) {
  *
  * **可多选**：选几路板端就起几个 ffmpeg（各自一个 mp4），回传到任务详情后按相机
  * 区分。可选范围与 `backend/record.py::allowed_cameras()`、
- * `client/src/record.rs::RECORD_CAMERAS` 是同一份（改这里记得同步两边）。
+ * `client/src/actions/record.rs::RECORD_CAMERAS` 是同一份（改这里记得同步两边）。
  */
 export const RECORD_CAMERAS = [
   { value: "dogcam", label: "正前（机器狗前置）" },

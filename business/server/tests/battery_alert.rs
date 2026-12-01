@@ -17,9 +17,9 @@
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::{Notice, Notifier};
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::{Notice, Notifier};
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

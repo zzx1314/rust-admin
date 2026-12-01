@@ -1,16 +1,16 @@
-use crate::auth::{list_accounts, login_handler, me_handler, refresh_handler, require_auth};
-use crate::backpack;
-use crate::config::Config;
-use crate::error::ApiResponse;
-use crate::gateway;
-use crate::gateway::DeviceConnections;
+use crate::core::auth::{list_accounts, login_handler, me_handler, refresh_handler, require_auth};
+use crate::media::backpack;
+use crate::core::config::Config;
+use crate::core::error::ApiResponse;
+use crate::device::gateway;
+use crate::device::gateway::DeviceConnections;
 use crate::handlers::{
     alerts, dashboard, devices, ingest, maps, media, notifications, parks, routes, schedules,
     service, settings, tasks, teleop, workorders, zones,
 };
-use crate::notify::Notifier;
-use crate::phone_audio;
-use crate::video::{self, VideoHub};
+use crate::alert::notify::Notifier;
+use crate::media::phone_audio;
+use crate::media::video::{self, VideoHub};
 use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::HeaderValue;
 use axum::http::{Method, StatusCode, header};
@@ -49,9 +49,9 @@ pub struct AppState {
     /// 企业微信推送句柄（未配置 webhook 时是个静默丢弃的空句柄）
     pub notifier: Notifier,
     /// 板端 Agent 隧道（平台与背包/浏览器都不同网段时，`/api/backpack/*` 走设备客户端）
-    pub agent_tunnel: Arc<crate::agent_tunnel::AgentTunnel>,
+    pub agent_tunnel: Arc<crate::device::agent_tunnel::AgentTunnel>,
     /// 网页对讲中继（浏览器 ⇄ 板端音频，经设备客户端；见 `phone_audio.rs`）
-    pub phone_audio: Arc<crate::phone_audio::PhoneAudioHub>,
+    pub phone_audio: Arc<crate::media::phone_audio::PhoneAudioHub>,
     /// 航点 AI 识别窗口状态（一份实例 = 一路推理，板端只有一个推理进程）
     ///
     /// 以前是 `ai_patrol` 模块里的进程级 `static`：所有测试共用同一个窗口、
@@ -61,18 +61,18 @@ pub struct AppState {
     ///
     /// 以前这些是各自模块里的 `static`，集成测试共用一个进程会互相污染；
     /// 新加缓存请加进 `Caches`，不要写模块级 `static`。
-    pub caches: Arc<crate::cache::Caches>,
+    pub caches: Arc<crate::core::cache::Caches>,
 }
 
 impl AppState {
-    /// 推送层用的窄上下文（见 [`crate::notify::NotifyCtx`]）。
+    /// 推送层用的窄上下文（见 [`crate::alert::notify::NotifyCtx`]）。
     ///
     /// 所有调用 `notify::*` 的地方都走这里，而不是把整个 `AppState` 递进推送层：
     /// 那样推送模块会反过来依赖视频房间、指令回执这些跟它无关的东西
     /// （`app -> notify -> app` 成环，推送也没法单独测）。
     #[must_use]
-    pub fn notify(&self) -> crate::notify::NotifyCtx {
-        crate::notify::NotifyCtx {
+    pub fn notify(&self) -> crate::alert::notify::NotifyCtx {
+        crate::alert::notify::NotifyCtx {
             db: self.db.clone(),
             config: self.config.clone(),
             notifier: self.notifier.clone(),
@@ -133,34 +133,34 @@ pub fn build_router(state: AppState) -> Router {
         // 巡检录像（航点「录像采集」/ 航段「全程录像」）回传：设备客户端上传 mp4
         .route(
             "/recordings/ingest",
-            post(crate::recordings::ingest_recording).layer(DefaultBodyLimit::max(
-                crate::recordings::RECORDING_MAX_BYTES + 1024 * 1024,
+            post(crate::media::recordings::ingest_recording).layer(DefaultBodyLimit::max(
+                crate::media::recordings::RECORDING_MAX_BYTES + 1024 * 1024,
             )),
         )
         // 播放凭证：`<video src>` 带不上 Bearer，先换一个只对这条录像有效的 `?pt=` 令牌
-        .route("/recordings/{id}/play", get(crate::recordings::play_link))
+        .route("/recordings/{id}/play", get(crate::media::recordings::play_link))
         .route(
             "/recordings/{id}",
-            axum::routing::delete(crate::recordings::delete_recording),
+            axum::routing::delete(crate::media::recordings::delete_recording),
         )
         .route(
             "/tasks/{id}/recordings",
-            get(crate::recordings::list_task_recordings),
+            get(crate::media::recordings::list_task_recordings),
         )
         // 航点拍照（路线动作「可见光拍照」）回传：设备客户端上传 jpg
         .route(
             "/photos/ingest",
-            post(crate::photos::ingest_photo).layer(DefaultBodyLimit::max(
-                crate::photos::PHOTO_MAX_BYTES + 1024 * 1024,
+            post(crate::media::photos::ingest_photo).layer(DefaultBodyLimit::max(
+                crate::media::photos::PHOTO_MAX_BYTES + 1024 * 1024,
             )),
         )
         // 原图（前端取 blob 后挂 <img> / 下载；?download=1 走附件下载）
-        .route("/photos/{id}/file", get(crate::photos::download_photo))
+        .route("/photos/{id}/file", get(crate::media::photos::download_photo))
         .route(
             "/photos/{id}",
-            axum::routing::delete(crate::photos::delete_photo),
+            axum::routing::delete(crate::media::photos::delete_photo),
         )
-        .route("/tasks/{id}/photos", get(crate::photos::list_task_photos))
+        .route("/tasks/{id}/photos", get(crate::media::photos::list_task_photos))
         .route("/map-versions/{id}", get(maps::get_map))
         .route("/map-versions/{id}/raster", get(maps::map_raster))
         // 中台「标注」点位（垃圾桶 / 消防栓 / 灭火器 / 其他）：只读透传，不落业务库
@@ -280,7 +280,7 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/staff/import",
             post(schedules::import_staff)
-                .layer(DefaultBodyLimit::max(crate::staff_import::MAX_FILE_BYTES)),
+                .layer(DefaultBodyLimit::max(crate::support::staff_import::MAX_FILE_BYTES)),
         )
         .route(
             "/staff/{id}",
@@ -346,7 +346,7 @@ pub fn build_router(state: AppState) -> Router {
         // 只反代 WHEP 的四个动词；媒体是浏览器 ⇄ mediamtx 的 UDP，不经本进程。
         .route(
             "/backpack/whep/{*rest}",
-            axum::routing::any(crate::whep::proxy),
+            axum::routing::any(crate::media::whep::proxy),
         )
         // 排障：每个视频房间的推流 / 观看 / 起流状态（只读）
         .route("/backpack/video/state", get(video::viewer_state))
@@ -359,7 +359,7 @@ pub fn build_router(state: AppState) -> Router {
         // 统一鉴权层——handler 自己认 Bearer 或 `?pt=` 播放令牌（见 recordings.rs）。
         .route(
             "/recordings/{id}/file",
-            get(crate::recordings::download_recording),
+            get(crate::media::recordings::download_recording),
         )
         // 中台内部接口：由共享服务令牌鉴权，不使用业务 JWT
         .route(

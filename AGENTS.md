@@ -73,9 +73,9 @@ Any config key can be overridden with `APP_<SECTION>__<KEY>`.
 HTTP」模式。两者共用同一个服务令牌，见 `business/README.md`。
 
 背包页（`business/` 的「实时视频」）的接口/AI 有三条通道，后端按可用性自动退让
-（`business/server/src/backpack.rs`）：浏览器直连（`ROBODOG_BACKPACK_BROWSER_URL`）→
+（`business/server/src/media/backpack.rs`）：浏览器直连（`ROBODOG_BACKPACK_BROWSER_URL`）→
 服务端直连（`ROBODOG_BACKPACK_URL`）→ **设备客户端隧道**（`agent_tunnel.rs` /
-`client/src/agent_relay.rs`，走已有设备 WS，只放行 4 个只读接口 + 3 个 AI 动作）。
+`client/src/media/agent_relay.rs`，走已有设备 WS，只放行 4 个只读接口 + 3 个 AI 动作）。
 所以「浏览器和背包不在同一网段」不再等于「AI 不能用」；视频跨网段仍走平台中继
 （`deploy/backpack-relay/`），想看到框要让板端烧录（`preview` 流）。
 **多背包按设备编号切换**：视频房间 / mediamtx path / WHEP 路径全段带设备维度
@@ -221,7 +221,7 @@ client AiStart.cams → /api/detect/start|config 的 cams`；板端 `detect.py` 
 **航点 / 航段「录像采集」**（航点 2026-11-24 起；航段 2026-11-26 起改成**段级**）：
 两类动作都在路线编辑器里配，都叫「录像采集」（航点动作 `recordSeconds` 3~300 默认 15；
 行进任务 `recordSegmentSeconds` 30~1800 默认 300 切片；都带 `recordCameras` 多选相机），
-起停时机**只在设备客户端**（`client/src/record.rs`）按 5009 状态机决定：
+起停时机**只在设备客户端**（`client/src/actions/record.rs`）按 5009 状态机决定：
 **航点录像**到点起、离开停（配的时长只是上限，停留短就提前收尾）；
 **航段录像**是段级的——**起步（离开起点航点）才开**、**到达下一个航点**停
 （到点不开：那时狗还在跑这个点的作业，录下来大半是原地不动），
@@ -283,7 +283,7 @@ client AiStart.cams → /api/detect/start|config 的 cams`；板端 `detect.py` 
 「正常录像」（读不到 `mvhd` 就退回**墙钟时长** → 显示成 5.3s），回传到平台是一段打不开、
 时长还不对的视频，还得让人以为是「录像配错了」。现在 `record.py::_is_empty_capture`
 （体积 < 4KB **且**读不出 `mvhd`）判为没画面：删空壳、不写边车、不进 `list`，原因写
-`record.log` 并在 `stop` 回执的 `discarded` 里回给客户端（`client/src/record.rs` 落一行
+`record.log` 并在 `stop` 回执的 `discarded` 里回给客户端（`client/src/actions/record.rs` 落一行
 warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，回传还会白占 4G 带宽。
 改板端先读 `business/backpack_dashboard/AGENTS.md`「录像」一节，回归
 `python3 business/backpack_dashboard/backend/tools/record_selftest.py`、
@@ -306,7 +306,7 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 
 **航点拍照（航点动作「可见光拍照」）**：字段 `photoCamera`（`dogcam` 机器狗前置 /
 `cam0`~`cam3` 背包四路 / `dog-ipcam` 红外，默认 `dogcam`）+ `photoFrames`（1~5，默认 1，
-多帧按 2fps 拉开）。到点由**设备客户端**调板端 `POST /api/photo`（`client/src/photo.rs`
+多帧按 2fps 拉开）。到点由**设备客户端**调板端 `POST /api/photo`（`client/src/actions/photo.rs`
 → `backend/photo.py`，ffmpeg 从本机 mediamtx 抓 JPEG），任务终态 / 取消 / 客户端启动
 再把板端积压的图回传平台（`POST /api/photos/ingest`，sha256 去重，**上传成功才**回调
 `/api/photo/delete` 删板端文件），任务详情「任务照片」缩略图 / 大图 / 下载 / 删除。
@@ -324,7 +324,7 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 **语音播报（航点动作 / 行进任务）**：路线编辑器里两类动作都叫「语音播报」，字段
 `speakText` / `speakSeconds`（`0` = 只说一次，`>0` = 循环播这么久）。航点动作 = 到点播报；
 行进任务 = **起步（离开起点航点）才开播**（`legs[i]` 起点是航点 i，`returnLeg`
-起点是最后一个点）。起停同录像一样**只在设备客户端**（`client/src/speak.rs`）按 5009
+起点是最后一个点）。起停同录像一样**只在设备客户端**（`client/src/actions/speak.rs`）按 5009
 决定：**起停两端都看动作挂在哪**（`speak.rs::Scope`）——航点播报到点起、离开该航点停；
 航段播报**起步起**、**到达下一个航点（这一段走完）**/终态/取消停。
 两端各有一个坑，⚠️别搞反：到点就开播 = 停留（AI 识别 / 拍照）先把 `speakSeconds` 吃掉，
@@ -569,7 +569,7 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 回归：`tests/map_markers.rs`。
 
 **⛔ `use_preconfigured_tls` 只能收裸的 `rustls::ClientConfig`**（2026-11-27 事故）：
-`business/client/src/tls.rs` 以前写成 `use_preconfigured_tls(Some(config))`，reqwest 内部
+`business/client/src/core/tls.rs` 以前写成 `use_preconfigured_tls(Some(config))`，reqwest 内部
 自己会包一层 `Option`，再包一次 downcast 打不中 → `build()` 报 `Unknown TLS backend`；
 调用方的 `.build().unwrap_or_default()` 把它变成**没有 TLS 后端**的客户端，之后所有
 `https://` 请求只报 `error sending request for url`。现场表现：从 2026-11-26 20:06
@@ -687,7 +687,7 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 2. **本体链路一断，正在跑的 runner 必须立刻失败**（`BODY_LINK_LOST`）。断链后重连会
    **换一个新的 `ZhProClient`**，旧 runner 握着死链：收不到 5009、发不出 5002，以前
    只能等满 `180 s/点` 然后误报「超时」（平台 17:18:46 判超时，狗 17:22:23 还在跑）。
-   它的 `5002` 失败时把任务号登记进 `client/src/orphan.rs`，重连成功后
+   它的 `5002` 失败时把任务号登记进 `client/src/body/orphan.rs`，重连成功后
    `body::finish_relink` → `flush_pending_cancels` **按任务号**补发（UUID 不复用，
    补错只会拿到 `13896`，误伤不了重连后新下发的任务）。
 3. **同一 `taskCode` 被反复下发时，旧一轮不许再动平台/共享状态**。下发前
@@ -1156,7 +1156,7 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 无效再按 `deploy/robodog-body.md` §4.5 停栈清 `/dev/shm`。
 回归：`business/server/tests/control_source.rs`、
 `business/client/src/zhpro/client.rs::describe_control_failure`、
-`business/client/src/body_restart.rs`（askpass 转义 / 目标校验 / ssh 回执）、
+`business/client/src/body/body_restart.rs`（askpass 转义 / 目标校验 / ssh 回执）、
 `business/server/src/handlers/teleop.rs::only_moving_bodies_need_a_safety_stop`。
 
 部署与现场发布流程见 `deploy/README.md`。

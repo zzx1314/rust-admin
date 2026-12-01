@@ -1,31 +1,30 @@
 //! 业务服务下行消息处理：按消息类型分发到各业务分支。
 
-use crate::agent_relay;
-use crate::ai_patrol::AiPatrol;
-use crate::ai_patrol::AiStart;
-use crate::lights::PointLights;
-use crate::phone_relay::PhoneRelay;
-use crate::photo::Photographer;
-use crate::record::Recorder;
-use crate::report::clear_teleop_blocked;
-use crate::report::notify_teleop_blocked;
-use crate::speak::Speaker;
-use crate::state::ActiveTask;
-use crate::state::RobotState;
-use crate::state::Shared;
-use crate::wire::WsMessage;
-use crate::zhpro;
+use crate::media::agent_relay;
+use crate::actions::ai_patrol::AiPatrol;
+use crate::actions::ai_patrol::AiStart;
+use crate::actions::lights::PointLights;
+use crate::media::phone_relay::PhoneRelay;
+use crate::actions::photo::Photographer;
+use crate::actions::record::Recorder;
+use crate::task::report::clear_teleop_blocked;
+use crate::task::report::notify_teleop_blocked;
+use crate::actions::speak::Speaker;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::net::wire::WsMessage;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
 use agent_relay::AgentRelay;
-use robodog_device_client::config::Config;
+use robodog_device_client::core::config::Config;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
-use zhpro::teleop::SharedTeleop;
+use crate::zhpro::teleop::SharedTeleop;
 
 mod command;
 mod control;
@@ -85,7 +84,7 @@ pub(crate) async fn handle_server_message(
                 "start" if !config.ai_enabled => {
                     // 总开关（`--no-ai`）= 不代调板端 Agent：说清楚为什么连不上，
                     // 别让页面一直停在「等待板端接通」
-                    crate::wire::send(
+                    crate::net::wire::send(
                         out_tx,
                         "phone_stream",
                         serde_json::json!({
@@ -103,7 +102,7 @@ pub(crate) async fn handle_server_message(
                             if already {
                                 info!("对讲：已在通话中（本机 UDP {local_port}），忽略重复 start");
                             }
-                            crate::wire::send(
+                            crate::net::wire::send(
                                 out_tx,
                                 "phone_stream",
                                 serde_json::json!({
@@ -117,7 +116,7 @@ pub(crate) async fn handle_server_message(
                         }
                         Err(error) => {
                             warn!("对讲：启动失败（{error}）");
-                            crate::wire::send(
+                            crate::net::wire::send(
                                 out_tx,
                                 "phone_stream",
                                 serde_json::json!({ "state": "error", "error": error }),
@@ -132,7 +131,7 @@ pub(crate) async fn handle_server_message(
                         .unwrap_or("平台挂断")
                         .to_string();
                     phone_relay.stop(&reason).await;
-                    crate::wire::send(
+                    crate::net::wire::send(
                         out_tx,
                         "phone_stream",
                         serde_json::json!({ "state": "stopped", "reason": reason }),
@@ -282,13 +281,13 @@ pub(crate) async fn handle_server_message(
                 guard.motion_block_reason_with(true, allow_preempt)
             };
             if let Some(reason) = teleop_block {
-                zhpro::teleop::send_stop(&client).await;
+                crate::zhpro::teleop::send_stop(&client).await;
                 notify_teleop_blocked(state, out_tx, &reason).await;
                 return;
             }
             // 门禁通过：清掉上次拒绝原因，下一次拒绝立刻重新上报
             clear_teleop_blocked(state).await;
-            if let Err(e) = zhpro::teleop::handle_teleop(&client, teleop, &msg.payload).await {
+            if let Err(e) = crate::zhpro::teleop::handle_teleop(&client, teleop, &msg.payload).await {
                 warn!("遥控摇杆处理失败: {e}");
                 notify_teleop_blocked(state, out_tx, &format!("接管失败：{e}")).await;
             }

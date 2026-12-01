@@ -480,8 +480,8 @@ INFO 正在连接业务服务: ws://39.107.55.13:3008/ws/device
 
 | 对象 | 改成什么 | 备份 |
 | --- | --- | --- |
-| `business/client/src/tls.rs`（新增） | `server.tls_ca` 读 PEM → **钉死那张证书**（逐字节比）+ `WebPkiServerVerifier` 标准链兑底；同一份 `rustls::ClientConfig` 同时给设备 WS（`connect_async_tls_with_config` + `Connector::Rustls`）和回传 HTTP（`reqwest::ClientBuilder::use_preconfigured_tls`） | — |
-| `business/client/src/config.rs` | 新增 `[server] tls_ca` / `ROBODOG_SERVER_TLS_CA`；`--print-config` 多一行 `server.tls_ca` | — |
+| `business/client/src/core/tls.rs`（新增） | `server.tls_ca` 读 PEM → **钉死那张证书**（逐字节比）+ `WebPkiServerVerifier` 标准链兑底；同一份 `rustls::ClientConfig` 同时给设备 WS（`connect_async_tls_with_config` + `Connector::Rustls`）和回传 HTTP（`reqwest::ClientBuilder::use_preconfigured_tls`） | — |
+| `business/client/src/core/config.rs` | 新增 `[server] tls_ca` / `ROBODOG_SERVER_TLS_CA`；`--print-config` 多一行 `server.tls_ca` | — |
 | `record.rs` / `photo.rs` / `media_sync.rs` / `mapupload.rs` | 平台侧 HTTP 客户端一律走 `tls::http_builder()`（本地 Agent 客户端不动） | — |
 | `/etc/robodog/client.toml` | `url = "wss://39.107.55.13:3443"` + `tls_ca = "/etc/robodog/platform.crt"` | `client.toml.bak-20261126-200513` |
 | `/etc/robodog/platform.crt` | 平台 `/opt/hz/rust-admin/tls/server.crt` 原样拷过去（`sha256 14:0C:3B:74…`，与 3443 实际出示的那张指纹一致，别拷错） | — |
@@ -543,7 +543,7 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 | 对象 | 改成什么 | 备份 |
 | --- | --- | --- |
 | `business/client/src/zhpro/route.rs` | `run_patrol` 不再补 `1302 cmd=62`，只补幂等 `1204`（`ensure_control`）；切模式挪进 `13897` 重试分支；`in_patrol_start_stage()` 让起步阶段不算定位失效 | — |
-| `business/client/src/maps.rs` / `handlers/command.rs` | 「下发地图」「重新定位」改成**先切模式 → 再 4030**（原来是反的） | — |
+| `business/client/src/maps/mod.rs` / `handlers/command.rs` | 「下发地图」「重新定位」改成**先切模式 → 再 4030**（原来是反的） | — |
 | `/opt/robodog/client/robodog-device-client` | 新二进制（`md5 523ff6d5…`，上一版 `495ec6e9…`，2026-11-30 10:53）；**先传 `/tmp` 再 `install`**（直接覆盖会 ETXTBSY） | `robodog-device-client.bak-20261130-1134` |
 
 发版方式：`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→
@@ -575,7 +575,7 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 | 对象 | 改成什么 | 备份 |
 | --- | --- | --- |
 | `business/client/src/zhpro/route.rs` | `create_patrol_task` 加起步看门狗：`5000` 受理后 `START_STALL_GRACE`（60 s）还没驱动底盘、且本体**不在**重定位（`loc=121` / 状态不新鲜）时，自动补一对 `5004 → 5006`（一条任务只补一次）；`START_STALL_TIMEOUT`（150 s）仍不动则返回带 `5009 lifecycle/stage` + `task_state` + `loc` 的结论。补过之后 `PENDING_TIMEOUT` 不再抢在前面判死 | — |
-| `business/client/src/mock_body.rs` | 假本体新增 `MockOptions::stall_patrol` / `start_stalled_patrol()`，复刻该症状（受理后停在 `pending` + `patrol.preparing`，收到 `5006` 才起步） | — |
+| `business/client/src/body/mock_body.rs` | 假本体新增 `MockOptions::stall_patrol` / `start_stalled_patrol()`，复刻该症状（受理后停在 `pending` + `patrol.preparing`，收到 `5006` 才起步） | — |
 | `/opt/robodog/client/robodog-device-client` | 新二进制（`md5 4c5cf922…`，上一版 `523ff6d5…`）；**先传 `/tmp` 再 `install`**（直接覆盖会 ETXTBSY） | `robodog-device-client.bak-20261130-1719` |
 
 发版方式：`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→

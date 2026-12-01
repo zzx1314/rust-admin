@@ -1,10 +1,10 @@
 use crate::app::AppState;
-use crate::auth::Claims;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::gateway;
-use crate::gateway_types::TaskControlPayload;
-use crate::models::{Task, TaskQuery, TaskRequest, TaskStatusRequest};
+use crate::core::auth::Claims;
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::gateway;
+use crate::domain::gateway_types::TaskControlPayload;
+use crate::domain::models::{Task, TaskQuery, TaskRequest, TaskStatusRequest};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -41,7 +41,7 @@ fn normalize_light_night_window(
     end: Option<String>,
 ) -> Result<(Option<String>, Option<String>), AppError> {
     let normalize = |value: Option<String>| {
-        crate::schedule::normalize_clock(value).filter(|text| !text.trim().is_empty())
+        crate::device::schedule::normalize_clock(value).filter(|text| !text.trim().is_empty())
     };
     match (normalize(start), normalize(end)) {
         (None, None) => Ok((None, None)),
@@ -51,8 +51,8 @@ fn normalize_light_night_window(
                     "夜间时段格式不合法：应为 HH:MM（例如 19:00 / 06:00）".to_string(),
                 )
             };
-            if crate::schedule::parse_hhmm(&start).is_none()
-                || crate::schedule::parse_hhmm(&end).is_none()
+            if crate::device::schedule::parse_hhmm(&start).is_none()
+                || crate::device::schedule::parse_hhmm(&end).is_none()
             {
                 return Err(invalid());
             }
@@ -103,17 +103,17 @@ fn normalize_locate_timeout(value: Option<i64>) -> Result<Option<i64>, AppError>
 /// 静默当成「草稿」会让用户以为计划已经生效、实际永远不跑——两种都比报错难查。
 fn normalize_publish_status(value: Option<String>) -> Result<String, AppError> {
     let Some(raw) = value else {
-        return Ok(crate::schedule::PUBLISHED.to_string());
+        return Ok(crate::device::schedule::PUBLISHED.to_string());
     };
     let raw = raw.trim();
     if raw.is_empty() {
-        return Ok(crate::schedule::PUBLISHED.to_string());
+        return Ok(crate::device::schedule::PUBLISHED.to_string());
     }
-    if !crate::schedule::is_valid_publish_status(raw) {
+    if !crate::device::schedule::is_valid_publish_status(raw) {
         return Err(AppError::BadRequest(format!(
             "无效的发布状态「{raw}」；可选：{} / {}",
-            crate::schedule::DRAFT,
-            crate::schedule::PUBLISHED
+            crate::device::schedule::DRAFT,
+            crate::device::schedule::PUBLISHED
         )));
     }
     Ok(raw.to_string())
@@ -158,7 +158,7 @@ fn normalize_task_end_task(value: Option<String>) -> Result<Option<String>, AppE
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    crate::dispatch::normalize_end_task(&raw)
+    crate::device::dispatch::normalize_end_task(&raw)
         .map(|normalized| Some(normalized.to_string()))
         .ok_or_else(|| {
             AppError::BadRequest(format!(
@@ -195,7 +195,7 @@ pub async fn list_tasks(
     }
     builder.push(" ORDER BY t.created_at DESC, t.id DESC");
     let tasks: Vec<Task> = builder
-        .build_query_as::<crate::models::TaskRow>()
+        .build_query_as::<crate::domain::models::TaskRow>()
         .fetch_all(&state.db)
         .await?
         .into_iter()
@@ -221,7 +221,7 @@ pub async fn task_stats(
         counts.insert(status, json!(count));
     }
     let done = counts
-        .get(crate::status::DONE)
+        .get(crate::core::status::DONE)
         .and_then(Value::as_i64)
         .unwrap_or_default();
     let rate = if total == 0 {
@@ -279,26 +279,26 @@ pub async fn create_task_core_as(
         return Err(AppError::BadRequest("任务名称不能为空".to_string()));
     }
     // 定时巡检的时间窗是调度依据，不是展示字段：周期任务必须带合法起止时间
-    crate::schedule::validate_window(
+    crate::device::schedule::validate_window(
         payload.execute_mode.as_deref(),
         payload.plan_start.as_deref(),
         payload.plan_end.as_deref(),
         payload.schedule_days.as_deref(),
     )?;
-    let schedule_days = crate::schedule::normalize_days(payload.schedule_days.as_deref());
+    let schedule_days = crate::device::schedule::normalize_days(payload.schedule_days.as_deref());
     // 中台用 datetime 选择器填时间，业务侧时间窗只认 `HH:MM`，入库前统一
-    let plan_start = crate::schedule::normalize_clock(payload.plan_start.clone());
-    let plan_end = crate::schedule::normalize_clock(payload.plan_end.clone());
+    let plan_start = crate::device::schedule::normalize_clock(payload.plan_start.clone());
+    let plan_end = crate::device::schedule::normalize_clock(payload.plan_end.clone());
     validate_device_park(&state.db, payload.device_id, payload.park_id).await?;
     // 坐标预检放在插入之前：路线航点不能下发时直接 400，避免留下一条「建好了但发不出去」的任务
-    crate::dispatch::ensure_route_dispatchable(
+    crate::device::dispatch::ensure_route_dispatchable(
         &state.db,
         payload.route_id.flatten(),
         payload.park_id,
     )
     .await?;
     // 编号走原子分配器（见 `ids` 模块）：`MAX(id)+1` 并发下会拿重号
-    let next_id = crate::ids::next_id(&state.db, "tasks", "tasks").await?;
+    let next_id = crate::core::ids::next_id(&state.db, "tasks", "tasks").await?;
     let task_code = payload
         .task_code
         .filter(|value| !value.trim().is_empty())
@@ -321,14 +321,14 @@ pub async fn create_task_core_as(
     // `matches!(task_status, …)` 都会静默走「非终态」分支，这里挡在建单之前
     let task_status = payload
         .task_status
-        .unwrap_or_else(|| crate::status::PENDING.to_string());
-    if !crate::status::is_valid(&task_status) {
+        .unwrap_or_else(|| crate::core::status::PENDING.to_string());
+    if !crate::core::status::is_valid(&task_status) {
         return Err(AppError::BadRequest(format!(
             "无效的任务状态：{task_status}"
         )));
     }
     let timestamp = now();
-    let published_at = (publish_status == crate::schedule::PUBLISHED).then(|| timestamp.clone());
+    let published_at = (publish_status == crate::device::schedule::PUBLISHED).then(|| timestamp.clone());
     let result = sqlx::query(
         "INSERT INTO tasks (task_code, task_name, task_type, execute_mode, end_task, level, device_id,
             park_id, zone_id, route_id, plan_start, plan_end, schedule_days, task_status, progress,
@@ -394,12 +394,12 @@ pub async fn create_task_core_as(
     let now = chrono::Local::now();
     // 草稿只保存、不自动下发（建计划顺手下发是最容易漏掉的一条自动路径）：
     // 发布接口（`POST /tasks/{id}/publish`）把状态翻成已发布后，扫描器 30s 内接管。
-    if !crate::schedule::is_published(&task) {
+    if !crate::device::schedule::is_published(&task) {
         record_event(
             state,
             "schedule",
             format!("计划 {} 已存为草稿", task.task_code),
-            crate::schedule::schedule_hint(&task, now),
+            crate::device::schedule::schedule_hint(&task, now),
             task.device_id,
             Some(id),
             actor,
@@ -409,16 +409,16 @@ pub async fn create_task_core_as(
     }
     if payload.device_id.is_some() {
         if matches!(
-            crate::schedule::due_state(&task, now),
-            crate::schedule::DueState::Waiting
-                | crate::schedule::DueState::Missed
-                | crate::schedule::DueState::Draft
+            crate::device::schedule::due_state(&task, now),
+            crate::device::schedule::DueState::Waiting
+                | crate::device::schedule::DueState::Missed
+                | crate::device::schedule::DueState::Draft
         ) {
             record_event(
                 state,
                 "schedule",
                 format!("任务 {} 已排期", task.task_code),
-                crate::schedule::schedule_hint(&task, now),
+                crate::device::schedule::schedule_hint(&task, now),
                 task.device_id,
                 Some(id),
                 actor,
@@ -428,13 +428,13 @@ pub async fn create_task_core_as(
         }
         let blocked = match task.device_id {
             Some(device_pk) => {
-                match crate::dispatch::device_block_reason(&state.db, device_pk).await? {
+                match crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
                     Some(reason) => Some(reason),
                     // 设备就绪后再看地图：本体上没有这张图时也不推（保持待执行，
                     // 地图同步上来后由扫描 / 补发自动接上），但**不让建计划本身失败**——
                     // 现场常常是先把计划建好，再去下地图。要留一条时间线：否则「立即执行」
                     // 的任务会静默躺在待执行里，只有点「开始执行」才能看到原因。
-                    None => match crate::dispatch::task_map_block_reason(&state.db, &task).await? {
+                    None => match crate::device::dispatch::task_map_block_reason(&state.db, &task).await? {
                         Some(reason) => {
                             record_event(
                                 state,
@@ -485,7 +485,7 @@ fn resumable(task: &Task) -> bool {
     task.robot_task_id.is_some()
         && matches!(
             task.task_status.as_str(),
-            crate::status::RUNNING | crate::status::PAUSED
+            crate::core::status::RUNNING | crate::core::status::PAUSED
         )
 }
 
@@ -510,7 +510,7 @@ pub(crate) async fn push_task_dispatch(
         return Ok(None);
     };
 
-    let dispatch = crate::dispatch::build_dispatch_payload(&state.db, task).await?;
+    let dispatch = crate::device::dispatch::build_dispatch_payload(&state.db, task).await?;
     // 排障：把发往设备的整份 `task_dispatch` 载荷留痕（含 routeData / map / speedLimit）。
     // 服务端默认过滤器是 `robodog_ops_server=debug`，不用额外配就能看到。
     // 想核对「本体实际收到的 5000 长什么样」时，再去客户端看 `→ 智航完整帧`。
@@ -529,7 +529,7 @@ pub(crate) async fn push_task_dispatch(
     // 不在就在这里拒下来——以前会把任务推到设备，客户端回一句「地图不在本体上」，
     // 平台侧只看到「已下发 → 异常」，看不出是地图没同步。
     if let Some(reason) =
-        crate::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref()).await?
+        crate::device::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref()).await?
     {
         warn!("任务 {} 拒绝下发：{reason}", task.task_code);
         return Err(AppError::BadRequest(reason));
@@ -614,7 +614,7 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
     let Some(route_id) = task.route_id else {
         return;
     };
-    let (end_task, explicit) = crate::dispatch::resolve_task_end(task);
+    let (end_task, explicit) = crate::device::dispatch::resolve_task_end(task);
     if end_task != "none" {
         return;
     }
@@ -700,7 +700,7 @@ pub(crate) async fn dispatch_task_or_error(
     note: Option<&str>,
     actor: Option<&str>,
 ) -> Result<(), AppError> {
-    if task.task_status == crate::status::DONE {
+    if task.task_status == crate::core::status::DONE {
         return Err(AppError::BadRequest(format!(
             "任务 {} 已完成，如需重跑请新建任务",
             task.task_code
@@ -725,7 +725,7 @@ pub(crate) async fn dispatch_task_or_error(
     };
     // 本体节点 / 急停 / 控制权 / 远程接管：与补发路径共用同一套门禁
     // （`dispatch::device_block_reason`），避免两处判据漂移。
-    if let Some(reason) = crate::dispatch::device_block_reason(&state.db, device_pk).await? {
+    if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
         return Err(AppError::BadRequest(reason));
     }
 
@@ -900,32 +900,32 @@ pub async fn publish_task(
 ) -> Result<Json<ApiResponse<Task>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
-    if crate::schedule::is_published(&task) {
+    if crate::device::schedule::is_published(&task) {
         return Err(AppError::BadRequest(format!(
             "计划 {} 已经是「已发布」状态",
             task.task_code
         )));
     }
-    crate::schedule::validate_window(
+    crate::device::schedule::validate_window(
         task.execute_mode.as_deref(),
         task.plan_start.as_deref(),
         task.plan_end.as_deref(),
         task.schedule_days.as_deref(),
     )?;
     // 发布即意味着会被自动下发：路线坐标不合法时宁可现在拦住，也别等设备上线才失败
-    crate::dispatch::ensure_route_dispatchable(&state.db, task.route_id, task.park_id).await?;
+    crate::device::dispatch::ensure_route_dispatchable(&state.db, task.route_id, task.park_id).await?;
 
     sqlx::query(
         "UPDATE tasks SET publish_status = ?1, published_at = ?2, updated_at = ?2 WHERE id = ?3",
     )
-    .bind(crate::schedule::PUBLISHED)
+    .bind(crate::device::schedule::PUBLISHED)
     .bind(now())
     .bind(id)
     .execute(&state.db)
     .await?;
 
     let updated = fetch_task(&state, id).await?;
-    let hint = crate::schedule::schedule_hint(&updated, chrono::Local::now());
+    let hint = crate::device::schedule::schedule_hint(&updated, chrono::Local::now());
     record_event(
         &state,
         "published",
@@ -951,7 +951,7 @@ pub async fn unpublish_task(
 ) -> Result<Json<ApiResponse<Task>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
-    if !crate::schedule::is_published(&task) {
+    if !crate::device::schedule::is_published(&task) {
         return Err(AppError::BadRequest(format!(
             "计划 {} 已经是「草稿」状态",
             task.task_code
@@ -959,7 +959,7 @@ pub async fn unpublish_task(
     }
     if matches!(
         task.task_status.as_str(),
-        crate::status::RUNNING | crate::status::PAUSED
+        crate::core::status::RUNNING | crate::core::status::PAUSED
     ) {
         return Err(AppError::BadRequest(format!(
             "计划 {} 正在执行（{}），请先暂停并取消后再撤回",
@@ -968,7 +968,7 @@ pub async fn unpublish_task(
     }
 
     sqlx::query("UPDATE tasks SET publish_status = ?1, updated_at = ?2 WHERE id = ?3")
-        .bind(crate::schedule::DRAFT)
+        .bind(crate::device::schedule::DRAFT)
         .bind(now())
         .bind(id)
         .execute(&state.db)
@@ -992,7 +992,7 @@ pub async fn unpublish_task(
 const CALL_MAX_CHARS: usize = 40;
 
 /// 呼叫做完之后的公共收尾：取任务绑定的设备（不绑设备 / 设备不在线都给可读原因）。
-async fn call_device(state: &AppState, task: &Task) -> Result<crate::models::Device, AppError> {
+async fn call_device(state: &AppState, task: &Task) -> Result<crate::domain::models::Device, AppError> {
     let Some(code) = task.device_code.as_deref().filter(|code| !code.is_empty()) else {
         return Err(AppError::BadRequest(format!(
             "任务 {} 未绑定执行设备，无法呼叫",
@@ -1014,7 +1014,7 @@ pub async fn call_task(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Extension(claims): Extension<Claims>,
-    Json(payload): Json<crate::models::CallRequest>,
+    Json(payload): Json<crate::domain::models::CallRequest>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
@@ -1094,7 +1094,7 @@ pub async fn update_task(
     let existing = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&existing, &claims)?;
     // 只有尚未下发的任务允许编辑，避免执行中的任务被改到一半
-    if existing.task_status != crate::status::PENDING {
+    if existing.task_status != crate::core::status::PENDING {
         return Err(AppError::BadRequest(format!(
             "任务 {} 当前状态为「{}」，仅「待执行」的任务可以修改",
             existing.task_code, existing.task_status
@@ -1102,7 +1102,7 @@ pub async fn update_task(
     }
     // 状态同样要校验：请求体里来别的字符串会写进库，破坏后续所有终态判断
     let status = payload.task_status.unwrap_or(existing.task_status);
-    if !crate::status::is_valid(&status) {
+    if !crate::core::status::is_valid(&status) {
         return Err(AppError::BadRequest(format!("无效的任务状态：{status}")));
     }
     let progress = payload.progress.unwrap_or(existing.progress);
@@ -1114,10 +1114,10 @@ pub async fn update_task(
     } else {
         payload.task_name.trim().to_string()
     };
-    let plan_start = crate::schedule::normalize_clock(payload.plan_start.clone())
+    let plan_start = crate::device::schedule::normalize_clock(payload.plan_start.clone())
         .or(existing.plan_start.clone());
     let plan_end =
-        crate::schedule::normalize_clock(payload.plan_end.clone()).or(existing.plan_end.clone());
+        crate::device::schedule::normalize_clock(payload.plan_end.clone()).or(existing.plan_end.clone());
     let execute_mode = payload
         .execute_mode
         .clone()
@@ -1155,10 +1155,10 @@ pub async fn update_task(
     };
     let schedule_days = match payload.schedule_days.as_deref() {
         // 显式传了就以请求为准（空字符串 = 取消周期日 = 每天）
-        Some(raw) => crate::schedule::normalize_days(Some(raw)),
+        Some(raw) => crate::device::schedule::normalize_days(Some(raw)),
         None => existing.schedule_days.clone(),
     };
-    crate::schedule::validate_window(
+    crate::device::schedule::validate_window(
         execute_mode.as_deref(),
         plan_start.as_deref(),
         plan_end.as_deref(),
@@ -1171,7 +1171,7 @@ pub async fn update_task(
         None => existing.publish_status.clone(),
     };
     // 从草稿改成已发布时补上发布时间；已发布的仍保留首次发布时间
-    let published_at = if publish_status == crate::schedule::PUBLISHED {
+    let published_at = if publish_status == crate::device::schedule::PUBLISHED {
         existing.published_at.clone().or_else(|| Some(now()))
     } else {
         existing.published_at.clone()
@@ -1250,13 +1250,13 @@ pub async fn update_task_status(
 ) -> Result<Json<ApiResponse<Task>>, AppError> {
     let existing = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&existing, &claims)?;
-    if !crate::status::is_valid(&payload.task_status) {
+    if !crate::core::status::is_valid(&payload.task_status) {
         return Err(AppError::BadRequest("无效的任务状态".to_string()));
     }
 
     // 「执行中」= 现在就跑：本体从未受理过这条任务时必须走真正的 task_dispatch。
     // 只改状态 + 发 resume 会让客户端在没有执行上下文时假报「执行中」，任务永久卡住。
-    if payload.task_status == crate::status::RUNNING && !resumable(&existing) {
+    if payload.task_status == crate::core::status::RUNNING && !resumable(&existing) {
         // 这条路径是「开始 / 恢复执行」，不是「从断点继续」：断点清掉，从起点重跑。
         // 要续跑走 `POST /tasks/{id}/dispatch` 带 `{ "resume": true }`。
         sqlx::query(
@@ -1276,13 +1276,13 @@ pub async fn update_task_status(
     let progress = payload
         .progress
         .unwrap_or(match payload.task_status.as_str() {
-            crate::status::DONE => 100,
-            crate::status::PENDING => 0,
+            crate::core::status::DONE => 100,
+            crate::core::status::PENDING => 0,
             _ => existing.progress,
         });
     // 拖回「待执行」= 重跑整轮：断点必须清掉，否则自动调度会在无人值守时
     // 从中间接着跑（现场点回待执行的意思是「从头再来一次」）。
-    if payload.task_status == crate::status::PENDING {
+    if payload.task_status == crate::core::status::PENDING {
         sqlx::query(
             "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL,
                 locate_retry_count = 0, waypoint_retry_point = NULL, waypoint_retry_count = 0,
@@ -1332,7 +1332,7 @@ pub async fn update_task_status(
 fn control_action(task_status: &str) -> Option<&'static str> {
     match task_status {
         "已暂停" => Some("pause"),
-        crate::status::RUNNING => Some("resume"),
+        crate::core::status::RUNNING => Some("resume"),
         "已完成" | "异常" => Some("cancel"),
         _ => None,
     }
@@ -1381,10 +1381,10 @@ pub async fn list_task_events(
     State(state): State<AppState>,
     Path(id): Path<i64>,
     Extension(claims): Extension<Claims>,
-) -> Result<Json<ApiResponse<Vec<crate::models::TaskEvent>>>, AppError> {
+) -> Result<Json<ApiResponse<Vec<crate::domain::models::TaskEvent>>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
-    let events = sqlx::query_as::<_, crate::models::TaskEvent>(
+    let events = sqlx::query_as::<_, crate::domain::models::TaskEvent>(
         "SELECT e.id, e.event_type, e.title, e.description, e.actor,
             d.device_id AS device_code, t.task_code, e.created_at
          FROM task_events e
@@ -1425,7 +1425,7 @@ impl super::parks::OwnerCheck for Task {
 
 pub(crate) async fn fetch_task(state: &AppState, id: i64) -> Result<Task, AppError> {
     let sql = format!("{TASK_SELECT} WHERE t.id = ?1");
-    sqlx::query_as::<_, crate::models::TaskRow>(&sql)
+    sqlx::query_as::<_, crate::domain::models::TaskRow>(&sql)
         .bind(id)
         .fetch_optional(&state.db)
         .await?

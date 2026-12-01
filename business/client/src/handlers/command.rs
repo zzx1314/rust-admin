@@ -1,38 +1,37 @@
 //! 远程指令：本体动作、地图操作与媒体同步。
 
-use crate::locate::LOCATE_TIMEOUT;
-use crate::locate::parse_initial_pose;
+use crate::body::locate::LOCATE_TIMEOUT;
+use crate::body::locate::parse_initial_pose;
 use crate::maps::push_map_to_body;
 use crate::maps::sync_maps_from_robot;
-use crate::media_sync;
-use crate::record::Recorder;
-use crate::speak;
-use crate::state::ActiveTask;
-use crate::state::RobotState;
-use crate::state::Shared;
-use crate::wire::DeviceEventPayload;
-use crate::wire::WsMessage;
-use crate::wire::command_request_id;
-use crate::wire::send;
-use crate::wire::send_command_result;
-use crate::wire::send_command_result_with;
-use crate::zhpro;
+use crate::media::media_sync;
+use crate::actions::record::Recorder;
+use crate::actions::speak;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::net::wire::DeviceEventPayload;
+use crate::net::wire::WsMessage;
+use crate::net::wire::command_request_id;
+use crate::net::wire::send;
+use crate::net::wire::send_command_result;
+use crate::net::wire::send_command_result_with;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
 use chrono::Local;
-use robodog_device_client::config::Config;
+use robodog_device_client::core::config::Config;
 use serde_json::Value;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
-use zhpro::mapping::MapManager;
-use zhpro::route::Control;
-use zhpro::teleop::SharedTeleop;
+use crate::zhpro::mapping::MapManager;
+use crate::zhpro::route::Control;
+use crate::zhpro::teleop::SharedTeleop;
 
-use zhpro::protocol::*;
+use crate::zhpro::protocol::*;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle(
@@ -56,7 +55,7 @@ pub(crate) async fn handle(
     // 只在空闲时执行：带任务/建图/接管重建会丢运行态。
     if command == "本体重连" {
         let refused = {
-            let engaged = zhpro::teleop::is_engaged(teleop).await;
+            let engaged = crate::zhpro::teleop::is_engaged(teleop).await;
             let busy_task = active.lock().await.is_some();
             let busy_mapping = local_mapping.lock().await.is_some();
             if engaged {
@@ -88,7 +87,7 @@ pub(crate) async fn handle(
         // 先补一帧停车并清接管态/摇杆缓存，避免带着非零摇杆重建
         // （旧链已断时 `prepare_body_reconnect` 里还会再做一次，都是幂等的）
         if let Some(client) = zhpro.as_ref() {
-            zhpro::teleop::reset_after_control_lost(client, teleop).await;
+            crate::zhpro::teleop::reset_after_control_lost(client, teleop).await;
         }
         let event = DeviceEventPayload {
             event_type: "warn".to_string(),
@@ -142,7 +141,7 @@ pub(crate) async fn handle(
             config.body_ssh_host, config.body_ssh_user, config.body_restart_cmd
         );
         // ssh 最长 45s：**不能**在主循环里等——期间还要能处理急停 / 摇杆 / 心跳。
-        let job = crate::body_restart::RestartJob::from_config(config);
+        let job = crate::body::body_restart::RestartJob::from_config(config);
         let result_msg = msg.clone();
         let result_tx = out_tx.clone();
         tokio::spawn(async move {
@@ -276,7 +275,7 @@ pub(crate) async fn handle(
         // 消息本身搬进后台任务：回执要按原 `requestId` / `msgId` 对回去
         let item = msg;
         tokio::spawn(async move {
-            let progress = move |p: crate::record::SyncProgress| {
+            let progress = move |p: crate::actions::record::SyncProgress| {
                 let Some(request_id) = progress_request_id.clone() else {
                     return;
                 };
@@ -467,7 +466,7 @@ pub(crate) async fn handle(
         // 进度：4G 上一张图十几秒，中台设备页要看到「已处理 2/5」
         let progress_tx = out_tx.clone();
         let progress_request_id = command_request_id(&msg);
-        let progress = move |p: crate::mapupload::MapSyncProgress| {
+        let progress = move |p: crate::maps::mapupload::MapSyncProgress| {
             let Some(request_id) = progress_request_id.clone() else {
                 return;
             };
@@ -539,7 +538,7 @@ pub(crate) async fn handle(
     // 遥控类指令（接管 / 释放 / 急停 / 本体动作）由 teleop 模块处理，
     // 其余是业务任务指令，仍走原来的路径
     let teleop_result =
-        zhpro::teleop::handle_command(&client, teleop, command, Some(&msg.payload)).await;
+        crate::zhpro::teleop::handle_command(&client, teleop, command, Some(&msg.payload)).await;
     let result: Result<String, String> = match teleop_result {
         Some(result) => result,
         None => match command {
@@ -639,11 +638,11 @@ pub(crate) async fn handle(
                                 // 收敛的定位上下文重置掉，先定位再切模式 = 白定位一遍
                                 // （现场表现：「已重定位」之后位姿马上飘走，再过 30 s 才收敛）。
                                 // 而且不切回导航模式，后续 5000 会被回 13897 capability busy。
-                                if let Err(e) = zhpro::teleop::enter_navigation_mode(&client).await
+                                if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(&client).await
                                 {
                                     warn!("重定位前切导航模式失败: {e}");
                                 }
-                                match zhpro::mapping::relocalize(
+                                match crate::zhpro::mapping::relocalize(
                                     &client,
                                     &map_path,
                                     pose,

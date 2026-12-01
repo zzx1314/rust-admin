@@ -7,7 +7,7 @@
 //! `deploy/robodog-body.md` §10.8）：任务于是永远到不了终态，平台一直显示「执行中」。
 //!
 //! 这里直接用地图纸里的 `map.pgm` 算**欧氏距离场**（Felzenszwalb 精确 EDT），给路线
-//! 校验 / 发布判定「这个点离最近障碍多远」。坐标口径与 [`crate::coords::MapFrame`]
+//! 校验 / 发布判定「这个点离最近障碍多远」。坐标口径与 [`crate::domain::coords::MapFrame`]
 //! 一致（米制、原点取 `map.yaml`、图像 y 向下）。
 //!
 //! **只认占据格（灰度 < 100）**：未知区域（128）不算障碍——现场地图动辄 8 成是
@@ -18,7 +18,7 @@
 
 use super::raster::{RosRaster, read_ros_raster};
 use super::*;
-use crate::coords::MapFrame;
+use crate::domain::coords::MapFrame;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
@@ -111,7 +111,7 @@ impl ClearanceField {
     }
 
     /// 该点离最近障碍的距离（米）。图外返回 `None`（图外的点由
-    /// [`crate::coords::points_outside`] 单独拦，不要在这里重复报）；
+    /// [`crate::domain::coords::points_outside`] 单独拦，不要在这里重复报）；
     /// 整张图没有占据格时也返回 `None`（没有净空可言）。
     pub(crate) fn clearance_m(&self, x: f64, y: f64) -> Option<f64> {
         if !self.has_obstacles {

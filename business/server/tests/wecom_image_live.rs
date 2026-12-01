@@ -9,9 +9,9 @@
 //! 默认 `#[ignore]`：会往外网发消息，`cargo test` 不该碰。手动跑法见文件末尾。
 
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::config::Config;
-use robodog_ops_server::notify::{self, Level, Notice, Notifier};
-use robodog_ops_server::{db, gateway};
+use robodog_ops_server::core::config::Config;
+use robodog_ops_server::alert::notify::{self, Level, Notice, Notifier};
+use robodog_ops_server::{core::db, device::gateway};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;

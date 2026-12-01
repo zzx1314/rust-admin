@@ -12,9 +12,9 @@
 //! 3. 幂等 + 只收「已发布」。
 
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::config::Config;
+use robodog_ops_server::core::config::Config;
 use robodog_ops_server::handlers::maps::{AlignMapRequest, apply_align_map};
-use robodog_ops_server::{db, gateway, seed};
+use robodog_ops_server::{core::db, device::gateway, support::seed};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -90,7 +90,7 @@ async fn test_state() -> (AppState, TempDb) {
 
     let state = AppState {
         db: pool,
-        notifier: robodog_ops_server::notify::Notifier::disabled(),
+        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
         config,
         device_connections: gateway::new_device_connections(),
         command_results: gateway::new_command_result_waiters(),

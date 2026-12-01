@@ -5,7 +5,7 @@
 //!
 //! 每个用例使用独立临时文件，避免并行执行时互相干扰。
 
-use robodog_device_client::config::{
+use robodog_device_client::core::config::{
     CliArgs, Config, ConfigError, DEFAULT_API_PASSWORD, DEFAULT_MAP_ROOT, DEFAULT_ROBOT_HOST,
     DEFAULT_SERVER_URL, ENV_BODY_SSH_PASSWORD, ENV_ROAD_NETWORK, ENV_SN_PATH, EnvConfig,
     FileConfig,
@@ -483,7 +483,7 @@ device_id = "RD-042"
 
 #[test]
 fn road_network_defaults_to_off_and_accepts_overrides() {
-    use robodog_device_client::config::RoadNetworkMode;
+    use robodog_device_client::core::config::RoadNetworkMode;
 
     // 未配置 → off（强制 2D 栅格，和协议文档示例一致）
     let config = Config::load(
@@ -550,7 +550,7 @@ fn road_network_invalid_value_is_rejected() {
 
 #[test]
 fn road_network_mode_maps_to_protocol_values() {
-    use robodog_device_client::config::RoadNetworkMode;
+    use robodog_device_client::core::config::RoadNetworkMode;
 
     // auto：航段全沿道路 + 本体有 map.geojson 才走路网
     assert_eq!(RoadNetworkMode::Auto.map_type(true, true), 3);
@@ -567,7 +567,7 @@ fn road_network_mode_maps_to_protocol_values() {
 /// `--no-map-sync` / `sync_interval_secs = 0` 必须是真的关掉（不发 4012）。
 #[test]
 fn map_sync_interval_defaults_and_overrides() {
-    use robodog_device_client::config::{DEFAULT_MAP_SYNC_INTERVAL_SECS, ENV_MAP_SYNC_INTERVAL};
+    use robodog_device_client::core::config::{DEFAULT_MAP_SYNC_INTERVAL_SECS, ENV_MAP_SYNC_INTERVAL};
 
     // 默认值
     let config = Config::resolve(
@@ -687,7 +687,7 @@ restart_cmd = "robot-launch restart dog_task"
 /// `[ai] keep_evidence` 或 `ROBODOG_AI_KEEP_EVIDENCE` 打开，`--print-config` 要能看到。
 #[test]
 fn ai_keep_evidence_defaults_to_off_and_can_be_turned_on() {
-    use robodog_device_client::config::ENV_AI_KEEP_EVIDENCE;
+    use robodog_device_client::core::config::ENV_AI_KEEP_EVIDENCE;
 
     let path = write_config("");
     let config = load_file(&path, EnvConfig::default(), CliArgs::default());

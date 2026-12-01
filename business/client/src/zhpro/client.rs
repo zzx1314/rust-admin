@@ -1015,7 +1015,7 @@ mod tests {
     /// 故障日志：只留码值、按窗口过滤（原点卡死判定与 4021 重推都依赖它）
     #[tokio::test]
     async fn fault_log_keeps_recent_codes_only() {
-        let host = crate::mock_body::start(0, Duration::from_millis(100), vec![], true)
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
             .await
             .expect("假本体启动失败");
         let client = ZhProClient::connect(&host).await.expect("连接假本体失败");

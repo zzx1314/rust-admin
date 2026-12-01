@@ -14,10 +14,10 @@
 //! 这样多实例部署或服务重启后不会留下「幽灵接管」。
 
 use crate::app::AppState;
-use crate::db::now;
-use crate::error::{ApiResponse, AppError};
-use crate::gateway;
-use crate::models::{Device, TeleopRequest};
+use crate::core::db::now;
+use crate::core::error::{ApiResponse, AppError};
+use crate::device::gateway;
+use crate::domain::models::{Device, TeleopRequest};
 use axum::Json;
 use axum::extract::{Path, State};
 use serde_json::json;

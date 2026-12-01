@@ -63,7 +63,7 @@
 一段打不开、时长还不对的视频，现场只看到「录像没了」，真凶（推流 GOP 太大）也被它掩住。
 现在 `_finalize` 用 `_is_empty_capture` 认出来：删空壳、不写边车、不进 `list`，原因写进
 `record.log`，并在 `/api/record/stop` 回执的 `discarded` 里回给客户端
-（`client/src/record.rs` 落一行 warn）。**别改成「宁可留着」**：留一个 0 帧的 mp4 比没有
+（`client/src/actions/record.rs` 落一行 warn）。**别改成「宁可留着」**：留一个 0 帧的 mp4 比没有
 更坑人（平台上有进度条但播不动），回传还会白占 4G 带宽。
 """
 import json

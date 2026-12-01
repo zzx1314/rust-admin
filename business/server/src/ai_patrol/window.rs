@@ -194,7 +194,7 @@ pub(crate) async fn run_window(
     //    `capture_enabled` 是航点自动采集总开关（中台 `media_capture_enabled`，默认关）：
     //    直连模式以前不带媒体参数，板端按自己的 `MEDIA_DATA_DIR` 默默攒图，这条一并收口。
     let capture_enabled =
-        crate::zentai::media_capture_config(&state.config, &state.caches.media_config)
+        crate::device::zentai::media_capture_config(&state.config, &state.caches.media_config)
             .await
             .enabled;
     let mut body = json!({
@@ -385,7 +385,7 @@ pub(crate) async fn consume_events(
 /// 把每个检出类别都报一遍会把那条结论淹掉（见 [`record_count_alert`]）。
 ///
 /// `evidence` / `image` 是这一帧命中图的「板端路径」和「字节」：企业微信的图片消息
-/// 要字节不要路径（见 [`crate::notify::evidence_image`]），路径只留在告警正文
+/// 要字节不要路径（见 [`crate::alert::notify::evidence_image`]），路径只留在告警正文
 /// （告警中心 / 工单详情能回看）与任务时间线里，**群卡片正文不带**
 /// （`notify::without_evidence_path`：图就紧跟在卡片后面，路径是噪点）。
 /// 客户端代调模式下由客户端扫板端存证目录给出；服务端直连模式
@@ -426,7 +426,7 @@ pub(crate) async fn record_hit(
     } else {
         match insert_alert(&state.db, config, &content, &key).await {
             Ok(alert_code) => {
-                crate::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
+                crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
                 Some(alert_code)
             }
             Err(error) => {
@@ -455,7 +455,7 @@ pub(crate) async fn record_hit(
 /// 两者都要能推企业微信，所以告警入库后同样走 `notify::alert_created*`。
 ///
 /// `image` 是板端证据图（客户端从磁盘读出后随 `ai_alert` 带上）：企业微信的图片消息
-/// 要字节不要路径，见 [`crate::notify::evidence_image`]。服务端直连板端 Agent 的模式下
+/// 要字节不要路径，见 [`crate::alert::notify::evidence_image`]。服务端直连板端 Agent 的模式下
 /// 平台读不到板端磁盘，这时只有路径、没有图，卡片照发。
 pub(crate) async fn record_count_alert(
     state: &AppState,
@@ -482,7 +482,7 @@ pub(crate) async fn record_count_alert(
     let key = ai_dedup_key(config, "count");
     match insert_alert(&state.db, config, &content, &key).await {
         Ok(alert_code) => {
-            crate::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
+            crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
         }
         Err(error) => warn!("AI 识别：写数量告警失败: {error}"),
     }
@@ -522,9 +522,9 @@ pub(crate) async fn record_count_ok(
     }
     info!("{content}");
 
-    crate::notify::count_matched(
+    crate::alert::notify::count_matched(
         &state.notify(),
-        crate::notify::CountMatched {
+        crate::alert::notify::CountMatched {
             device_code: &config.device_code,
             task_code: &config.task_code,
             task_name: &config.task_name,
@@ -583,7 +583,7 @@ pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig
 
     let key = ai_dedup_key(config, "missing");
     match insert_alert(&state.db, config, &content, &key).await {
-        Ok(alert_code) => crate::notify::alert_created(&state.notify(), &alert_code).await,
+        Ok(alert_code) => crate::alert::notify::alert_created(&state.notify(), &alert_code).await,
         Err(error) => warn!("AI 识别：写未检出告警失败: {error}"),
     }
     if let Err(error) = insert_task_event(&state.db, config, &at, &content).await {
