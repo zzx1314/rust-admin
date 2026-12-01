@@ -382,8 +382,13 @@ function thermalThresholdOf(action: { thermalThreshold?: number; threshold?: str
 }
 
 /** 从老动作里还原测温区域：只有 0~9 的整数才认，其它一律当全屏最高温 */
-function thermalRegionOf(action: { thermalRegion?: number | null } | null) {
-  const region = Number(action?.thermalRegion);
+function thermalRegionOf(action: { thermalRegion?: number | string | null } | null) {
+  const value = action?.thermalRegion;
+  // ⚠️ 必须先判空再转数字：`Number(null) === 0`，直接转会把握手「全屏最高温」
+  // 回显成「测温区域 1」（2026-12-01 现场反馈：选了全屏最高温，再打开编辑变成区域 1，
+  // 顺手保存还会把 `0` 写回路线数据）。
+  if (value === null || value === undefined || value === "") return null;
+  const region = Number(value);
   return Number.isInteger(region) && region >= 0 && region <= THERMAL_REGION_MAX ? region : null;
 }
 
