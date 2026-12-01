@@ -601,12 +601,58 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261130-1719
 /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
 
+## 4.11 2026-12-01 下午：13897 重试不再重置刚收敛的定位（修「准过一次 → 飘走 → 过半分钟」）
+
+现场反馈仍然是「每次下发后 5 s 内定位准过一次 → 1~2 s 后飘走 → 再过半分钟才动」。
+这次板端 `journalctl -u robodog-device-client` 的「定位状态」时间线把链路钉死了（`TK-1201-24`）：
+
+```text
+11:45:46.345  已切导航模式（1302 cmd=62）            # 派单链路第一发
+11:46:05.649  定位状态 121 → 100 / 定位已就绪          # 4030 收敛（冷启动，用了 19 s）
+11:46:06.151  5001 code=13897 capability busy        # 本体刚收尾，能力还没释放
+11:46:11.152  已切导航模式（1302 cmd=62）            # ← 13897 重试分支补的第二发
+11:46:11.654  5000 → 5001 ok，任务受理
+11:46:12.649  定位状态 100 → 0（本体阶段 patrol.preparing）  # cmd=62 生效，定位被重置
+11:46:31.651  定位状态 121 → 100                     # 白做一次 18 s 全量重定位
+11:46:33.354  patrol.capturing_origin → 前往航点      # 狗这时才动
+```
+
+根因：11-30 把 `1302 cmd=62` 从 `run_patrol` 主流程挪进 `13897` 重试分支，以为「任务已经失败，
+重置定位不亏」；但这次 13897 只是瞬时忙，**重试是成功的**，而 cmd=62 发在 `4030` 收敛之后，
+把刚拿到的 `100` 又清掉了。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | `13897` 的**第 1 次**重试只补 `1204`（`ensure_control`），**不切导航模式**；连续 2 次以上才 `enter_navigation_mode`（保留「本体停在通用模式」的兜底） | — |
+| `business/client/src/body/mock_body.rs` | `MockOptions::busy_patrol_creates` + `start_busy_patrol_once()`，让假本体开头拒一次 `5000 kind=4` | — |
+| `business/client` 回归 | `zhpro::route::tests::capability_busy_retry_does_not_reset_localization`（断言 `4030` 之后不再出现 `1302:62`，且 `5000:4` 至少两次） | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制（`md5 4181fd59194d056e9fa94c975d58d8b3`，上一版 `4c5cf922910f31146c8dc7eb44eee828`）；**先传 `/tmp` 再 `install`** | `robodog-device-client.bak-20261201-1447` |
+
+发版方式：`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→
+`scp -P 3006` 走 frpc 隧道到 `/tmp` → `install -m 0755` → `systemctl restart robodog-device-client`。
+
+实测（14:47）：`握手成功 client_id=3` → `本体连接就绪` → `wss://39.107.55.13:3443` →
+`设备注册成功: 0202222672400230（园区 13）`，`sdk_node=true`、急停已解除、`ctrl_source=1`，
+平台 `在线待命` / `body_online=1`，近 2 分钟无 ERROR/panic；板上
+`grep -ac "只补控制权，不切导航模式"` = 1，确认跑的是新包。
+
+下次派单的验证点：
+
+- 一轮只应有**一句** `已切导航模式`；
+- 若 `5000` 再回 13897，日志应出现 `本体能力忙（13897）第 1 次重试：只补控制权，不切导航模式`
+  且**不**应再出现 `定位状态 100 → 0`；第二次仍 busy 才会切模式；
+- 正常一轮应为 `定位已就绪 → 5000 → patrol.preparing → capturing_origin`，中间不再有
+  `100 → 0 → 120 → 121` 的重置段。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261201-1447
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
 | --- | --- | --- |
 | `/opt/backpack-relay/relay_push.py.bak*` | 9 份，约 0.5M | 11-18 反复调试留下的，**留最近 2 份即可** |
-| `/opt/robodog/client/robodog-device-client.bak*` | 36 份，约 285M | 每次发布都留一份（最新 `bak-20261130-1719`），建议只留最近 3 份 |
+| `/opt/robodog/client/robodog-device-client.bak*` | 11 份，约 110M | 每次发布都留一份（最新 `bak-20261201-1447`），建议只留最近 3 份 |
 | `/var/snap/mediamtx/common/mediamtx.yml.bak*` | 5 份 | 现状稳定，留 1 份即可 |
 | `/etc/systemd/system/*.service.bak-*` | 4 份 | 与本仓库 unit 重复，可删（最新一份是 2026-11-20 迁移前的 `backpack-agent.service.bak-20261120-151458`） |
 | `/etc/robodog/client.toml.bak-*` | 1 份 | 2026-11-20 迁移前（没有 `[ai] jobs_dir`）的副本，确认新配置生效后可删 |
