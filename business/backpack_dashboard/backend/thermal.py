@@ -24,7 +24,8 @@ GET  /api/thermal/status   运行态（开关 / 模组地址 / 量程 / 最近�
 3. **只报读数、不报警**：告警阈值由平台/客户端判定（路线动作 `thermalThreshold`），
    板端只回 `temperature` / `threshold` / `over`，落库与推群在业务平台。
 
-注意：模组是**独立设备**（默认 `192.168.2.254`），不是背包相机。红外相机
+注意：模组是**独立设备**（现场 `192.168.234.201`，厂商文档示例 `192.168.2.254`，
+用 `THERMAL_HOST` 覆盖），不是背包相机。红外相机
 `dog-ipcam` 只出画面，读不到温度；要温度只能走这里。
 """
 import json
@@ -126,26 +127,102 @@ def _parse_region(value):
     return index if index >= 0 else None
 
 
-def _zone_node(node, index):
-    """把 `{temp, x, y}` / 裸数字 / `{temperature:…}` 统一成读数。"""
-    if isinstance(node, (int, float)):
-        return {"temp": float(node), "x": None, "y": None}
+def _temp_of(node):
+    """从 `{temp}` / `{temperature}` / `{temperatureMax}` 里取一个温度（℃）。"""
     if not isinstance(node, dict):
         return None
-    temp = _float(node.get("temp"), None)
-    if temp is None:
-        temp = _float(node.get("temperature"), None)
-    if temp is None:
-        temp = _float(node.get("temperatureMax"), None)
+    for key in ("temp", "temperature", "temperatureMax"):
+        value = _float(node.get(key), None)
+        if value is not None:
+            return value
+    return None
+
+
+def _zone_node(node, index):
+    """把各种固件的测温节点统一成 `{index, id, temp, minTemp, x, y, name}`。
+
+    现场实测两种口径（都在用，改这块别只认一种）：
+
+    - 文档示例：`{"temp": 41.2, "x": 30, "y": 40}`；
+    - `192.168.234.201` 这台：`{"id": 1, "max": {"temp": 16.3, "x": 0, "y": 189},
+      "min": {"temp": 7.0, ...}}`（区域的最高 / 最低温分开给，id 从 1 开始）。
+    """
+    if isinstance(node, (int, float)):
+        return {
+            "index": index,
+            "id": None,
+            "temp": float(node),
+            "minTemp": None,
+            "x": None,
+            "y": None,
+            "name": "",
+        }
+    if not isinstance(node, dict):
+        return None
+    max_node = node.get("max") if isinstance(node.get("max"), dict) else None
+    min_node = node.get("min") if isinstance(node.get("min"), dict) else None
+    # 顶层 temp 优先，其次 max.temp（`{"id":1,"max":{...}}` 这种没有顶层 temp）
+    temp = _temp_of(node)
+    if temp is None and max_node is not None:
+        temp = _temp_of(max_node)
     if temp is None:
         return None
+    point = max_node if max_node is not None else node
+    zone_id = None
+    raw_id = node.get("id")
+    if raw_id is not None:
+        number = _float(raw_id, None)
+        if number is not None:
+            zone_id = int(number)
     return {
         "index": index,
+        "id": zone_id,
         "temp": temp,
-        "x": _float(node.get("x"), None),
-        "y": _float(node.get("y"), None),
+        "minTemp": _temp_of(min_node) if min_node is not None else None,
+        "x": _float(point.get("x"), None),
+        "y": _float(point.get("y"), None),
         "name": str(node.get("name") or "").strip(),
     }
+
+
+def _full_node(reading):
+    """全屏最高 / 最低温：兼容 `fullscreen_max` 与 `full_temp.max` 两种字段名。"""
+    candidates = [
+        reading.get("fullscreen_max"),
+        reading.get("fullscreenMax"),
+        reading.get("fullscreen_temp"),
+    ]
+    full_temp = reading.get("full_temp")
+    if isinstance(full_temp, dict):
+        candidates.append(full_temp.get("max"))
+        candidates.append(full_temp)
+    for node in candidates:
+        parsed = _zone_node(node, None) if node is not None else None
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _region_zone(zones, region):
+    """按「区域编号」找测温区域。
+
+    三种口径都要认（现场两代固件混用）：
+    1. 显式 `id` 从 0 开始（文档 `rects` 0~9）：编号就是 id；
+    2. 显式 `id` 从 1 开始（现场这台 `192.168.234.201`）：编号 = id - 1；
+    3. 没有 `id`（文档的 `zones` 只保证顺序）：退回数组下标。
+
+    ⚠️ **id 的起点按「有没有 id=0」整份判定一次**，不能对每个编号都先试 `id`
+    再试 `id + 1`：那会让「区域 1」和「区域 2」都命中 id=1（1 → id 1；0 → id 1），
+    选错区域还看不出来。
+    """
+    ids = [zone["id"] for zone in zones if zone.get("id") is not None]
+    by_id = {zone["id"]: zone for zone in zones if zone.get("id") is not None}
+    wanted = region + (0 if 0 in ids else 1)
+    if wanted in by_id:
+        return by_id[wanted]
+    if region < len(zones):
+        return zones[region]
+    return None
 
 
 def _pick(reading, region):
@@ -156,11 +233,6 @@ def _pick(reading, region):
     """
     if not isinstance(reading, dict):
         raise RuntimeError("热成像读数格式不对（不是对象）")
-    full = reading.get("fullscreen_max")
-    if full is None:
-        full = reading.get("fullscreenMax")
-    if full is None:
-        full = reading.get("fullscreen_temp")
     zones_raw = reading.get("zones")
     zones = []
     if isinstance(zones_raw, list):
@@ -168,10 +240,10 @@ def _pick(reading, region):
             parsed = _zone_node(node, index)
             if parsed is not None:
                 zones.append(parsed)
-    full_node = _zone_node(full, None) if full is not None else None
+    full_node = _full_node(reading)
     if region is None:
         if full_node is None:
-            raise RuntimeError("热成像没回全屏最高温（fullscreen_max）")
+            raise RuntimeError("热成像没回全屏最高温（fullscreen_max / full_temp.max）")
         return {
             "temperature": full_node["temp"],
             "region": None,
@@ -180,16 +252,16 @@ def _pick(reading, region):
             "zones": zones,
             "fullscreenMax": full_node["temp"],
         }
-    if region >= len(zones):
+    picked = _region_zone(zones, region)
+    if picked is None:
         raise RuntimeError(
             "热成像上没有第 %d 个测温区域（当前共 %d 个，先在模组页面上配好区域）"
             % (region + 1, len(zones))
         )
-    picked = zones[region]
     return {
         "temperature": picked["temp"],
         "region": region,
-        "regionName": picked.get("name") or ("区域 %d" % (region + 1)),
+        "regionName": picked.get("name") or ("区域 %s" % (picked.get("id") if picked.get("id") is not None else region + 1)),
         "point": {"x": picked.get("x"), "y": picked.get("y")},
         "zones": zones,
         "fullscreenMax": (full_node or {}).get("temp"),
@@ -298,8 +370,12 @@ def measure(body):
             "zones": [
                 {
                     "index": zone["index"],
+                    "id": zone.get("id"),
                     "name": zone.get("name") or "",
                     "temperature": round(zone["temp"], 1),
+                    "minTemperature": round(zone["minTemp"], 1)
+                    if zone.get("minTemp") is not None
+                    else None,
                     "x": zone.get("x"),
                     "y": zone.get("y"),
                 }

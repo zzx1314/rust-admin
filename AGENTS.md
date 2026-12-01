@@ -323,7 +323,8 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 
 **航点红外测温（航点动作「红外测温」，2026-12-02 起）**：字段 `thermalThreshold`（**告警阈值 ℃，
 数字输入框**，-20~400 默认 65）+ `thermalRegion`（空 = 全屏最高温，0~9 = 热成像模组上已配好的
-第 N 个区域）。**热成像模组是独立设备**（默认 `192.168.2.254`，API 见 `business/docs/热成像文档.txt`），
+第 N 个区域）。**热成像模组是独立设备**（现场在狗体网段 `192.168.234.201`，厂商文档示例
+`192.168.2.254`，用板端 `THERMAL_HOST` 覆盖；API 见 `business/docs/热成像文档.txt`），
 不是背包相机：红外 `dog-ipcam` 只出画面、读不到温度。链路：路线动作 → 设备客户端到点调板端
 `POST /api/thermal/measure`（`backend/thermal.py` 读 `GET /setting/zoneTempInfo`，阈值 >150℃ 先
 `PUT /setting/thermal {"range":1}` 切高量程）→ 客户端判 `over` 上报 `event(thermal)` → 业务平台

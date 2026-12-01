@@ -276,9 +276,11 @@ PHOTO_LOG = os.getenv("PHOTO_LOG", "/tmp/photo_ffmpeg.log")
 # 热成像模组自带一组 WEB API（见 business/docs/热成像文档.txt），板端经网口
 # 直接 HTTP 问它要「区域最高/最低温」。客户端在 5009 到点那一帧调
 # `/api/thermal/measure`，把读数与告警阈值比对后上报平台。
-# 模组默认地址（文档里的示例 IP）；现场接的是哪一路就在板端改这一项。
+# 模组地址：**现场这台热成像模组在狗体网段 `192.168.234.201`**（背包板 eth0 直连，
+# `GET /setting/thermal` / `GET /setting/zoneTempInfo` 直接可用）。
+# 厂商文档里的示例是 `192.168.2.254`，换模组 / 换网段时用这个变量覆盖。
 THERMAL_ENABLED = os.getenv("THERMAL_ENABLED", "1") == "1"
-THERMAL_HOST = os.getenv("THERMAL_HOST", "192.168.2.254")
+THERMAL_HOST = os.getenv("THERMAL_HOST", "192.168.234.201")
 # 单次 HTTP 超时（秒）：测温是到点同步做的，模组没上电时不能把 5009 拖住
 THERMAL_TIMEOUT_SECS = float(os.getenv("THERMAL_TIMEOUT_SECS", "3"))
 # 默认告警阈值（℃）：路线动作没配 `thermalThreshold` 时用它

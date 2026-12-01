@@ -668,9 +668,9 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 
 | 对象 | 改成什么 | 备份 |
 | --- | --- | --- |
-| `/opt/xjpt/backpack_dashboard/backend/thermal.py` | 新增（`md5 1a36d347…`）：调模组 `GET /setting/zoneTempInfo`，阈值 >150℃ 自动切高量程 | 新文件 |
+| `/opt/xjpt/backpack_dashboard/backend/thermal.py` | 新增 → 19:26 更新为 `md5 86e6a449…`：调模组 `GET /setting/zoneTempInfo`（兼容 `fullscreen_max` 与 `full_temp.max` 两种固件、区域 id 0 基/1 基），阈值 >150℃ 自动切高量程 | 新文件 |
 | `/opt/xjpt/backpack_dashboard/backend/agent.py` | `md5 5c1af3c4…`：`import thermal` + `GET /api/thermal/status` + `POST /api/thermal/measure` | `agent.py.bak-20261201-1857` |
-| `/opt/xjpt/backpack_dashboard/backend/config.py` | `md5 960ac46b…`：`THERMAL_*` 段（默认模组地址 `192.168.2.254`） | `config.py.bak-20261201-1857` |
+| `/opt/xjpt/backpack_dashboard/backend/config.py` | `md5 960ac46b…` → 19:22 更正为 `17431460…`：`THERMAL_*` 段，模组地址改为现场实际 `192.168.234.201` | `config.py.bak-20261201-1857` / `.bak-20261201-1922` |
 | `/opt/xjpt/backpack_dashboard/backend/tools/thermal_selftest.py` | 新增（现场无硬件也能自检：`python3 tools/thermal_selftest.py`） | 新文件 |
 | `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 4ed8e48d…`（上一版 `948e87e5…`）：到点测温 + 上报 `event(thermal)`；启动日志多一行「航点红外测温已启用」 | `robodog-device-client.bak-20261201-1900` |
 
@@ -682,10 +682,14 @@ INFO 设备注册成功: 0202222672400230（园区 12）
 
 ### 验证
 
-- `GET /api/thermal/status` → `{"enabled":true,"host":"http://192.168.2.254",...}`
-- `POST /api/thermal/measure`（阈值 65）→ `{"ok":false,"error":"连不上热成像模组 …（timed out）"}`
-  —— 现场**还没接热成像模组**，3.07s 超时兜底符合设计（巡检不受影响，客户端只记日志）。
-  接上模组后同一接口返回 `{ok:true, temperature, over}`。
+- 19:22 定位到模组实际地址：狗体网段 **`192.168.234.201`**（厂商文档示例的
+  `192.168.2.254` 在本网段不可达）。`thermal.py` 补了对这台固件的解析
+  （`full_temp.max/min` + `zones[{id,max,min}]`，区域 id 从 1 开始），板端实测：
+  - 全屏最高温：`{"ok":true,"temperature":16.8,"over":false,...}`
+  - 区域 1（阈值 5℃）：`{"ok":true,"temperature":16.5,"over":true,"minTemperature":7.5}`
+  - 不存在的区域 2：`{"ok":false,"error":"热成像上没有第 2 个测温区域…"}`
+  - 阈值 >150℃ 的自动切高量程逻辑照旧（本次未触发，现场温升远低于 150℃）
+  - 板端 `python3 backend/tools/thermal_selftest.py` 全过（含这台固件的口径）
 - 原有接口回归：`/api/photo/status`、`/api/lights`、`/api/led/off`、`/api/detect/status` 全部 200。
 - 客户端：`航点红外测温已启用：板端 Agent = http://127.0.0.1:8000` →
   `设备注册成功: 0202222672400230（园区 13）`，4013 / 1315 正常，无 ERROR/panic。

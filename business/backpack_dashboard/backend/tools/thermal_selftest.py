@@ -30,6 +30,8 @@ STATE = {
     ],
     "fullscreen": {"temp": 72.5, "x": 50, "y": 50},
     "omit_fullscreen": False,
+    # 现场实测的另一种固件（192.168.234.201）：`full_temp.max/min` + `zones[{id,max,min}]`
+    "modern": False,
 }
 
 
@@ -49,6 +51,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/setting/thermal":
             return self._send({"paletteMode": STATE["paletteMode"], "range": STATE["range"]})
         if self.path == "/setting/zoneTempInfo":
+            if STATE["modern"]:
+                # 现场那台的真实结构（`id` 从 1 开始，最高/最低温分开给）
+                return self._send({
+                    "full_temp": {
+                        "max": {"temp": 16.6, "x": 1, "y": 191},
+                        "min": {"temp": 7.0, "x": 243, "y": 128},
+                    },
+                    "zones": [{
+                        "id": 1,
+                        "max": {"temp": 16.3, "x": 0, "y": 189},
+                        "min": {"temp": 7.0, "x": 243, "y": 128},
+                    }],
+                })
             payload = {"zones": STATE["zones"]}
             if not STATE["omit_fullscreen"]:
                 payload["fullscreen_max"] = STATE["fullscreen"]
@@ -160,8 +175,26 @@ def main():
     failures += not check("错误里有可读原因", bool(r.get("error")), r)
     config.THERMAL_HOST = "127.0.0.1:%d" % port
 
-    # 8) 状态接口
-    print("[8] 状态")
+    # 8) 现场另一种固件：`full_temp.max` + `zones[{id,max,min}]`（192.168.234.201）
+    print("[8] 现场固件口径（full_temp / zones[id,max,min]）")
+    STATE.update({"modern": True, "puts": [], "range": 0})
+    r = thermal.measure({"threshold": 10})
+    failures += not check("返回 ok", r.get("ok") is True, r)
+    failures += not check("全屏最高温来自 full_temp.max", r.get("temperature") == 16.6, r)
+    failures += not check("10℃ 阈值判定超阈值", r.get("over") is True, r)
+    r = thermal.measure({"threshold": 10, "region": 0})
+    failures += not check("区域 1（id=1）取到 16.3", r.get("temperature") == 16.3, r)
+    failures += not check("区域 1 名字", r.get("regionName") == "区域 1", r)
+    zones = r.get("zones") or []
+    failures += not check("区域里带最高/最低温",
+                          bool(zones) and zones[0].get("temperature") == 16.3
+                          and zones[0].get("minTemperature") == 7.0, r)
+    r = thermal.measure({"threshold": 10, "region": 1})
+    failures += not check("没有的区域仍然报错", r.get("ok") is False and "第 2 个测温区域" in (r.get("error") or ""), r)
+    STATE["modern"] = False
+
+    # 9) 状态接口
+    print("[9] 状态")
     status = thermal.status()
     failures += not check("带开关与地址", status.get("enabled") is True and "127.0.0.1" in status.get("host", ""), status)
     failures += not check("带默认阈值", status.get("default_threshold") == 65, status)
