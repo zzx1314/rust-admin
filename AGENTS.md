@@ -779,6 +779,20 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 返起点另发一段单目标导航并打 `nav_return_trip` / `nav_final_segment`（**不重跑起点作业**）；
 返充仍走 `5014`。服务端 `ai_patrol::is_point_stage / is_arrival_stage /
 is_travel_stage` 都要认 `navigation.*`（否则中断续跑会跳过当前点 / 航段窗口不开）。
+⚠️ **`navigation.settling` / `navigation.succeeded` 也算「还在航点上」**（客户端与平台两
+份 `is_point_stage` 都不能漏）：本体到点后连发 `goal_arrived` → `settling`（`lifecycle`
+还是 running），狗其实还站着做 `hold_at_point` 停留。2026-12-02 `TK-1202-28` 现场：
+`settling` 不在白名单里 → 点级 AI 窗口开了 300ms 就被当成「已离开航点」关掉（一帧都识别
+不完），微信群只有「航段 1→2」的检出、航点一条都没有。
+⚠️ **航段窗口的起点是「从哪个航点出发」，不是「当前要去哪个点」**：导航模式段首
+`detail_index` 还是空，此时 `nav_offset` 是**本段第一个目标**，出发点是 `nav_offset - 1`
+（第一段没有上一个 → 不开航段窗口）；返程段（`nav_return_trip`）才是 `nav_offset` 本身
+（`returnLeg` 的动作表下标 = 最后一个航点）。以前拿目标点当下标，第一段 `5000` 一发出
+就把 `legs[0]`（P1→P2）开起来了，狗还没到 P1 就在「航段 1→2」里识别，P1 停留期的检出
+全被算到航段上。回归：
+`client task::pump::tests::navigation_mode_keeps_the_point_window_until_the_next_segment`、
+`client actions::ai_patrol::tests::point_stages_keep_window_others_do_not`、
+`server ai_patrol::tests::point_stages_keep_window_others_do_not`。
 切 `navigation` 前先确认 `.234` 与 `.1` 的 `robots_dog_msgs/NavigationState.msg` 一致（历史坑见
 `deploy/robodog-issues-2026-11-14.md` §3）；回归 `zhpro::route::tests::navigation_mode_runs_one_task_per_segment` /
 `task::pump::tests::navigation_segment_terminal_keeps_the_task_running` / `config_tests::task_mode_*`。

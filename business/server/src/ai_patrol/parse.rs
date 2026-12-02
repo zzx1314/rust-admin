@@ -51,6 +51,12 @@ pub(crate) fn is_point_stage(stage: &str) -> bool {
             // 导航模式的到点阶段：段尾航点停在这里等客户端作业；
             // 中断在点上时平台要重跑这个点（`resume_point_index`）。
             | "navigation.goal_arrived"
+            // 导航模式「到点收尾 / 段完成」（`lifecycle` 还是 running）：狗还站在点上，
+            // 窗口不能关。2026-12-02 `TK-1202-28`：本体到点后连发
+            // `goal_arrived` → `settling`，`settling` 不在白名单里就被当成
+            // 「已离开航点」关窗（点级 AI 只活了 300ms，一条告警都没有）。
+            | "navigation.settling"
+            | "navigation.succeeded"
     )
 }
 

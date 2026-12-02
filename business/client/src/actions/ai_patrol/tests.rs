@@ -393,7 +393,14 @@ fn point_stages_keep_window_others_do_not() {
         assert!(is_point_stage(stage), "{stage} 是在航点上");
     }
     // 点上的作业阶段：窗口继续开着（狗还站在那儿）
-    for stage in ["patrol.photographing", "patrol.point_completed"] {
+    for stage in [
+        "patrol.photographing",
+        "patrol.point_completed",
+        // 导航模式到点后本体连发这两个（`lifecycle` 还是 running）：狗还在点上做
+        // `hold_at_point` 停留（2026-12-02 `TK-1202-28`：不在白名单里 → 窗口 300ms 就被关掉）
+        "navigation.settling",
+        "navigation.succeeded",
+    ] {
         assert!(!is_arrival_stage(stage));
         assert!(is_point_stage(stage), "{stage} 也是在本航点上");
     }

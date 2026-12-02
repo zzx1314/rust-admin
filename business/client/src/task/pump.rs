@@ -617,25 +617,50 @@ pub(crate) async fn handle_status_frame(
     // **原始**下标，这里按 `ActiveTask::route_index` 加回偏移（导航用段起点，
     // 巡检用断点偏移）。不加的话「段内第 0 个目标」会被当成路线 P1——
     // 该拍照的点没拍、该识别的点跑了别的动作表。
-    let (start_index, nav_mode, nav_final_segment, nav_return_trip, nav_total, index) = {
+    // `index` = 「当前站在哪个航点」（导航模式下行进中就是本段起点）；
+    // `leg_from` = 「**从哪个航点出发**」——航段窗口按它查动作表。
+    //
+    // 两者在导航模式的**段首**不是同一个值：`detail_index` 还是空的时候，
+    // `index`（= 段起点）是「要去的地方」，而出发点是它的**上一个**航点；
+    // 整条路线的第一段没有上一个 → 不开任何航段窗口。
+    // 以前拿 `index` 当出发航点：第一段一发出 5000 就把 `legs[0]`（P1→P2）开起来了，
+    // 狗还没到 P1 就开始「航段 1→2」识别，而 P1 的点级窗口到点后又被 `settling`
+    // 当成「已离开」关掉——2026-12-02 `TK-1202-28` 现场「只有航段有告警、航点一条都没有」
+    // 就是这两条叠出来的。
+    let (start_index, nav_mode, nav_final_segment, nav_return_trip, nav_total, index, leg_from) = {
         let guard = active.lock().await;
         match guard.as_ref() {
-            Some(active_task) => (
-                active_task.start_index,
-                active_task.nav_mode,
-                active_task.nav_final_segment,
-                active_task.nav_return_trip,
-                active_task.nav_total,
-                // 导航模式下 `detail_index` 可能在第一个目标到达前为空（段首 / 返程刚起步）：
-                // 这时当前位置就是段起点（返程段 = 最后一个航点），用它保证
-                // 「离开航点」这一帧能查到航段（含 returnLeg）的动作表。
-                match task.detail_index {
+            Some(active_task) => {
+                let index = match task.detail_index {
                     Some(index) => Some(active_task.route_index(index)),
                     None if active_task.nav_mode => Some(active_task.nav_offset),
                     None => None,
-                },
-            ),
-            None => (0, false, true, false, 0, task.detail_index),
+                };
+                let leg_from = if !active_task.nav_mode {
+                    // 巡检：`detail_index` 就是刚到的那个点，行进即「从它出发」
+                    index
+                } else if active_task.nav_return_trip {
+                    // 返程段：从最后一个航点出发（`returnLeg` 的动作表下标就是它）
+                    Some(active_task.nav_offset)
+                } else {
+                    match task.detail_index {
+                        // 段内已经到过某个目标：从它出发
+                        Some(_) => index,
+                        // 段首：从上一个航点出发；第一段（`nav_offset == 0`）没有上一个
+                        None => (active_task.nav_offset > 0).then(|| active_task.nav_offset - 1),
+                    }
+                };
+                (
+                    active_task.start_index,
+                    active_task.nav_mode,
+                    active_task.nav_final_segment,
+                    active_task.nav_return_trip,
+                    active_task.nav_total,
+                    index,
+                    leg_from,
+                )
+            }
+            None => (0, false, true, false, 0, task.detail_index, task.detail_index),
         }
     };
     // 导航模式的「中间段」终态：这一段跑完了，但业务任务还在继续（后面还有段）。
@@ -928,7 +953,7 @@ pub(crate) async fn handle_status_frame(
                 None
             } else {
                 active.lock().await.as_ref().and_then(|task| {
-                    task.point_index
+                    leg_from
                         .and_then(|index| task.ai_leg_at(index))
                         .map(|leg| (task.task_code.clone(), leg.clone()))
                 })
@@ -1967,6 +1992,132 @@ mod tests {
         ))
         .await;
         assert!(drain_ai_points(&mut h).is_empty());
+    }
+
+    /// 导航模式的点级窗口不能被 `settling` / `succeeded` 关掉，航段窗口要等**起步**才开
+    ///
+    /// 现场 2026-12-02 `TK-1202-28`：本体到点后连发 `navigation.goal_arrived` →
+    /// `navigation.settling`（`lifecycle` 还是 running）。`settling` 不在
+    /// 「还在航点上」的白名单里，点级窗口开了 300ms 就被当成「已离开航点」关掉，
+    /// 一帧都识别不完；而航段窗口在第一段的 `5000` 一发出就开了（狗还没到 P1），
+    /// 于是微信群只有「航段 1→2」的检出，航点一条都没有。
+    #[tokio::test]
+    async fn navigation_mode_keeps_the_point_window_until_the_next_segment() {
+        let agent = spawn_ai_agent().await;
+        let mut task = active_task("TK-1", Some("robot-1"));
+        task.nav_mode = true;
+        task.nav_offset = 0;
+        task.nav_total = 2;
+        task.nav_final_segment = false;
+        task.ai_points = vec![test_ai_point(0), test_ai_point(1)];
+        task.ai_legs = vec![test_ai_leg(0)];
+        let mut h = Harness::new(task).with_ai(agent);
+
+        // ① 第一段：去 P1 的路上（`detail_index` 还是空）。还没离开任何航点 → 不许开航段窗口
+        h.feed(&frame(nav_frame("robot-1", None), Value::Null, json!([])))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            drain_ai_points(&mut h).is_empty(),
+            "还没到 P1 就开了航段 1→2 的窗口（以前就是这里把点级检出算到航段上）"
+        );
+
+        // ② 到点：开点级窗口
+        h.feed(&frame(
+            nav_frame_at("robot-1", "navigation.goal_arrived"),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let points = drain_ai_points(&mut h);
+        assert_eq!(points.len(), 1, "到点要开点级窗口: {points:?}");
+        assert_eq!(points[0]["scope"], "point");
+        assert_eq!(points[0]["pointIndex"], 0);
+
+        // ③ 本体到点后连发的收尾 / 段完成帧：狗还站在点上，不能当「已离开」
+        for stage in ["navigation.settling", "navigation.succeeded"] {
+            h.feed(&frame(nav_frame_at("robot-1", stage), Value::Null, json!([])))
+                .await;
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert!(drain_ai_points(&mut h).is_empty(), "{stage} 不该开新窗口");
+        }
+        // 「窗口还在」的直接证据：再喂一帧到点不会重新开窗（`requested` 还在）。
+        // 老逻辑走到这里会**再发一次** `ai_point` —— `settling` 被当成「已离开航点」，
+        // 先把点级窗口关了、`requested` 也一起清了。
+        h.feed(&frame(
+            nav_frame_at("robot-1", "navigation.goal_arrived"),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            drain_ai_points(&mut h).is_empty(),
+            "settling / succeeded 把点级窗口关了（重新开窗就是证据）"
+        );
+
+        // ④ 第二段起步（`nav_offset = 1`）：这时才真的离开 P1 → 开 leg（起点航点下标 0）
+        h.active.lock().await.as_mut().unwrap().nav_offset = 1;
+        h.feed(&frame(nav_frame("robot-1", None), Value::Null, json!([])))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let points = drain_ai_points(&mut h);
+        assert_eq!(points.len(), 1, "起步要开航段窗口: {points:?}");
+        assert_eq!(points[0]["scope"], "leg");
+        assert_eq!(points[0]["pointIndex"], 0, "航段用起点航点下标");
+    }
+
+    /// 导航模式 5009 任务帧：`kind=navigation`，`detail_index` 由 `index` 决定（`None` = 段首）
+    fn nav_frame(id: &str, index: Option<i64>) -> Value {
+        let mut value = task(id, "navigation", "running", "navigation.navigating");
+        if let Some(index) = index {
+            value["last_event"]["data"] = json!({ "index": index });
+        }
+        value
+    }
+
+    /// 导航模式 5009 任务帧（指定阶段，带段内下标 0）
+    fn nav_frame_at(id: &str, stage: &str) -> Value {
+        let mut value = task(id, "navigation", "running", stage);
+        value["last_event"]["data"] = json!({ "index": 0 });
+        value
+    }
+
+    fn test_ai_point(index: i64) -> AiPoint {
+        AiPoint {
+            index,
+            scope: AiScope::Point,
+            name: format!("新航点 {}", index + 1),
+            dwell: 10,
+            hint: "汽车".to_string(),
+            scene: Some("model_1201".to_string()),
+            labels: vec!["car".to_string()],
+            threshold: "置信度 ≥ 0.60".to_string(),
+            expect_count: None,
+            check_type: "exist".to_string(),
+            alert_when_missing: false,
+            notify_when_count_ok: false,
+            cameras: Vec::new(),
+        }
+    }
+
+    fn test_ai_leg(index: i64) -> AiPoint {
+        AiPoint {
+            index,
+            scope: AiScope::Leg,
+            name: "航段 1→2".to_string(),
+            dwell: 0,
+            hint: "塑料".to_string(),
+            scene: Some("plastic".to_string()),
+            labels: vec!["plastic_bottle".to_string()],
+            threshold: "置信度 ≥ 0.60".to_string(),
+            expect_count: None,
+            check_type: "exist".to_string(),
+            alert_when_missing: false,
+            notify_when_count_ok: false,
+            cameras: Vec::new(),
+        }
     }
 
     /// 取出所有发往平台的 `ai_point` 载荷

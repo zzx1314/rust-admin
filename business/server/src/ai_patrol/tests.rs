@@ -288,6 +288,11 @@ fn point_stages_keep_window_others_do_not() {
         "patrol.photographing",
         "patrol.point_completed",
         "navigation.goal_arrived",
+        // 导航模式到点后本体连发这两个（`lifecycle` 还是 running）：狗还站在点上做
+        // `hold_at_point` 停留，窗口不能关（2026-12-02 `TK-1202-28`：点级 AI 只活了
+        // 300ms 就被当成「已离开航点」，微信群只有航段检出）
+        "navigation.settling",
+        "navigation.succeeded",
     ] {
         assert!(is_point_stage(stage), "{stage} 是在航点上");
     }

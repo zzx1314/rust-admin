@@ -359,6 +359,13 @@ pub fn is_point_stage(stage: &str) -> bool {
             // 导航模式（`5000 kind=2`）：每个目标点到达时本体会发这个阶段。
             // 段尾航点就停在这里等客户端做作业；中间纯导航点没有动作表，什么都不做。
             | "navigation.goal_arrived"
+            | "navigation.settling"
+            | "navigation.succeeded"
+            // 导航模式的「到点收尾 / 段完成」（`lifecycle` 还是 running）：狗**还站在点上**，
+            // 后面还有 `hold_at_point` 停留，点级窗口必须继续活。
+            // 2026-12-02 `TK-1202-28`：本体到点后连发 `goal_arrived` → `settling`，
+            // 这两个阶段不在白名单里就会被当成「已离开航点」，点级 AI 窗口开了 300ms
+            // 就被关掉（一帧都没识别完），现场表现就是「只有航段有告警、航点一条都没有」。
     )
 }
 
