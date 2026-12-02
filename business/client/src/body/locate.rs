@@ -168,7 +168,14 @@ pub(crate) async fn ensure_localized(
     // 内存叠到 8.8 GB 后被 OOM 杀掉，OOM 风暴里 GPS 驱动 / RealSense 的 USB 链路一起掉
     // （平台看到的是「12672 传感器无数据」+ 没有相机画面）。
     if let Some(dir) = target_dir_opt.as_deref() {
-        if let Some(flight) = state.lock().await.locate_flight_in_progress(dir) {
+        // ⚠️ 先把锁的结果取出来再 `if let`：`if let Some(x) = state.lock().await.f()` 会把
+        // 那个 `MutexGuard` 的临时值活到整个 `if let` 结束（含 body），后面 `wait_localized`
+        // / 写状态就会自锁死（`tokio::sync::Mutex` 不可重入）。
+        let flight = {
+            let mut guard = state.lock().await;
+            guard.locate_flight_in_progress(dir)
+        };
+        if let Some(flight) = flight {
             info!(
                 "{} 已经在给这张图载图定位（map={}），等它收敛，不再重复发 4030",
                 flight.source.label(),
