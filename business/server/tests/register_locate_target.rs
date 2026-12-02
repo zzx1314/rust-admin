@@ -280,6 +280,37 @@ async fn register_ack_falls_back_to_using_the_value_as_dir() {
     );
 }
 
+/// 台账里 `active_map_id` 存成了**目录名**（老客户端 / 早期看门狗只报目录）：
+/// 回执要把业务 ID 认回来，否则客户端心跳再报回去就一直是目录名，
+/// 任务实时地图会一直提示「本体载图 ≠ 路线地图」。
+#[tokio::test]
+async fn register_ack_resolves_a_dir_name_back_to_the_business_map_id() {
+    let (state, _temp) = test_state().await;
+    let (park_id, map_id) = seeded_park_and_map(&state, "2026_11_27_09_54_17").await;
+    let port = spawn_server(state.clone()).await;
+
+    let (mut ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(ack["success"], true, "{ack}");
+    ws.close(None).await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 台账被写成了目录名（正是 2026-12-02 现场的状态）
+    sqlx::query("UPDATE devices SET park_id = ?1, active_map_id = ?2 WHERE device_id = ?3")
+        .bind(park_id)
+        .bind("2026_11_27_09_54_17")
+        .bind(DEVICE_CODE)
+        .execute(&state.db)
+        .await
+        .expect("写台账失败");
+
+    let (_ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(
+        ack["mapId"], map_id,
+        "目录名要认回业务 ID（否则心跳一直报目录，平台比对不上路线地图）: {ack}"
+    );
+    assert_eq!(ack["mapDir"], "2026_11_27_09_54_17", "{ack}");
+}
+
 /// 顺带回归：注册帧仍在（`/api/health` 之外的 Router 装配没被改坏）
 #[tokio::test]
 async fn router_still_serves_health() {

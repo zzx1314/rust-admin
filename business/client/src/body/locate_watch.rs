@@ -493,8 +493,9 @@ async fn relocalize(
             return WatchOutcome::GaveWay;
         }
         if mapping::loc_status_ready(last) && std::time::Instant::now() >= ignore_before {
-            // 真载进去了才算数：确认载入的图与目标图都是这个目录名
-            state.lock().await.set_loaded_map(target, Some(target));
+            // 真载进去了才算数：目标图是目录名，但**上报给平台的图名**优先用业务 ID
+            // （否则任务实时地图会一直提示「本体载图 ≠ 路线地图」）
+            state.lock().await.mark_loaded_by_dir(target);
             info!("定位看门狗：重新载图定位成功（map={target}，status={last}）");
             return WatchOutcome::Settled;
         }

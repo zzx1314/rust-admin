@@ -409,12 +409,28 @@ async fn locate_target_map(
             .flatten()?
         }
     };
-    // 目录名解析失败（比如 `active_map_id` 本身就是目录名）时就把它当目录名发下去，
-    // 客户端仍会用 4013 核对
-    let map_dir = crate::maps::mapdir::map_dir(db, &map_id)
-        .await
-        .unwrap_or_else(|_| map_id.clone());
-    Some((map_id, map_dir))
+    // ① 就是业务地图 ID：拿到真实目录名
+    let source_ref: Option<Option<String>> =
+        sqlx::query_scalar("SELECT source_ref FROM map_versions WHERE id = ?1")
+            .bind(&map_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+    if let Some(source_ref) = source_ref {
+        let map_dir = source_ref
+            .as_deref()
+            .and_then(crate::maps::mapdir::dir_from_source_ref)
+            .unwrap_or_else(|| crate::maps::mapdir::synthetic_dir(&map_id));
+        return Some((map_id, map_dir));
+    }
+    // ② 台账里存的其实是**本体目录名**（老客户端 / 早期看门狗只报目录）：反查业务 ID，
+    //    否则客户端心跳再报回来就一直是目录名，任务实时地图会提示「本体载图 ≠ 路线地图」
+    if let Ok(Some(id)) = crate::maps::mapdir::map_by_dir(db, &map_id).await {
+        return Some((id, map_id));
+    }
+    // ③ 认不回来：原样下发，客户端仍会用 4013 核对
+    Some((map_id.clone(), map_id))
 }
 
 /// `register`：建档 / 上线、登记连接池、回 `register_ack`、补发待执行任务。

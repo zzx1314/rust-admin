@@ -97,6 +97,30 @@ pub async fn map_dir(pool: &SqlitePool, map_id: &str) -> Result<String, sqlx::Er
         .unwrap_or_else(|| synthetic_dir(map_id)))
 }
 
+/// 本体目录名 → 业务地图 ID（反查）。
+///
+/// 用在「平台台账里存的是目录名」的场景（老客户端 / 早期看门狗只报目录）：`register_ack`
+/// 的 `mapId` 必须是业务 ID，否则客户端心跳再报回来就一直是目录名，任务实时地图会提示
+/// 「本体载图 ≠ 路线地图」。同一张本体图可能有多条已发布记录（v1.0 / v1.1，`source_ref`
+/// 指向同一目录），这时取「已发布 + 最新发布」的那条。
+pub async fn map_by_dir(pool: &SqlitePool, dir: &str) -> Result<Option<String>, sqlx::Error> {
+    let dir = dir.trim().trim_end_matches('/');
+    if dir.is_empty() {
+        return Ok(None);
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, source_ref FROM map_versions
+         WHERE source_ref IS NOT NULL AND source_ref <> ''
+         ORDER BY (status = '已发布') DESC, COALESCE(published_at, created_at) DESC",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .find(|(_, source_ref)| dir_from_source_ref(source_ref).as_deref() == Some(dir))
+        .map(|(id, _)| id))
+}
+
 /// 按「同一个 zip 包」把缺 `source_ref` 的行补齐。
 ///
 /// 规则：包名去掉 `.zip` 后，若**恰好**匹配到另一行 `source_ref` 的目录名，就复用

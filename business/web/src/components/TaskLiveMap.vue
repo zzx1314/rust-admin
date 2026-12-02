@@ -132,11 +132,23 @@ const dog = computed(() => {
   };
 });
 
-/** 地图与本体当前载图是否一致：不一致时坐标再准也画不到同一张图上 */
+/**
+ * 地图与本体当前载图是否一致：不一致时坐标再准也画不到同一张图上。
+ *
+ * 判据要比字符串宽松一点，否则会误报「点位可能对不上」：
+ * 1. **同一张本体图可能有多条已发布记录**（`2026_11_27_09_54_17` v1.0 与改名后的 v1.1
+ *    各是一个业务 ID，`source_ref` 指向同一个本体目录）——路线用 v1.1、设备报 v1.0
+ *    是正常的（2026-12-02 现场就是这条提示）；
+ * 2. 设备上报的可能是**本体目录名**（老客户端 / 按目录载图）。
+ * 所以只要对得上「本体目录」就算同一张图；真的不同地图才提示。
+ */
 const mapMismatch = computed(() => {
   const active = props.device?.activeMapId?.trim();
-  const target = props.map?.id;
-  return Boolean(active && target && active !== target);
+  const map = props.map;
+  if (!active || !map?.id) return false;
+  if (active === map.id) return false;
+  const dir = map.sourceRef?.split("/").filter(Boolean).pop()?.trim();
+  return !(dir && active === dir);
 });
 
 /** 画不出点位时给一句可读原因（运维最常踩的三个坑都在这里） */

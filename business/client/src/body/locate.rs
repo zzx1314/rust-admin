@@ -122,6 +122,18 @@ pub(crate) async fn ensure_localized(
                 "定位已就绪（status={status}，本体载的就是 {}），跳过 1302 cmd=62 与 4030 载图重定位",
                 active_map.as_deref().unwrap_or(map_path)
             );
+            // 既然这轮已确认「本体载的就是本任务地图」，就把上报给平台的图名也对准本任务
+            // （同一张本体图可能有多条已发布记录 v1.0/v1.1，各是一个业务 ID；心跳里的
+            // `map_id` 是平台比对「本体载图 vs 路线地图」的唯一依据）
+            let loaded = if map_id.trim().is_empty() {
+                map_path.to_string()
+            } else {
+                map_id.trim().to_string()
+            };
+            state
+                .lock()
+                .await
+                .set_loaded_map(loaded, target_dir_opt.as_deref());
             return Ok((status, false));
         }
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) => info!(
@@ -361,8 +373,9 @@ mod locate_guard_tests {
         .await
         .expect("假本体启动失败");
         let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
-        // 本体此刻载着的就是这条路线绑的图，且假本体默认 `loc_state.status = 100`
-        let state = test_state(Some(MAP_ID));
+        // 本体此刻载着的就是这条路线绑的图（这里故意只记着**目录名**：心跳报上去会被平台
+        // 判成「本体载图 ≠ 路线地图」），且假本体默认 `loc_state.status = 100`
+        let state = test_state(Some("MAP-ZJ-01_v2.1"));
         let (status, loaded) = ensure_localized(
             &client,
             &state,
@@ -375,6 +388,13 @@ mod locate_guard_tests {
         .expect("已经定位好就不该报错");
         assert_eq!(status, 100);
         assert!(!loaded, "定位已就绪且是同图时不该载图重定位");
+        // 已确认「本体载的就是本任务地图」→ 上报给平台的图名对准本任务（业务 ID），
+        // 目标图仍是目录名（看门狗按它推 4030 路径）
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
+            assert_eq!(guard.locate_target.as_deref(), Some("MAP-ZJ-01_v2.1"));
+        }
 
         let log = events.lock().await.clone();
         assert!(

@@ -56,8 +56,14 @@ pub(crate) struct RobotState {
     /// 「我们希望本体载的那张图」：派单 / 载图都会写（失败也写）。
     ///
     /// 与 `active_map`（确认**已经**载进去了）分开：看门狗发现定位不健康时，就是拿它
-    /// 去自动重新载图（启动自检 + 空闲自愈，见 `body::locate_watch`）。
+    /// 去自动重新载图（启动自检 + 空闲自愈，见 `body::locate_watch`）。**存本体目录名**。
     pub(crate) locate_target: Option<String>,
+    /// 目标图对应的**业务地图 ID**（平台注册回执 / 派单给的）。
+    ///
+    /// 心跳上报给平台的 `map_id` 要尽量是它：平台拿这个和**路线地图**比对（任务实时地图
+    /// 上「本体当前载图 ≠ 路线地图」的提示）。同一张本体图可能有多条已发布记录
+    /// （v1.0 / v1.1 各自一个业务 ID），所以这里只解决「别报成目录名」这一半。
+    pub(crate) locate_target_id: Option<String>,
     /// 定位操作的串行锁：看门狗与派单守卫不能同时发 `4030`
     pub(crate) locate_lock: Arc<tokio::sync::Mutex<()>>,
     /// 已在后台开始下发、但 runner 还没建出来的任务号（见 `handlers::dispatch_gate`）
@@ -151,6 +157,7 @@ impl RobotState {
             // 目标图（想让它载的那张）也能从留痕里带回来：启动自检 / 看门狗要用它，
             // 而且不要求 `boot_id` 一致（本体重启后正是「照这张重新载一次」的场景）。
             locate_target: locate_target_base,
+            locate_target_id: None,
             locate_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_map_record,
             dispatching_task: None,
@@ -258,7 +265,13 @@ impl RobotState {
         let active = active.into();
         self.active_map = Some(active.clone());
         match dir.map(str::trim).filter(|value| !value.is_empty()) {
-            Some(dir) => self.locate_target = Some(dir.to_string()),
+            Some(dir) => {
+                self.locate_target = Some(dir.to_string());
+                // 报给平台的图名别用目录名（平台要拿它跟路线地图的业务 ID 比）
+                if active != dir {
+                    self.locate_target_id = Some(active);
+                }
+            }
             None => {
                 if self.locate_target.is_none() {
                     self.locate_target = Some(active);
@@ -289,8 +302,24 @@ impl RobotState {
             return None;
         }
         self.locate_target = Some(target.to_string());
+        if !id.is_empty() {
+            self.locate_target_id = Some(id.to_string());
+        }
         self.persist_body_map();
         Some(target.to_string())
+    }
+
+    /// 看门狗按**目录名**载图成功：`active_map` 优先报业务地图 ID
+    ///
+    /// 心跳里的 `map_id` 是平台比对「本体载图 vs 路线地图」的唯一依据，报成目录名
+    /// 会让任务实时地图一直提示「不一致，点位可能对不上」（同一张图、两种写法）。
+    pub(crate) fn mark_loaded_by_dir(&mut self, dir: &str) {
+        let active = self
+            .locate_target_id
+            .clone()
+            .filter(|id| !id.trim().is_empty())
+            .unwrap_or_else(|| dir.to_string());
+        self.set_loaded_map(active, Some(dir));
     }
 
     /// 记下「我们希望本体载这张图」（派单时的计划地图）：**失败也写**
@@ -1205,6 +1234,26 @@ mod active_map_record_tests {
             Some("2026_11_27_09_54_17"),
             "已有目标不该被业务 ID 覆盖"
         );
+    }
+
+    /// 看门狗按目录载图成功后，上报给平台的图名要用业务 ID（否则任务实时地图一直提示「不一致」）
+    #[test]
+    fn watchdog_success_reports_the_business_id_not_the_dir() {
+        let mut state = robot();
+        state.locate_target = Some("2026_11_27_09_54_17".to_string());
+        state.locate_target_id = Some("ROS-MAP-1795935186934@v1.1".to_string());
+        state.mark_loaded_by_dir("2026_11_27_09_54_17");
+        assert_eq!(
+            state.active_map.as_deref(),
+            Some("ROS-MAP-1795935186934@v1.1"),
+            "心跳 map_id 必须是业务 ID（平台拿它跟路线地图比对）"
+        );
+        assert_eq!(state.locate_target.as_deref(), Some("2026_11_27_09_54_17"));
+
+        // 不知道业务 ID 时退回目录名（至少比空着好）
+        let mut state = robot();
+        state.mark_loaded_by_dir("2026_11_10_16_15_06");
+        assert_eq!(state.active_map.as_deref(), Some("2026_11_10_16_15_06"));
     }
 
     /// 平台在注册回执里给的「目标图」：没有目标就采纳，忙的时候不许覆盖
