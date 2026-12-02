@@ -55,6 +55,25 @@ impl RestartJob {
         }
     }
 
+    /// 「载图前重启定位节点」这条（算法机 `.234` 的 `localization` egg）。
+    ///
+    /// `None` = 功能关着（`[body] restart_locate_before_load` 默认关）。
+    /// 与上面那条**目标机不同**：`.1`（firefly）跑 `dog_task`，`.234`（robot）跑
+    /// `localization`——两台的账号密码也不一样，所以单独一组配置。
+    pub fn locate_from_config(config: &Config) -> Option<Self> {
+        config.body_restart_locate_before_load.then(|| Self {
+            host: config.body_locate_ssh_host.clone(),
+            user: config.body_locate_ssh_user.clone(),
+            password: config.body_locate_ssh_password.clone(),
+            cmd: config.body_locate_restart_cmd.clone(),
+        })
+    }
+
+    /// 目标机 + 账号（日志 / 错误文案用，不带密码）
+    pub fn target(&self) -> String {
+        format!("{}@{}", self.user, self.host)
+    }
+
     /// 执行固定命令，返回可读结论（成功 / 失败的 ssh 退出码与输出）。
     pub async fn restart(&self) -> Result<String, String> {
         validate(self)?;
@@ -400,5 +419,56 @@ mod tests {
         );
         assert!(message.contains("10~20 秒"), "{message}");
         assert!(message.contains("restart dog_task ok"), "{message}");
+    }
+
+    /// 「载图前重启定位节点」默认关：不给配置就不该凭空去 ssh 打机器
+    #[test]
+    fn locate_restart_is_off_by_default() {
+        use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        assert!(!config.body_restart_locate_before_load);
+        assert!(RestartJob::locate_from_config(&config).is_none());
+    }
+
+    /// 打开后目标机是**算法机 `.234`**（`localization` egg），不是 `.1` 的 `dog_task`
+    #[test]
+    fn locate_restart_targets_the_algorithm_machine() {
+        use robodog_device_client::core::config::{
+            BodySection, CliArgs, Config, EnvConfig, FileConfig,
+        };
+        let file = FileConfig {
+            body: BodySection {
+                restart_locate_before_load: Some(true),
+                ..BodySection::default()
+            },
+            ..FileConfig::default()
+        };
+        let config = Config::resolve(
+            &file,
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let job = RestartJob::locate_from_config(&config).expect("开了就该有这条");
+        assert_eq!(job.host, "192.168.234.234");
+        assert_eq!(job.user, "robot");
+        assert_eq!(job.cmd, "robot-launch restart localization");
+        assert_eq!(job.target(), "robot@192.168.234.234");
+        // `.1` 那条（平台「重启算法服务」）不能被它改掉
+        assert_eq!(config.body_ssh_host, "192.168.234.1");
+        assert_eq!(config.body_restart_cmd, "robot-launch restart dog_task");
     }
 }

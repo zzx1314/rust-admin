@@ -110,6 +110,12 @@ pub(crate) struct RobotState {
     /// 一份完整的地图进内存。拿锁之后先问 [`Self::locate_flight_in_progress`]：
     /// 同一张图还在飞就等它收敛。
     pub(crate) locate_flight: Option<LocateFlight>,
+    /// 「载图前先重启定位节点」（`[body] restart_locate_before_load`，默认关）
+    ///
+    /// 一张图载进 `robot_localization` 就常驻 6.5~8.8 GB，16 GB 的算法机上不重启就直接
+    /// 载第二张 → OOM（OOM 风暴里 GPS / 相机 USB 一起掉）。开着时每次发 `4030` 前先
+    /// `robot-launch restart localization`，见 `body::locate::restart_locate_node`。
+    pub(crate) locate_restart: Option<crate::body::body_restart::RestartJob>,
     /// 已在后台开始下发、但 runner 还没建出来的任务号（见 `handlers::dispatch_gate`）
     pub(crate) dispatching_task: Option<String>,
     /// 下发途中收到的「取消」（任务号）
@@ -204,6 +210,7 @@ impl RobotState {
             locate_target_id: None,
             locate_lock: Arc::new(tokio::sync::Mutex::new(())),
             locate_flight: None,
+            locate_restart: crate::body::body_restart::RestartJob::locate_from_config(config),
             active_map_record,
             dispatching_task: None,
             cancel_while_dispatching: None,
@@ -376,6 +383,18 @@ impl RobotState {
         self.set_loaded_map(active, Some(dir));
     }
 
+    /// 本体刚重启过定位节点（或本体自己重启了）：手上没有任何地图了
+    ///
+    /// 不把 `active_map` 作废的话，派单会以为「本体载的就是这张图」直接放行，
+    /// 结果狗在**没载图**的坐标系里跑。留痕一起清（`target` 留着，看门狗知道该载哪张）。
+    pub(crate) fn forget_loaded_map(&mut self) {
+        if self.active_map.take().is_none() && self.active_map_record.is_none() {
+            return;
+        }
+        self.active_map_record = None;
+        self.persist_body_map();
+    }
+
     /// 现在有没有**同一张图**的载图定位在飞（顺手清掉已经超时的那次）
     ///
     /// 拿 `locate_lock` 之后问它：`Some` = 别人已经在载这张图了，去等收敛就行，
@@ -484,6 +503,11 @@ impl RobotState {
         let record = self.active_map_record.clone()?;
         if record.boot_id != boot_id {
             // 本体重启 / dog_task 重启 / 换过图：载图状态不可考
+            self.active_map_record = None;
+            return None;
+        }
+        // 空 `map` = 「知道该载哪张，但确认没载过」（见 `forget_loaded_map`）：不能认
+        if record.map.trim().is_empty() {
             self.active_map_record = None;
             return None;
         }
@@ -1303,6 +1327,34 @@ mod active_map_record_tests {
             state.seed_active_map("boot-1", 100).as_deref(),
             Some("MAP-ZJ-01@v2.1")
         );
+    }
+
+    /// 载图前重启定位节点后，本体手上**没有任何地图**：`active_map` 必须作废
+    ///
+    /// 不作废的话派单会以为「本体载的就是这张图」直接放行，狗就在没载图的坐标系里跑。
+    #[test]
+    fn forgetting_the_loaded_map_clears_both_memory_and_the_record() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        state.active_map = Some("MAP-ZJ-01@v2.1".to_string());
+        state.forget_loaded_map();
+        assert!(state.active_map.is_none());
+        assert!(state.active_map_record.is_none());
+        // 留痕里的 `target` 还要留着（看门狗靠它知道该载哪张）
+        assert_eq!(state.seed_active_map("boot-1", 100), None);
+    }
+
+    /// 留痕里 `map` 为空（= 「知道该载哪张，但确认没载过」）不能当「已载入」
+    #[test]
+    fn a_record_without_a_confirmed_map_is_not_seeded() {
+        let mut state = robot();
+        state.active_map_record = Some(ActiveMapRecord {
+            boot_id: "boot-1".to_string(),
+            map: String::new(),
+            target: "2026_11_23_10_49_02".to_string(),
+        });
+        state.body_maps = Some(vec!["2026_11_23_10_49_02".to_string()]);
+        assert!(state.seed_active_map("boot-1", 100).is_none());
+        assert!(state.active_map.is_none());
     }
 
     /// 4013 列表还没刷新（`None` = 不知道）不能拦着恢复

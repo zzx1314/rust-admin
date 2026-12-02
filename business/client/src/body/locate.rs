@@ -20,6 +20,12 @@ pub(crate) const LOCATE_ATTEMPTS: u32 = 2;
 /// 两次自动重定位之间的间隔：给本体把上一轮「重定位中」的现场清干净
 pub(crate) const LOCATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 
+/// 载图前重启定位节点时，等它起来（`5009` 报 `0 Idle` / `1 Standby`）的上限
+///
+/// 实测 `robot-launch restart localization` 到节点能接 `4030` 约 26 s
+/// （加载 TensorRT 引擎 + 模型），留 90 s 余量（`mapping` 一起重载时更慢）。
+pub(crate) const LOCATE_READY_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// 平台下发的初始位姿：`initialPose: { x, y, heading }`（heading 单位度，与路线航点一致）
 ///
 /// 缺字段或未下发时返回 `None`，交给 SLAM 读取上一份位姿文件做完整重定位。
@@ -193,11 +199,16 @@ pub(crate) async fn ensure_localized(
                 }
             };
         }
-        // 登记：这之后看门狗 / 平台指令看到它就不会再插一条（失败路径都要清掉）
+    }
+    // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
+    // 一次载图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
+    restart_locate_node(client, state, &format!("map={map_path}")).await?;
+    // 登记：这之后看门狗 / 平台指令看到它就不会再插一条（失败路径都要清掉）
+    if let Some(dir) = target_dir_opt.as_deref() {
         state.lock().await.begin_locate_flight(
             dir,
             crate::task::state::LocateSource::Guard,
-            timeout.saturating_mul(LOCATE_ATTEMPTS) + LOCATE_RETRY_BACKOFF,
+            timeout.saturating_mul(LOCATE_ATTEMPTS) + LOCATE_RETRY_BACKOFF + LOCATE_READY_TIMEOUT,
         );
     }
     // 确定要重定位了，才切导航模式（`1302 cmd=62`）——顺序必须「先切模式、再 4030」，反过来
@@ -282,6 +293,46 @@ pub(crate) async fn ensure_localized(
         state.lock().await.finish_locate_flight(dir);
     }
     Err(last_error)
+}
+
+/// 载图前把定位节点重启一次（把上一次载图占的内存还回去）
+///
+/// 一张图载进 `robot_localization` 就常驼 **6.5~8.8 GB**（实测 `2026_11_23_10_49_02`
+/// 6.5 GB、`2026_11_27_09_54_17` 8.8 GB），而算法机 `.234` 只有 16 GB：不重启就直接
+/// 载第二张，等于把 13 GB 塞进去 → 内核 OOM killer 只能挑最大的杀（一直是
+/// `robot_localization`），OOM 风暴里 GPS 驱动 / RealSense 的 USB 链路一起掉，平台看到
+/// 的是「12672 传感器无数据」+ 没有相机画面。
+///
+/// 只在 `[body] restart_locate_before_load = true` 时做（默认关，别的现场不该因此变慢）：
+/// 先 `robot-launch restart localization`，等它报 `0 Idle` / `1 Standby` 再让调用方发
+/// `4030`。代价是每次载图多 ~26 s（节点起来要加载 TensorRT 引擎 + 模型）。
+pub(crate) async fn restart_locate_node(
+    client: &ZhProClient,
+    state: &Shared<RobotState>,
+    reason: &str,
+) -> Result<(), String> {
+    let job = state.lock().await.locate_restart.clone();
+    let Some(job) = job else {
+        return Ok(());
+    };
+    info!(
+        "载图前先重启定位节点（{reason}，{}）：一张图常驼 6.5~8.8 GB，不重启再载一张会 OOM",
+        job.target()
+    );
+    // 重启之后本体手上没有任何地图了：先作废 `active_map`，否则派单会以为「已经是这张图」
+    // 直接放行，结果狗在没载图的坐标系里跑。
+    state.lock().await.forget_loaded_map();
+    match job.restart().await {
+        Ok(output) => info!("定位节点已重启：{output}"),
+        // ssh 不通不代表节点挂了（可能只是这套跳板配错）：继续载图，让本体自己说了算
+        Err(error) => warn!("定位节点重启失败（继续载图，可能仍然 OOM）：{error}"),
+    }
+    // 节点刚起来时 `loc_state` 还是 255 / 甚至不推帧，这时发 4030 会被网关丢掉或吃 13897
+    let status = crate::zhpro::mapping::wait_locate_ready(client, LOCATE_READY_TIMEOUT)
+        .await
+        .map_err(|error| format!("定位节点重启后没有就绪，暂不载图：{error}"))?;
+    info!("定位节点已就绪（status={status}），开始载图");
+    Ok(())
 }
 
 /// 载图收敛后收口：写回 `active_map`（业务 ID）+ 目标图（本体目录名），清掉「载图在飞」

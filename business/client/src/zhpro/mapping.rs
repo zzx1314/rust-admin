@@ -563,6 +563,53 @@ pub fn loc_status_ready(status: i64) -> bool {
     status == 100
 }
 
+/// 定位节点活着但**还没载图**：`0 Idle` / `1 Standby（可加载地图）`
+///
+/// 刚重启完的 `localization` 就报这两个值，是「可以发 `4030`」的信号。
+pub fn loc_status_idle(status: i64) -> bool {
+    matches!(status, 0 | 1)
+}
+
+/// 等定位节点重启完（`5009` 报 `0` / `1`）：之后才能发 `4030`
+///
+/// 节点刚起来时 `loc_state` 还是 `255`（未知）/ 根本不推帧，那时发 `4030` 会被网关丢掉
+/// 或吃 `13897 capability busy`——现场表现就是「点了重新定位没反应」。
+pub async fn wait_locate_ready(client: &ZhProClient, timeout: Duration) -> Result<i64, String> {
+    let mut rx = client.subscribe();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = 255_i64;
+    let mut gate = super::status::SeqGate::default();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "等定位节点重启超时（{}s），当前状态：{}（status={last}）",
+                timeout.as_secs(),
+                describe_loc_status(last)
+            ));
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(env)) => {
+                if env.head.msg_type != T_TASK_STATUS {
+                    continue;
+                }
+                let Some(frame) = super::status::StatusFrame::parse(&env.data) else {
+                    continue;
+                };
+                if !gate.accept(&frame).accepted {
+                    continue;
+                }
+                last = frame.loc_status;
+                if loc_status_idle(last) {
+                    return Ok(last);
+                }
+            }
+            Ok(Err(_)) => return Err("推送通道关闭，无法确认定位节点状态".to_string()),
+            Err(_) => continue,
+        }
+    }
+}
+
 /// SLAM 已明确放弃本次定位（继续等待没有意义，需要人工介入）
 pub fn loc_status_fatal(status: i64) -> bool {
     matches!(status, 203 | 210)
@@ -720,6 +767,19 @@ mod tests {
         // 122 定位丢失还有救，不应当终止等待
         assert!(!loc_status_fatal(122));
         assert_eq!(describe_loc_status(122), "定位丢失");
+    }
+
+    /// 刚重启完的定位节点报 `0 Idle` / `1 Standby`：这才是「可以发 4030」的信号
+    #[test]
+    fn only_idle_and_standby_count_as_a_restarted_node() {
+        assert!(loc_status_idle(0));
+        assert!(loc_status_idle(1));
+        for status in [100, 120, 121, 122, 203, 210, 255] {
+            assert!(
+                !loc_status_idle(status),
+                "status={status} 不能当「节点刚起来」（否则没载完图就发 4030）"
+            );
+        }
     }
 
     /// 自动重定位只在「没收敛」时重试；SLAM 明确失败（203/210）不白等第二轮

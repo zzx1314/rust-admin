@@ -131,6 +131,32 @@ pub const ENV_BODY_SSH_USER: &str = "ROBODOG_BODY_SSH_USER";
 pub const ENV_BODY_SSH_PASSWORD: &str = "ROBODOG_BODY_SSH_PASSWORD";
 pub const ENV_BODY_RESTART_CMD: &str = "ROBODOG_BODY_RESTART_CMD";
 
+/// 「载图前先重启定位节点」（`localization` egg，在算法机 `.234`）：
+///
+/// 一张图载进 `robot_localization` 就常驻 **6.5~8.8 GB**（实测：`2026_11_23_10_49_02`
+/// 6.5 GB / `2026_11_27_09_54_17` 8.8 GB），而算法机只有 16 GB。不重启就直接载第二张，
+/// 等于把 13 GB 塞进去 → 内核 OOM killer 挑最大的杀（一直是 `robot_localization`），
+/// OOM 风暴里 GPS 驱动 / RealSense 的 USB 链路一起掉（2026-12-02：`12672 传感器无数据`
+/// + 没有相机画面）。
+///
+/// 打开后：每次要发 `4030` 之前先 `robot-launch restart localization`，等它报
+/// `0 Idle` / `1 Standby`（活着、还没载图）再载。代价是每次载图多 ~26s（TensorRT 引擎
+/// + 模型加载）。默认**关**（别的现场不需要 / 不该因此变慢）。
+pub const DEFAULT_RESTART_LOCATE_BEFORE_LOAD: bool = false;
+/// 定位节点在**算法机 `.234`**（`localization` egg），不是 `.1` 的 `dog_task`。
+pub const DEFAULT_LOCATE_SSH_HOST: &str = "192.168.234.234";
+pub const DEFAULT_LOCATE_SSH_USER: &str = "robot";
+/// 算法机出厂默认密码（`deploy/robodog-body.md` §1.1）；改过就用
+/// `[body] locate_ssh_password` / `ROBODOG_LOCATE_SSH_PASSWORD` 覆盖。
+pub const DEFAULT_LOCATE_SSH_PASSWORD: &str = "1";
+/// 只重启定位节点：不动 mapping / nav2 / 相机 / 激光驱动 / 腿。
+pub const DEFAULT_LOCATE_RESTART_CMD: &str = "robot-launch restart localization";
+pub const ENV_RESTART_LOCATE_BEFORE_LOAD: &str = "ROBODOG_RESTART_LOCATE_BEFORE_LOAD";
+pub const ENV_LOCATE_SSH_HOST: &str = "ROBODOG_LOCATE_SSH_HOST";
+pub const ENV_LOCATE_SSH_USER: &str = "ROBODOG_LOCATE_SSH_USER";
+pub const ENV_LOCATE_SSH_PASSWORD: &str = "ROBODOG_LOCATE_SSH_PASSWORD";
+pub const ENV_LOCATE_RESTART_CMD: &str = "ROBODOG_LOCATE_RESTART_CMD";
+
 // ─── 错误类型 ──────────────────────────────────────────────────
 
 #[derive(Debug)]
@@ -266,6 +292,16 @@ pub struct BodySection {
     pub ssh_password: Option<String>,
     /// 重启命令（固定模板，不接受平台传参），默认 `robot-launch restart dog_task`
     pub restart_cmd: Option<String>,
+    /// 载图前先重启定位节点（`localization`）：一张图常驻 6.5~8.8 GB，不重启就载第二张
+    /// 会把 16 GB 的算法机顶到 OOM（详见 `DEFAULT_RESTART_LOCATE_BEFORE_LOAD`）。默认关。
+    pub restart_locate_before_load: Option<bool>,
+    /// 定位节点所在机器（**算法机 `.234`**，不是上面那个运控机 `.1`）
+    pub locate_ssh_host: Option<String>,
+    pub locate_ssh_user: Option<String>,
+    /// 密码优先 `ROBODOG_LOCATE_SSH_PASSWORD`，文件里不推荐
+    pub locate_ssh_password: Option<String>,
+    /// 固定命令，默认 `robot-launch restart localization`
+    pub locate_restart_cmd: Option<String>,
 }
 
 /// 航点 AI 识别（板端 Agent）
@@ -701,6 +737,14 @@ pub struct Config {
     /// 密码只在 `body_restart` 里用，`redacted_report` 只打掩码
     pub body_ssh_password: String,
     pub body_restart_cmd: String,
+    /// 载图前先重启定位节点（`[body] restart_locate_before_load`，默认关）
+    pub body_restart_locate_before_load: bool,
+    /// 算法机 `.234` 的 ssh 目标与「只重启 localization」的固定命令
+    /// （与上面 `.1` 那组分开：两台的账号/密码不一样）
+    pub body_locate_ssh_host: String,
+    pub body_locate_ssh_user: String,
+    pub body_locate_ssh_password: String,
+    pub body_locate_restart_cmd: String,
     /// 业务服务 REST 基地址（默认由 server_url 推导）
     pub api_base: Option<String>,
     /// 业务服务登录账号
@@ -1027,6 +1071,70 @@ impl Config {
             ));
         }
 
+        // 载图前重启定位节点：目标机换成**算法机 `.234`**（`localization` egg 在那），
+        // 与上面「重启算法服务」那组（`.1` / `dog_task`）分开配。
+        let body_restart_locate_before_load = env
+            .get(ENV_RESTART_LOCATE_BEFORE_LOAD)
+            .map(parse_bool)
+            .or(file.body.restart_locate_before_load)
+            .unwrap_or(DEFAULT_RESTART_LOCATE_BEFORE_LOAD);
+        let body_locate_ssh_host = pick_string([
+            env.get(ENV_LOCATE_SSH_HOST),
+            file.body.locate_ssh_host.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_LOCATE_SSH_HOST)
+        .trim()
+        .to_string();
+        let body_locate_ssh_user = pick_string([
+            env.get(ENV_LOCATE_SSH_USER),
+            file.body.locate_ssh_user.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_LOCATE_SSH_USER)
+        .trim()
+        .to_string();
+        let body_locate_ssh_password = pick_string([
+            env.get(ENV_LOCATE_SSH_PASSWORD),
+            file.body.locate_ssh_password.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_LOCATE_SSH_PASSWORD)
+        .to_string();
+        let body_locate_restart_cmd = pick_string([
+            env.get(ENV_LOCATE_RESTART_CMD),
+            file.body.locate_restart_cmd.as_deref(),
+        ])
+        .unwrap_or(DEFAULT_LOCATE_RESTART_CMD)
+        .trim()
+        .to_string();
+        // 只在真开了这个功能时才校验那组配置：默认关的现场不该因为缺字段起不来
+        if body_restart_locate_before_load {
+            for (label, value) in [
+                ("body.locate_ssh_host", body_locate_ssh_host.as_str()),
+                ("body.locate_ssh_user", body_locate_ssh_user.as_str()),
+            ] {
+                if value.is_empty() || value.chars().any(char::is_whitespace) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{label} 不能为空 / 不能含空白（收到 {value:?}）"
+                    )));
+                }
+            }
+            if body_locate_restart_cmd.is_empty()
+                || body_locate_restart_cmd
+                    .chars()
+                    .any(|ch| ch == '\n' || ch == '\r' || ch == '\0')
+            {
+                return Err(ConfigError::Invalid(
+                    "body.locate_restart_cmd 不能为空 / 不能含换行（只接受单条固定命令）"
+                        .to_string(),
+                ));
+            }
+            if body_locate_ssh_password.is_empty() {
+                return Err(ConfigError::Invalid(
+                    "body.locate_ssh_password 为空：用 ROBODOG_LOCATE_SSH_PASSWORD 或 [body] locate_ssh_password 配置"
+                        .to_string(),
+                ));
+            }
+        }
+
         let api_username = pick_string([
             cli.api_username.as_deref(),
             env.get(ENV_API_USERNAME),
@@ -1082,6 +1190,11 @@ impl Config {
             body_ssh_user,
             body_ssh_password,
             body_restart_cmd,
+            body_restart_locate_before_load,
+            body_locate_ssh_host,
+            body_locate_ssh_user,
+            body_locate_ssh_password,
+            body_locate_restart_cmd,
             api_base,
             api_username,
             api_password,
@@ -1149,6 +1262,11 @@ body.ssh_host           = {body_ssh_host}
 body.ssh_user           = {body_ssh_user}
 body.ssh_password       = {body_ssh_password}
 body.restart_cmd        = {body_restart_cmd}
+body.restart_locate     = {body_restart_locate_before_load}
+body.locate_ssh_host    = {body_locate_ssh_host}
+body.locate_ssh_user    = {body_locate_ssh_user}
+body.locate_ssh_password= {body_locate_ssh_password}
+body.locate_restart_cmd = {body_locate_restart_cmd}
 api.base                = {api_base}
 api.username            = {api_username}
 api.password            = {api_password}
@@ -1201,6 +1319,11 @@ log.filter              = {log_filter}",
             body_ssh_user = self.body_ssh_user,
             body_ssh_password = mask(&self.body_ssh_password),
             body_restart_cmd = self.body_restart_cmd,
+            body_restart_locate_before_load = self.body_restart_locate_before_load,
+            body_locate_ssh_host = self.body_locate_ssh_host,
+            body_locate_ssh_user = self.body_locate_ssh_user,
+            body_locate_ssh_password = mask(&self.body_locate_ssh_password),
+            body_locate_restart_cmd = self.body_locate_restart_cmd,
             api_base = self.api_base.as_deref().unwrap_or("（按 server.url 推导）"),
             api_username = self.api_username,
             api_password = mask(&self.api_password),

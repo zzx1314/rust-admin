@@ -490,9 +490,21 @@ async fn relocalize(
             );
             return WatchOutcome::GaveWay;
         }
-        // 登记：这之后派单守卫 / 平台指令看到它就不会再插一条
-        guard.begin_locate_flight(target, LocateSource::Watch, LOCATE_TIMEOUT);
     }
+    // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
+    // 一张图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
+    if let Err(error) =
+        crate::body::locate::restart_locate_node(client, state, &format!("map={target}")).await
+    {
+        warn!("定位看门狗：{error}");
+        return WatchOutcome::Failed;
+    }
+    // 登记：这之后派单守卫 / 平台指令看到它就不会再插一条（失败路径都要清掉）
+    state.lock().await.begin_locate_flight(
+        target,
+        LocateSource::Watch,
+        LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
+    );
     // 与派单守卫同一套前置（少一条就会被网关静默丢弃，现场表现为「4030 没回执、
     // 定位状态一直不动」）：
     //   ① `1302 cmd=62` 切导航模式（本体停在通用模式时载不了图；顺序必须是先切再载图）
