@@ -1570,7 +1570,9 @@ mod locate_flight_tests {
     fn the_second_caller_of_the_same_map_is_refused() {
         let mut state = robot();
         assert!(state.begin_locate_flight(MAP, LocateSource::Watch, Duration::from_secs(60)));
-        let flight = state.locate_flight_in_progress(MAP).expect("应该看得到在飞");
+        let flight = state
+            .locate_flight_in_progress(MAP)
+            .expect("应该看得到在飞");
         assert_eq!(flight.source, LocateSource::Watch);
         assert_eq!(flight.map, MAP);
         assert!(
