@@ -945,11 +945,26 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 四条硬约束：① **任务 / 建图 / 派单期间一律旁观**（那段本体会自己 `patrol.localizing`，再发 4030
 会重置它）；② **`120/121` 不算异常**；③ **遥控器在开（`ctrl_source=3`）不动手**（4030 会重置位姿，
 人工操作时狗会顿一下）；④ **与派单守卫共用 `RobotState::locate_lock`**（两边同时发 4030 会互相推翻）。
+
+**⑤ 同一张图同一时刻只允许一次载图在飞**（2026-12-02 起，`RobotState::locate_flight` +
+`begin/finish_locate_flight`）。锁只挡「同时发」，挡不住「一前一后各发一条」：现场那张
+**5.9 GB / 409 万点**的图被看门狗 8 次 + 派单守卫 5 次（`.234` 上 19 次 `load map successfully`）
+来回载，`robot_localization` 吃到 8.8 GB + 4.3 GB swap 后被 OOM 杀掉，**OOM 风暴里 GPS 驱动 /
+RealSense 的 USB 链路一起掉**——平台看到的是「`12672 传感器无数据` + 没有相机画面」，看着像相机
+坏了，其实是内存。所以三个来源（看门狗 / 派单守卫 / 平台「重新定位·下发地图」）发 `4030` 前都登记，
+拿到锁后先看登记：**同一张图还在飞就等它收敛**（`wait_localized`），不再发第二条；派单守卫的第 2 次
+重试若本体还在 `120/121` 也只继续等、不重发（再发会打断它正在做的重定位，等于再来一份地图）。
+⚠️ 取锁后判登记不要写 `if let Some(x) = state.lock().await.f()`——`MutexGuard` 的临时值会活到
+整个 `if let` 结束（含 body），后面的 `await` 直接自锁死。
 于是派单守卫的常见路径变成「问一眼状态 → 一致 → 直接放行」；只有「计划地图 ≠ 本体载的图」才
 重新载图（那是防跑错图，不是浪费时间）。关掉：`ROBODOG_LOCATE_WATCH=0`。
 回归：`body::locate_watch::watch_tests::*`（每条护栏一条用例，`decide()` 是纯函数）、
 `state::active_map_record_tests::locate_target_is_persisted_without_touching_the_confirmed_map` /
-`body_has_map_accepts_both_naming_forms`。
+`body_has_map_accepts_both_naming_forms`、`state::locate_flight_tests::*`（同图第二次直接拒 /
+不同图不互相挡 / 超时作废 / 收尾只清自己那张）、
+`watch_tests::a_load_already_in_flight_is_never_started_again` /
+`joins_an_in_flight_load_instead_of_sending_another_4030`、
+`locate::locate_guard_tests::joins_an_in_flight_load_instead_of_reloading_the_map`。
 
 **`task_dispatch` 是后台任务（2026-12 起）**：以前内联在业务 WS 主读循环里 `await`，真要走
 重定位时那 10~60s 里心跳 / 摇杆 / 平台取消暂停全排在队列里。现在抛到后台，用
