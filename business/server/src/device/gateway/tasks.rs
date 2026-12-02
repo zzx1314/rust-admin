@@ -528,7 +528,29 @@ pub(crate) async fn handle_task_progress(
         if status == crate::core::status::ABNORMAL
             && previous_status.as_deref() != Some(crate::core::status::ABNORMAL)
         {
-            maybe_auto_redispatch(state, payload).await;
+            // 人工「暂停」是现场明确意图：**暂停期间报上来的异常不自动重派**。
+            //
+            // 现场 2026-12-02 `TK-1127-21`：巡检员 16:05:45 点「暂停」，本体也确实停在
+            // `navigation.paused`，但客户端仍按墙钟走导航段预算，16:08:22 发 `5002`、
+            // 16:08:45 上报「导航任务超时」→ 这里把它当成一次普通失败，按 P1 的
+            // 「跳过继续」 20 s 后重新派单（16:09:05），狗在暂停期间又跑了起来。
+            // 新版客户端已冻结暂停期间的预算（`client/src/zhpro/route.rs::PauseClock`），
+            // 但现场还有没升级的客户端，这一道必须留在平台侧。
+            if previous_status.as_deref() == Some(crate::core::status::PAUSED) {
+                record_status_event_by_code(
+                    state,
+                    &payload.task_code,
+                    &format!("任务 {} 暂停期间的异常", payload.task_code),
+                    &format!(
+                        "任务处于人工暂停，客户端上报异常（{}）；平台不自动重派——\
+                         需要继续请在任务详情点「继续」或「从断点继续」，确认不再执行请点「取消」",
+                        payload.message.as_deref().unwrap_or("未带原因")
+                    ),
+                )
+                .await;
+            } else {
+                maybe_auto_redispatch(state, payload).await;
+            }
         }
     }
 }
@@ -742,6 +764,28 @@ async fn record_status_event(state: &AppState, task_id: i64, title: &str, descri
     .bind(title)
     .bind(description)
     .bind(task_id)
+    .bind(now())
+    .execute(&state.db)
+    .await
+    .ok();
+}
+
+/// 同上，但只用任务号（进度上报只带 `task_code`）：设备 / 任务都靠子查询取。
+async fn record_status_event_by_code(
+    state: &AppState,
+    task_code: &str,
+    title: &str,
+    description: &str,
+) {
+    sqlx::query(
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, actor,
+            created_at)
+         VALUES ('status', ?1, ?2, (SELECT device_id FROM tasks WHERE task_code = ?3),
+                 (SELECT id FROM tasks WHERE task_code = ?3), '系统', ?4)",
+    )
+    .bind(title)
+    .bind(description)
+    .bind(task_code)
     .bind(now())
     .execute(&state.db)
     .await

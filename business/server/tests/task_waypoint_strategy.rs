@@ -713,3 +713,85 @@ async fn return_trip_failure_does_not_rerun_the_route() {
     );
     assert_eq!(task_row(&state).await.0, "异常");
 }
+
+/// 人工「暂停」期间的异常**不许**自动重派（2026-12-02 `TK-1127-21`）。
+///
+/// 现场：16:05:45 巡检员点「暂停」，本体也确实停在 `navigation.paused`（5009 一路报
+/// 「任务已暂停」），但客户端仍按墙钟走导航段预算，16:08:22 发 `5002`、16:08:45 上报
+/// 「导航任务超时」；平台把它当成一次普通失败，按 P1 的「跳过继续」20 s 后重新派单
+/// （16:09:05），狗在暂停期间又跑了起来，最后只能人工「取消」。
+///
+/// 暂停是人工意图：从「已暂停」跳过来的异常只落库 + 在时间线留痕，不自动重派。
+/// （新版客户端也修了根因——暂停时长不再计入预算，见
+/// `client/src/zhpro/route.rs::PauseClock`；但现场还有没升级的客户端。）
+#[tokio::test]
+async fn manual_pause_is_never_auto_redispatched() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 7,
+            "pointIndex": 0, "waypointIndex": 0, "stage": "navigation.navigating",
+            "message": "前往航点",
+        }),
+    )
+    .await;
+
+    // ① 人工暂停：状态落库 + 控制指令下发到设备
+    let client = reqwest::Client::new();
+    let response = client
+        .put(format!("http://127.0.0.1:{port}/api/tasks/{id}/status"))
+        .bearer_auth(&token)
+        .json(&json!({"taskStatus": "已暂停", "progress": 7}))
+        .send()
+        .await
+        .expect("暂停请求失败");
+    assert_eq!(response.status().as_u16(), 200, "暂停应该成功");
+    let control = next_msg_type(&mut ws, "task_control").await;
+    assert_eq!(
+        control["payload"]["action"],
+        json!("pause"),
+        "暂停要真的通知客户端去驱动本体：{control}"
+    );
+
+    // ② 暂停期间报上来的异常（老客户端：暂停也不冻结段预算）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 7,
+            "pointIndex": 0, "waypointIndex": 1, "stage": "navigation.navigating",
+            "message": "导航任务超时（本轮 13 个目标，超时预算 180s）",
+        }),
+    )
+    .await;
+    assert_eq!(
+        task_row(&state).await.0,
+        "异常",
+        "异常照样落库（现场要看得见），但不再自动重派"
+    );
+
+    // ③ 重试延迟 1 s + 观察窗口：若被自动重派，这里会收到 task_dispatch
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "人工暂停期间的任务不许自动重派（历史口径：人工处置不能被自动逻辑盖掉）"
+    );
+    assert_eq!(task_row(&state).await.0, "异常", "状态保持异常等人工处理");
+    let note = latest_event_title(&state, id, "%暂停期间的异常%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("不自动重派")),
+        "时间线要写清「暂停期间的异常不自动重派」：{note:?}"
+    );
+}

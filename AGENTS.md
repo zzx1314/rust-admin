@@ -699,7 +699,7 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 （`repeated_failures_stop_auto_redispatch_and_leave_a_trail` /
 `manual_status_change_records_the_operator`）。
 
-**巡检的「超时 / 断链 / 重复下发」三条红线**（2026-11-27 `TK-1127-22` 现场复盘；
+**巡检的「超时 / 断链 / 重复下发 / 暂停」硬约束**（2026-11-27 `TK-1127-22` 现场复盘；
 `client/src/zhpro/route.rs`）：
 
 1. **总超时预算按航段几何算，`180 s/点` 只是下界**（`patrol_timeout_secs`）。
@@ -728,13 +728,29 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
    `5009 lifecycle/stage` + `task_state` + `loc` 与处置建议），不再干等到总超时。
    真本体那一步为什么没接上目前没有定论（候选：停在普通遥控模式 / 导航能力被其它任务占着 /
    遥控器抢权），所以这里做的是「复刻人工验证过的解法 + 把结论说清楚」，不要改成无声重发 5000。
+5. **暂停不是「跑得慢」：暂停时长不从预算里扣，就会把暂停的任务判死并自动重派**
+   （2026-12-02 `TK-1127-21`）。现场 16:05:45 巡检员点「暂停」，本体也确实停在
+   `navigation.paused`（5009 一路「任务已暂停」），但导航段的 180 s 预算是纯墙钟，
+   16:08:22 照样判「导航任务超时」→ `5002` 收尾 + 上报「异常」→ 平台把
+   「已暂停 → 异常」当成一次普通失败，按航点异常策略 20 s 后自动重派（16:09:05），
+   狗在暂停期间又跑了起来，最后只能人工取消。
+   客户端两个 5009 跟随循环（`create_navigation_task` / `create_patrol_task`）现在共用
+   `PauseClock`：暂停期间**不判超时**，恢复时把暂停时长退回 `deadline` 并把
+   `accepted_at` / `pending_since` / `final_point_since` / `loc_lost_since` 一起后移；
+   暂停期间也**不判**起步看门狗（否则 `5004`→`5006` 会替操作员把暂停解开）、
+   pending 排队超时、终点卡死与定位失效。平台侧同时兜一道：`handle_task_progress`
+   看到「已暂停 → 异常」只落库 + 写一条 `task_events`（「暂停期间的异常 · 不自动重派」），
+   不再走 `maybe_auto_redispatch`——老客户端不升级也不会再把暂停的任务拉起来。
 
 回归：`client zhpro::route::tests::patrol_timeout_keeps_the_per_point_floor` /
 `patrol_timeout_grows_with_long_legs` /
 `body_link_loss_fails_fast_instead_of_waiting_for_the_deadline` /
 `superseded_flag_is_per_round` /
-`accepted_but_stalled_task_gets_an_automatic_pause_resume`、
-`client orphan::tests::remember_dedups_and_take_all_drains`。
+`accepted_but_stalled_task_gets_an_automatic_pause_resume` /
+`pausing_does_not_burn_the_segment_budget` /
+`a_paused_task_never_gets_the_start_nudge`、
+`client orphan::tests::remember_dedups_and_take_all_drains`、
+`server tests/task_waypoint_strategy.rs::manual_pause_is_never_auto_redispatched`。
 ⚠️ 平台侧「任务超时容忍」设置（`platform.task_timeout_minutes`）**只播种、没接线**，
 真正生效的是 `server.toml` 的 `task_timeout_secs`（默认 120）/ `task_stuck_secs`（600）；
 而且看门狗判异常**只改库 + 推群**，不给狗下发任何指令——所以「平台判失败、狗还在跑」

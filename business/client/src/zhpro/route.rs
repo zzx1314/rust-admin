@@ -429,6 +429,86 @@ fn timeout_message(round_points: usize, budget: Duration) -> String {
     )
 }
 
+/// 「导航任务超时」的文案：按**本段**目标数说。
+///
+/// 以前用的是整条路线剩余的点数（`total - absolute_start`），现场看到的是
+/// 「本轮 13 个目标，超时预算 180s」这种自相矛盾的话——预算是按本段的 1 个目标算的。
+fn nav_timeout_message(round_points: usize, budget: Duration) -> String {
+    format!(
+        "导航任务超时（本段 {round_points} 个目标，超时预算 {}s）",
+        budget.as_secs()
+    )
+}
+
+/// 5009 跟随循环的「预算时钟」：**暂停期间不计时**。
+///
+/// 现场背景（2026-12-02 `TK-1127-21`）：巡检员 16:05:45 点「暂停」，本体也确实停在
+/// `navigation.paused`（5009 一路报「任务已暂停」），但导航段的 180 s 预算是纯墙钟
+/// （`Instant::now() + budget`），暂停满 180 s 照样判「导航任务超时」→ 客户端 `5002`
+/// 收尾并上报「异常」→ 平台把「已暂停 → 异常」当成一次普通失败，按航点异常策略
+/// 20 s 后自动重派，狗在巡检员按着暂停的情况下又跑了起来（16:09:05 那条 `5000`）。
+///
+/// 暂停是**人工意图**，不是「跑得慢」，所以暂停时长必须从预算里扣掉；配套地，
+/// 暂停期间也**不判**任何看门狗（起步卡住 / pending 排队 / 终点卡死 / 定位丢失），
+/// 否则「起步卡住」的 5004→5006 补救会替操作员把暂停解开。
+struct PauseClock {
+    budget: Duration,
+    deadline: tokio::time::Instant,
+    paused_at: Option<tokio::time::Instant>,
+    paused_total: Duration,
+}
+
+/// 暂停期间收帧的轮询粒度：不判超时，但要定期醒来看一眼是否已恢复 / 取消。
+const PAUSED_POLL: Duration = Duration::from_secs(2);
+
+impl PauseClock {
+    fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            deadline: tokio::time::Instant::now() + budget,
+            paused_at: None,
+            paused_total: Duration::ZERO,
+        }
+    }
+
+    /// 每轮循环开头调一次。进入暂停开始计时；**恢复**时返回这一段的暂停时长，
+    /// 调用方拿它把自己的看门狗起点（`accepted_at` / `pending_since` …）一起后移。
+    fn sync(&mut self, paused: bool) -> Option<Duration> {
+        match (paused, self.paused_at) {
+            (true, None) => {
+                self.paused_at = Some(tokio::time::Instant::now());
+                None
+            }
+            (false, Some(at)) => {
+                let paused_for = at.elapsed();
+                self.paused_at = None;
+                self.paused_total += paused_for;
+                self.deadline += paused_for;
+                Some(paused_for)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// 本轮等 5009 的上限：暂停时换成短轮询窗口（**永不判超时**）。
+    fn remaining(&self) -> Duration {
+        if self.is_paused() {
+            return PAUSED_POLL;
+        }
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// 预算是否真的用完：**暂停期间永远是 false**。
+    fn expired(&self) -> bool {
+        !self.is_paused() && self.remaining().is_zero()
+    }
+}
+
 /// 等本体链路断开（`true` = control / bulkdata 已断，旧 client 的通道永久关闭）。
 ///
 /// `watch` 的发送端被丢弃也算断（旧 `ZhProClient` 被回收，再也不会有人写推送）。
@@ -1535,7 +1615,7 @@ impl RouteRunner {
             }
             self.wait_body_idle(IDLE_WAIT).await;
             let error = match self
-                .create_navigation_task(plan, &data, absolute_start, total, budget)
+                .create_navigation_task(plan, &data, absolute_start, total, round_points, budget)
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -1587,6 +1667,7 @@ impl RouteRunner {
         data: &Value,
         absolute_start: usize,
         total: usize,
+        round_points: usize,
         budget: Duration,
     ) -> Result<(), String> {
         let mut rx = self.client.subscribe();
@@ -1613,35 +1694,36 @@ impl RouteRunner {
             );
         }
 
-        let deadline = tokio::time::Instant::now() + budget;
-        let accepted_at = tokio::time::Instant::now();
+        // 暂停期间不计入超时预算（见 [`PauseClock`]）。
+        let mut clock = PauseClock::new(budget);
+        let mut accepted_at = tokio::time::Instant::now();
         let mut started = false;
         let mut gate = super::status::SeqGate::default();
         loop {
             if self.is_cancelled() {
                 return Err("任务已取消".to_string());
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(format!(
-                    "导航任务超时（本轮 {} 个目标，超时预算 {}s）",
-                    total.saturating_sub(absolute_start).max(1),
-                    budget.as_secs()
-                ));
+            if let Some(paused_for) = clock.sync(self.is_paused()) {
+                accepted_at += paused_for;
+                info!(
+                    "导航段暂停 {}s（累计 {}s，本轮预算 {}s）不计入超时，恢复后继续跟 5009",
+                    paused_for.as_secs(),
+                    clock.paused_total.as_secs(),
+                    clock.budget.as_secs()
+                );
             }
+            if clock.expired() {
+                return Err(nav_timeout_message(round_points, budget));
+            }
+            let remaining = clock.remaining();
             let mut down = self.body_down.clone();
             let env = tokio::select! {
                 () = wait_link_down(&mut down) => return Err(BODY_LINK_LOST.to_string()),
                 result = tokio::time::timeout(remaining, rx.recv()) => match result {
                     Ok(Ok(env)) => env,
                     Ok(Err(_)) => return Err("推送通道关闭".to_string()),
-                    Err(_) => {
-                        return Err(format!(
-                            "导航任务超时（本轮 {} 个目标，超时预算 {}s）",
-                            total.saturating_sub(absolute_start).max(1),
-                            budget.as_secs()
-                        ));
-                    }
+                    // 暂停时用的是短轮询窗口，到点先回循环看是不是已经恢复 / 超时
+                    Err(_) => continue,
                 },
             };
             if env.head.msg_type != T_TASK_STATUS {
@@ -1665,18 +1747,21 @@ impl RouteRunner {
             // 5004→5006，导航段干脆直接报，减少与本体状态机的互相干扰）。
             let starting = task.lifecycle == "pending" || task.stage == "navigation.localizing";
             if starting && !started {
-                let waited = accepted_at.elapsed();
-                if waited >= START_STALL_TIMEOUT {
-                    return Err(format!(
-                        "本体受理了导航任务但 {}s 都没开始执行（lifecycle={} stage={} \
-                         task_state={}）：确认本体不在通用（手动）模式、没有残留任务/遥控器抢权",
-                        waited.as_secs(),
-                        task.lifecycle,
-                        task.stage,
-                        frame.robot_task_state
-                    ));
+                // 暂停期间不判「受理了没开始」：狗本来就不该动
+                if !clock.is_paused() {
+                    let waited = accepted_at.elapsed();
+                    if waited >= START_STALL_TIMEOUT {
+                        return Err(format!(
+                            "本体受理了导航任务但 {}s 都没开始执行（lifecycle={} stage={} \
+                             task_state={}）：确认本体不在通用（手动）模式、没有残留任务/遥控器抢权",
+                            waited.as_secs(),
+                            task.lifecycle,
+                            task.stage,
+                            frame.robot_task_state
+                        ));
+                    }
                 }
-            } else if !started {
+            } else if !starting && !started {
                 started = true;
                 info!(
                     "导航段起步：本体开始执行（{}，受理后 {}ms）",
@@ -1997,7 +2082,8 @@ impl RouteRunner {
 
         // 预算的下界是 180 s/点（老行为），长航段由几何估出来顶上去；断点续跑只算剩下的点。
         let round_points = total.saturating_sub(offset).max(1);
-        let deadline = tokio::time::Instant::now() + budget;
+        // 暂停期间不计入超时预算与各个看门狗（见 [`PauseClock`]）
+        let mut clock = PauseClock::new(budget);
         let mut gate = super::status::SeqGate::default();
         // 任务被本体排进 `pending_task`（已受理、等旧任务停稳 / 释放资源）后多久
         // 还没真正驱动底盘就判失败。这不是「跑得慢」，是那条 5000 根本没生效：
@@ -2010,7 +2096,7 @@ impl RouteRunner {
         // 起步看门狗：`5001` 已经给了 task_id，可本体一直没驱动底盘（见 [`START_STALL_GRACE`]）。
         // 现场验证过的解法就是这里自动补的那一对 `5004` / `5006`。
         let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
-        let accepted_at = tokio::time::Instant::now();
+        let mut accepted_at = tokio::time::Instant::now();
         // 见到过「已经起步」的 5009 帧（`patrol.navigating` 及之后）就再也不看这个看门狗
         let mut started = false;
         // 「暂停 / 恢复」一条任务只补一次
@@ -2019,10 +2105,31 @@ impl RouteRunner {
             if self.is_cancelled() {
                 return Err("任务已取消".to_string());
             }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
+            // 从暂停恢复：把这一段的时长从预算里扣掉，并把所有看门狗的起算点一起后移，
+            // 否则「暂停 3 分钟」会被“排队超时 / 起步卡住 / 终点卡死”各自当成真的故障。
+            if let Some(paused_for) = clock.sync(self.is_paused()) {
+                accepted_at += paused_for;
+                for since in [
+                    pending_since.as_mut(),
+                    final_point_since.as_mut(),
+                    loc_lost_since.as_mut(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    *since += paused_for;
+                }
+                info!(
+                    "巡检任务暂停 {}s（累计 {}s，本轮预算 {}s）不计入超时与看门狗，恢复后继续跟 5009",
+                    paused_for.as_secs(),
+                    clock.paused_total.as_secs(),
+                    clock.budget.as_secs()
+                );
+            }
+            if clock.expired() {
                 return Err(timeout_message(round_points, budget));
             }
+            let remaining = clock.remaining();
             // 等 5009，同时盯本体链路：断链后旧 client 的推送/发送都没了，
             // 与其干等满预算报假的「超时」，不如当场说清楚（见 [`BODY_LINK_LOST`]）。
             let mut down = self.body_down.clone();
@@ -2031,7 +2138,8 @@ impl RouteRunner {
                 result = tokio::time::timeout(remaining, rx.recv()) => match result {
                     Ok(Ok(env)) => env,
                     Ok(Err(_)) => return Err("推送通道关闭".to_string()),
-                    Err(_) => return Err(timeout_message(round_points, budget)),
+                    // 暂停时用的是短轮询窗口，到点先回循环看是不是已经恢复 / 超时
+                    Err(_) => continue,
                 },
             };
             if env.head.msg_type != T_TASK_STATUS {
@@ -2056,41 +2164,48 @@ impl RouteRunner {
                 !task.is_terminal() && in_patrol_start_stage(&task.lifecycle, &task.stage)
             });
             if stalling && !started {
-                let waited = accepted_at.elapsed();
-                let detail = match found.as_ref() {
-                    Some(task) => format!("5009 lifecycle={} stage={}", task.lifecycle, task.stage),
-                    None => "5009 里还没有这条任务".to_string(),
-                };
-                // 本体自己在重定位（121 / 状态不新鲜）时先别踢：那是在忙，不是没接上。
-                // 现场那次是「定位已经准确了狗还不动」，所以这一脚要踢的是这个状态。
-                let localizing = frame.loc_status == 121 || !frame.loc_fresh;
-                if !nudged && waited >= stall_grace && !localizing {
-                    nudged = true;
-                    warn!(
-                        "巡检任务 {task_id} 已受理 {}s 但本体一直没驱动底盘（{detail}，\
-                         task_state={} loc={}）：自动补一次「暂停 / 恢复」\
-                         （5004 → 5006，等价现场点「暂停 → 继续」）",
-                        waited.as_secs(),
-                        frame.robot_task_state,
-                        frame.loc_status
-                    );
-                    Self::nudge_stalled_start(&self.client, &task_id).await;
-                } else if waited >= stall_timeout {
-                    let nudge_note = if nudged {
-                        "已自动补过一次「暂停 / 恢复」仍不驱动底盘"
-                    } else {
-                        "本体没有把这条任务接上"
+                // 暂停期间不判「受理了没开始」：
+                // 一是不该判（狗本来就不该动），二是补的那对 5004 → 5006 会把操作员
+                // 按下的暂停悄悄解开。
+                if !clock.is_paused() {
+                    let waited = accepted_at.elapsed();
+                    let detail = match found.as_ref() {
+                        Some(task) => {
+                            format!("5009 lifecycle={} stage={}", task.lifecycle, task.stage)
+                        }
+                        None => "5009 里还没有这条任务".to_string(),
                     };
-                    return Err(format!(
-                        "本体受理了巡检任务但 {}s 都没开始执行（{detail}，本体 task_state={} \
-                         loc={}）：{nudge_note}。多半是本体停在\
-                         普通遥控模式 / 导航能力被其它任务占着——先确认遥控器已断电、本体上\
-                         没有残留任务；仍不行就在业务控制台点「重启算法服务」（只重启 .1 的 \
-                         dog_task，腿不掉力）后重新下发",
-                        waited.as_secs(),
-                        frame.robot_task_state,
-                        frame.loc_status
-                    ));
+                    // 本体自己在重定位（121 / 状态不新鲜）时先别踢：那是在忙，不是没接上。
+                    // 现场那次是「定位已经准确了狗还不动」，所以这一脚要踢的是这个状态。
+                    let localizing = frame.loc_status == 121 || !frame.loc_fresh;
+                    if !nudged && waited >= stall_grace && !localizing {
+                        nudged = true;
+                        warn!(
+                            "巡检任务 {task_id} 已受理 {}s 但本体一直没驱动底盘（{detail}，\
+                             task_state={} loc={}）：自动补一次「暂停 / 恢复」\
+                             （5004 → 5006，等价现场点「暂停 → 继续」）",
+                            waited.as_secs(),
+                            frame.robot_task_state,
+                            frame.loc_status
+                        );
+                        Self::nudge_stalled_start(&self.client, &task_id).await;
+                    } else if waited >= stall_timeout {
+                        let nudge_note = if nudged {
+                            "已自动补过一次「暂停 / 恢复」仍不驱动底盘"
+                        } else {
+                            "本体没有把这条任务接上"
+                        };
+                        return Err(format!(
+                            "本体受理了巡检任务但 {}s 都没开始执行（{detail}，本体 task_state={} \
+                             loc={}）：{nudge_note}。多半是本体停在\
+                             普通遥控模式 / 导航能力被其它任务占着——先确认遥控器已断电、本体上\
+                             没有残留任务；仍不行就在业务控制台点「重启算法服务」（只重启 .1 的 \
+                             dog_task，腿不掉力）后重新下发",
+                            waited.as_secs(),
+                            frame.robot_task_state,
+                            frame.loc_status
+                        ));
+                    }
                 }
             } else if !stalling {
                 // 已经起步（或在终态）：起步看门狗这一轮不再需要
@@ -2123,7 +2238,8 @@ impl RouteRunner {
                 let since = *pending_since.get_or_insert_with(tokio::time::Instant::now);
                 // 已经补过「暂停 / 恢复」就不再按 60s 判死：那一下可能真的把它从队列里踢出来，
                 // 是否给结论交给起步看门狗（`START_STALL_TIMEOUT`）。
-                if since.elapsed() > PENDING_TIMEOUT && !nudged {
+                // 暂停期间排队超时也不算：操作员按着暂停，本体本来就不会启动。
+                if !clock.is_paused() && since.elapsed() > PENDING_TIMEOUT && !nudged {
                     return Err(format!(
                         "任务在 pending_task 排队超过 {}s 仍未启动（本体上还有一条没结束的任务 / \
                          导航能力没释放），任务未真正执行",
@@ -2155,8 +2271,10 @@ impl RouteRunner {
                     .client
                     .recent_fault_codes(FINAL_POINT_STALL_WINDOW)
                     .await;
-                if let Some(reason) =
-                    final_point_stall_reason(total, absolute, since.elapsed(), &faults)
+                // 暂停期间狗本来就不动，不算「终点进不去」
+                if !clock.is_paused()
+                    && let Some(reason) =
+                        final_point_stall_reason(total, absolute, since.elapsed(), &faults)
                 {
                     warn!("巡检任务 {task_id} 判定终点不可达: {reason}");
                     return Err(reason);
@@ -2174,7 +2292,8 @@ impl RouteRunner {
             let loc_lost = loc_status_lost(frame.loc_status) && !starting;
             if loc_lost {
                 let since = *loc_lost_since.get_or_insert_with(tokio::time::Instant::now);
-                if since.elapsed() > LOCALIZATION_LOST_GRACE {
+                // 暂停期间不算「定位失效」：那时本体位姿不动，重新载图反而会重置它
+                if !clock.is_paused() && since.elapsed() > LOCALIZATION_LOST_GRACE {
                     return Err(format!(
                         "定位失效：5009 定位状态 {}（{}）已持续 {}s，巡检无法继续。\
                          长直道 / 周围特征重复的路段常见；平台会按计划级「定位重试」\
@@ -3210,6 +3329,95 @@ mod tests {
             log.iter().filter(|event| *event == "5000:4").count(),
             1,
             "踢一下就够，不该重新下发任务：{log:?}"
+        );
+    }
+
+    /// 暂停不从预算里扣时长的话，一段 180 s 的导航 / 巡检任务只要暂停满 3 分钟
+    /// 就会被判「超时」（2026-12-02 `TK-1127-21` 现场就是这样：16:05:45 点「暂停」→
+    /// 16:08:22 发 `5002` → 16:08:45 上报「异常」→ 平台 20 s 后自动重派，狗又跑了起来）。
+    #[tokio::test(start_paused = true)]
+    async fn pausing_does_not_burn_the_segment_budget() {
+        let mut clock = PauseClock::new(Duration::from_secs(180));
+
+        // 正常跑 100 s：还剩 80 s
+        tokio::time::advance(Duration::from_secs(100)).await;
+        assert!(!clock.expired());
+        assert!(clock.remaining() <= Duration::from_secs(80));
+
+        // 暂停：等 10 分钟也不许判超时，等帧窗口换成短轮询
+        assert_eq!(clock.sync(true), None, "刚进入暂停没有「恢复时长」可报");
+        assert!(clock.is_paused());
+        tokio::time::advance(Duration::from_secs(600)).await;
+        assert!(!clock.expired(), "暂停期间不许判超时");
+        assert_eq!(clock.remaining(), PAUSED_POLL);
+
+        // 恢复：暂停的 600 s 全部退回预算，剩的还是那 ~80 s
+        let paused_for = clock
+            .sync(false)
+            .expect("恢复要报暂停时长，调用方拿它后移看门狗起点");
+        assert_eq!(paused_for, Duration::from_secs(600));
+        assert!(!clock.is_paused());
+        assert!(!clock.expired(), "恢复瞬间不能直接判超时");
+        assert!(clock.remaining() > Duration::from_secs(70));
+
+        // 恢复后还要再走满剩下的预算才超时
+        tokio::time::advance(Duration::from_secs(79)).await;
+        assert!(!clock.expired());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(clock.expired(), "恢复后按剩余预算判超时");
+        assert_eq!(clock.paused_total, Duration::from_secs(600));
+    }
+
+    /// 暂停期间**不许**补「暂停 / 恢复」：那一下等于替操作员把暂停解开
+    ///
+    /// 起步看门狗（`nudge_stalled_start`）本来是为了「受理了但狗不动」，
+    /// 而人工暂停时「不动」正是期望行为。
+    #[tokio::test]
+    async fn a_paused_task_never_gets_the_start_nudge() {
+        let (host, events) = crate::body::mock_body::start_stalled_patrol(
+            0,
+            Duration::from_millis(50),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = Arc::new(RouteRunner::new(client));
+        // 看门狗窗口缩到用例尺度（现场默认 60s / 150s）
+        runner
+            .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(30))
+            .await;
+        runner.prepare(plan("往返")).await;
+        // 人工暂停（`prepare` 会清标记，所以要在它之后按）
+        runner.control(Control::Pause).await.expect("暂停失败");
+
+        let run = tokio::spawn({
+            let runner = runner.clone();
+            async move { runner.run().await }
+        });
+        // 看门狗 300 ms 就到点；等 1.5 s，若有“帮忙”就会看到 5004 / 5006
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "5004"),
+            "暂停期间不能补 5004（会把操作员按下的暂停解开）：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "5006"),
+            "暂停期间更不能补 5006（那就是继续跑）：{log:?}"
+        );
+
+        // 人工取消收尾（否则用例会挂到预算用完）
+        runner.control(Control::Cancel).await.expect("取消失败");
+        let outcome = tokio::time::timeout(Duration::from_secs(15), run)
+            .await
+            .expect("取消后必须尽快退出，不能干等 180 s 预算")
+            .expect("run 任务不应 panic")
+            .expect("取消是正常收尾（`ExecutionOutcome{success:false}`），不是 panic / 报错");
+        assert!(
+            !outcome.success && outcome.message.contains("取消"),
+            "暂停 + 取消的任务不该跑完：{outcome:?}"
         );
     }
 
