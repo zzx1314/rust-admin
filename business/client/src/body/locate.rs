@@ -69,6 +69,11 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 /// 反过来，计划地图与本体载的图**不一致**时仍然必须重新载图：否则本体会在错的坐标系里
 /// 跑完整条航线才报错。
 ///
+/// 真要载图时先看 [`RobotState::locate_flight`]：同一张图已经有一次载图在飞（看门狗 /
+/// 平台指令发起的，甚至就是刚才让路给这次派单的那一次）就**等它收敛**，不再发第二条
+/// `4030`——每多发一条本体就多载一份完整地图，现场那张 5.9 GB 的图连载几次就把算法机
+/// 打爆（OOM 后 GPS / 相机链路一起掉，表现为 `12672 传感器无数据` + 没有画面）。
+///
 /// 返回 `(定位状态, 本次是否真的载图定位过)`。
 pub(crate) async fn ensure_localized(
     client: &ZhProClient,
@@ -155,6 +160,39 @@ pub(crate) async fn ensure_localized(
             crate::task::state::STATUS_FRESH.as_secs()
         ),
     }
+    // 确定要重定位了，先看有没有**同一张图已经有一次载图在飞**（看门狗 / 平台指令发起的，
+    // 甚至就是刚才让路给这次派单的那一次）：等它收敛，不再发第二条 `4030`。
+    //
+    // 为什么不能“反正锁在我手上就自己发”：每发一条 `4030`，`robot_localization` 就再吃
+    // 一份地图。现场 2026-12-02 那张 5.9 GB / 409 万点的图被两个自动重定位源来回载了 19 遍，
+    // 内存叠到 8.8 GB 后被 OOM 杀掉，OOM 风暴里 GPS 驱动 / RealSense 的 USB 链路一起掉
+    // （平台看到的是「12672 传感器无数据」+ 没有相机画面）。
+    if let Some(dir) = target_dir_opt.as_deref() {
+        if let Some(flight) = state.lock().await.locate_flight_in_progress(dir) {
+            info!(
+                "{} 已经在给这张图载图定位（map={}），等它收敛，不再重复发 4030",
+                flight.source.label(),
+                flight.map
+            );
+            let remaining = flight
+                .deadline
+                .saturating_duration_since(std::time::Instant::now())
+                .max(Duration::from_secs(5));
+            return match crate::zhpro::mapping::wait_localized(client, remaining).await {
+                Ok(status) => Ok(settle_locate(state, map_id, map_path, Some(dir), status).await),
+                Err(error) => {
+                    state.lock().await.finish_locate_flight(dir);
+                    Err(format!("等已发起的载图定位失败：{error}"))
+                }
+            };
+        }
+        // 登记：这之后看门狗 / 平台指令看到它就不会再插一条（失败路径都要清掉）
+        state.lock().await.begin_locate_flight(
+            dir,
+            crate::task::state::LocateSource::Guard,
+            timeout.saturating_mul(LOCATE_ATTEMPTS) + LOCATE_RETRY_BACKOFF,
+        );
+    }
     // 确定要重定位了，才切导航模式（`1302 cmd=62`）——顺序必须「先切模式、再 4030」，反过来
     // 等于把刚定位好的位姿作废；而「同一张图 + 100」的现场在上面就返回了，那一发不会发出去。
     if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(client).await {
@@ -163,28 +201,67 @@ pub(crate) async fn ensure_localized(
     let mut last_error = String::new();
     for attempt in 1..=LOCATE_ATTEMPTS {
         if attempt > 1 {
+            // 本体还在载**这张**图（`120/121`）：再发一条 `4030` 会把它正在做的重定位
+            // 打断，从头再来一遍 = 又一份完整地图进内存（现场 5.9 GB × 2 就是 OOM 的
+            // 直接推手）。这时只继续等，不重发。
+            let still_loading = {
+                let mut guard = state.lock().await;
+                let ours = target_dir_opt
+                    .as_deref()
+                    .is_some_and(|dir| guard.locate_flight_in_progress(dir).is_some());
+                (ours, guard.status_fresh().then_some(guard.loc_status))
+            };
+            if let (true, Some(status @ (120 | 121))) = still_loading {
+                info!(
+                    "自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次：本体还在载这张图（{}），\
+                     只继续等，不重发 4030",
+                    crate::zhpro::mapping::describe_loc_status(status)
+                );
+                match crate::zhpro::mapping::wait_localized(client, timeout).await {
+                    Ok(status) => {
+                        return Ok(settle_locate(
+                            state,
+                            map_id,
+                            map_path,
+                            target_dir_opt.as_deref(),
+                            status,
+                        )
+                        .await);
+                    }
+                    Err(e) if crate::zhpro::mapping::is_fatal_locate_error(&e) => {
+                        if let Some(dir) = target_dir_opt.as_deref() {
+                            state.lock().await.finish_locate_flight(dir);
+                        }
+                        return Err(e);
+                    }
+                    Err(e) => {
+                        warn!("继续等定位收敛仍然失败: {e}");
+                        last_error = e;
+                        continue;
+                    }
+                }
+            }
             info!("自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次（上次失败：{last_error}）");
             tokio::time::sleep(LOCATE_RETRY_BACKOFF).await;
         }
         match crate::zhpro::mapping::relocalize(client, map_path, initial_pose, timeout).await {
             Ok(status) => {
-                // 只有真的载进去了才更新（它同时被心跳的 map_id、「召回充电」5014 的
-                // 校验参数复用）。`set_loaded_map` 还顺手落盘一份：客户端重启后据此
-                // 跳过无谓的全量重定位（见 `task::body_map_state`），并把**目录名**
-                // 留作看门狗的目标。
-                let loaded = if map_id.trim().is_empty() {
-                    map_path.to_string()
-                } else {
-                    map_id.trim().to_string()
-                };
-                state
-                    .lock()
-                    .await
-                    .set_loaded_map(loaded, target_dir_opt.as_deref());
-                return Ok((status, true));
+                return Ok(settle_locate(
+                    state,
+                    map_id,
+                    map_path,
+                    target_dir_opt.as_deref(),
+                    status,
+                )
+                .await);
             }
             // 203/210：SLAM 自己判了失败，再等一轮只是拖长异常
-            Err(e) if crate::zhpro::mapping::is_fatal_locate_error(&e) => return Err(e),
+            Err(e) if crate::zhpro::mapping::is_fatal_locate_error(&e) => {
+                if let Some(dir) = target_dir_opt.as_deref() {
+                    state.lock().await.finish_locate_flight(dir);
+                }
+                return Err(e);
+            }
             Err(e) => {
                 warn!(
                     "自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次失败（单次上限 {}s）: {e}",
@@ -194,7 +271,36 @@ pub(crate) async fn ensure_localized(
             }
         }
     }
+    if let Some(dir) = target_dir_opt.as_deref() {
+        state.lock().await.finish_locate_flight(dir);
+    }
     Err(last_error)
+}
+
+/// 载图收敛后收口：写回 `active_map`（业务 ID）+ 目标图（本体目录名），清掉「载图在飞」
+///
+/// 三条路径（等别人 / 自己载 / 只继续等）都收口到这里，免得漏一处把
+/// [`RobotState::locate_flight`] 留成脏登记、把后面的重试全堵住。
+async fn settle_locate(
+    state: &Shared<RobotState>,
+    map_id: &str,
+    map_path: &str,
+    dir: Option<&str>,
+    status: i64,
+) -> (i64, bool) {
+    // 只有真的载进去了才更新（它同时被心跳的 map_id、「召回充电」5014 的校验参数复用）。
+    // `set_loaded_map` 还顺手落盘一份：客户端重启后据此跳过无谓的全量重定位
+    // （见 `task::body_map_state`），并把**目录名**留作看门狗的目标。
+    let loaded = if map_id.trim().is_empty() {
+        map_path.to_string()
+    } else {
+        map_id.trim().to_string()
+    };
+    state.lock().await.set_loaded_map(loaded, dir);
+    if let Some(dir) = dir {
+        state.lock().await.finish_locate_flight(dir);
+    }
+    (status, true)
 }
 
 /// `active_map` 是否就是本任务要用的地图。
@@ -451,5 +557,58 @@ mod locate_guard_tests {
             assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
             assert_eq!(guard.locate_target.as_deref(), Some("MAP-ZJ-01_v2.1"));
         }
+    }
+
+    /// 已经有同一张图的载图在飞（看门狗 / 平台指令发起的）：**等它收敛**，
+    /// 不再发第二条 `4030`。
+    ///
+    /// 现场 2026-12-02：看门狗 + 派单守卫把同一张 5.9 GB / 409 万点的图连载了 19 遍，
+    /// `robot_localization` 内存叠到 8.8 GB → OOM → GPS / 相机链路一起掉。
+    #[tokio::test]
+    async fn joins_an_in_flight_load_instead_of_reloading_the_map() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(None);
+        state.lock().await.active_map_file = None;
+        // 看门狗刚发过一条 4030，还在等收敛
+        assert!(state.lock().await.begin_locate_flight(
+            "MAP-ZJ-01_v2.1",
+            crate::task::state::LocateSource::Watch,
+            Duration::from_secs(30),
+        ));
+
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("应该等它收敛而不是自己再载一遍");
+        assert_eq!(status, 100);
+        assert!(loaded);
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "已经有载图在飞时不该再发 4030：{log:?}"
+        );
+        assert_eq!(state.lock().await.active_map.as_deref(), Some(MAP_ID));
+        // 等完之后把登记清掉，下一轮重试才能再发
+        assert!(
+            state
+                .lock()
+                .await
+                .locate_flight_in_progress("MAP-ZJ-01_v2.1")
+                .is_none()
+        );
     }
 }

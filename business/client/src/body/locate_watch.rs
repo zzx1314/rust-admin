@@ -23,6 +23,11 @@
 //!    狗会当场顿一下。宁可下一次派单慢一点，也不能打断现场操作。
 //! 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相
 //!    推翻（现场表现是「重定位两次、还是没收敛」）。
+//! 5. **同一张图只允许一次载图在飞**（`RobotState::locate_flight`）：锁只挡「同时」，
+//!    挡不住「一前一后各发一条」。现场 2026-12-02 就是这么把同一张 5.9 GB / 409 万点的图
+//!    连载了 19 遍，`robot_localization` 吃到 8.8 GB 后被 OOM 杀掉，OOM 风暴里 GPS 驱动 /
+//!    RealSense 的 USB 链路一起掉（`12672 传感器无数据` + 没有相机画面）。所以发之前
+//!    **登记**，看到同图在飞就等它收敛，不再发第二条。
 //!
 //! 目标图从哪来：`RobotState::locate_target`（派单时的计划地图 / 上次确认载入的图），
 //! 随留痕落盘（见 `task::body_map_state`）。没有目标图就不动手——我们不知道要载哪张。
@@ -30,6 +35,7 @@
 //! 关掉：`ROBODOG_LOCATE_WATCH=0`（现场排查时不想让它插手）。
 
 use crate::task::state::ActiveTask;
+use crate::task::state::LocateSource;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
 use crate::zhpro::client::ZhProClient;
@@ -57,6 +63,12 @@ pub(crate) const LOCATING_GRACE: Duration = Duration::from_secs(90);
 /// 失败后的退避：`20s → 40s → 80s …`，封顶 [`RETRY_BACKOFF_MAX`]
 pub(crate) const RETRY_BACKOFF_START: Duration = Duration::from_secs(20);
 pub(crate) const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// 「让路给派单」之后自己的冷却：别在人家刚接手 15s 后又插一脚
+///
+/// 让路时我们既不算成功也不算失败（不进退避），但下一轮巡检（[`WATCH_INTERVAL`]）
+/// 看到 `121` 又会想动手；这段冷却期由派单守卫自己把那张图载完。
+pub(crate) const GAVE_WAY_COOLDOWN: Duration = Duration::from_secs(30);
 
 /// 单次载图定位等收敛的上限（与 `body::locate::LOCATE_TIMEOUT` 一致；这里不用计划级的
 /// `locateTimeoutSecs`——看门狗是后台修复，长一点没有副作用）
@@ -118,6 +130,8 @@ pub(crate) struct WatchInput {
     pub bad_for: Option<Duration>,
     /// 这次巡检还算「启动自检」阶段
     pub startup_pass: bool,
+    /// 同一张图的载图定位已经在飞（看门狗 / 派单守卫 / 平台指令发起的都算）
+    pub flight_in_progress: bool,
     /// 距离下次允许重试还剩多久（`None` = 可以试）
     pub backoff_left: Option<Duration>,
 }
@@ -172,6 +186,16 @@ fn can_touch(input: &WatchInput) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// 同一张图已经有载图在飞：**等它**，别再发第二条 `4030`
+///
+/// 每发一条都是一份完整的地图进内存（现场那张 5.9 GB），多发几条就是 OOM。
+fn flight_busy(input: &WatchInput) -> Result<(), &'static str> {
+    if input.flight_in_progress {
+        return Err("同一张图的载图定位已经在飞，等它收敛");
+    }
+    Ok(())
+}
+
 /// 纯判定：给定现场，这一轮该做什么
 ///
 /// 抽成纯函数是为了能单测每一条护栏（哪种状态等多久、什么情况不动手），
@@ -196,6 +220,9 @@ pub(crate) fn decide(input: &WatchInput) -> Decision {
         if let Err(reason) = can_touch(input) {
             return Decision::Wait(reason);
         }
+        if let Err(reason) = flight_busy(input) {
+            return Decision::Wait(reason);
+        }
         if backoff.is_some() {
             return Decision::Wait("上次失败还在退避");
         }
@@ -209,6 +236,10 @@ pub(crate) fn decide(input: &WatchInput) -> Decision {
     }
     // 不健康
     if let Err(reason) = can_touch(input) {
+        return Decision::Wait(reason);
+    }
+    // 已经有同一张图的载图在飞：等它（无论是谁发的）
+    if let Err(reason) = flight_busy(input) {
         return Decision::Wait(reason);
     }
     if input.bad_for.unwrap_or_default() < bad_grace(input.loc_status) {
@@ -262,12 +293,16 @@ async fn run(
         }
         let busy = active.lock().await.is_some() || local_mapping.lock().await.is_some();
         let input = {
-            let guard = state.lock().await;
+            let mut guard = state.lock().await;
             let busy = busy || guard.dispatching_task.is_some();
             let snapshot_fresh = guard.status_fresh();
             let body_online = guard.body_status_fresh();
             let loc_status = guard.loc_status;
             let target = guard.locate_target.clone();
+            // 同一张图已经有载图在飞（可能是派单守卫或平台指令刚发起的）：这轮就等它
+            let flight_in_progress = target
+                .as_deref()
+                .is_some_and(|map| guard.locate_flight_in_progress(map).is_some());
             WatchInput {
                 loc_status,
                 snapshot_fresh,
@@ -280,6 +315,7 @@ async fn run(
                 busy,
                 bad_for: None,
                 startup_pass: startup_pass && started.elapsed() < STARTUP_PASS_WINDOW,
+                flight_in_progress,
                 backoff_left: next_attempt_at
                     .map(|at| at.saturating_duration_since(Instant::now())),
             }
@@ -352,9 +388,11 @@ async fn run(
                         reported_ready = false;
                     }
                     WatchOutcome::GaveWay => {
-                        // 派单接管了：既不记成功（没坐实 active_map）也不记失败（不退避）
+                        // 派单接管了：既不记成功（没坐实 active_map）也不记失败（不退避）——
+                        // 但我们登记的那次载图**不清**（就等着派单那边 join 进来等收敛），
+                        // 只按冷却期歇一会，别在人家刚接手 15s 后又插一脚。
                         failures = 0;
-                        next_attempt_at = None;
+                        next_attempt_at = Some(Instant::now() + GAVE_WAY_COOLDOWN);
                     }
                     WatchOutcome::Failed => {
                         failures = failures.saturating_add(1);
@@ -388,10 +426,13 @@ async fn run(
 pub(crate) enum WatchOutcome {
     /// 载进去了、定位也收敛了（`active_map` 已经坐实）
     Settled,
-    /// 中途有派单进来：**让路**给派单守卫（已发出去的 `4030` 本体照样继续收敛）。
+    /// 让路：
     ///
-    /// 既不算成功（不敢写 `active_map`）也不算失败（不进退避）——派单那边接下来会自己
-    /// 判「一致 / 不一致」，我们不跟它抢。
+    /// - 中途有派单进来：**让路**给派单守卫（已发出去的 `4030` 本体照样继续收敛）；
+    /// - 或者本想到动手时发现**同一张图已经有一次载图在飞**（别人发的）：等它，不发第二条。
+    ///
+    /// 既不算成功（不敢写 `active_map`）也不算失败（不进退避）——接下来由派单那边 / 那个
+    /// 在飞的那次自己把结论坐实，我们不跟它抢。
     GaveWay,
     /// 失败（被拒 / 超时 / SLAM 报错）：按指数退避重试
     Failed,
@@ -437,6 +478,21 @@ async fn relocalize(
             return WatchOutcome::Settled;
         }
     }
+    // 同一张图的载图已经在飞（派单守卫 / 平台指令刚发起）：**等它收敛**，不再发第二条。
+    // 锁只挡「同时发」，挡不住「一前一后各发一条」——每多发一条就是一份完整的地图
+    // 进内存（现场那张 5.9 GB 的图被连载几次就把 16 GB 的算法机打爆）。
+    {
+        let mut guard = state.lock().await;
+        if let Some(flight) = guard.locate_flight_in_progress(target) {
+            info!(
+                "定位看门狗：{} 已经在给这张图载图定位（map={target}），等它收敛，不再重复发 4030",
+                flight.source.label()
+            );
+            return WatchOutcome::GaveWay;
+        }
+        // 登记：这之后派单守卫 / 平台指令看到它就不会再插一条
+        guard.begin_locate_flight(target, LocateSource::Watch, LOCATE_TIMEOUT);
+    }
     // 与派单守卫同一套前置（少一条就会被网关静默丢弃，现场表现为「4030 没回执、
     // 定位状态一直不动」）：
     //   ① `1302 cmd=62` 切导航模式（本体停在通用模式时载不了图；顺序必须是先切再载图）
@@ -454,6 +510,7 @@ async fn relocalize(
         Ok(None) => debug!("定位看门狗：4030 未在回执窗口内应答，继续等 5009 定位状态"),
         Err(error) => {
             warn!("定位看门狗：载图被本体拒绝（map={target}）：{error}");
+            state.lock().await.finish_locate_flight(target);
             return WatchOutcome::Failed;
         }
     }
@@ -471,11 +528,15 @@ async fn relocalize(
                 LOCATE_TIMEOUT.as_secs(),
                 mapping::describe_loc_status(last)
             );
+            state.lock().await.finish_locate_flight(target);
             return WatchOutcome::Failed;
         }
         let env = match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(env)) => env,
-            Ok(Err(_)) => return WatchOutcome::Failed,
+            Ok(Err(_)) => {
+                state.lock().await.finish_locate_flight(target);
+                return WatchOutcome::Failed;
+            }
             Err(_) => continue,
         };
         if env.head.msg_type != crate::zhpro::protocol::T_TASK_STATUS {
@@ -496,6 +557,7 @@ async fn relocalize(
             // 真载进去了才算数：目标图是目录名，但**上报给平台的图名**优先用业务 ID
             // （否则任务实时地图会一直提示「本体载图 ≠ 路线地图」）
             state.lock().await.mark_loaded_by_dir(target);
+            state.lock().await.finish_locate_flight(target);
             info!("定位看门狗：重新载图定位成功（map={target}，status={last}）");
             return WatchOutcome::Settled;
         }
@@ -506,6 +568,7 @@ async fn relocalize(
                  看门狗会按退避继续重试；现场也可以用遥控器摆好位姿后手动点「重新定位」",
                 mapping::describe_loc_status(last)
             );
+            state.lock().await.finish_locate_flight(target);
             return WatchOutcome::Failed;
         }
     }
@@ -528,6 +591,7 @@ mod watch_tests {
             busy: false,
             bad_for: None,
             startup_pass: false,
+            flight_in_progress: false,
             backoff_left: None,
         }
     }
@@ -771,6 +835,54 @@ mod watch_tests {
         );
     }
 
+    /// 别人已经在给这张图载图（派单守卫 / 平台指令）：看门狗不再发第二条 4030
+    #[tokio::test]
+    async fn joins_an_in_flight_load_instead_of_sending_another_4030() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let state = shared_state();
+        // 派单守卫刚发过一条 4030，还在等收敛
+        assert!(state.lock().await.begin_locate_flight(
+            "2026_11_10_16_15_06",
+            LocateSource::Guard,
+            Duration::from_secs(30),
+        ));
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            relocalize(
+                &client,
+                &state,
+                "2026_11_10_16_15_06",
+                "/ota/alg_data/map",
+                false,
+                121,
+            ),
+        )
+        .await
+        .expect("不该超时");
+        assert_eq!(outcome, WatchOutcome::GaveWay);
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "已经有载图在飞时不该再发 4030：{log:?}"
+        );
+        // 别人的登记不能被我们清掉（不然它等的那次就没人管了）
+        assert!(
+            state
+                .lock()
+                .await
+                .locate_flight_in_progress("2026_11_10_16_15_06")
+                .is_some()
+        );
+    }
+
     /// 退避：20s 起步，逐次翻倍，封顶 600s
     #[test]
     fn backoff_doubles_and_caps() {
@@ -779,5 +891,41 @@ mod watch_tests {
         assert_eq!(backoff_for(3), Duration::from_secs(80));
         assert_eq!(backoff_for(6), RETRY_BACKOFF_MAX);
         assert_eq!(backoff_for(100), RETRY_BACKOFF_MAX);
+    }
+
+    /// 同一张图已经有一次载图在飞：不再发第二条（每发一条就多一份地图进内存）
+    ///
+    /// 现场 2026-12-02：看门狗 8 次 + 派单守卫 5 次把同一张 5.9 GB / 409 万点的图
+    /// 连载了 19 遍，`robot_localization` 吃到 8.8 GB 后被 OOM 杀掉，OOM 风暴里
+    /// GPS 驱动 / RealSense 的 USB 链路一起掉 → `12672 传感器无数据` + 没有相机画面。
+    #[test]
+    fn a_load_already_in_flight_is_never_started_again() {
+        // 不健康、宽限期早就过了：本来该动手，但在飞 → 等
+        let input = WatchInput {
+            flight_in_progress: true,
+            ..bad_input(122, 120)
+        };
+        assert_eq!(
+            decide(&input),
+            Decision::Wait("同一张图的载图定位已经在飞，等它收敛")
+        );
+
+        // 启动自检同理：别人刚发起的载图已经在确认这张图了
+        let input = WatchInput {
+            active_map: None,
+            startup_pass: true,
+            flight_in_progress: true,
+            ..ready_input()
+        };
+        assert_eq!(
+            decide(&input),
+            Decision::Wait("同一张图的载图定位已经在飞，等它收敛")
+        );
+
+        // 没有在飞时该动手就动手（基准线，证明上面两条不是“永远不动手”）
+        assert!(matches!(
+            decide(&bad_input(122, 120)),
+            Decision::Relocalize { .. }
+        ));
     }
 }

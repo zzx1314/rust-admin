@@ -291,10 +291,22 @@ pub(crate) async fn push_map_to_body(
     if let Err(error) = crate::zhpro::teleop::enter_navigation_mode(client).await {
         warn!("下发地图后切导航模式失败: {error}");
     }
+    // 登记「这次要载图」：看门狗 / 派单守卫看到它就不会再插一条（见 `LocateFlight`）
+    let map_dir = crate::zhpro::mapping::candidate_dir_name(&robot_map.path);
+    if let Some(dir) = map_dir.as_deref() {
+        state.lock().await.begin_locate_flight(
+            dir,
+            crate::task::state::LocateSource::Command,
+            LOCATE_TIMEOUT,
+        );
+    }
     // 重新载图，让本体导航立刻使用新栅格
-    let status = crate::zhpro::mapping::relocalize(client, &robot_map.path, None, LOCATE_TIMEOUT)
-        .await
-        .map_err(|error| format!("{summary}；但重新载图失败：{error}"))?;
+    let located =
+        crate::zhpro::mapping::relocalize(client, &robot_map.path, None, LOCATE_TIMEOUT).await;
+    if let Some(dir) = map_dir.as_deref() {
+        state.lock().await.finish_locate_flight(dir);
+    }
+    let status = located.map_err(|error| format!("{summary}；但重新载图失败：{error}"))?;
     state
         .lock()
         .await

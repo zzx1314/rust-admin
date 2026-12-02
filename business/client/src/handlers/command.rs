@@ -642,20 +642,33 @@ pub(crate) async fn handle(
                                 {
                                     warn!("重定位前切导航模式失败: {e}");
                                 }
-                                match crate::zhpro::mapping::relocalize(
+                                // 登记「这次要载图」：看门狗 / 派单守卫看到它就不会再插一条
+                                // （见 `LocateFlight`：每多发一条 4030 就是一份完整地图进内存）
+                                let map_dir =
+                                    crate::zhpro::mapping::candidate_dir_name(&map_path);
+                                if let Some(dir) = map_dir.as_deref() {
+                                    state.lock().await.begin_locate_flight(
+                                        dir,
+                                        crate::task::state::LocateSource::Command,
+                                        LOCATE_TIMEOUT,
+                                    );
+                                }
+                                let located = crate::zhpro::mapping::relocalize(
                                     &client,
                                     &map_path,
                                     pose,
                                     LOCATE_TIMEOUT,
                                 )
-                                .await
-                                {
+                                .await;
+                                if let Some(dir) = map_dir.as_deref() {
+                                    state.lock().await.finish_locate_flight(dir);
+                                }
+                                match located {
                                     Ok(status) => {
-                                        state.lock().await.set_loaded_map(
-                                            map_id.clone(),
-                                            crate::zhpro::mapping::candidate_dir_name(&map_path)
-                                                .as_deref(),
-                                        );
+                                        state
+                                            .lock()
+                                            .await
+                                            .set_loaded_map(map_id.clone(), map_dir.as_deref());
                                         Ok(format!("重定位完成：{map_id}（status={status}）"))
                                     }
                                     Err(e) => Err(format!("重定位失败：{e}")),
