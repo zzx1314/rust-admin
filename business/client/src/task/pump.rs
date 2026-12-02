@@ -95,6 +95,18 @@ pub(crate) fn spawn_zhpro_pump(
                     let Some(accepted) = monitor.lock().await.accept(&frame) else {
                         continue;
                     };
+                    {
+                        // 快照时刻 + 「本体此刻是否空闲」+ 载图留痕的恢复：只写**通过去重门禁**
+                        // 的帧，乱序 / 重复的旧帧不能把状态写回去（见 `record_snapshot`）。
+                        if let Some(map) = record_snapshot(&state, accepted.frame).await {
+                            // 客户端重启后第一次拿到 5009：本体没重启、定位也收敛了，
+                            // 上次载的就是这张图 —— 派单时不必再做一次 10~30s 的全量重定位
+                            info!(
+                                "载图留痕命中：沿用上次载入的地图 {map}（boot_id 未变、定位已 100），\
+                                 本次派单不再触发全量重定位"
+                            );
+                        }
+                    }
                     if accepted.boot_changed {
                         // 算法节点重启（boot_id 变了）：上一轮的 5009 快照全部作废，
                         // 本地任务视图也要清空，否则界面/台账会拿着不存在的任务继续跑。
@@ -516,6 +528,25 @@ pub(crate) fn spawn_zhpro_pump(
 pub(crate) struct TerminalCleanup {
     pub(crate) task_id: String,
     pub(crate) task_state: String,
+}
+
+/// 一帧 5009 快照的记账：快照时刻、本体是否空闲、以及「载图留痕」的恢复。
+///
+/// 三个下游都靠它：`body::locate::ensure_localized` / `RouteRunner::wait_body_idle`
+/// 用「最近一帧」代替「再等一帧」，`RobotState::seed_active_map` 用 `boot_id` 认回
+/// 「本体载的还是上次那张图」（客户端重启后跳过无谓的全量重定位）。
+///
+/// 返回 `Some(地图)` = 本次把 `active_map` 恢复了（调用方打一行 info）。
+pub(crate) async fn record_snapshot(
+    state: &Shared<RobotState>,
+    frame: &StatusFrame,
+) -> Option<String> {
+    // 与 `wait_body_idle` 同一判据：`task_state=idle` 且没有 current / pending
+    let idle = frame.robot_task_state == "idle"
+        && frame.current.is_none()
+        && frame.pending.is_none();
+    let mut guard = state.lock().await;
+    guard.on_status_snapshot(idle, &frame.boot_id, frame.loc_status)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2503,6 +2534,95 @@ mod tests {
         assert_eq!(
             wait_records(&calls, 2).await,
             vec!["start:leg".to_string(), "stop".to_string()]
+        );
+    }
+}
+
+/// 5009 快照记账：派单链路「别为等下一帧空转」+「客户端重启后认回载的图」都靠它。
+#[cfg(test)]
+mod snapshot_record_tests {
+    use super::*;
+    use robodog_device_client::core::config::{CliArgs, EnvConfig, FileConfig};
+
+    fn shared_state() -> Shared<RobotState> {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state.active_map_file = None; // 单元测试不碰真实留痕文件
+        Arc::new(Mutex::new(state))
+    }
+
+    fn idle_frame() -> StatusFrame {
+        StatusFrame::parse(&json!({
+            "schema_version": 2,
+            "boot_id": "boot-1",
+            "snapshot_seq": 1,
+            "revision": 1,
+            "reason": "heartbeat",
+            "robot": {
+                "task_state": "idle",
+                "loc_state": { "status": 100, "fresh": true }
+            },
+            "current_task": null,
+            "pending_task": null,
+            "recent_terminal_tasks": []
+        }))
+        .expect("5009 v2 帧要能解析")
+    }
+
+    /// 一帧空闲快照过后：`wait_body_idle` / 定位守卫都能直接用它，不必再等下一帧
+    #[tokio::test]
+    async fn idle_snapshot_marks_the_body_idle_and_fresh() {
+        let state = shared_state();
+        assert!(record_snapshot(&state, &idle_frame()).await.is_none());
+        let guard = state.lock().await;
+        assert!(guard.status_fresh());
+        assert!(guard.body_idle);
+        assert_eq!(guard.body_boot_id.as_deref(), Some("boot-1"));
+    }
+
+    /// 有任务占着（或排在 pending）就不算空闲 —— 5000 前那一步照样要等
+    #[tokio::test]
+    async fn running_snapshot_is_not_idle() {
+        let state = shared_state();
+        let mut frame = idle_frame();
+        frame.robot_task_state = "running".to_string();
+        frame.current = Some(crate::zhpro::status::TaskSnapshot::from_value(&json!({
+            "task_id": "t-1", "type": "patrol", "lifecycle": "running", "stage": "patrol.navigating"
+        }))
+        .expect("任务快照要能解析"));
+        record_snapshot(&state, &frame).await;
+        let guard = state.lock().await;
+        assert!(guard.status_fresh());
+        assert!(!guard.body_idle, "有 current_task 就不算空闲");
+    }
+
+    /// 客户端重启后：boot_id 没变 + 定位已 100 → 认回上次载的图（少一次全量重定位）
+    #[tokio::test]
+    async fn snapshot_restores_the_loaded_map_after_a_client_restart() {
+        let state = shared_state();
+        {
+            let mut guard = state.lock().await;
+            guard.active_map_record = Some(crate::task::body_map_state::ActiveMapRecord {
+                boot_id: "boot-1".to_string(),
+                map: "MAP-ZJ-01@v2.1".to_string(),
+                target: "MAP-ZJ-01@v2.1".to_string(),
+            });
+        }
+        let seeded = record_snapshot(&state, &idle_frame()).await;
+        assert_eq!(seeded.as_deref(), Some("MAP-ZJ-01@v2.1"));
+        assert_eq!(
+            state.lock().await.active_map.as_deref(),
+            Some("MAP-ZJ-01@v2.1")
         );
     }
 }

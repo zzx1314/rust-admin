@@ -651,7 +651,7 @@ pub(crate) async fn handle(
                                 .await
                                 {
                                     Ok(status) => {
-                                        state.lock().await.active_map = Some(map_id.clone());
+                                        state.lock().await.set_active_map(map_id.clone());
                                         Ok(format!("重定位完成：{map_id}（status={status}）"))
                                     }
                                     Err(e) => Err(format!("重定位失败：{e}")),

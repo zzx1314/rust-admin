@@ -122,6 +122,33 @@ async fn wait_for_battery(state: &Shared<RobotState>) -> Option<i64> {
     None
 }
 
+/// 下发途中收到取消：不再往下发 5000，按「任务已取消」收口。
+///
+/// 下发是后台任务（`handlers::dispatch_gate`），取消消息不会排队等它跑完，所以这一段
+/// 的取消必须自己接住（`RobotState::cancel_while_dispatching`）—— 否则现场点取消后
+/// 狗照样把这一轮跑起来，平台却已经显示异常。
+async fn abort_cancelled_dispatch(
+    task_code: &str,
+    out_tx: &mpsc::Sender<WsMessage>,
+    state: &Shared<RobotState>,
+    active: &Shared<Option<ActiveTask>>,
+) {
+    info!("任务 {task_code}：下发途中收到取消，不再下发 5000（本轮未下发给本体）");
+    report_progress(
+        out_tx,
+        task_code,
+        "异常",
+        0,
+        Some("任务已取消（下发途中收到，尚未下发给本体）".to_string()),
+        None,
+        None,
+        None,
+    )
+    .await;
+    clear_active_task_if(active, state, task_code).await;
+    state.lock().await.finish_dispatch(task_code);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn dispatch(
     config: &Config,
@@ -146,6 +173,8 @@ pub(crate) async fn dispatch(
         .to_string();
     let task_type = msg.payload["taskType"].as_str().unwrap_or("巡检");
     let mode = TaskMode::parse(task_type);
+    // 现场「点了开始执行、好久才动」的耗时统计起点：后面每个阶段都拿它算一笔
+    let dispatch_started = std::time::Instant::now();
     info!("收到任务: [{task_code}] {task_name} 类型={task_type} 模式={mode:?}");
     // 排障最有用的一行：把业务侧下发的整份任务载荷原样打出来（含 routeData.points /
     // map / initialPose）。整条链路的信息默认可见：服务端 `task_dispatch 下发载荷`
@@ -516,6 +545,18 @@ pub(crate) async fn dispatch(
             // 提前写进去会让守卫误以为已载好，从而跳过自动重定位。
             // 定位成功后由 `ensure_localized` 写回。
 
+            // 从这里到 runner 建出来之间是**慢的那一段**（定位守卫可能要全量重定位
+            // 10~60s），而整个下发是抛到后台跑的（`handlers::dispatch_gate`）。
+            // 平台在这一段里点取消时 `local_runner` 还是上一轮的、甚至还没有，
+            // `Control::Cancel` 会落到别人头上 —— 所以先标「这条正在下发」，
+            // 取消由 `control` 记一笔、这里在每个检查点自己收口。
+            state.lock().await.begin_dispatch(&task_code);
+
+            if state.lock().await.take_dispatch_cancel(&task_code) {
+                abort_cancelled_dispatch(&task_code, out_tx, state, active).await;
+                return;
+            }
+
             // 上一轮遗留的本体任务必须先收尾：本体对「已有一个未结束任务」回
             // 13897 resource conflict (capability busy)，而任务被暂停（5004）后
             // 不会自动结束——平台直接重新下发时第一个 5000 必然被拒。
@@ -533,7 +574,22 @@ pub(crate) async fn dispatch(
                             info!(
                                 "任务 {task_code}：已 5002 取消上一轮本体导航任务，等本体释放导航能力"
                             );
-                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            // 以前是硬睡 2s：本体其实几百毫秒就回 idle 了，白等 1.5s。
+                            // 改成「等到本体 task_state=idle，最多 2s」——上限不变，
+                            // 快了就立刻走（5000 会被 13897 拒的原因就是能力没释放）。
+                            const RELEASE_WAIT: Duration = Duration::from_secs(2);
+                            let wait = std::time::Instant::now();
+                            if crate::zhpro::route::wait_body_idle(&client, RELEASE_WAIT).await {
+                                info!(
+                                    "任务 {task_code}：本体已释放导航能力（{}ms）",
+                                    wait.elapsed().as_millis()
+                                );
+                            } else {
+                                warn!(
+                                    "任务 {task_code}：{}s 内没等到本体回 idle，仍然继续下发",
+                                    RELEASE_WAIT.as_secs()
+                                );
+                            }
                         }
                     }
                     Err(e) => warn!("取消上一轮本体导航任务失败: {e}"),
@@ -542,6 +598,7 @@ pub(crate) async fn dispatch(
 
             // 前置校验：业务 `mapId` 不是本体目录名，必须用 4013 列表解析出真实目录。
             // 对不上就不发 5000——否则本体只会回 13898 missing map.yaml。
+            let stage = std::time::Instant::now();
             let manager = MapManager::new(client.clone());
             let robot_map = match manager.resolve(&[&plan.map_path, &plan.map_id]).await {
                 Ok(map) => map,
@@ -549,12 +606,18 @@ pub(crate) async fn dispatch(
                     warn!("任务 {task_code} 的地图不在本体上，拒绝下发: {e}");
                     report_progress(out_tx, &task_code, "异常", 0, Some(e), None, None, None).await;
                     clear_active_task(active, state).await;
+                    state.lock().await.finish_dispatch(&task_code);
                     return;
                 }
             };
             info!(
-                "机器人地图就绪: {} 目录={} 路网={} 回充点={}",
-                plan.map_id, robot_map.map_id, robot_map.route_exist, robot_map.charge_point_exist
+                "机器人地图就绪: {} 目录={} 路网={} 回充点={}（4013 耗时 {}ms，收到任务后 {}ms）",
+                plan.map_id,
+                robot_map.map_id,
+                robot_map.route_exist,
+                robot_map.charge_point_exist,
+                stage.elapsed().as_millis(),
+                dispatch_started.elapsed().as_millis()
             );
             if plan.end_task() == crate::zhpro::route::EndTask::ReturnToCharge
                 && !robot_map.charge_point_exist
@@ -578,6 +641,7 @@ pub(crate) async fn dispatch(
                 )
                 .await;
                 clear_active_task(active, state).await;
+                state.lock().await.finish_dispatch(&task_code);
                 return;
             }
             // 用本体上报的真实目录路径（L2/M1 地图根不同，不能靠平台拼）
@@ -651,15 +715,23 @@ pub(crate) async fn dispatch(
             {
                 Ok((status, loaded)) => info!(
                     "定位已就绪（status={status}，本次{}，单次上限 {}s），开始下发巡检任务\
-                             （5000 kind=4：航点与到点动作由本体 nav_paths 里的路径执行）",
+                             （5000 kind=4：航点与到点动作由本体 nav_paths 里的路径执行）；\
+                             收到任务后 {}ms",
                     if loaded {
                         "载图重定位"
                     } else {
                         "未触发重定位（已是「本任务地图 + 100」，连 1302 cmd=62 一起跳过）"
                     },
-                    locate_timeout.as_secs()
+                    locate_timeout.as_secs(),
+                    dispatch_started.elapsed().as_millis()
                 ),
                 Err(e) => {
+                    // 下发途中被取消就别报「定位未就绪」：那会带 `localization` 标记，
+                    // 平台会按计划级「定位重试」自动再派一轮，反而是取消了还跑
+                    if state.lock().await.take_dispatch_cancel(&task_code) {
+                        abort_cancelled_dispatch(&task_code, out_tx, state, active).await;
+                        return;
+                    }
                     warn!("任务 {task_code} 定位未就绪，拒绝下发: {e}");
                     // 带 `localization` 标记：平台会按计划级「定位重试」预算自动
                     // 从断点（没有断点则从起点）重新派单
@@ -678,13 +750,25 @@ pub(crate) async fn dispatch(
                     )
                     .await;
                     clear_active_task(active, state).await;
+                    state.lock().await.finish_dispatch(&task_code);
                     return;
                 }
+            }
+
+            // 定位守卫是这里最慢的一段（真要重定位时 10~60s）：跑完再看一次取消，
+            // 别让「定位都等完了才发现人家早点了取消」变成白发一条 5000。
+            if state.lock().await.take_dispatch_cancel(&task_code) {
+                abort_cancelled_dispatch(&task_code, out_tx, state, active).await;
+                return;
             }
 
             // 软件急停 / sdk_node / ctrl_source / 卧倒姿态已由上面的
             // `motion_block_reason(true)` 统一拦过，这里不再重复检查
             let runner = Arc::new(RouteRunner::new(client.clone()));
+            // 状态快照（5009）接进去：`wait_body_idle` 能拿「最近一帧说本体空闲」直接过，
+            // 不必每次下发都为了等下一帧白花 0.5~1s。
+            runner.set_state(state.clone()).await;
+            runner.set_dispatch_started(dispatch_started).await;
             // 巡检下发前用它和 min_recharge_battery 做低电守卫（双电池取较低那节）；
             // 只认**可信**读数：坏帧 / 过期最多等 [`BATTERY_GRACE`]，仍拿不到就放行
             // （见 `wait_for_battery` / `RouteRunner::set_battery_percent`）。
@@ -696,7 +780,14 @@ pub(crate) async fn dispatch(
             // 巡检的总点数 = 路径点数（本体按 nav_paths 里的点算，不做「闭环补点」）
             let total_points = plan.waypoints.len() as i64;
             runner.prepare(plan).await;
+            info!(
+                "任务 {task_code} 下发准备完成：收到 task_dispatch 后 {}ms（地图解析 / 定位守卫 / \
+                 电量检查全部走完，接下来写本体路径 + 5000）",
+                dispatch_started.elapsed().as_millis()
+            );
             *local_runner.lock().await = Some(runner.clone());
+            // runner 已在槽位里：之后平台点取消会直接落到它身上（`Control::Cancel`）
+            state.lock().await.finish_dispatch(&task_code);
 
             // 把 runner 拿到的本体任务号补进 `active`：5009 的跟随（航点 AI / 航点灯光 /
             // 阶段与终态上报）都要求先有 `nav_task_id`，而巡检的 5000 是 runner 自己

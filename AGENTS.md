@@ -896,6 +896,69 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 `capability_busy_retry_does_not_reset_localization`
 （假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。
 
+**派单链路不许「为了等下一帧 5009」空转**（2026-12 起）：5009 是 500ms 周期快照，客户端的
+派单流程里每一处「订阅等一帧」都要 0~500ms（线上现场叠加起来就是「点了开始执行、狗 1~2s
+后才动」）。现在三处改成**先用缓存快照、快照过期（`RobotState::status_fresh`，3s 窗口）
+才回去等帧**：定位守卫判「这张图 + 100」（`body/locate.rs::ensure_localized`）、
+5000 前判「本体空闲」（`RouteRunner::body_idle_recent`）、取消上一轮后等能力释放
+（`wait_body_idle` 换成「等到 idle，最多 2s」而不是硬睡 2s）。
+另两处固定开销也收掉了：`1204` 的控制权轮询先查标志再睡（不再白等 150ms）、
+业务平台把「终点净空提醒」（`warn_parking_clearance`，第一次要读整张 PGM + 算 EDT）
+从下发关键路径挪进 `tokio::spawn`（它只写一行 `task_events`，不拦下发）。
+配套加了三行 `info` 级的耗时日志（`机器人地图就绪 … 4013 耗时`、`定位已就绪 … 收到任务后
+Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`、`任务起步耗时：… → 本体
+开始执行共 Nms`），现场 `journalctl | grep 耗时` 就能把整段排出来。
+回归：`locate_guard_tests::fresh_snapshot_is_used_without_waiting_for_the_next_frame` /
+`stale_snapshot_falls_back_to_a_fresh_frame`、
+`route::tests::cached_idle_snapshot_skips_waiting_for_the_next_frame` /
+`only_a_fresh_idle_snapshot_short_circuits`。
+
+**客户端重启后的第一条任务不再白做一次全量重定位（载图留痕，2026-12 起）**：5009 里**没有**
+地图字段，「本体载的是不是这条路线绑的图」只在内存（`RobotState::active_map`）——客户端一重启
+（升级 / systemd 拉起）就没了，守卫只能判「不知道」→ 无条件 `4030` 重定位 10~30s（走廊 90s+），
+而狗很可能一动都没动过。现在「真的载进一张图」（`4030` 收敛 / 下发地图 / 手动载图）都会经
+`RobotState::set_active_map` 把 `(本体 boot_id, 地图)` 落一个小 JSON
+（`client/src/task/body_map_state.rs`），重启后**三个条件同时成立**才恢复 `active_map`
+（`seed_active_map`）：`boot_id` 与落盘时一致（算法节点没重启）+ `loc_state.status==100` +
+这张图还在本体 4013 列表里（`body_maps` 为 `None` = 不知道，不约束）。
+⛔ 判据别放宽：`boot_id` 变了（本体重启 / `robot-launch restart dog_task`）就老老实实重定位；
+认错了的后果只是「没在派单前提前拦下来」（巡检 `5000 kind=4` 起步时本体自己还会
+`load_localization_map`，5009 上看得到 `patrol.localizing`）。落盘位置 `ROBODOG_STATE_FILE` >
+`/var/lib/robodog/state.json` > 系统临时目录，写不了只记日志（退化成重启后重定位一次）。
+日志：`载图留痕命中：沿用上次载入的地图 …（boot_id 未变、定位已 100）`。
+回归：`state::active_map_record_tests::*`（含 `does_not_seed_after_a_body_restart` /
+`does_not_seed_before_localization_converges` / `does_not_seed_when_the_map_is_gone_from_the_body`）、
+`body_map_state::tests::*`、`pump::snapshot_record_tests::*`（`record_snapshot` 是快照记账的唯一入口：
+快照时刻 / 空闲 / 载图留痕恢复都在那里）。
+
+**定位看门狗：启动自检 + 空闲自愈（2026-12 起，`client/src/body/locate_watch.rs`）**：定位是
+巡检的前置条件，但「本体此刻载的是哪张图」只在内存里（5009 无地图字段），所以「客户端刚起来 /
+本体重启过 / 空闲时 SLAM 漂了」这些情况下，**第一个点「开始执行」的人**要吃一次 10~30s 全量重定位。
+看门狗把它挪到没人等的时刻：启动 8s 后做一次**启动自检**（定位正常但 `active_map` 确认不了 +
+有目标图 → 按目标图主动 `4030` 一次），之后每 15s 巡检，定位**持续**不健康（10s；`120/121` 是
+本体自己在载图/重定位，给 90s）就按目标图重新载图定位，失败 `20s→40s→80s…`（封顶 600s）退避。
+「目标图」= `RobotState::locate_target`（派单时写计划地图、载图成功后写实际载的图，随留痕落盘；
+**没有目标图就不动手**——不知道要载哪张）。
+四条硬约束：① **任务 / 建图 / 派单期间一律旁观**（那段本体会自己 `patrol.localizing`，再发 4030
+会重置它）；② **`120/121` 不算异常**；③ **遥控器在开（`ctrl_source=3`）不动手**（4030 会重置位姿，
+人工操作时狗会顿一下）；④ **与派单守卫共用 `RobotState::locate_lock`**（两边同时发 4030 会互相推翻）。
+于是派单守卫的常见路径变成「问一眼状态 → 一致 → 直接放行」；只有「计划地图 ≠ 本体载的图」才
+重新载图（那是防跑错图，不是浪费时间）。关掉：`ROBODOG_LOCATE_WATCH=0`。
+回归：`body::locate_watch::watch_tests::*`（每条护栏一条用例，`decide()` 是纯函数）、
+`state::active_map_record_tests::locate_target_is_persisted_without_touching_the_confirmed_map` /
+`body_has_map_accepts_both_naming_forms`。
+
+**`task_dispatch` 是后台任务（2026-12 起）**：以前内联在业务 WS 主读循环里 `await`，真要走
+重定位时那 10~60s 里心跳 / 摇杆 / 平台取消暂停全排在队列里。现在抛到后台，用
+`handlers::dispatch_gate`（全局 `tokio::sync::Mutex`）保证**两条下发不交叉**（快速点两次
+「开始执行」各发一条 5000 → 13897 互踩 + 互相顶替）。代价是「下单」那一段 `local_runner`
+还是上一轮的甚至没有，`Control::Cancel` 会落到别人头上 —— 所以 `control::apply` 会记
+`RobotState::cancel_while_dispatching`，下发在**两个检查点**（进入慢段前、定位守卫跑完）
+自己收口（`handlers/task.rs::abort_cancelled_dispatch`：不建 runner、不发 5000，报
+「任务已取消（下发途中收到，尚未下发给本体）」）。⛔ 别把 `dispatch` 改回内联：那等于把
+取消响应 / 摇杆 / 心跳绑在重定位上。回归：`state::dispatch_cancel_tests::*`（取消只记本任务 /
+runner 进槽位后不再记 / 新一轮下发清掉上轮取消）。
+
 **航点灯光（补光灯 / LED）= 计划自动开灯（优先）或航点 / 航段动作 + 计划夜间开关**：
 计划表单里有「自动开灯（补光灯 / LED）+ 仅夜间 + 夜间时段」（`tasks.light_fill` /
 `light_led` / `light_night_only` / `light_night_start` / `light_night_end`，

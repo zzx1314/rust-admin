@@ -59,6 +59,16 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 /// （载荷 `locateTimeoutSecs`，默认 60s）。走廊 / 长直道这类特征重复的路段，完整
 /// 重定位经常要 90~180s，固定 60s 会把「慢」当成「失败」（现场表现为定位连接超时）。
 ///
+/// 判「定位现在好不好」优先用**缓存的那一帧 5009**（`RobotState::status_fresh`，3s 窗口）：
+/// 派单时手上那帧就是 0.1~0.5s 前的，再为它等一次下一帧（最多 2s）纯属空转。
+/// 快照过期（客户端刚启动 / 本体刚重连）才回去等下一帧。
+///
+/// 这一段同时是「问看门狗要状态」的那一步：`loc_state` + `active_map` 都是
+/// [`crate::body::locate_watch`] 一直在维护的（它在启动时 / 空闲时已经把它修好了），
+/// 所以这里的常见路径是「一致 → 直接放行」，不会再有 10~30s 的重定位。
+/// 反过来，计划地图与本体载的图**不一致**时仍然必须重新载图：否则本体会在错的坐标系里
+/// 跑完整条航线才报错。
+///
 /// 返回 `(定位状态, 本次是否真的载图定位过)`。
 pub(crate) async fn ensure_localized(
     client: &ZhProClient,
@@ -68,14 +78,39 @@ pub(crate) async fn ensure_localized(
     initial_pose: Option<Pose>,
     timeout: Duration,
 ) -> Result<(i64, bool), String> {
+    // 与定位看门狗串行：两边同时发 `4030` 会互相推翻（现场表现是「重定位两次、
+    // 还是没收敛」）。锁是按「谁先动定位」排队的，拿不到锁就说明看门狗正在载图，
+    // 等它做完这里会重新读状态、多半直接放行。
+    let locate_lock = state.lock().await.locate_lock.clone();
+    let _locate_guard = locate_lock.lock().await;
+    // 把计划地图记成「目标图」：这次定位万一失败，看门狗会拿着它在后台继续重试
+    // （平台的「定位重试」重派过来时多半已经好了）
+    if !map_id.trim().is_empty() {
+        state.lock().await.set_locate_target(map_id.trim());
+    }
     // 4030 在 4000~5999 非白名单区间，必须先拿到 RoamerX 控制权，否则网关静默丢弃
     if let Err(e) = client.ensure_control().await {
         warn!("取 RoamerX 控制权失败（4030 可能被网关丢弃）: {e}");
     }
     // 先取快照再 await，避免把 state 的锁带过 await 点
-    let active_map = state.lock().await.active_map.clone();
+    let (active_map, cached_status) = {
+        let guard = state.lock().await;
+        (
+            guard.active_map.clone(),
+            // 最近一帧 5009 够新就直接用，别为了「等下一帧」白花 0~2s：
+            // 5009 是 500ms 周期推送，派单时手上那帧通常就是 0.1~0.5s 前的。
+            guard.status_fresh().then_some(guard.loc_status),
+        )
+    };
     let same_map = map_matches(active_map.as_deref(), map_id, map_path);
-    match crate::zhpro::mapping::latest_loc_status(client, Duration::from_secs(2)).await {
+    let loc_status = match cached_status {
+        Some(status) => {
+            debug!("用缓存 5009 快照判定位（status={status}），不等下一帧");
+            Some(status)
+        }
+        None => crate::zhpro::mapping::latest_loc_status(client, Duration::from_secs(2)).await,
+    };
+    match loc_status {
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
             info!(
                 "定位已就绪（status={status}，本体载的就是 {}），跳过 1302 cmd=62 与 4030 载图重定位",
@@ -97,7 +132,10 @@ pub(crate) async fn ensure_localized(
             "定位未就绪（{}，status={status}），自动载图重定位 map={map_path}",
             crate::zhpro::mapping::describe_loc_status(status)
         ),
-        None => warn!("2s 内未收到 5009 定位状态，直接尝试自动载图重定位 map={map_path}"),
+        None => warn!(
+            "没有可信的 5009 定位快照（最近 {}s 内没有新帧），直接尝试自动载图重定位 map={map_path}",
+            crate::task::state::STATUS_FRESH.as_secs()
+        ),
     }
     // 确定要重定位了，才切导航模式（`1302 cmd=62`）——顺序必须「先切模式、再 4030」，反过来
     // 等于把刚定位好的位姿作废；而「同一张图 + 100」的现场在上面就返回了，那一发不会发出去。
@@ -113,13 +151,14 @@ pub(crate) async fn ensure_localized(
         match crate::zhpro::mapping::relocalize(client, map_path, initial_pose, timeout).await {
             Ok(status) => {
                 // 只有真的载进去了才更新 active_map（它同时被心跳的 map_id、
-                // 「召回充电」5014 的校验参数复用）
+                // 「召回充电」5014 的校验参数复用）。`set_active_map` 还顺手落盘一份：
+                // 客户端重启后据此跳过无谓的全量重定位（见 `task::body_map_state`）。
                 let loaded = if map_id.trim().is_empty() {
                     map_path.to_string()
                 } else {
                     map_id.trim().to_string()
                 };
-                state.lock().await.active_map = Some(loaded);
+                state.lock().await.set_active_map(loaded);
                 return Ok((status, true));
             }
             // 203/210：SLAM 自己判了失败，再等一轮只是拖长异常
@@ -211,6 +250,89 @@ mod locate_guard_tests {
         ));
         assert!(!map_matches(None, "MAP-ZJ-01@v2.1", MAP_PATH));
         assert!(!map_matches(Some("  "), "MAP-ZJ-01@v2.1", MAP_PATH));
+    }
+
+    /// 最近一帧 5009 说的定位状态是权威的：不再为它等下一帧
+    ///
+    /// 快照说「重定位中（121）」就当 121——即使本体随后的帧已经变回 100。
+    /// 以前这里每次都要先等一帧（最多 2s），派单链路因此白白慢一截。
+    #[tokio::test]
+    async fn fresh_snapshot_is_used_without_waiting_for_the_next_frame() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(Some(MAP_ID));
+        {
+            // 快照新鲜，但定位还在重定位中（假本体随后的帧会报 100）
+            let mut guard = state.lock().await;
+            guard.loc_status = 121;
+            guard.status_at = Some(std::time::Instant::now());
+        }
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("应能自动载图重定位");
+        assert_eq!(status, 100);
+        assert!(loaded, "快照说没定位好就必须重定位，而不是等下一帧看运气");
+        let log = events.lock().await.clone();
+        assert!(
+            log.iter().any(|event| event == "4030"),
+            "应发 4030：{log:?}"
+        );
+    }
+
+    /// 快照过期（客户端刚启动 / 本体刚重连）→ 退回「等一帧 5009」的老路
+    #[tokio::test]
+    async fn stale_snapshot_falls_back_to_a_fresh_frame() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(Some(MAP_ID));
+        {
+            // 过期快照写的是「重定位中」，但本体现在其实已经 100 了
+            let mut guard = state.lock().await;
+            guard.loc_status = 121;
+            guard.status_at = Some(
+                std::time::Instant::now()
+                    - crate::task::state::STATUS_FRESH
+                    - Duration::from_secs(1),
+            );
+        }
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("应能用新到的 5009 帧判「已就绪」");
+        assert_eq!(status, 100);
+        assert!(!loaded, "过期快照不能信：新帧说已经就绪就不该重定位");
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "不该载图：{log:?}"
+        );
     }
 
     /// 已是「本任务地图 + 100」：**不切模式、不载图**，直接起步。

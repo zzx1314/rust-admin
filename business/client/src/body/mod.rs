@@ -3,5 +3,6 @@
 pub mod link;
 pub mod body_restart;
 pub mod locate;
+pub mod locate_watch;
 pub mod mock_body;
 pub mod orphan;

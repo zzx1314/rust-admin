@@ -793,6 +793,14 @@ pub struct RouteRunner {
     /// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`，默认见 [`START_STALL_GRACE`] /
     /// [`START_STALL_TIMEOUT`]。联调 / 回归用例可以缩短，免得每个用例干等 60 s。
     start_watchdog: Mutex<(Duration, Duration)>,
+    /// 本体状态（心跳 / 5009 快照）：**可选**，只在 `handlers/task.rs` 里装上。
+    ///
+    /// 有了它，`wait_body_idle` 可以拿「最近一帧 5009 说本体 idle」当依据直接过，
+    /// 不必为了等下一帧白花 0.5~1s（派单链路每一段都在「等一帧」时，加起来就是现场
+    /// 看到的「点了开始执行、好久才动」）。没装就退回原来的等帧行为。
+    state: Mutex<Option<crate::task::state::Shared<crate::task::state::RobotState>>>,
+    /// 收到 `task_dispatch` 的时刻：只用来在日志里拆「下发耗时」
+    dispatch_started: Mutex<Option<std::time::Instant>>,
 }
 
 impl RouteRunner {
@@ -814,7 +822,30 @@ impl RouteRunner {
             battery_percent: Mutex::new(None),
             body_down,
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
+            state: Mutex::new(None),
+            dispatch_started: Mutex::new(None),
         }
+    }
+
+    /// 接上本体状态（可选）：`wait_body_idle` 据此用最近的 5009 快照短路。
+    pub async fn set_state(
+        &self,
+        state: crate::task::state::Shared<crate::task::state::RobotState>,
+    ) {
+        *self.state.lock().await = Some(state);
+    }
+
+    /// 记下「收到 task_dispatch」的时刻，收尾时在日志里给出整段下发耗时。
+    pub async fn set_dispatch_started(&self, at: std::time::Instant) {
+        *self.dispatch_started.lock().await = Some(at);
+    }
+
+    /// 从收到 `task_dispatch` 到现在过了多少毫秒（没记就返回 `None`）
+    async fn dispatch_elapsed_ms(&self) -> Option<u128> {
+        self.dispatch_started
+            .lock()
+            .await
+            .map(|at| at.elapsed().as_millis())
     }
 
     /// 改「起步看门狗」的两个窗口（联调 / 回归用；现场不需要动）。
@@ -1089,10 +1120,21 @@ impl RouteRunner {
             warn!("取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
         }
         // 1) 避障等级：导航每次回到 STANDBY 会恢复为 40，任务启动后必须重设
+        let stage = std::time::Instant::now();
         self.apply_avoid_level(plan.avoid_level).await;
+        let avoid_ms = stage.elapsed().as_millis();
 
         // 2) 把航线写成本体路径（巡检任务的航点/动作全在路径文件里）
+        let stage = std::time::Instant::now();
         self.ensure_nav_path(&map_id, &path_id, &points).await?;
+        let path_ms = stage.elapsed().as_millis();
+        if let Some(elapsed) = self.dispatch_elapsed_ms().await {
+            // 现场「点了开始执行到狗动起来」的时间线：这一行给「收到任务 → 路径就绪」
+            info!(
+                "任务 {} 下发前置就绪：收到 task_dispatch 后 {elapsed}ms（避障等级 {avoid_ms}ms，写本体路径 {path_ms}ms）",
+                plan.task_code
+            );
+        }
 
         // 3) 下发巡检任务并跟到终态（能力忙按 §13897 退避重试）
         let data = patrol_task_payload(plan, &map_id, &path_id, min_battery);
@@ -1119,7 +1161,15 @@ impl RouteRunner {
             if self.body_link_lost() {
                 return Err(BODY_LINK_LOST.to_string());
             }
+            let stage = std::time::Instant::now();
             self.wait_body_idle(IDLE_WAIT).await;
+            let idle_ms = stage.elapsed().as_millis();
+            if let Some(elapsed) = self.dispatch_elapsed_ms().await {
+                debug!(
+                    "任务 {} 等本体空闲 {idle_ms}ms（到发 5000 前共 {elapsed}ms）",
+                    plan.task_code
+                );
+            }
             let error = match self.create_patrol_task(&data, total, offset, budget).await {
                 Ok(()) => {
                     info!(
@@ -1240,6 +1290,13 @@ impl RouteRunner {
         }
         *self.nav_task_id.lock().await = Some(task_id.clone());
         info!("巡检任务已受理: {task_id}（{total} 个航点，path 见 5000 载荷）");
+        if let Some(elapsed) = self.dispatch_elapsed_ms().await {
+            // 「点了开始执行 → 本体受理 5000」：这一段全在客户端 + 本体通信上，
+            // 超过几秒就说明卡在了门禁 / 重定位 / 重试上（日志上看前面的分段）
+            info!(
+                "任务下发耗时：收到 task_dispatch → 本体受理 5000 共 {elapsed}ms（含等本体空闲）"
+            );
+        }
 
         // 预算的下界是 180 s/点（老行为），长航段由几何估出来顶上去；断点续跑只算剩下的点。
         let round_points = total.saturating_sub(offset).max(1);
@@ -1340,6 +1397,17 @@ impl RouteRunner {
                 }
             } else if !stalling {
                 // 已经起步（或在终态）：起步看门狗这一轮不再需要
+                if !started && let Some(elapsed) = self.dispatch_elapsed_ms().await {
+                    // 真正「狗开始动」的那一刻：现场反馈「从点击到动起来很久」就看这一行
+                    info!(
+                        "任务起步耗时：收到 task_dispatch → 本体开始执行共 {elapsed}ms（阶段={}）",
+                        found
+                            .as_ref()
+                            .map(|task| task.stage.as_str())
+                            .filter(|stage| !stage.is_empty())
+                            .unwrap_or("-")
+                    );
+                }
                 started = true;
             }
             let Some(task) = found.as_ref() else {
@@ -1481,12 +1549,34 @@ impl RouteRunner {
         }
     }
 
+    /// 本体现在是不是空闲（有状态源时用最近一帧 5009 快照判）
+    ///
+    /// 与 `wait_body_idle` 同一判据（`task_state=idle` 且没有 current / pending），
+    /// 只差「不等下一帧」。快照超过 [`STATUS_FRESH`] 或没装状态源就返回 `false`，
+    /// 调用方退回等帧的老行为。
+    async fn body_idle_recent(&self) -> bool {
+        let state = self.state.lock().await.clone();
+        let Some(state) = state else {
+            return false;
+        };
+        let guard = state.lock().await;
+        let fresh = guard.status_fresh();
+        let idle = guard.body_idle;
+        drop(guard);
+        fresh && idle
+    }
+
     /// 等本体的导航能力回到 idle（`5009 robot.task_state`），最多 `max_wait`。
     ///
     /// 只发 5002 不够：固件受理后还要几百毫秒才把 `task_state` 改回 `idle`，
     /// 这期间发下一条 `5000` 依旧被回 13897——这就是「逐点下发从第 2 个点开始全 busy」
     /// 的直接原因。
     async fn wait_body_idle(&self, max_wait: Duration) {
+        // 手上的 5009 已经说「本体空闲」就别再等下一帧（5000 前这一步每轮都要过）
+        if self.body_idle_recent().await {
+            debug!("本体已空闲（最近一帧 5009 快照），不必再等下一帧");
+            return;
+        }
         if !wait_body_idle(&self.client, max_wait).await {
             warn!("等待本体释放导航能力超时（{}s）", max_wait.as_secs());
         }
@@ -1750,6 +1840,86 @@ fn terminal_result(task: &TaskSnapshot) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 测试用本体状态（只需 `status_at` / `body_idle` / `active_map` 三个字段有意义）
+    fn robot_state() -> crate::task::state::Shared<crate::task::state::RobotState> {
+        use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        Arc::new(Mutex::new(crate::task::state::RobotState::new(&config)))
+    }
+
+    /// 最近一帧 5009 说「本体空闲」时，5000 前不要再为等下一帧空转
+    ///
+    /// 现场「点了开始执行很久才动」的一部分就是这类「每段都等一帧 5009」：5009 是 500ms
+    /// 周期推送，中间夹几步就是 1~2s 白白花掉。
+    #[tokio::test]
+    async fn cached_idle_snapshot_skips_waiting_for_the_next_frame() {
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let state = robot_state();
+        {
+            let mut guard = state.lock().await;
+            guard.status_at = Some(std::time::Instant::now());
+            guard.body_idle = true;
+        }
+        let runner = RouteRunner::new(client);
+        runner.set_state(state).await;
+        let started = tokio::time::Instant::now();
+        runner.wait_body_idle(IDLE_WAIT).await;
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "快照已说空闲，不该等下一帧 5009（耗时 {:?}）",
+            started.elapsed()
+        );
+    }
+
+    /// 过期 / 「不空闲」/ 没装状态源 → 都不许短路（老老实实等一帧）
+    #[tokio::test]
+    async fn only_a_fresh_idle_snapshot_short_circuits() {
+        use crate::task::state::STATUS_FRESH;
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+
+        // 没装状态源
+        let runner = RouteRunner::new(client.clone());
+        assert!(!runner.body_idle_recent().await, "没状态源就不能短路");
+
+        // 快照过期（哪怕写着空闲）
+        let state = robot_state();
+        {
+            let mut guard = state.lock().await;
+            guard.status_at =
+                Some(std::time::Instant::now() - STATUS_FRESH - Duration::from_secs(1));
+            guard.body_idle = true;
+        }
+        let runner = RouteRunner::new(client.clone());
+        runner.set_state(state).await;
+        assert!(!runner.body_idle_recent().await, "过期快照不能当现状");
+
+        // 快照新鲜，但本体不空闲（还有任务占着导航能力）
+        let state = robot_state();
+        {
+            let mut guard = state.lock().await;
+            guard.status_at = Some(std::time::Instant::now());
+            guard.body_idle = false;
+        }
+        let runner = RouteRunner::new(client);
+        runner.set_state(state).await;
+        assert!(!runner.body_idle_recent().await, "本体不空闲就得等");
+    }
 
     fn point(name: &str, x: f64) -> Waypoint {
         Waypoint {

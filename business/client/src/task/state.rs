@@ -5,8 +5,10 @@ use crate::actions::lights::LightPoint;
 use crate::actions::lights::NightWindow;
 use crate::actions::lights::light_point_at;
 use crate::net::wire::HeartbeatPayload;
+use crate::task::body_map_state::ActiveMapRecord;
 use rand::Rng;
 use serde_json::Value;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
@@ -38,9 +40,34 @@ pub(crate) struct RobotState {
     pub(crate) model: Option<String>,
     pub(crate) loc_status: i64,
     pub(crate) loc_fresh: bool,
+    /// 最近一帧 5009 快照的时刻（`loc_status` / `body_idle` 的新鲜度依据）
+    pub(crate) status_at: Option<Instant>,
+    /// 最近一帧 5009 里本体是否**空闲**（`task_state=idle` 且没有 current / pending）
+    pub(crate) body_idle: bool,
     /// 1315 `ctrl_source`：谁在控制本体（遥控器 / APP / SDK）
     pub(crate) ctrl_source: Option<i64>,
     pub(crate) active_map: Option<String>,
+    /// 本体算法节点的 `boot_id`（5009 `data.boot_id`）："载图留痕"认不认就靠它
+    pub(crate) body_boot_id: Option<String>,
+    /// 「本体载的是哪张图」的本地留痕文件（`None` = 不可用，不落盘）
+    pub(crate) active_map_file: Option<PathBuf>,
+    /// 启动时从留痕文件读出来的记录（等 `boot_id` 对上 + 定位收敛后再用）
+    pub(crate) active_map_record: Option<ActiveMapRecord>,
+    /// 「我们希望本体载的那张图」：派单 / 载图都会写（失败也写）。
+    ///
+    /// 与 `active_map`（确认**已经**载进去了）分开：看门狗发现定位不健康时，就是拿它
+    /// 去自动重新载图（启动自检 + 空闲自愈，见 `body::locate_watch`）。
+    pub(crate) locate_target: Option<String>,
+    /// 定位操作的串行锁：看门狗与派单守卫不能同时发 `4030`
+    pub(crate) locate_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 已在后台开始下发、但 runner 还没建出来的任务号（见 `handlers::dispatch_gate`）
+    pub(crate) dispatching_task: Option<String>,
+    /// 下发途中收到的「取消」（任务号）
+    ///
+    /// 下发是抛到后台跑的，平台在那一段里点取消时 `local_runner` 里还是上一轮的、
+    /// 甚至还没有，取消会丢（狗照样把这一轮跑起来）。这里记一笔，下发流程在
+    /// 「建 runner / 发 5000」之前自己收口。
+    pub(crate) cancel_while_dispatching: Option<String>,
     /// 本体上现有的地图目录名（4013 列表，见 [`crate::maps::refresh_body_maps`]）
     ///
     /// 随心跳 `maps` 上报，平台派单前据此判断「计划要用的地图在不在狗体上」。
@@ -75,6 +102,9 @@ pub(crate) struct RobotState {
 /// 本体状态新鲜窗口：1315 是 1Hz，30s 收不到就认为本体链路已不可信
 pub(crate) const BODY_STATUS_FRESH: Duration = Duration::from_secs(30);
 
+/// 5009 快照的新鲜窗口：超过它就当「没有可信的定位 / 空闲快照」，重新等一帧
+pub(crate) const STATUS_FRESH: Duration = Duration::from_secs(3);
+
 /// 电量读数新鲜窗口：超过这么久的最后一条可信读数不再用来做低电守卫
 ///
 /// 与 `BODY_STATUS_FRESH` 分开：本体链路新鲜（1315 照常 1Hz）不代表**电量**可信——
@@ -86,6 +116,21 @@ pub(crate) const TELEOP_BLOCK_NOTICE_INTERVAL: Duration = Duration::from_secs(30
 
 impl RobotState {
     pub(crate) fn new(config: &Config) -> Self {
+        // 启动就把「本体上次载的是哪张图」的留痕读进来：客户端重启（升级 / systemd 拉起）
+        // 后不必为它白做一次全量重定位（见 `task::body_map_state`）。
+        let active_map_file = crate::task::body_map_state::default_path();
+        let active_map_record = active_map_file
+            .as_deref()
+            .and_then(crate::task::body_map_state::load);
+        let locate_target_base = active_map_record.as_ref().and_then(|record| {
+            let map = record.map.trim();
+            if !map.is_empty() {
+                Some(map.to_string())
+            } else {
+                let target = record.target.trim();
+                (!target.is_empty()).then(|| target.to_string())
+            }
+        });
         Self {
             battery: config.battery,
             temperature: 32.0,
@@ -97,8 +142,19 @@ impl RobotState {
             model: None,
             loc_status: 255,
             loc_fresh: false,
+            status_at: None,
+            body_idle: false,
             ctrl_source: None,
             active_map: None,
+            body_boot_id: None,
+            active_map_file,
+            // 目标图（想让它载的那张）也能从留痕里带回来：启动自检 / 看门狗要用它，
+            // 而且不要求 `boot_id` 一致（本体重启后正是「照这张重新载一次」的场景）。
+            locate_target: locate_target_base,
+            locate_lock: Arc::new(tokio::sync::Mutex::new(())),
+            active_map_record,
+            dispatching_task: None,
+            cancel_while_dispatching: None,
             body_maps: None,
             body_status_at: None,
             mode: "sim",
@@ -114,6 +170,152 @@ impl RobotState {
             teleop_block_notice: None,
             teleop_force: false,
         }
+    }
+
+    /// 最近一帧 5009 快照是否还算「现状」
+    ///
+    /// 5009 是 500ms 一帧（变化补帧），3s 内收到的快照拿来当「本体现在是什么状态」
+    /// 足够可靠；派单链路用它省掉「等下一帧」的整段空转（见
+    /// `body::locate::ensure_localized` / `RouteRunner::wait_body_idle`）。
+    pub(crate) fn status_fresh(&self) -> bool {
+        self.status_at
+            .map(|at| at.elapsed() < STATUS_FRESH)
+            .unwrap_or(false)
+    }
+
+    /// 后台下发开始：记下这条任务正在下发（新一轮清掉上一轮遗留的取消标记）
+    pub(crate) fn begin_dispatch(&mut self, task_code: &str) {
+        self.dispatching_task = Some(task_code.to_string());
+        self.cancel_while_dispatching = None;
+    }
+
+    /// 后台下发结束（runner 已建出来 / 下发失败返回）：之后的取消走正常路径
+    pub(crate) fn finish_dispatch(&mut self, task_code: &str) {
+        if self.dispatching_task.as_deref() == Some(task_code) {
+            self.dispatching_task = None;
+        }
+    }
+
+    /// 平台在下发途中点了取消：记一笔，交给下发流程自己收口
+    ///
+    /// 返回 `true` = 确实记下了（这条任务正在后台下发）。返回 `false` 时调用方走
+    /// 常规路径（runner 已在槽位里，`Control::Cancel` 会生效）。
+    pub(crate) fn cancel_during_dispatch(&mut self, task_code: &str) -> bool {
+        if self.dispatching_task.as_deref() != Some(task_code) {
+            return false;
+        }
+        self.cancel_while_dispatching = Some(task_code.to_string());
+        true
+    }
+
+    /// 取下发的取消标记（有就清掉）
+    pub(crate) fn take_dispatch_cancel(&mut self, task_code: &str) -> bool {
+        if self.cancel_while_dispatching.as_deref() == Some(task_code) {
+            self.cancel_while_dispatching = None;
+            return true;
+        }
+        false
+    }
+
+    /// 一帧 5009 的快照：快照时刻、本体是否空闲、定位状态
+    pub(crate) fn on_status_snapshot(
+        &mut self,
+        idle: bool,
+        boot_id: &str,
+        loc_status: i64,
+    ) -> Option<String> {
+        self.status_at = Some(Instant::now());
+        self.body_idle = idle;
+        // `boot_id` 是「载图留痕」能不能认的依据，空值不当真值写
+        if !boot_id.trim().is_empty() {
+            self.body_boot_id = Some(boot_id.to_string());
+        }
+        self.seed_active_map(boot_id, loc_status)
+    }
+
+    /// 记下「本体此刻载的是这张图」，并落盘一份（重启后据此跳过无谓的全量重定位）
+    ///
+    /// 只有在**真的载进去了**（`4030` 收敛 / 「下发地图」/ 手动「载图」）之后才调，
+    /// 不能按计划里的 `mapId` 乐观写入：这个字段同时是心跳 `map_id` 和「召回充电」
+    /// `5014` 的校验参数。
+    pub(crate) fn set_active_map(&mut self, map: impl Into<String>) {
+        let map = map.into();
+        self.active_map = Some(map.clone());
+        self.locate_target = Some(map);
+        // 落盘要在两个字段都写完**之后**：留痕里 `map` 是「确认载入」的图
+        self.persist_body_map();
+    }
+
+    /// 记下「我们希望本体载这张图」（派单时的计划地图）：**失败也写**
+    ///
+    /// 派单定位没成功时，看门狗会拿这个目标继续在后台重试——平台的「定位重试」
+    /// 重派过来时多半已经好了。
+    pub(crate) fn set_locate_target(&mut self, map: impl Into<String>) {
+        let map = map.into();
+        if map.trim().is_empty() {
+            return;
+        }
+        if self.locate_target.as_deref() == Some(map.as_str()) {
+            return;
+        }
+        self.locate_target = Some(map);
+        // 目标变了：留痕里的「已确认载入」就不代表目标了，但 **不清** `map`
+        // （它仍然是「本体此刻载的可能是哪张」的证据，`seed_active_map` 自己会判断）
+        self.persist_body_map();
+    }
+
+    /// 把「确认载入的图 + 目标图」写进留痕文件（写不了只记日志）
+    fn persist_body_map(&self) {
+        let Some(path) = self.active_map_file.as_deref() else {
+            return;
+        };
+        crate::task::body_map_state::save(
+            path,
+            self.body_boot_id.as_deref(),
+            self.active_map.as_deref().unwrap_or_default(),
+            self.locate_target.as_deref().unwrap_or_default(),
+        );
+    }
+
+    /// 这张图还在不在本体上（`None` = 4013 列表还没刷新，不知道）
+    pub(crate) fn body_has_map(&self, map: &str) -> Option<bool> {
+        let maps = self.body_maps.as_ref()?;
+        Some(maps.iter().any(|dir| {
+            dir == map
+                || dir == &crate::zhpro::mapping::to_map_dir_name(map)
+                || crate::zhpro::mapping::candidate_dir_name(map).as_deref() == Some(dir.as_str())
+        }))
+    }
+
+    /// 用落盘留痕恢复 `active_map`，返回恢复出来的地图名
+    ///
+    /// 三个条件同时成立才认（判定依据与边界见 `task::body_map_state`）：`boot_id` 没变、
+    /// 定位已收敛到 `100`、这张图还在本体 4013 列表里（不知道列表时不约束）。
+    /// 不成立一律返回 `None`，由调用方走原来的「不知道 → 重定位」路径。
+    pub(crate) fn seed_active_map(&mut self, boot_id: &str, loc_status: i64) -> Option<String> {
+        if self.active_map.is_some() || boot_id.trim().is_empty() {
+            return None;
+        }
+        if !crate::zhpro::mapping::loc_status_ready(loc_status) {
+            return None;
+        }
+        let record = self.active_map_record.clone()?;
+        if record.boot_id != boot_id {
+            // 本体重启 / dog_task 重启 / 换过图：载图状态不可考
+            self.active_map_record = None;
+            return None;
+        }
+        // 图已经被删 / 改名（4013 列表里没了）就别认了；列表还没刷新（None）不约束
+        if self.body_has_map(&record.map) == Some(false) {
+            debug!(
+                "载图留痕里的 {} 不在本体地图列表里，不恢复（仍会走一次定位）",
+                record.map
+            );
+            return None;
+        }
+        self.active_map = Some(record.map.clone());
+        self.active_map_record = None;
+        Some(record.map)
     }
 
     /// 本体链路是否在线：以 1315 心跳新鲜度为准（TCP 还连着但本体不出数也算掉线）
@@ -807,5 +1009,244 @@ mod battery_tests {
         state.body_maps = Some(Vec::new());
         let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
         assert_eq!(serialized["maps"], json!([]));
+    }
+}
+
+/// 「本体此刻载的是哪张图」的本地留痕：回归「客户端重启后不再白做一次全量重定位」。
+///
+/// 5009 里没有地图字段，`active_map` 只在内存里，客户端一重启（升级 / systemd 拉起）
+/// 派单守卫就只能判「不知道」，于是每次升级后的第一条任务都要重定位 10~30s。
+/// 落盘记录（`task::body_map_state`）就是为了消掉这一段，但**认的条件不能松**：
+/// 本体重启过 / 定位没收敛 / 图已经不在 4013 列表里，一律不认。
+#[cfg(test)]
+mod active_map_record_tests {
+    use super::*;
+    use robodog_device_client::core::config::{CliArgs, EnvConfig, FileConfig};
+
+    fn robot() -> RobotState {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        // 单元测试不碰真实留痕文件（`/var/lib/robodog/state.json`）
+        state.active_map_file = None;
+        state.active_map_record = None;
+        state
+    }
+
+    fn with_record(boot_id: &str, map: &str) -> RobotState {
+        let mut state = robot();
+        state.active_map_record = Some(ActiveMapRecord {
+            boot_id: boot_id.to_string(),
+            map: map.to_string(),
+            target: map.to_string(),
+        });
+        state
+    }
+
+    /// 本体没重启 + 定位已 100 → 直接沿用「上次载的就是这张图」
+    #[test]
+    fn seals_when_the_body_did_not_restart_and_localization_is_ready() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        let seeded = state
+            .seed_active_map("boot-1", 100)
+            .expect("应该恢复出地图");
+        assert_eq!(seeded, "MAP-ZJ-01@v2.1");
+        assert_eq!(state.active_map.as_deref(), Some("MAP-ZJ-01@v2.1"));
+        // 只认一次，之后走正常路径
+        assert!(state.active_map_record.is_none());
+        assert!(state.seed_active_map("boot-1", 100).is_none());
+    }
+
+    /// `boot_id` 变了（本体重启 / dog_task 重启）→ 不认，老老实实重定位
+    #[test]
+    fn does_not_seed_after_a_body_restart() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        assert!(state.seed_active_map("boot-2", 100).is_none());
+        assert!(state.active_map.is_none(), "认不出就别乱写 active_map");
+        assert!(state.active_map_record.is_none(), "坏记录不留在内存里");
+    }
+
+    /// 定位没收敛到 100（重定位中 / 丢失）→ 不认，但**保留记录**等它收敛
+    #[test]
+    fn does_not_seed_before_localization_converges() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        for status in [0, 1, 120, 121, 122, 203, 210, 255] {
+            assert!(state.seed_active_map("boot-1", status).is_none());
+            assert!(state.active_map.is_none());
+            assert!(state.active_map_record.is_some(), "记录要留着等收敛");
+        }
+        assert!(
+            state.seed_active_map("boot-1", 100).is_some(),
+            "收敛后就能用上"
+        );
+    }
+
+    /// 图已经被删 / 改名（不在 4013 列表里）→ 不认
+    #[test]
+    fn does_not_seed_when_the_map_is_gone_from_the_body() {
+        // 留痕里可能是业务 ID，本体列表里是目录名：两种写法都要能对上
+        for stored in ["MAP-ZJ-01@v2.1", "MAP-ZJ-01_v2.1"] {
+            let mut state = with_record("boot-1", stored);
+            state.body_maps = Some(vec!["2026_11_10_16_15_06".to_string()]);
+            assert!(
+                state.seed_active_map("boot-1", 100).is_none(),
+                "留痕 {stored} 不在列表里，不能认"
+            );
+        }
+
+        // 同一张图两种写法（业务 ID / 目录名）在列表里 → 认
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        state.body_maps = Some(vec!["MAP-ZJ-01_v2.1".to_string()]);
+        assert_eq!(
+            state.seed_active_map("boot-1", 100).as_deref(),
+            Some("MAP-ZJ-01@v2.1")
+        );
+    }
+
+    /// 4013 列表还没刷新（`None` = 不知道）不能拦着恢复
+    #[test]
+    fn seeds_when_the_body_map_list_is_unknown() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        state.body_maps = None;
+        assert!(state.seed_active_map("boot-1", 100).is_some());
+    }
+
+    /// 空 `boot_id`（还没有 5009）一律不认
+    #[test]
+    fn empty_boot_id_never_seeds() {
+        let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
+        assert!(state.seed_active_map("", 100).is_none());
+        assert!(state.seed_active_map("   ", 100).is_none());
+        assert_eq!(state.active_map, None);
+    }
+
+    /// 目标图（想让它载的那张）也要落盘：启动自检 / 看门狗就靠它，没有目标图它们不动手
+    #[test]
+    fn locate_target_is_persisted_without_touching_the_confirmed_map() {
+        let mut state = robot();
+        let path = std::env::temp_dir().join(format!(
+            "robodog-locate-target-{}-persist.json",
+            std::process::id()
+        ));
+        state.active_map_file = Some(path.clone());
+        state.body_boot_id = Some("boot-1".to_string());
+        state.set_active_map("MAP-ZJ-01@v2.1");
+        // 新一轮派的图换了：目标变了，但「确认载入的」还是上一张
+        state.set_locate_target("MAP-ZJ-02@v2.1");
+
+        let record = crate::task::body_map_state::load(&path).expect("应该落盘了");
+        assert_eq!(record.map, "MAP-ZJ-01@v2.1", "确认载入的图不能被目标覆盖");
+        assert_eq!(record.target, "MAP-ZJ-02@v2.1");
+        assert_eq!(state.locate_target.as_deref(), Some("MAP-ZJ-02@v2.1"));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// `body_has_map`：业务 ID / 本体目录名两种写法都认；列表没刷新时是「不知道」
+    #[test]
+    fn body_has_map_accepts_both_naming_forms() {
+        let mut state = robot();
+        state.body_maps = None;
+        assert_eq!(state.body_has_map("MAP-ZJ-01@v2.1"), None, "不知道 ≠ 没有");
+        state.body_maps = Some(vec!["2026_11_10_16_15_06".to_string()]);
+        assert_eq!(state.body_has_map("MAP-ZJ-01@v2.1"), Some(false));
+        state.body_maps = Some(vec!["MAP-ZJ-01_v2.1".to_string()]);
+        assert_eq!(state.body_has_map("MAP-ZJ-01@v2.1"), Some(true));
+    }
+
+    /// `set_active_map` 要顺手落盘：重启后那条记录就是靠它写出来的
+    #[test]
+    fn setting_the_active_map_persists_a_record() {
+        let mut state = robot();
+        let path = std::env::temp_dir().join(format!(
+            "robodog-active-map-{}-persist.json",
+            std::process::id()
+        ));
+        state.active_map_file = Some(path.clone());
+        state.body_boot_id = Some("boot-1".to_string());
+        state.set_active_map("MAP-ZJ-01@v2.1");
+
+        let record = crate::task::body_map_state::load(&path).expect("应该落盘了");
+        assert_eq!(record.boot_id, "boot-1");
+        assert_eq!(record.map, "MAP-ZJ-01@v2.1");
+        assert_eq!(state.active_map.as_deref(), Some("MAP-ZJ-01@v2.1"));
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// 后台下发途中的「取消」不能丢（`handlers::dispatch_gate` / `Control::Cancel` 的配合）。
+///
+/// 以前 `task_dispatch` 是内联在业务 WS 主读循环里跑的，取消消息排在它后面，天然
+/// 「等下发跑完再取消」；现在下发是后台任务（否则一次全量重定位 10~60s 里心跳、摇杆、
+/// 取消全被堵住），那一段的取消必须由下发流程自己接住。
+#[cfg(test)]
+mod dispatch_cancel_tests {
+    use super::*;
+    use robodog_device_client::core::config::{CliArgs, EnvConfig, FileConfig};
+
+    fn robot() -> RobotState {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.active_map_file = None;
+        state
+    }
+
+    #[test]
+    fn cancel_is_recorded_only_while_the_same_task_is_dispatching() {
+        let mut state = robot();
+        state.begin_dispatch("TK-1");
+        // 别的任务点了取消：跟我这条下发无关
+        assert!(!state.cancel_during_dispatch("TK-2"));
+        assert!(!state.take_dispatch_cancel("TK-1"));
+
+        // 同一条任务：记下来，下发流程取走一次
+        assert!(state.cancel_during_dispatch("TK-1"));
+        assert!(state.take_dispatch_cancel("TK-1"));
+        assert!(!state.take_dispatch_cancel("TK-1"), "只生效一次");
+    }
+
+    #[test]
+    fn runner_in_place_means_cancel_goes_through_the_normal_path() {
+        let mut state = robot();
+        state.begin_dispatch("TK-1");
+        state.finish_dispatch("TK-1");
+        // runner 已经在槽位里了：`Control::Cancel` 直接落到它身上，这里不该再记
+        assert!(!state.cancel_during_dispatch("TK-1"));
+    }
+
+    #[test]
+    fn a_new_dispatch_clears_the_stale_cancel() {
+        let mut state = robot();
+        state.begin_dispatch("TK-1");
+        assert!(state.cancel_during_dispatch("TK-1"));
+        // 同一条任务重新点「开始执行」：上一轮的取消不能把这一轮掐掉
+        state.begin_dispatch("TK-1");
+        assert!(!state.take_dispatch_cancel("TK-1"));
+    }
+
+    /// 收尾只清自己那条：并发的另一条下发不能被顺手清掉
+    #[test]
+    fn finishing_another_task_keeps_this_one_dispatching() {
+        let mut state = robot();
+        state.begin_dispatch("TK-1");
+        state.finish_dispatch("TK-2");
+        assert!(state.cancel_during_dispatch("TK-1"));
     }
 }

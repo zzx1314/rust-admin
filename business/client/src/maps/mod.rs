@@ -295,7 +295,7 @@ pub(crate) async fn push_map_to_body(
     let status = crate::zhpro::mapping::relocalize(client, &robot_map.path, None, LOCATE_TIMEOUT)
         .await
         .map_err(|error| format!("{summary}；但重新载图失败：{error}"))?;
-    state.lock().await.active_map = Some(map_id.clone());
+    state.lock().await.set_active_map(map_id.clone());
     Ok(format!(
         "{summary}；已重新载图加载最新地图（{map_id}，status={status}）"
     ))

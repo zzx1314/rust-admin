@@ -31,6 +31,21 @@ mod command;
 mod control;
 mod task;
 
+/// `task_dispatch` 的串行化门闩
+///
+/// 下发链路可能要走 `4030` 全量重定位（10~60s）：如果内联在业务 WS 的主读循环
+/// 里 `await`，那段时间平台下发的心跳、摇杆、取消 / 暂停全部排在队列里（心跳超时
+/// 90s，不会误判离线，但「点了取消要等这轮重定位跑完」现场很难解释）。
+/// 所以下发本身抛到后台，但**两条下发不能交叉**（快速点两次「开始执行」会各发一条
+/// `5000`，后一条被回 13897，还会互相顶替），用一把全局锁串起来。
+///
+/// 下发途中的「取消」由 `RobotState::cancel_while_dispatching` 兜住（后台下发里
+/// `local_runner` 还是上一轮或空，`Control::Cancel` 会丢）。
+fn dispatch_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// 处理业务服务下发消息
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_server_message(
@@ -215,23 +230,41 @@ pub(crate) async fn handle_server_message(
         }
 
         "task_dispatch" => {
-            task::dispatch(
-                config,
-                msg,
-                out_tx,
-                state,
-                active,
-                zhpro,
-                local_runner,
-                local_mapping,
-                ai,
-                lights,
-                recorder,
-                speaker,
-                photographer,
-                thermal,
-            )
-            .await
+            // 抛到后台：主读循环要能继续处理心跳 / 摇杆 / 平台的取消暂停，
+            // 不能陪着重定位干等（见 [`dispatch_gate`]）
+            let config = config.clone();
+            let out_tx = out_tx.clone();
+            let state = state.clone();
+            let active = active.clone();
+            let zhpro = zhpro.clone();
+            let local_runner = local_runner.clone();
+            let local_mapping = local_mapping.clone();
+            let ai = ai.clone();
+            let lights = lights.clone();
+            let recorder = recorder.clone();
+            let speaker = speaker.clone();
+            let photographer = photographer.clone();
+            let thermal = thermal.clone();
+            tokio::spawn(async move {
+                let _gate = dispatch_gate().lock().await;
+                task::dispatch(
+                    &config,
+                    msg,
+                    &out_tx,
+                    &state,
+                    &active,
+                    &zhpro,
+                    &local_runner,
+                    &local_mapping,
+                    &ai,
+                    &lights,
+                    &recorder,
+                    &speaker,
+                    &photographer,
+                    &thermal,
+                )
+                .await
+            });
         }
 
         "task_control" => {

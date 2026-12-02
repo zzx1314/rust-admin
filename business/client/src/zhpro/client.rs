@@ -797,8 +797,14 @@ impl ZhProClient {
             .await
             .map_err(|_| "control 通道已关闭".to_string())?;
         // 1205 为通知，不走 msg_id 关联，等待状态标志由 status_watch 更新
-        for _ in 0..20 {
-            tokio::time::sleep(Duration::from_millis(150)).await;
+        //
+        // 先查一次再睡：1205 很多时候在本端发出 1204 前就到了（控制权本来就在我们
+        // 手里、只是本地标记被 `invalidate_control` 清掉了），硬睡 150ms 只是在派单
+        // 路径上白白加一截。
+        for attempt in 0..20 {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
             if *self.control_owned.lock().await {
                 return Ok(());
             }

@@ -229,6 +229,8 @@ pub(crate) struct BodyLink {
     pub(crate) client: Option<Arc<ZhProClient>>,
     pub(crate) pump: Option<tokio::task::JoinHandle<()>>,
     pub(crate) republisher: Option<tokio::task::JoinHandle<()>>,
+    /// 定位看门狗（启动自检 + 空闲自愈，见 [`crate::body::locate_watch`]）
+    pub(crate) locate_watch: Option<tokio::task::JoinHandle<()>>,
     /// 链路断开信号（任一通道读到 EOF 或写失败即置 `true`）
     pub(crate) down: Option<tokio::sync::watch::Receiver<bool>>,
     /// 本次链路挂上的时刻，用于识别「刚挂上就被踢」的抖动
@@ -241,6 +243,7 @@ impl BodyLink {
             client,
             pump: None,
             republisher: None,
+            locate_watch: None,
             down: None,
             attached_at: None,
         }
@@ -270,6 +273,17 @@ impl BodyLink {
             client.clone(),
             ctx.teleop.clone(),
         ));
+        // 定位看门狗：启动自检 + 空闲自愈。派单时「定位正常就不再重定位」靠它提前把
+        // 活干完（见 `body::locate_watch` 的四条硬约束）。
+        if crate::body::locate_watch::enabled() {
+            self.locate_watch = Some(crate::body::locate_watch::spawn(
+                client.clone(),
+                ctx.state.clone(),
+                ctx.active.clone(),
+                ctx.local_mapping.clone(),
+                ctx.config.map_root.clone(),
+            ));
+        }
         self.attached_at = Some(Instant::now());
         self.client = Some(client);
     }
@@ -283,6 +297,9 @@ impl BodyLink {
             handle.abort();
         }
         if let Some(handle) = self.republisher.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.locate_watch.take() {
             handle.abort();
         }
         self.down = None;

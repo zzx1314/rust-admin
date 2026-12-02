@@ -1,0 +1,750 @@
+//! 定位看门狗：启动自检 + 运行期盯 `loc_state`，不健康就自动重新载图定位。
+//!
+//! 现场背景：定位是巡检的**前置条件**，而它只在我们自己的内存里跟计划地图对得上
+//! （5009 没有地图字段）。所以「客户端刚起来 / 本体重启过 / 跑着跑着 SLAM 漂了」这些
+//! 情况下，**第一个点「开始执行」的人**要替所有人吃一次 10~30s（走廊 90s+）的全量重定位，
+//! 有时候还会直接报「定位未就绪」失败、等平台 20s 后自动重派。
+//!
+//! 这里把这件事从「派单路径」挪到「没人等的时刻」：
+//!
+//! | 时机 | 动作 |
+//! | --- | --- |
+//! | 客户端启动（[`STARTUP_DELAY`] 后） | 定位正常但**确认不了载的哪张图**（本体重启过 / 没有留痕）→ 按目标图主动载一次 |
+//! | 运行期每 [`WATCH_INTERVAL`] | 定位**持续**不健康（[`BAD_GRACE`]，`120/121` 给 [`LOCATING_GRACE`]）→ 按目标图重新载图定位，失败指数退避 |
+//!
+//! 四条硬约束（改之前先读完）：
+//!
+//! 1. **绝不打断正在跑的任务 / 建图 / 派单**：那几段时间本体会自己
+//!    `load_localization_map` + `capture_origin_pose`（5009 上看得见 `patrol.localizing`），
+//!    我们在旁边再发一条 `4030` 只会把它的定位上下文重置。所以 `busy` 时一律旁观。
+//! 2. **本体自己在载图 / 重定位（`120`/`121`）不算异常**：给足 [`LOCATING_GRACE`]，
+//!    抢着发 `4030` 等于打断它。
+//! 3. **遥控器在开（`ctrl_source = 3`）不动手**：`4030` 会重置位姿，人工正在操作时
+//!    狗会当场顿一下。宁可下一次派单慢一点，也不能打断现场操作。
+//! 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相
+//!    推翻（现场表现是「重定位两次、还是没收敛」）。
+//!
+//! 目标图从哪来：`RobotState::locate_target`（派单时的计划地图 / 上次确认载入的图），
+//! 随留痕落盘（见 `task::body_map_state`）。没有目标图就不动手——我们不知道要载哪张。
+//!
+//! 关掉：`ROBODOG_LOCATE_WATCH=0`（现场排查时不想让它插手）。
+
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::zhpro::client::ZhProClient;
+use crate::zhpro::mapping;
+use crate::zhpro::mapping::MappingSession;
+use std::sync::Arc;
+use std::time::Duration;
+use std::time::Instant;
+use tracing::debug;
+use tracing::info;
+use tracing::warn;
+
+/// 启动自检前的等待：让 1315 / 5009 首帧到齐，也给本体自己开机后的收敛留点时间
+pub(crate) const STARTUP_DELAY: Duration = Duration::from_secs(8);
+
+/// 常规巡检间隔
+pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(15);
+
+/// 定位持续不健康多久才动手（躲开瞬时抖动）
+pub(crate) const BAD_GRACE: Duration = Duration::from_secs(10);
+
+/// 本体自己在载图 / 重定位（`120`/`121`）时给的宽限：这么久还不好才认为它卡住了
+pub(crate) const LOCATING_GRACE: Duration = Duration::from_secs(90);
+
+/// 失败后的退避：`20s → 40s → 80s …`，封顶 [`RETRY_BACKOFF_MAX`]
+pub(crate) const RETRY_BACKOFF_START: Duration = Duration::from_secs(20);
+pub(crate) const RETRY_BACKOFF_MAX: Duration = Duration::from_secs(600);
+
+/// 单次载图定位等收敛的上限（与 `body::locate::LOCATE_TIMEOUT` 一致；这里不用计划级的
+/// `locateTimeoutSecs`——看门狗是后台修复，长一点没有副作用）
+pub(crate) const LOCATE_TIMEOUT: Duration = crate::body::locate::LOCATE_TIMEOUT;
+
+/// 启动自检的有效窗口：这么久还没确认下来就不再当成「启动自检」（回到常规巡检）
+const STARTUP_PASS_WINDOW: Duration = Duration::from_secs(180);
+
+/// `4030` 发出去之后的沉降窗口：这段时间里看到的 `100` 是**上一张图**的，
+/// 不能当「新图已经载好」（否则会把 `active_map` 写成错的那张，派单就会跳过重定位）
+pub(crate) const LOCATE_SETTLE: Duration = Duration::from_millis(300);
+
+/// 看门狗总开关（`ROBODOG_LOCATE_WATCH=0` / `off` / `false` 关闭）
+pub(crate) fn enabled() -> bool {
+    match std::env::var("ROBODOG_LOCATE_WATCH") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// 起一个看门狗（每次本体链路重建都会重新起一个，旧的由 [`crate::body::link::BodyLink`] abort）
+pub(crate) fn spawn(
+    client: Arc<ZhProClient>,
+    state: Shared<RobotState>,
+    active: Shared<Option<ActiveTask>>,
+    local_mapping: Shared<Option<Arc<MappingSession>>>,
+    map_root: String,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        run(client, state, active, local_mapping, map_root).await;
+    })
+}
+
+/// 一次巡检看到的现场（全部能从 `RobotState` 取到，抽出来是为了能单测判定）
+#[derive(Debug, Clone, Default)]
+pub(crate) struct WatchInput {
+    /// 5009 里的 `loc_state.status`
+    pub loc_status: i64,
+    /// 最近一帧 5009 是否新鲜（`RobotState::status_fresh`）
+    pub snapshot_fresh: bool,
+    /// 本体 1315 是否新鲜（离线时一切判断都不作数）
+    pub body_online: bool,
+    /// 本体是否空闲（`task_state=idle` 且没有 current / pending）
+    pub body_idle: bool,
+    /// 谁在控制本体（`3` = 遥控器）
+    pub ctrl_source: Option<i64>,
+    /// 我们**确认**本体载着的那张图（`None` = 确认不了）
+    pub active_map: Option<String>,
+    /// 我们希望它载的那张图
+    pub target: Option<String>,
+    /// 目标图还在不在本体 4013 列表里（`None` = 列表还没刷新）
+    pub target_on_body: Option<bool>,
+    /// 任务 / 建图 / 派单正在进行：一律旁观
+    pub busy: bool,
+    /// 定位已经连续不健康多久
+    pub bad_for: Option<Duration>,
+    /// 这次巡检还算「启动自检」阶段
+    pub startup_pass: bool,
+    /// 距离下次允许重试还剩多久（`None` = 可以试）
+    pub backoff_left: Option<Duration>,
+}
+
+/// 看门狗这一轮的决定
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Decision {
+    /// 定位正常（或这次不用管），什么都不做
+    Ready,
+    /// 还不到时候动手（原因只进 debug 日志）
+    Wait(&'static str),
+    /// 重新载图定位到这张图
+    Relocalize { target: String, startup: bool },
+}
+
+/// 定位持续不健康的宽限：本体自己在载图 / 重定位时给足时间，别抢它的 `4030`
+pub(crate) fn bad_grace(loc_status: i64) -> Duration {
+    if matches!(loc_status, 120 | 121) {
+        LOCATING_GRACE
+    } else {
+        BAD_GRACE
+    }
+}
+
+/// 连续失败 `failures` 次后的退避时长
+pub(crate) fn backoff_for(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(8);
+    let scaled = RETRY_BACKOFF_START.saturating_mul(1u32 << shift);
+    scaled.min(RETRY_BACKOFF_MAX)
+}
+
+/// 能不能动定位：任务 / 建图 / 派单期间、本体不空闲、遥控器在开，一律不动
+fn can_touch(input: &WatchInput) -> Result<(), &'static str> {
+    if input.busy {
+        return Err("任务 / 建图 / 派单进行中");
+    }
+    if !input.body_idle {
+        return Err("本体不空闲（还有任务占着）");
+    }
+    if input.ctrl_source == Some(3) {
+        return Err("遥控器在控制（不动它的位姿）");
+    }
+    Ok(())
+}
+
+/// 纯判定：给定现场，这一轮该做什么
+///
+/// 抽成纯函数是为了能单测每一条护栏（哪种状态等多久、什么情况不动手），
+/// 不必起假本体等 15s 一轮。
+pub(crate) fn decide(input: &WatchInput) -> Decision {
+    if !input.snapshot_fresh || !input.body_online {
+        return Decision::Wait("没有可信的 5009 快照 / 本体离线");
+    }
+    let ready = mapping::loc_status_ready(input.loc_status);
+    let backoff = match input.backoff_left {
+        Some(left) if !left.is_zero() => Some(left),
+        _ => None,
+    };
+    if ready {
+        // 定位正常：只有「启动自检 + 确认不了载的哪张图」这一种情况才主动载一次
+        if !input.startup_pass || input.active_map.is_some() {
+            return Decision::Ready;
+        }
+        let Some(target) = input.target.as_ref() else {
+            return Decision::Ready;
+        };
+        if let Err(reason) = can_touch(input) {
+            return Decision::Wait(reason);
+        }
+        if backoff.is_some() {
+            return Decision::Wait("上次失败还在退避");
+        }
+        if input.target_on_body == Some(false) {
+            return Decision::Wait("目标图不在本体上");
+        }
+        return Decision::Relocalize {
+            target: target.clone(),
+            startup: true,
+        };
+    }
+    // 不健康
+    if let Err(reason) = can_touch(input) {
+        return Decision::Wait(reason);
+    }
+    if input.bad_for.unwrap_or_default() < bad_grace(input.loc_status) {
+        return Decision::Wait("还在宽限期内（可能只是本体自己在重定位）");
+    }
+    if backoff.is_some() {
+        return Decision::Wait("上次失败还在退避");
+    }
+    let Some(target) = input.target.as_ref() else {
+        return Decision::Wait("不知道要载哪张图（还没派过单 / 没有留痕）");
+    };
+    if input.target_on_body == Some(false) {
+        return Decision::Wait("目标图不在本体上");
+    }
+    Decision::Relocalize {
+        target: target.clone(),
+        startup: false,
+    }
+}
+
+async fn run(
+    client: Arc<ZhProClient>,
+    state: Shared<RobotState>,
+    active: Shared<Option<ActiveTask>>,
+    local_mapping: Shared<Option<Arc<MappingSession>>>,
+    map_root: String,
+) {
+    let started = Instant::now();
+    let mut startup_pass = true;
+    let mut bad_since: Option<Instant> = None;
+    let mut failures: u32 = 0;
+    let mut next_attempt_at: Option<Instant> = None;
+    let mut reported_ready = false;
+    let mut first = true;
+    info!(
+        "定位看门狗已启动：{}s 后做启动自检，之后每 {}s 巡检一次\
+         （{}s 持续不健康才动手，{} 不算异常；任务 / 建图 / 派单期间与遥控器接管时一律旁观）",
+        STARTUP_DELAY.as_secs(),
+        WATCH_INTERVAL.as_secs(),
+        BAD_GRACE.as_secs(),
+        "120/121"
+    );
+    loop {
+        let wait = if first { STARTUP_DELAY } else { WATCH_INTERVAL };
+        tokio::time::sleep(wait).await;
+        first = false;
+        if *client.body_link().borrow() {
+            // 本体链路断了：等重连（重连会换新 client，这个任务会被 abort 后重建）
+            bad_since = None;
+            continue;
+        }
+        let busy = active.lock().await.is_some() || local_mapping.lock().await.is_some();
+        let input = {
+            let guard = state.lock().await;
+            let busy = busy || guard.dispatching_task.is_some();
+            let snapshot_fresh = guard.status_fresh();
+            let body_online = guard.body_status_fresh();
+            let loc_status = guard.loc_status;
+            let target = guard.locate_target.clone();
+            WatchInput {
+                loc_status,
+                snapshot_fresh,
+                body_online,
+                body_idle: guard.body_idle,
+                ctrl_source: guard.ctrl_source,
+                active_map: guard.active_map.clone(),
+                target_on_body: target.as_deref().and_then(|map| guard.body_has_map(map)),
+                target,
+                busy,
+                bad_for: None,
+                startup_pass: startup_pass && started.elapsed() < STARTUP_PASS_WINDOW,
+                backoff_left: next_attempt_at
+                    .map(|at| at.saturating_duration_since(Instant::now())),
+            }
+        };
+        // 维护「连续不健康」的起点：正常 / 本体离线 / 忙的时候都清零
+        let unhealthy = input.snapshot_fresh
+            && input.body_online
+            && !mapping::loc_status_ready(input.loc_status)
+            && !input.busy;
+        if unhealthy {
+            bad_since.get_or_insert_with(Instant::now);
+        } else {
+            bad_since = None;
+        }
+        let input = WatchInput {
+            bad_for: bad_since.map(|at| at.elapsed()),
+            ..input
+        };
+
+        match decide(&input) {
+            Decision::Ready => {
+                if input.snapshot_fresh
+                    && !reported_ready
+                    && mapping::loc_status_ready(input.loc_status)
+                {
+                    info!(
+                        "定位看门狗：定位正常（status={}，本体载的是 {}）",
+                        input.loc_status,
+                        input
+                            .active_map
+                            .as_deref()
+                            .or(input.target.as_deref())
+                            .unwrap_or("（未知）")
+                    );
+                    reported_ready = true;
+                }
+                if input.active_map.is_some() {
+                    // 已经确认了载的是哪张图：启动自检没有意义了
+                    startup_pass = false;
+                }
+                failures = 0;
+                next_attempt_at = None;
+            }
+            Decision::Wait(reason) => {
+                debug!(
+                    "定位看门狗：本轮不动作（{reason}；status={}，持续 {}ms）",
+                    input.loc_status,
+                    input.bad_for.unwrap_or_default().as_millis()
+                );
+                // 本体说 120/121 说明它自己在载图 / 重定位：等它，别当成失败
+                if input.snapshot_fresh && !mapping::loc_status_ready(input.loc_status) {
+                    reported_ready = false;
+                }
+            }
+            Decision::Relocalize { target, startup } => {
+                startup_pass = false;
+                let outcome = relocalize(
+                    &client,
+                    &state,
+                    &target,
+                    &map_root,
+                    startup,
+                    input.loc_status,
+                )
+                .await;
+                match outcome {
+                    WatchOutcome::Settled => {
+                        failures = 0;
+                        next_attempt_at = None;
+                        reported_ready = false;
+                    }
+                    WatchOutcome::GaveWay => {
+                        // 派单接管了：既不记成功（没坐实 active_map）也不记失败（不退避）
+                        failures = 0;
+                        next_attempt_at = None;
+                    }
+                    WatchOutcome::Failed => {
+                        failures = failures.saturating_add(1);
+                        let backoff = backoff_for(failures);
+                        next_attempt_at = Some(Instant::now() + backoff);
+                        if failures == 1 {
+                            warn!(
+                                "定位看门狗：自动载图定位失败（map={target}），{}s 后重试；\
+                                 之后每失败一次退避翻倍（封顶 {}s）",
+                                backoff.as_secs(),
+                                RETRY_BACKOFF_MAX.as_secs()
+                            );
+                        } else {
+                            debug!(
+                                "定位看门狗：第 {failures} 次自动载图定位失败（map={target}），\
+                                 {}s 后重试",
+                                backoff.as_secs()
+                            );
+                        }
+                    }
+                }
+                // 无论成败都重新计「持续不健康」：下一轮至少再等一个宽限
+                bad_since = None;
+            }
+        }
+    }
+}
+
+/// 一次自动载图定位的结果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WatchOutcome {
+    /// 载进去了、定位也收敛了（`active_map` 已经坐实）
+    Settled,
+    /// 中途有派单进来：**让路**给派单守卫（已发出去的 `4030` 本体照样继续收敛）。
+    ///
+    /// 既不算成功（不敢写 `active_map`）也不算失败（不进退避）——派单那边接下来会自己
+    /// 判「一致 / 不一致」，我们不跟它抢。
+    GaveWay,
+    /// 失败（被拒 / 超时 / SLAM 报错）：按指数退避重试
+    Failed,
+}
+
+/// 真的去载图定位。
+async fn relocalize(
+    client: &Arc<ZhProClient>,
+    state: &Shared<RobotState>,
+    target: &str,
+    map_root: &str,
+    startup: bool,
+    loc_status: i64,
+) -> WatchOutcome {
+    let path = mapping::default_map_path(map_root, target);
+    if startup {
+        info!(
+            "定位看门狗：启动自检——定位正常但确认不了本体载的哪张图（本体重启过 / 没有留痕），\
+             按目标图主动载一次 map={target}"
+        );
+    } else {
+        info!(
+            "定位看门狗：定位持续不健康（status={loc_status}），自动重新载图定位 map={target} → {path}"
+        );
+    }
+    // 与派单守卫串行：两边同时发 `4030` 会互相推翻
+    let lock = state.lock().await.locate_lock.clone();
+    let _guard = lock.lock().await;
+    {
+        // 拿到锁后再看一眼：这一小会儿里可能已经有人把定位弄好了
+        let guard = state.lock().await;
+        let ready = guard.status_fresh() && mapping::loc_status_ready(guard.loc_status);
+        if startup {
+            if guard.active_map.is_some() {
+                info!(
+                    "定位看门狗：启动自检不用做了（已经确认本体载的是 {}）",
+                    guard.active_map.as_deref().unwrap_or_default()
+                );
+                return WatchOutcome::Settled;
+            }
+        } else if ready {
+            info!("定位看门狗：定位已经恢复（status=100），跳过本次载图");
+            return WatchOutcome::Settled;
+        }
+    }
+    // 先订阅再发 4030：否则可能漏掉「120/121 → 100」那几帧
+    let mut rx = client.subscribe();
+    match mapping::load_map(client, &path, None).await {
+        Ok(Some(_)) => debug!("定位看门狗：4030 已受理（4031 回执），等定位收敛"),
+        Ok(None) => debug!("定位看门狗：4030 未在回执窗口内应答，继续等 5009 定位状态"),
+        Err(error) => {
+            warn!("定位看门狗：载图被本体拒绝（map={target}）：{error}");
+            return WatchOutcome::Failed;
+        }
+    }
+    // 等收敛；一旦有派单进来立刻让路（别让人家卡在我们的锁上）
+    let deadline = tokio::time::Instant::now() + LOCATE_TIMEOUT;
+    // 4030 刚发出去的头几百毫秒，本体还没开始动，这时看到的 100 是**上一张图**的
+    let ignore_before = std::time::Instant::now() + LOCATE_SETTLE;
+    let mut last = loc_status;
+    let mut gate = crate::zhpro::status::SeqGate::default();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                "定位看门狗：重新载图定位超时（{}s，最后状态 {}，map={target}）",
+                LOCATE_TIMEOUT.as_secs(),
+                mapping::describe_loc_status(last)
+            );
+            return WatchOutcome::Failed;
+        }
+        let env = match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(env)) => env,
+            Ok(Err(_)) => return WatchOutcome::Failed,
+            Err(_) => continue,
+        };
+        if env.head.msg_type != crate::zhpro::protocol::T_TASK_STATUS {
+            continue;
+        }
+        let Some(frame) = crate::zhpro::status::StatusFrame::parse(&env.data) else {
+            continue;
+        };
+        if !gate.accept(&frame).accepted {
+            continue;
+        }
+        last = frame.loc_status;
+        if state.lock().await.dispatching_task.is_some() {
+            info!("定位看门狗：有派单进来，让路（已发的 4030 由本体继续收敛，map={target}）");
+            return WatchOutcome::GaveWay;
+        }
+        if mapping::loc_status_ready(last) && std::time::Instant::now() >= ignore_before {
+            // 真载进去了才算数：`set_active_map` 会同时更新目标图并落盘
+            state.lock().await.set_active_map(target);
+            info!("定位看门狗：重新载图定位成功（map={target}，status={last}）");
+            return WatchOutcome::Settled;
+        }
+        if mapping::loc_status_fatal(last) {
+            warn!(
+                "定位看门狗：SLAM 报定位失败（{}，map={target}）",
+                mapping::describe_loc_status(last)
+            );
+            return WatchOutcome::Failed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+
+    fn ready_input() -> WatchInput {
+        WatchInput {
+            loc_status: 100,
+            snapshot_fresh: true,
+            body_online: true,
+            body_idle: true,
+            ctrl_source: Some(2),
+            active_map: Some("MAP-ZJ-01@v2.1".to_string()),
+            target: Some("MAP-ZJ-01@v2.1".to_string()),
+            target_on_body: Some(true),
+            busy: false,
+            bad_for: None,
+            startup_pass: false,
+            backoff_left: None,
+        }
+    }
+
+    fn bad_input(status: i64, bad_for_s: u64) -> WatchInput {
+        WatchInput {
+            loc_status: status,
+            bad_for: Some(Duration::from_secs(bad_for_s)),
+            ..ready_input()
+        }
+    }
+
+    /// 定位正常 + 确认得了载的是哪张图 → 什么都不做（这就是「派单时不再重定位」的判据）
+    #[test]
+    fn ready_and_confirmed_is_left_alone() {
+        assert_eq!(decide(&ready_input()), Decision::Ready);
+    }
+
+    /// 启动自检：定位正常但确认不了载的哪张图 → 主动载一次目标图
+    #[test]
+    fn startup_pass_confirms_the_target_when_the_map_is_unknown() {
+        let input = WatchInput {
+            active_map: None,
+            startup_pass: true,
+            ..ready_input()
+        };
+        assert_eq!(
+            decide(&input),
+            Decision::Relocalize {
+                target: "MAP-ZJ-01@v2.1".to_string(),
+                startup: true
+            }
+        );
+    }
+
+    /// 启动自检不打断人工操作：遥控器在开 / 本体不空闲 / 有任务在跑都不动手
+    #[test]
+    fn startup_pass_never_interrupts_humans_or_tasks() {
+        let base = WatchInput {
+            active_map: None,
+            startup_pass: true,
+            ..ready_input()
+        };
+        for (label, input) in [
+            (
+                "遥控器在开",
+                WatchInput {
+                    ctrl_source: Some(3),
+                    ..base.clone()
+                },
+            ),
+            (
+                "本体不空闲",
+                WatchInput {
+                    body_idle: false,
+                    ..base.clone()
+                },
+            ),
+            (
+                "任务/派单进行中",
+                WatchInput {
+                    busy: true,
+                    ..base.clone()
+                },
+            ),
+        ] {
+            assert!(
+                matches!(decide(&input), Decision::Wait(_)),
+                "{label} 时不该动定位"
+            );
+        }
+        // 过了启动自检窗口（startup_pass=false）就更不会动
+        assert_eq!(
+            decide(&WatchInput {
+                startup_pass: false,
+                ..base
+            }),
+            Decision::Ready
+        );
+    }
+
+    /// `120/121`（本体自己在载图 / 重定位）不算异常：宽限期是 90s 而不是 10s
+    #[test]
+    fn body_own_relocalization_gets_a_long_grace() {
+        assert_eq!(bad_grace(121), LOCATING_GRACE);
+        assert_eq!(bad_grace(120), LOCATING_GRACE);
+        assert_eq!(bad_grace(122), BAD_GRACE);
+        assert_eq!(bad_grace(0), BAD_GRACE);
+
+        assert!(matches!(
+            decide(&bad_input(121, 20)),
+            Decision::Wait("还在宽限期内（可能只是本体自己在重定位）")
+        ));
+        assert!(matches!(
+            decide(&bad_input(121, 120)),
+            Decision::Relocalize { .. }
+        ));
+        // 122 定位丢失：10s 就动手
+        assert!(matches!(
+            decide(&bad_input(122, 12)),
+            Decision::Relocalize { .. }
+        ));
+        assert!(matches!(
+            decide(&bad_input(122, 5)),
+            Decision::Wait("还在宽限期内（可能只是本体自己在重定位）")
+        ));
+    }
+
+    /// 不健康时：没有目标图 / 目标图不在本体上 / 退避中都等，不硬发 4030
+    #[test]
+    fn unhealthy_waits_when_it_cannot_act() {
+        let mut input = bad_input(122, 30);
+        input.target = None;
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+
+        let mut input = bad_input(122, 30);
+        input.target_on_body = Some(false);
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+
+        let mut input = bad_input(122, 30);
+        input.backoff_left = Some(Duration::from_secs(20));
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+
+        // 4030 会让狗当场顿一下：遥控器在开就不动手
+        let mut input = bad_input(122, 30);
+        input.ctrl_source = Some(3);
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+    }
+
+    /// 本体离线 / 没有可信快照：一切判断都不作数
+    #[test]
+    fn offline_or_stale_snapshot_is_not_a_reason_to_relocalize() {
+        let mut input = bad_input(122, 60);
+        input.body_online = false;
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+
+        let mut input = bad_input(122, 60);
+        input.snapshot_fresh = false;
+        assert!(matches!(decide(&input), Decision::Wait(_)));
+    }
+
+    fn shared_state() -> Shared<RobotState> {
+        use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state.active_map_file = None; // 单元测试不碰真实留痕文件
+        state.locate_target = Some("2026_11_10_16_15_06".to_string());
+        Arc::new(tokio::sync::Mutex::new(state))
+    }
+
+    /// 真的载进去并收敛了，才写 `active_map`（派单之后就会「一致 → 直接放行」）
+    #[tokio::test]
+    async fn successful_self_heal_confirms_the_active_map() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let state = shared_state();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            relocalize(
+                &client,
+                &state,
+                "2026_11_10_16_15_06",
+                "/ota/alg_data/map",
+                false,
+                121,
+            ),
+        )
+        .await
+        .expect("不该超时");
+        assert_eq!(outcome, WatchOutcome::Settled);
+        assert_eq!(
+            state.lock().await.active_map.as_deref(),
+            Some("2026_11_10_16_15_06")
+        );
+        let log = events.lock().await.clone();
+        assert!(
+            log.iter().any(|event| event == "4030"),
+            "应该发过 4030：{log:?}"
+        );
+    }
+
+    /// 重定位途中来了派单：立刻让路（不写 `active_map`、不记失败），别让人家卡在我们的锁上
+    #[tokio::test]
+    async fn gives_way_when_a_dispatch_arrives_mid_relocalize() {
+        let (host, _events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let state = shared_state();
+        state.lock().await.dispatching_task = Some("TK-1".to_string());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            relocalize(
+                &client,
+                &state,
+                "2026_11_10_16_15_06",
+                "/ota/alg_data/map",
+                false,
+                121,
+            ),
+        )
+        .await
+        .expect("让路不该等到超时");
+        assert_eq!(outcome, WatchOutcome::GaveWay);
+        assert!(
+            state.lock().await.active_map.is_none(),
+            "让路时不能凭 4030 回执就写 active_map（还没坐实）"
+        );
+    }
+
+    /// 退避：20s 起步，逐次翻倍，封顶 600s
+    #[test]
+    fn backoff_doubles_and_caps() {
+        assert_eq!(backoff_for(1), Duration::from_secs(20));
+        assert_eq!(backoff_for(2), Duration::from_secs(40));
+        assert_eq!(backoff_for(3), Duration::from_secs(80));
+        assert_eq!(backoff_for(6), RETRY_BACKOFF_MAX);
+        assert_eq!(backoff_for(100), RETRY_BACKOFF_MAX);
+    }
+}

@@ -95,6 +95,12 @@ pub(crate) async fn apply(
     {
         warn!("任务控制失败: {e}");
     }
+    // 下发是**后台任务**（`handlers::dispatch_gate`）：那一段里 `local_runner` 还是上一轮的
+    // 甚至还没有，上面那条 `Control::Cancel` 会落到别人头上。这里记一笔，由下发流程在
+    // 「建 runner / 发 5000」之前自己收口（`RobotState::cancel_while_dispatching`）。
+    if control == Control::Cancel && state.lock().await.cancel_during_dispatch(task_code) {
+        warn!("任务 {task_code}：下发还在进行中，已记下取消（不会再发 5000）");
+    }
     // 建图任务的取消走建图会话
     if action == "cancel" {
         if let Some(session) = local_mapping.lock().await.take() {

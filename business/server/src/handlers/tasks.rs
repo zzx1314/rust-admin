@@ -536,7 +536,15 @@ pub(crate) async fn push_task_dispatch(
     }
     // 「原地待命」的停车位就是最后一个航点：净空不足时先在时间线留一行，
     // 别等客户端卡在最后一个点 150 s 才让现场知道终点可能停不进去。
-    warn_parking_clearance(state, task).await;
+    //
+    // ⛔ 必须**抛到后台**：`field_for_map` 第一次要读整张 PGM（3947×5973 那种图 20MB+）
+    // 并算一次欧氏距离变换，几百 ms~1s+；它只写一行 `task_events`，不影响下发结果，
+    // 卡在 `5000` 前面就是白花现场「点了开始执行、狗过一秒才开始收报文」的时间。
+    {
+        let state = state.clone();
+        let task = task.clone();
+        tokio::spawn(async move { warn_parking_clearance(&state, &task).await });
+    }
 
     // **先置执行态再下发**：客户端拒单（未连接本体 / 地图不在本体 / 定位未就绪）
     // 往往在几毫秒内就回报。以前是发完再 UPDATE，异常会被这条 UPDATE 盖回
