@@ -289,7 +289,7 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 | `--robot` | `192.168.234.234` | **智航 Pro 本体地址**；填 `sim`/`none`/`off` = 纯模拟模式（不生成任何本体报文），填 `mock` = 进程内假本体（离线联调，见上文） |
 | `--map-root` | `/ota/alg_data/map` | 本体地图根目录 |
 | `--road-network` | `off` | `5000` 的 `map_type`/`goal_type`：`off`=强制 `1`（2D 栅格，默认，与协议文档示例一致）、`auto`=按航段与本体地图能力判定、`on`=强制 `3`（路网）；也可用 `ROBODOG_ROAD_NETWORK` 或 `client.toml` 的 `[robot] road_network` |
-| `--task-mode` | `patrol` | 航线下发形态：`patrol`=`5000 kind=4` 巡检（默认，与官方 App 一致）、`navigation`=`5000 kind=2` 按段导航；也可用 `ROBODOG_TASK_MODE` 或 `client.toml` 的 `[robot] task_mode`（见本文「航线执行流程」） |
+| `--task-mode` | `navigation` | 航线下发形态：`navigation`=`5000 kind=2` 按段导航（默认，平台主用、协议有正式文档）、`patrol`=`5000 kind=4` 巡检（备选：与官方 App 一致，但厂商没有 kind=4 文档）；也可用 `ROBODOG_TASK_MODE` 或 `client.toml` 的 `[robot] task_mode`（见本文「航线执行流程」） |
 | `--model` | 空 | 设备型号：本体 `1201.type` 为空时用它（注册/心跳上报，中台台账展示） |
 | `--map-only` | false | 只执行一次建图后退出 |
 | `--map-name` | 时间戳 | `--map-only` 时的地图名 |
@@ -758,15 +758,19 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 
 | `task_mode` | 下发 | 适用 |
 |-------------|------|------|
-| `patrol`（默认） | `5000 kind=4` 巡检 | 现场一直跑的形态，与官方 App 一致 |
-| `navigation` | `5000 kind=2` 导航（按段带 `params.goals`） | 固件 / 机型只支持逐点导航时 |
+| `navigation`（默认） | `5000 kind=2` 导航（按段带 `params.goals`） | **平台主用形态**：协议有正式文档（§2.5.1.4 / §2.6.6），到点作业全在客户端可见可控 |
+| `patrol` | `5000 kind=4` 巡检 | **备选**：与官方 App 一致，但厂商**没有 kind=4 文档**（字段是从官方 App 报文反推的），导航形态出问题时现场一行配置切回来 |
 
-两种实现**同时保留**，只切配置、不用换二进制。默认 `patrol` 保证升级行为不变。
+两种实现**同时保留**，只切配置、不用换二进制。2026-12-02 起默认 `navigation`
+（现场那台 `.246` 的 `client.toml` 也是 `task_mode = "navigation"`）。
 
-### `patrol`（`5000 kind=4`，默认）
+### `patrol`（`5000 kind=4`，备选）
 
 字段与调用顺序全部按 2026-11-14 抓到的官方报文实现（见
 [`../docs/official-app-parity.md`](../docs/official-app-parity.md) §三.1）。
+
+> ⚠️ 厂商**没有**巡检（`kind=4`）的正式文档，这一套是从官方 App 报文反推的，
+> 所以 2026-12-02 起只作**备选**形态（默认改成 `navigation`）。
 
 ```text
 1. 解析 routeData → FlightPlan
@@ -845,7 +849,7 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 会报一条「任务已取消」把平台任务翻成「异常」，新一轮的「执行中」上报被「终态不可回退」
 全部丢掉（现场 17:12~17:16 平台一条进度都没有）。
 
-可调项：`--task-mode`（默认 `patrol`，见「航线执行流程」）、
+可调项：`--task-mode`（默认 `navigation`，`patrol` 是备选，见「航线执行流程」）、
 `--patrol-path-prefix`（默认 `平台`，本体路径名 = `<前缀>-<task_code>`，只对 patrol 生效）、
 `--min-recharge-battery`（默认 25）。
 
@@ -905,8 +909,10 @@ bash deploy/robodog-body/check-nav-mode.sh                            # A~E 全 
 功能验证步骤见 [`../../deploy/robodog-body.md`](../../deploy/robodog-body.md) §11。
 
 导航实现已经在树里（`route.rs` 的 `run_navigation` / `plan_segments` / `navigation_task_payload`），
-**不需要回退历史提交**：把配置改成 `task_mode = "navigation"`（或 `--task-mode navigation` /
-`ROBODOG_TASK_MODE=navigation`）后重启客户端即可。回滚同样只改这一行配置。
+而且**已经是默认形态**（2026-12-02 起）：不写 `task_mode` 就是 `navigation`。上面前置条件
+（两台机器 `NavigationState.msg` 一致）没满足时，用一行配置切回备选的巡检形态：
+`task_mode = "patrol"`（或 `--task-mode patrol` / `ROBODOG_TASK_MODE=patrol`）后重启客户端即可。
+回滚同样只改这一行配置。
 
 > 那条 `/navigation_state` 裁剪桥（`deploy/navstate-bridge/`）已经删掉了：厂商修好版本后它就没用了；
 > 真要再拿它应急，从 git 历史里取（`58538330` 那次删除提交里）。

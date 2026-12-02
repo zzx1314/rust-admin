@@ -834,6 +834,39 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-163402 \
       /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
 ```
 
+## 4.15 2026-12-02 17:20：导航模式成为**代码默认**（巡检降为备选）
+
+产品口径调整：以后平台一律用**导航模式**（`5000 kind=2`，协议有正式文档 §2.5.1.4 / §2.6.6）；
+巡检模式（`5000 kind=4`）厂商**没有文档**，字段是从官方 App 报文反推的，降为**备选**，
+只在导航形态出问题时用一行配置切回去。
+
+现场 `.246` 的 `/etc/robodog/client.toml` 今天上午就已经是 `task_mode = "navigation"`，
+所以**行为不变**，这次只把代码默认值、模板与文档改过来（新装 / 删掉这个键的机器也走导航）。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/core/config.rs` | `DispatchMode` 的 `#[default]` 从 `Patrol` 改成 `Navigation`；`--task-mode` 帮助文案、字段注释一起改 | — |
+| `business/client/src/zhpro/route.rs` | 模块文档按「navigation 默认 / patrol 备选」重写；三条断言巡检（kind=4）报文顺序的用例显式 `set_mode(DispatchMode::Patrol)` | — |
+| `business/client/tests/config_tests.rs` | `task_mode_defaults_to_navigation_and_still_accepts_patrol`（默认导航；`ROBODOG_TASK_MODE=patrol`、`[robot] task_mode = "patrol"` 都能切回） | — |
+| `business/client/client.toml.example`、`business/client/deploy/client.toml.template`、`deploy/external-hz/config/client.toml.example` | `task_mode = "navigation"` + 注释改成「导航默认 / 巡检备选（厂商无文档）」 | — |
+| `/opt/hz/rust-admin/client.toml.example` | 同步上面的示例（纯文档，不需要重启平台） | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 70609225e770836796b91df12246927f`（上一版 `da576f9915c306208b340af72f38a447`，含 §4.14 的两处修复） | `robodog-device-client.bak-20261202-172145` |
+
+验证（17:22）：
+
+- 板上 `grep "task_mode" /etc/robodog/client.toml` → `task_mode = "navigation"`；
+- `./robodog-device-client --config /etc/robodog/client.toml --print-config` → `task.mode = navigation`；
+- **删掉 `task_mode` 那一行**再 `--print-config` → 仍是 `task.mode = navigation`（新默认生效）；
+- 重启后 `本体连接就绪: client_id=5` → `设备注册成功: 0202222672400230（园区 14）`。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-172145
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
+⚠️ 默认值换成 navigation 之后，**上线的前置条件也变成默认条件**：`.234` 与 `.1` 的
+`robots_dog_msgs/NavigationState.msg` 必须一致（不一致时 `dog_task` 会 `bad_alloc`，
+表现是任务首点就失败、`sdk_node`/`estop` 每 5~15s 抖），见 `business/client/README.md`
+「航线执行流程」与 `deploy/robodog-issues-2026-11-14.md` §3。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

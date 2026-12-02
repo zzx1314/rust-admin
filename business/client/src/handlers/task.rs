@@ -788,7 +788,7 @@ pub(crate) async fn dispatch(
             // 业务任务上下文：导航模式（`5000 kind=2`）按段下发时，段起点 / 最后一段 /
             // 本体任务号要实时写给 5009 pump（航点 AI / 灯光 / 录像 / 播报 / 拍照 / 测温）。
             runner.set_active(active.clone()).await;
-            // 下发形态：`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`（默认 patrol）
+            // 下发形态：`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`（默认 navigation）
             runner.set_mode(config.task_mode).await;
             runner.set_dispatch_started(dispatch_started).await;
             // 巡检下发前用它和 min_recharge_battery 做低电守卫（双电池取较低那节）；

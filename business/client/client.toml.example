@@ -50,14 +50,16 @@ map_root = "/ota/alg_data/map"
 # 5000 的 map_type/goal_type：off（默认，强制 1 = 2D 栅格，与协议文档示例一致）/
 # auto（航段全「沿道路」且本体地图有 map.geojson 时用 3 路网）/ on（强制 3）
 # road_network = "off"
-# 任务下发形态：patrol（默认，5000 kind=4 巡检，与官方 App 一致）/ navigation（5000 kind=2 导航）
-# patrol  = 先把路线写成本体 nav_paths/<前缀>-<任务号>（4024），请求只带 map_id + path_id，
-#           航点 / 到点动作 / 返程全部由本体 ALG 执行；
+# 任务下发形态：navigation（默认，5000 kind=2 导航）/ patrol（备选，5000 kind=4 巡检）
 # navigation = 按「到点要做作业的航点」把路线切成若干段，每段一条带 params.goals 的导航任务，
 #           到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）仍由客户端驱动。
+#           平台主用形态（协议有正式文档：§2.5.1.4 / §2.6.6）；
+# patrol  = 先把路线写成本体 nav_paths/<前缀>-<任务号>（4024），请求只带 map_id + path_id，
+#           航点 / 到点动作 / 返程全部由本体 ALG 执行（与官方 App 一致，但厂商没有 kind=4 文档，
+#           只作备选）。
 # 两种形态同时保留，只由这里切换；等价 --task-mode / ROBODOG_TASK_MODE。
-# 切 navigation 前先确认本体与算法机的 robots_dog_msgs 版本一致（见 client/README.md）。
-task_mode = "patrol"
+# 切形态前先确认本体与算法机的 robots_dog_msgs 版本一致（见 client/README.md）。
+task_mode = "navigation"
 
 [ai]
 # 航点 AI 识别：路线里某个航点配了「AI 识别」动作时，客户端到点会调本机板端 Agent

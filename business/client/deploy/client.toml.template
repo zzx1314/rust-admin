@@ -28,8 +28,9 @@ host = "192.168.234.234"
 file_port = 12000
 file_base = ""
 map_root = "/ota/alg_data/map"
-# 任务下发形态：patrol（默认，5000 kind=4 巡检）/ navigation（5000 kind=2 导航）
-task_mode = "patrol"
+# 任务下发形态：navigation（默认，5000 kind=2 导航）/ patrol（备选，5000 kind=4 巡检；
+# 厂商没有 kind=4 文档，导航形态出问题时才切回去）
+task_mode = "navigation"
 # 设备型号：本体 1201 `type` 为空时用它上报中台台账（取不到就留空，中台显示空）
 # model = "ZSL-2-Ultra"
 

@@ -482,8 +482,8 @@ device_id = "RD-042"
 }
 
 #[test]
-fn task_mode_defaults_to_patrol_and_accepts_navigation() {
-    // 不写这个键 → 巡检（历史行为不变：升级当天不能把现场全量切成导航）
+fn task_mode_defaults_to_navigation_and_still_accepts_patrol() {
+    // 不写这个键 → 导航（2026-12-02 起平台主用形态；patrol 因厂商没有 kind=4 文档只作备选）
     let config = Config::load(
         CliArgs {
             device_id: Some("RD-1".to_string()),
@@ -492,18 +492,18 @@ fn task_mode_defaults_to_patrol_and_accepts_navigation() {
         EnvConfig::default(),
     )
     .expect("默认配置应可解析");
-    assert_eq!(config.task_mode, DispatchMode::Patrol);
+    assert_eq!(config.task_mode, DispatchMode::Navigation);
 
-    // 环境变量
+    // 环境变量切回巡检（备选形态，现场一行配置就能退回去）
     let config = Config::load(
         CliArgs {
             device_id: Some("RD-1".to_string()),
             ..CliArgs::default()
         },
-        EnvConfig::default().with(ENV_TASK_MODE, "navigation"),
+        EnvConfig::default().with(ENV_TASK_MODE, "patrol"),
     )
-    .expect("ROBODOG_TASK_MODE=navigation 应可解析");
-    assert_eq!(config.task_mode, DispatchMode::Navigation);
+    .expect("ROBODOG_TASK_MODE=patrol 应可解析");
+    assert_eq!(config.task_mode, DispatchMode::Patrol);
 
     // 命令行优先于环境变量（两种写法都认）
     let config = Config::load(
@@ -517,9 +517,10 @@ fn task_mode_defaults_to_patrol_and_accepts_navigation() {
     .expect("命令行优先");
     assert_eq!(config.task_mode, DispatchMode::Patrol);
 
-    // 配置文件（`[robot] task_mode`，与 deploy/external-hz 的现场模板一致）
+    // 配置文件（`[robot] task_mode`，与 deploy/external-hz 的现场模板一致）：
+    // 写 patrol 必须能盖过默认的 navigation
     let file: FileConfig =
-        toml::from_str("[robot]\ntask_mode = \"navigation\"\n").expect("配置应可解析");
+        toml::from_str("[robot]\ntask_mode = \"patrol\"\n").expect("配置应可解析");
     let config = Config::resolve(
         &file,
         &EnvConfig::default(),
@@ -530,7 +531,7 @@ fn task_mode_defaults_to_patrol_and_accepts_navigation() {
         None,
     )
     .expect("[robot] task_mode 应可解析");
-    assert_eq!(config.task_mode, DispatchMode::Navigation);
+    assert_eq!(config.task_mode, DispatchMode::Patrol);
 
     // 中文别名（现场手写配置时容易写成中文）
     assert_eq!(

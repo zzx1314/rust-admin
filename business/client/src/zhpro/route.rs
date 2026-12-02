@@ -6,14 +6,15 @@
 //! 下发形态由 **配置** 决定（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`，
 //! 见 [`DispatchMode`]），两种都保留：
 //!
-//! - **巡检 `patrol`（默认，`5000 kind=4`，与官方 App 一致）**：先把路线写成本体
-//!   `nav_paths/<path_id>`（`4024` 添加 / `4028` 覆盖），再下发一条巡检任务；航点、
-//!   到点动作、返程全部由本体 ALG 执行，客户端只跟 `5009 patrol.*`。
-//!   字段依据 2026-11-14 抓到官方 App 的真实报文（见 [`patrol_task_payload`]）。
-//! - **导航 `navigation`（`5000 kind=2`）**：按「到点要做作业的航点」把路线切成若干段
+//! - **导航 `navigation`（默认，`5000 kind=2`）**：按「到点要做作业的航点」把路线切成若干段
 //!   （[`plan_segments`]），每段下发一条带 `params.goals` 有序目标点的导航任务；
 //!   到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）仍由 5009 pump 驱动，
 //!   段内下标由 `ActiveTask::nav_offset` 换算回原始路线下标。协议 §2.5.1.4 / §2.6.6。
+//!   平台主用形态（协议有正式文档）。
+//! - **巡检 `patrol`（备选，`5000 kind=4`）**：先把路线写成本体 `nav_paths/<path_id>`
+//!   （`4024` 添加 / `4028` 覆盖），再下发一条巡检任务；航点、到点动作、返程全部由
+//!   本体 ALG 执行，客户端只跟 `5009 patrol.*`。字段依据 2026-11-14 抓到官方 App 的
+//!   真实报文（见 [`patrol_task_payload`]）——**厂商没有 kind=4 的文档**，所以只作备选。
 //!
 //! 共同点：暂停 = 5004；恢复 = 5006；取消 = 5002 + 等本体释放导航能力；
 //! 结束动作按 `endTask` 映射（返充 5014 / 返起点 / 原地）。
@@ -3291,6 +3292,8 @@ mod tests {
                 .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
         let runner = RouteRunner::new(client);
+        // 起步看门狗是**巡检（kind=4）**独有的行为（默认形态已是 navigation，这里显式切回来）
+        runner.set_mode(DispatchMode::Patrol).await;
         // 把看门狗窗口缩短到用例尺度（现场默认 60s / 150s）
         runner
             .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(5))
@@ -3476,6 +3479,8 @@ mod tests {
         .await
         .expect("载图定位失败");
         let runner = RouteRunner::new(client.clone());
+        // 这条用例断言的是巡检（kind=4）的报文顺序：默认形态已是 navigation，显式切回来
+        runner.set_mode(DispatchMode::Patrol).await;
         runner.prepare(plan("往返")).await;
         runner.run().await.expect("巡检应该能跑完");
 
@@ -3523,6 +3528,8 @@ mod tests {
         .await
         .expect("载图定位失败");
         let runner = RouteRunner::new(client.clone());
+        // 同上：断言的是巡检（kind=4）的 5000 重试顺序
+        runner.set_mode(DispatchMode::Patrol).await;
         runner.prepare(plan("往返")).await;
         runner.run().await.expect("13897 重试后巡检应该能跑完");
 

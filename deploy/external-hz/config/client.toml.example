@@ -22,11 +22,12 @@ password_env = "ROBODOG_API_PASSWORD"
 host = "192.168.234.234"
 file_port = 12000
 map_root = "/ota/alg_data/map"
-# 任务下发形态：patrol = 5000 kind=4 巡检（默认，与官方 App 一致：先 4024 把路线写成
-# 本体 nav_paths/<前缀>-<任务号>，再下发一条巡检任务）；navigation = 5000 kind=2 导航
-# （按「到点有作业」分段下发 goals，到点作业仍由客户端驱动）
-# 切 navigation 前先确认 .234 与 .1 的 robots_dog_msgs/NavigationState.msg 一致
-task_mode = "patrol"
+# 任务下发形态：navigation = 5000 kind=2 导航（默认：按「到点有作业」分段下发 goals，
+# 到点作业仍由客户端驱动；协议有正式文档，平台主用）；patrol = 5000 kind=4 巡检
+# （备选：先 4024 把路线写成本体 nav_paths/<前缀>-<任务号>，再下发一条巡检任务；
+# 厂商没有 kind=4 文档，只在导航形态出问题时切回去）
+# 切形态前先确认 .234 与 .1 的 robots_dog_msgs/NavigationState.msg 一致
+task_mode = "navigation"
 # 巡检路径名前缀，落在本体 nav_paths/<前缀>-<task_code>
 patrol_path_prefix = "平台"
 # 巡检任务返充电量阈值（end_task=2 时的 min_recharge_battery）

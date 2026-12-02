@@ -86,7 +86,7 @@ pub const ENV_ROBOT_FILE_PORT: &str = "ROBODOG_ROBOT_FILE_PORT";
 pub const ENV_MAP_ROOT: &str = "ROBODOG_MAP_ROOT";
 /// 5000 的 `map_type` / `goal_type`：`auto`（默认）/ `on`（强制路网 3）/ `off`（强制 2D 栅格 1）
 pub const ENV_ROAD_NETWORK: &str = "ROBODOG_ROAD_NETWORK";
-/// 任务下发形态：`patrol`（默认，`5000 kind=4`）/ `navigation`（`5000 kind=2`）
+/// 任务下发形态：`navigation`（默认，`5000 kind=2`）/ `patrol`（备选，`5000 kind=4`）
 pub const ENV_TASK_MODE: &str = "ROBODOG_TASK_MODE";
 /// 巡检路径名前缀（写进本体 `nav_paths/<前缀>-<task_code>`）
 pub const ENV_PATROL_PATH_PREFIX: &str = "ROBODOG_PATROL_PATH_PREFIX";
@@ -276,11 +276,17 @@ impl std::str::FromStr for RoadNetworkMode {
 /// 协议细节见 `business/docs/zhihang-pro-api-v1.0.3.txt` §2.5.1.4 / §2.6.6。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DispatchMode {
-    /// 巡检任务：`5000 kind=4`（默认）
-    #[default]
-    Patrol,
     /// 导航任务：`5000 kind=2`（逐段 goals + 客户端到点作业）
+    ///
+    /// **平台默认形态**（2026-12-02 起）：协议有正式文档（§2.5.1.4 / §2.6.6），
+    /// 到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）全在客户端可见可控。
+    #[default]
     Navigation,
+    /// 巡检任务：`5000 kind=4`
+    ///
+    /// **备选形态**：厂商没有巡检（kind=4）的正式文档，字段是 2026-11-14 从官方
+    /// App 抓包反推的。导航形态出问题时现场可以一行配置切回来，所以两条都留着。
+    Patrol,
 }
 
 impl DispatchMode {
@@ -423,7 +429,7 @@ pub struct RobotSection {
     pub model: Option<String>,
     /// 5000 的 `map_type`/`goal_type`：`auto`（默认）/ `on`（强制路网 3）/ `off`（强制 2D 栅格 1）
     pub road_network: Option<String>,
-    /// 任务下发形态：`patrol`（默认，`5000 kind=4`）/ `navigation`（`5000 kind=2`）
+    /// 任务下发形态：`navigation`（默认，`5000 kind=2`）/ `patrol`（备选，`5000 kind=4`）
     pub task_mode: Option<String>,
     /// 巡检路径名前缀：写进本体 `nav_paths/<前缀>-<task_code>`，默认 `平台`
     pub patrol_path_prefix: Option<String>,
@@ -681,12 +687,13 @@ pub fn print_help() {
                          填 mock = 进程内起一个假本体（联调用，能看到真实的
                          1201/1315/5009/5000 报文，详见 README）
   --map-root <PATH>      地图数据根目录 (默认: {DEFAULT_MAP_ROOT})
-  --task-mode <MODE>     任务形态: patrol|navigation（默认 patrol）
-                         patrol = 5000 kind=4 巡检（与官方 App 一致：先 4024 把路线
-                         写成本体 nav_paths/<前缀>-<任务号>，请求只带 map_id+path_id，
-                         航点/到点动作/返程都由本体执行）
+  --task-mode <MODE>     任务形态: patrol|navigation（默认 navigation）
                          navigation = 5000 kind=2 导航（按「到点有作业」切成若干段，
-                         每段一条带 goals 的导航任务，到点作业仍由客户端驱动）
+                         每段一条带 goals 的导航任务，到点作业仍由客户端驱动；
+                         平台主用形态，协议有正式文档）
+                         patrol = 5000 kind=4 巡检（备选：与官方 App 一致，先 4024 把路线
+                         写成本体 nav_paths/<前缀>-<任务号>，请求只带 map_id+path_id，
+                         航点/到点动作/返程都由本体执行；厂商无 kind=4 文档）
   --patrol-path-prefix <P> 巡检路径名前缀 (默认: 平台)，落在本体 nav_paths/<前缀>-<任务号>
   --min-recharge-battery <N> 巡检返充电量阈值 min_recharge_battery (默认: 25)
   --road-network <MODE>  5000 的 map_type/goal_type: off|auto|on
@@ -739,7 +746,7 @@ pub struct Config {
     pub model: Option<String>,
     /// 5000 的 `map_type`/`goal_type` 策略（见 [`RoadNetworkMode`]）
     pub road_network: RoadNetworkMode,
-    /// 任务下发形态（见 [`DispatchMode`]）：默认巡检 `kind=4`
+    /// 任务下发形态（见 [`DispatchMode`]）：默认导航 `kind=2`（`patrol` 是备选）
     pub task_mode: DispatchMode,
     /// 巡检路径名前缀（本体 `nav_paths/<前缀>-<task_code>`）
     pub patrol_path_prefix: String,

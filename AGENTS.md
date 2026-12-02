@@ -764,8 +764,12 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 所以新增 `endTaskMode` 时**不能**让服务端对所有任务默认下发 `none`，否则升级即全量停返航。
 
 **航线下发形态是配置项（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`），两种都保留**：
-`patrol`（默认，`5000 kind=4`：写 `nav_paths`，航点 / 到点等待与拍照由本体执行）与
-`navigation`（`5000 kind=2`：按「到点有作业」切成若干段，每段一条带 `params.goals` 的导航任务）。
+`navigation`（**默认**，`5000 kind=2`：按「到点有作业」切成若干段，每段一条带
+`params.goals` 的导航任务；协议有正式文档 §2.5.1.4 / §2.6.6，平台主用）与
+`patrol`（**备选**，`5000 kind=4`：写 `nav_paths`，航点 / 到点等待与拍照由本体执行；
+厂商没有 `kind=4` 文档，字段是从官方 App 报文反推的，导航形态出问题时一行配置切回来）。
+默认值 2026-12-02 起从 `patrol` 改成 `navigation`（现场 `.246` 早就手工切过去了，代码默认要跟上）；
+改回去只动配置、不用换二进制。
 ⚠️ **导航模式按段下发，段内 `detail_index` 不是路线下标**：runner 在每段 `5000` 前把
 `ActiveTask.nav_mode / nav_offset / nav_total / nav_final_segment` 写给 5009 pump，pump 用
 `ActiveTask::route_index` 换算回原始下标再查 AI / 灯光 / 录像 / 播报 / 拍照 / 测温的动作表；
