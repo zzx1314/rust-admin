@@ -921,6 +921,11 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 （`client/src/task/body_map_state.rs`），重启后**三个条件同时成立**才恢复 `active_map`
 （`seed_active_map`）：`boot_id` 与落盘时一致（算法节点没重启）+ `loc_state.status==100` +
 这张图还在本体 4013 列表里（`body_maps` 为 `None` = 不知道，不约束）。
+⚠️ 比 4013 列表要拿**本体目录名**（留痕的 `target`，如 `2026_11_27_09_54_17`），不能拿 `map`
+（那是业务 ID `ROS-MAP-…@v1.1`，跟目录名永远对不上）——2026-12-02 就是拿错字段，留痕永远认不回来，
+**客户端每重启一次就多一份 5.9 GB 全量载图**（当天重启 9 次，直接推到 OOM）。只有 `target` 空的
+老记录才退回用 `map`。回归 `active_map_record_tests::seeds_with_a_business_id_record_against_the_body_directory_list` /
+`older_records_without_a_target_fall_back_to_the_map_field`。
 ⛔ 判据别放宽：`boot_id` 变了（本体重启 / `robot-launch restart dog_task`）就老老实实重定位；
 认错了的后果只是「没在派单前提前拦下来」（巡检 `5000 kind=4` 起步时本体自己还会
 `load_localization_map`，5009 上看得到 `patrol.localizing`）。落盘位置 `ROBODOG_STATE_FILE` >

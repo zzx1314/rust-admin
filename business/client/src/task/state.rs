@@ -487,11 +487,22 @@ impl RobotState {
             self.active_map_record = None;
             return None;
         }
-        // 图已经被删 / 改名（4013 列表里没了）就别认了；列表还没刷新（None）不约束
-        if self.body_has_map(&record.map) == Some(false) {
+        // 图已经被删 / 改名（4013 列表里没了）就别认了；列表还没刷新（None）不约束。
+        //
+        // ⚠️ 要拿**本体目录名**（`record.target`）去比 4013 列表：`record.map` 通常是
+        // **业务地图 ID**（`ROS-MAP-1795935186934@v1.1`），而 4013 报的是目录名
+        // （`2026_11_27_09_54_17`），两者永远对不上——现场表现就是「留痕永远认不回来 →
+        // 每次客户端重启都多一次全量载图」（2026-12-02：客户端被重启 9 次 = 白载 9 份
+        // 5.9 GB 的图，直接推到 OOM）。只有 `target` 空的老记录才退回用 `map`。
+        let checked = if record.target.trim().is_empty() {
+            self.body_has_map(&record.map)
+        } else {
+            self.body_has_map(&record.target)
+        };
+        if checked == Some(false) {
             debug!(
-                "载图留痕里的 {} 不在本体地图列表里，不恢复（仍会走一次定位）",
-                record.map
+                "载图留痕里的 {}（目录 {}）不在本体地图列表里，不恢复（仍会走一次定位）",
+                record.map, record.target
             );
             return None;
         }
@@ -1300,6 +1311,44 @@ mod active_map_record_tests {
         let mut state = with_record("boot-1", "MAP-ZJ-01@v2.1");
         state.body_maps = None;
         assert!(state.seed_active_map("boot-1", 100).is_some());
+    }
+
+    /// 真实落盘记录：`map` 是**业务地图 ID**、`target` 是**本体目录名**，而 4013 列表里只有
+    /// 目录名 → 必须能认回来。
+    ///
+    /// 2026-12-02 现场：`record.map` = `ROS-MAP-1795935186934@v1.1`、4013 报的是
+    /// `2026_11_27_09_54_17`，以前拿 `map` 去比 → 永远 `Some(false)` → 留痕永远不生效，
+    /// **客户端每重启一次就多一份 5.9 GB 的全量载图**（当天重启 9 次，直接推到 OOM）。
+    #[test]
+    fn seeds_with_a_business_id_record_against_the_body_directory_list() {
+        let mut state = robot();
+        state.active_map_record = Some(ActiveMapRecord {
+            boot_id: "boot-1".to_string(),
+            map: "ROS-MAP-1795935186934@v1.1".to_string(),
+            target: "2026_11_27_09_54_17".to_string(),
+        });
+        state.body_maps = Some(vec!["2026_11_27_09_54_17".to_string()]);
+        assert_eq!(
+            state.seed_active_map("boot-1", 100).as_deref(),
+            Some("ROS-MAP-1795935186934@v1.1"),
+            "按 target（目录名）比对才能认回来，心跳报的还是业务 ID"
+        );
+    }
+
+    /// `target` 空的老记录（迁移前落盘的）退回用 `map` 比对，不能因此就不认
+    #[test]
+    fn older_records_without_a_target_fall_back_to_the_map_field() {
+        let mut state = robot();
+        state.active_map_record = Some(ActiveMapRecord {
+            boot_id: "boot-1".to_string(),
+            map: "2026_11_10_16_15_06".to_string(),
+            target: String::new(),
+        });
+        state.body_maps = Some(vec!["2026_11_10_16_15_06".to_string()]);
+        assert_eq!(
+            state.seed_active_map("boot-1", 100).as_deref(),
+            Some("2026_11_10_16_15_06")
+        );
     }
 
     /// 空 `boot_id`（还没有 5009）一律不认
