@@ -313,6 +313,12 @@ pub(crate) async fn dispatch(
         light_night_only,
         plan_lights,
         light_window,
+        // 下发形态由 `RouteRunner::set_mode` / `mark_active_nav` 在发 5000 前写
+        nav_mode: false,
+        nav_offset: 0,
+        nav_total: 0,
+        nav_final_segment: false,
+        nav_return_trip: false,
     });
     state.lock().await.current_task = Some(task_name.clone());
     // 新任务开始：清掉上一轮同 taskCode 的「已请求 / 已收尾」痕迹，否则计划灯不亮
@@ -656,10 +662,16 @@ pub(crate) async fn dispatch(
                 .road_network
                 .map_type(plan.road_network, robot_map.route_exist);
             info!(
-                "地图类型：本体能力 map_type={target_map_type}（导航枚举 1/3）→ 巡检 \
-                         5000 kind=4 会发 {}（0=2D 栅格 / 1=路网）（road_network 策略={}，\
-                         这张图有路网={}，本体 map.geojson={}）",
-                if target_map_type == 3 { 1 } else { 0 },
+                "地图类型：本体能力 map_type={target_map_type}（导航枚举 1/3）→ {}\
+                 （road_network 策略={}，这张图有路网={}，本体 map.geojson={}）",
+                if config.task_mode.is_navigation() {
+                    format!("导航 5000 kind=2 直接发 {target_map_type}（1=2D 栅格 / 3=路网）")
+                } else {
+                    format!(
+                        "巡检 5000 kind=4 会发 {}（0=2D 栅格 / 1=路网）",
+                        if target_map_type == 3 { 1 } else { 0 }
+                    )
+                },
                 config.road_network.as_str(),
                 plan.road_network,
                 robot_map.route_exist
@@ -714,15 +726,20 @@ pub(crate) async fn dispatch(
             .await
             {
                 Ok((status, loaded)) => info!(
-                    "定位已就绪（status={status}，本次{}，单次上限 {}s），开始下发巡检任务\
-                             （5000 kind=4：航点与到点动作由本体 nav_paths 里的路径执行）；\
-                             收到任务后 {}ms",
+                    "定位已就绪（status={status}，本次{}，单次上限 {}s），开始下发任务\
+                     （task_mode={}：{}）；收到任务后 {}ms",
                     if loaded {
                         "载图重定位"
                     } else {
                         "未触发重定位（已是「本任务地图 + 100」，连 1302 cmd=62 一起跳过）"
                     },
                     locate_timeout.as_secs(),
+                    config.task_mode.as_str(),
+                    if config.task_mode.is_navigation() {
+                        "5000 kind=2 导航任务，按段下发 goals"
+                    } else {
+                        "5000 kind=4 巡检，航点与到点动作由本体 nav_paths 里的路径执行"
+                    },
                     dispatch_started.elapsed().as_millis()
                 ),
                 Err(e) => {
@@ -768,6 +785,11 @@ pub(crate) async fn dispatch(
             // 状态快照（5009）接进去：`wait_body_idle` 能拿「最近一帧说本体空闲」直接过，
             // 不必每次下发都为了等下一帧白花 0.5~1s。
             runner.set_state(state.clone()).await;
+            // 业务任务上下文：导航模式（`5000 kind=2`）按段下发时，段起点 / 最后一段 /
+            // 本体任务号要实时写给 5009 pump（航点 AI / 灯光 / 录像 / 播报 / 拍照 / 测温）。
+            runner.set_active(active.clone()).await;
+            // 下发形态：`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`（默认 patrol）
+            runner.set_mode(config.task_mode).await;
             runner.set_dispatch_started(dispatch_started).await;
             // 巡检下发前用它和 min_recharge_battery 做低电守卫（双电池取较低那节）；
             // 只认**可信**读数：坏帧 / 过期最多等 [`BATTERY_GRACE`]，仍拿不到就放行
@@ -782,8 +804,14 @@ pub(crate) async fn dispatch(
             runner.prepare(plan).await;
             info!(
                 "任务 {task_code} 下发准备完成：收到 task_dispatch 后 {}ms（地图解析 / 定位守卫 / \
-                 电量检查全部走完，接下来写本体路径 + 5000）",
-                dispatch_started.elapsed().as_millis()
+                 电量检查全部走完，形态={}，接下来{}）",
+                dispatch_started.elapsed().as_millis(),
+                config.task_mode.as_str(),
+                if config.task_mode.is_navigation() {
+                    "按段下发 5000 kind=2 导航任务"
+                } else {
+                    "写本体路径 + 5000 kind=4 巡检任务"
+                }
             );
             *local_runner.lock().await = Some(runner.clone());
             // runner 已在槽位里：之后平台点取消会直接落到它身上（`Control::Cancel`）
@@ -830,6 +858,7 @@ pub(crate) async fn dispatch(
             let speaker = speaker.clone();
             let photographer = photographer.clone();
             let thermal = thermal.clone();
+            let recorder = recorder.clone();
             tokio::spawn(async move {
                 let outcome = runner.run().await;
                 // 已被同一 taskCode 的新一轮顶替：这一轮的结论、以及按 taskCode 共享的
@@ -882,11 +911,17 @@ pub(crate) async fn dispatch(
                     .await;
                 }
                 // 本地跑的路子同样要在任务收尾时清掉整个计划的板端存证
+                // 先关识别窗口（导航模式最后一段的终态不算业务终态，pump 不会替我们关）
+                ai.stop("本地任务结束").await;
                 ai.finish_plan(&code, "本地任务结束").await;
                 // 本地跑不一定会走到 5009 的「离开航点」，这里直接收灯
                 lights.finish_task(&code, "本地任务结束").await;
                 // 语音播报同理：循环播报不能跟着狗回家
                 speaker.finish_task(&code, "本地任务结束").await;
+                // 录像：停掉航点 / 航段 / 全两路 ffmpeg。巡检靠 5009 终态帧收口，
+                // 但导航模式（`5000 kind=2`）的路线段终态不算业务终态（段尾还要停住
+                // 做作业），这单最后一段不会触发 pump 的终态清理 —— 必须在这里收。
+                recorder.finish_task(&code, "本地任务结束").await;
                 // 照片：停拍 + 回传（本地跑不一定会走到 5009 的终态帧）
                 photographer.finish_task(&code, "本地任务结束").await;
                 // 红外测温：本轮状态收掉（没有积压要回传，只防迟到的到点帧再测）

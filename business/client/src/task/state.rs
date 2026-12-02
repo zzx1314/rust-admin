@@ -882,6 +882,26 @@ pub(crate) struct ActiveTask {
     /// 5009 的 `detail_index` 是本轮下标，查本地动作表 / 上报平台都要加回这个偏移。
     /// `0` = 从起点跑（正常一轮）。
     pub(crate) start_index: i64,
+    /// 本轮是不是**导航模式**（`5000 kind=2`，见 `core::config::DispatchMode`）。
+    ///
+    /// 导航模式按「到点要做作业的航点」切成若干段，每段一条独立的导航任务；
+    /// 因此 5009 的 `detail_index` 是**段内下标**、终态也首先是「这一段跑完了」。
+    /// 巡检（`kind=4`）整个任务只有一条，这里恒为 `false`。
+    pub(crate) nav_mode: bool,
+    /// 当前导航段的起始下标（**原始路线下标**，0 基）：`detail_index + nav_offset`
+    /// 才是查本地动作表 / 上报平台的 `waypointIndex`。
+    pub(crate) nav_offset: i64,
+    /// 整条路线的航点数（导航模式的进度分母；段内 `detail_total` 只是这一段的目标数）。
+    pub(crate) nav_total: i64,
+    /// 当前这条导航任务的终态是不是**直接就是业务任务终态**：
+    ///
+    /// - `false`（路线各段）：段尾航点还要按 dwell / recordSeconds 停住做作业，
+    ///   业务终态由 runner 收尾上报；
+    /// - `true`（返程段）：跑到起点就结束了，pump 按正常终态收口。
+    pub(crate) nav_final_segment: bool,
+    /// 当前这条导航任务是**返程段**（回起点）：位姿要上报、进度保持 100%，
+    /// 但**不能再跑一遍起点航点的作业**（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）。
+    pub(crate) nav_return_trip: bool,
     /// 本条路线里带「AI 识别」动作的航点（到点时按 `detail_index` 查）
     pub(crate) ai_points: Vec<AiPoint>,
     /// 本条路线里带「AI 识别」动作的**航段**（`legs[]` / `returnLeg`）。
@@ -904,6 +924,18 @@ pub(crate) struct ActiveTask {
 }
 
 impl ActiveTask {
+    /// 5009 `detail_index`（当前导航任务 / 巡检任务内的下标）→ **原始路线下标**。
+    ///
+    /// 巡检：`detail_index` + 断点偏移；导航：`detail_index` + 当前段起点（断点偏移
+    /// 已经含在 `nav_offset` 里，不能再加一次）。
+    pub(crate) fn route_index(&self, detail_index: i64) -> i64 {
+        if self.nav_mode {
+            detail_index + self.nav_offset
+        } else {
+            detail_index + self.start_index
+        }
+    }
+
     /// 到了 `index` 这个航点要开哪几盏灯。
     ///
     /// **计划级自动开灯优先**：配了计划灯就忽略航点 / 航段动作（包括「这个点没配灯」），

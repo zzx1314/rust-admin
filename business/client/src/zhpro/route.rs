@@ -1,24 +1,27 @@
-//! 航线任务（巡检）执行引擎。
+//! 航线任务执行引擎。
 //!
 //! 职责：把业务服务下发的任务（路线航点 + 动作 + 地图）翻译成智航 Pro 的任务，
 //! 并按 5009 状态机推进、把进度回传业务服务。
 //!
-//! 下发形态只有一种：**巡检 `5000 kind=4`**（与官方 App 一致）——先把路线写成本体
-//! `nav_paths/<path_id>`（`4024` 添加 / `4028` 覆盖），再下发一条巡检任务；航点、
-//! 到点动作、返程全部由本体 ALG 执行，客户端只跟 `5009 patrol.*`。
-//! 字段依据 2026-11-14 抓到官方 App 的真实报文（见 [`patrol_task_payload`]）。
+//! 下发形态由 **配置** 决定（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`，
+//! 见 [`DispatchMode`]），两种都保留：
 //!
-//! 旧的 `5000 kind=2` 导航模式（逐段 goals + 客户端到点作业）**已移除**：
-//! `.1` 的 `dog_task`（`robots_dog_msgs 0.9.0`）与 `.234`（`0.9.8`）的
-//! `NavigationState` 消息定义不一致，一导航就 `bad_alloc` 崩溃，等厂商修复。
-//! - 整条航线只下发**一条** `5000 kind=4` 巡检任务：航点、到点动作、返程都由本体执行，
-//!   客户端只负责「写路径（4024/4028）+ 建任务 + 跟 5009」。
-//! - 暂停 = 5004；恢复 = 5006；取消 = 5002 + 等本体释放导航能力。
-//! - 结束动作按 `endTask` 映射成巡检的 `end_task`：0 原地 / 1 返回起点 / 2 返回充电点。
+//! - **巡检 `patrol`（默认，`5000 kind=4`，与官方 App 一致）**：先把路线写成本体
+//!   `nav_paths/<path_id>`（`4024` 添加 / `4028` 覆盖），再下发一条巡检任务；航点、
+//!   到点动作、返程全部由本体 ALG 执行，客户端只跟 `5009 patrol.*`。
+//!   字段依据 2026-11-14 抓到官方 App 的真实报文（见 [`patrol_task_payload`]）。
+//! - **导航 `navigation`（`5000 kind=2`）**：按「到点要做作业的航点」把路线切成若干段
+//!   （[`plan_segments`]），每段下发一条带 `params.goals` 有序目标点的导航任务；
+//!   到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）仍由 5009 pump 驱动，
+//!   段内下标由 `ActiveTask::nav_offset` 换算回原始路线下标。协议 §2.5.1.4 / §2.6.6。
+//!
+//! 共同点：暂停 = 5004；恢复 = 5006；取消 = 5002 + 等本体释放导航能力；
+//! 结束动作按 `endTask` 映射（返充 5014 / 返起点 / 原地）。
 
 use super::client::ZhProClient;
 use super::protocol::*;
 use super::status::TaskSnapshot;
+use robodog_device_client::core::config::DispatchMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -103,9 +106,37 @@ impl Waypoint {
     /// 巡检里它决定路径点的 `properties.type`：有作业就是 `1`（作业点），否则 `0`
     /// （途径点）；路径点的 `tasks` 由停留/拍照翻成 `[0 等待…] / [1 拍照]`
     /// （见 [`point_path_tasks`]）。
+    ///
+    /// 导航模式里它是**分段边界**：一段导航任务只停在这类航点上，客户端在这时做作业
+    /// （见 [`plan_segments`]）。
     pub fn has_on_point_work(&self) -> bool {
         self.dwell > 0 || self.wants_photo() || !self.actions.is_empty()
     }
+}
+
+/// 把「本轮要跑的点」切成若干导航任务段（导航模式 `5000 kind=2`）。
+///
+/// 为什么要分段：本体同一时刻**只允许一个导航任务**，而一条导航任务的目标点
+/// （`params.goals`）到齐就结束了——狗不会在点上等客户端做 AI / 拍照 / 录像。
+/// 所以段尾必须是「要停下来做作业」的航点（或最后一个点）；段内连续的纯导航点
+/// 合并进同一条任务的 `goals` 里，按顺序一次发给本体。
+///
+/// 与已删除的旧实现（`58538330^`）同一套规则：常见「每点都停留 / 拍照」的巡检
+/// 航线上，切出来仍是「一点一段」；纯导航点不会每点白起一条任务、白等一次 13897。
+pub(crate) fn plan_segments(points: &[Waypoint]) -> Vec<std::ops::Range<usize>> {
+    let mut segments = Vec::new();
+    let mut start = 0_usize;
+    for (index, point) in points.iter().enumerate() {
+        let last = index + 1 == points.len();
+        if point.has_on_point_work() || last {
+            segments.push(start..index + 1);
+            start = index + 1;
+        }
+    }
+    if start < points.len() {
+        segments.push(start..points.len());
+    }
+    segments
 }
 
 /// 任务结束后的去向
@@ -632,6 +663,9 @@ pub fn final_point_stall_reason(
 /// 需要拐弯的航点会被规划器判为「无有效绕障轨迹，搜索失败」。
 const YAW_LIMIT: f64 = 1.5;
 
+/// 导航任务（`kind=2`）的到点容差（米 / 弧度），取协议文档示例值。
+const NAV_GOAL_TOLERANCE: f64 = 0.25;
+
 /// 错误串里是否为「能力忙」（13897）
 pub fn is_capability_busy(error: &str) -> bool {
     error.contains(CODE_CAPABILITY_BUSY)
@@ -682,6 +716,71 @@ pub(crate) fn patrol_task_payload(
             "speed_limit": { "vx": speed_vx(plan), "vy": 0.0, "vz": YAW_LIMIT },
             "path_id": path_id
         }
+    })
+}
+
+/// 导航任务（`5000 kind=2`）载荷：一段有序目标点 + 地图 / 定位 / 速度 / 容差。
+///
+/// 字段依据协议 §2.5.1.4（`business/docs/zhihang-pro-api-v1.0.3.txt`）：
+///
+/// - `map_path`：本体上的**地图路径**（不是目录名，也不是业务地图 ID）；
+/// - `need_locate`：`true` = 载图并等定位收敛；`false` = 复用当前已加载地图的定位。
+///   派单链路已经 `ensure_localized` 过（「这张图 + 100」）才到这里，所以一律 `false`
+///   ——再让本体载一次图白花 10~30s，还会把位姿重置掉；
+/// - `map_type` / `goal_type`：必须是 `1`（2D 栅格）或 `3`（Route 路网），且两者一致；
+///   业务载荷偶尔透传 `0`，这里统一归一化（`2` 是 3D 预留，固件不支持）；
+/// - `speed_limit.vz` 是**角速度上限**：0 = 不允许转向，需要拐弯的航点会规划失败；
+/// - 没有电子围栏时**不下发** `fence_path`：空串会被固件当成非法路径（回「导航指令非法」）。
+pub(crate) fn navigation_task_payload(
+    plan: &FlightPlan,
+    points: &[Waypoint],
+    need_locate: bool,
+) -> Value {
+    let map_type = if plan.map_type == 3 { 3 } else { 1 };
+    let goals: Vec<Pose> = points.iter().map(Waypoint::pose).collect();
+    let name = match points {
+        [] => plan.task_name.clone(),
+        [only] => format!("{} · 前往 {}", plan.task_name, only.name),
+        [first, .., last] => format!(
+            "{} · {} 个航点（{} → {}）",
+            plan.task_name,
+            points.len(),
+            first.name,
+            last.name
+        ),
+    };
+    let mut params = json!({
+        "map_path": plan.resolve_map_path(robodog_device_client::core::config::DEFAULT_MAP_ROOT),
+        "need_locate": need_locate,
+        "map_type": map_type,
+        "goal_type": map_type,
+        "goals": goals,
+        "speed_limit": { "vx": speed_vx(plan), "vy": 0.0, "vz": YAW_LIMIT },
+        "goal_tolerance": {
+            "x": NAV_GOAL_TOLERANCE,
+            "y": NAV_GOAL_TOLERANCE,
+            "theta": NAV_GOAL_TOLERANCE
+        }
+    });
+    if let Some(fence) = plan
+        .fence_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        // 有围栏才带：空串会被固件当成非法路径（实测回“导航指令非法”）
+        params["fence_path"] = json!(fence);
+    }
+    json!({
+        "kind": TaskKind::Navigation.code(),
+        "name": name,
+        "schedule": 0,
+        // 协议示例就是毫秒时间戳的字符串（与巡检的本地时间字符串不同）
+        "execute_at": now_ms().to_string(),
+        "priority": 0,
+        // 导航任务不落 5010/5011 巡检记录（`record` 只对巡检有效）
+        "record": false,
+        "params": params
     })
 }
 
@@ -778,6 +877,18 @@ fn patrol_end_task(plan: &FlightPlan) -> u32 {
     }
 }
 
+/// 跑完是不是要回起点（显式「返回起点」，或闭环且没显式指定结束动作）。
+///
+/// 导航模式用它决定「最后一段路线」算不算业务终态：要回起点时它后面还会再发
+/// 一段返程导航，5009 pump 必须继续跟着（否则会提前清 `active` / 收动作）。
+fn ends_at_start(plan: &FlightPlan) -> bool {
+    match plan.end_task() {
+        EndTask::ReturnToStart => true,
+        EndTask::ReturnToCharge => false,
+        EndTask::None => !plan.end_task_explicit && plan.loop_mode == "闭环",
+    }
+}
+
 /// 官方 `execute_at` 用的是**本地时间字符串**（`YYYY-MM-DD HH:MM:SS`），不是毫秒时间戳
 fn local_timestamp() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
@@ -823,6 +934,14 @@ pub struct RouteRunner {
     skipped: Mutex<usize>,
     /// 巡检路径名前缀（本体 `nav_paths/<前缀>-<task_code>`）
     patrol_path_prefix: Mutex<String>,
+    /// 任务下发形态：巡检 `kind=4`（默认）/ 导航 `kind=2`（配置见 [`DispatchMode`]）
+    mode: Mutex<DispatchMode>,
+    /// 业务任务上下文（可选，`handlers/task.rs` 里装上）。
+    ///
+    /// 导航模式按段下发：段起点 / 是否最后一段 / 本体任务号都要在发 `5000` 前
+    /// 写给 5009 pump——它才是驱动航点作业（AI / 灯光 / 录像 / 播报 / 拍照 / 测温）
+    /// 的地方，没有这份映射就会把「段内第 0 个目标」当成「路线 P1」。
+    active: Mutex<Option<crate::task::state::Shared<Option<crate::task::state::ActiveTask>>>>,
     /// 巡检任务返充电量阈值
     min_recharge_battery: Mutex<f64>,
     /// 本体可用电量（双电池取较低那节，%）。`None` = 未知 / 坏帧 / 过期，低电守卫不据此拒发
@@ -860,6 +979,8 @@ impl RouteRunner {
             completed: Mutex::new(0),
             skipped: Mutex::new(0),
             patrol_path_prefix: Mutex::new("平台".to_string()),
+            mode: Mutex::new(DispatchMode::default()),
+            active: Mutex::new(None),
             min_recharge_battery: Mutex::new(25.0),
             battery_percent: Mutex::new(None),
             body_down,
@@ -875,6 +996,25 @@ impl RouteRunner {
         state: crate::task::state::Shared<crate::task::state::RobotState>,
     ) {
         *self.state.lock().await = Some(state);
+    }
+
+    /// 接上业务任务上下文（可选）：导航模式按段下发时，段起点 / 最后一段标记 /
+    /// 本体任务号都要实时写给 5009 pump（见 [`Self::mark_active_nav`]）。
+    pub async fn set_active(
+        &self,
+        active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>>,
+    ) {
+        *self.active.lock().await = Some(active);
+    }
+
+    /// 设定任务下发形态（巡检 `kind=4` / 导航 `kind=2`），由 `[robot] task_mode` 决定。
+    pub async fn set_mode(&self, mode: DispatchMode) {
+        *self.mode.lock().await = mode;
+    }
+
+    /// 当前下发形态
+    pub async fn mode(&self) -> DispatchMode {
+        *self.mode.lock().await
     }
 
     /// 记下「收到 task_dispatch」的时刻，收尾时在日志里给出整段下发耗时。
@@ -1047,7 +1187,55 @@ impl RouteRunner {
             .clone()
             .ok_or_else(|| "未准备执行计划".to_string())?;
         let total = *self.total.lock().await;
+        if self.mode().await.is_navigation() {
+            return self.run_navigation(&plan, total).await;
+        }
         self.run_patrol(&plan, total).await
+    }
+
+    /// 把当前导航段的参数写给 5009 pump（业务任务上下文还没建立时什么都不做）。
+    ///
+    /// `offset` 是**原始路线下标**的段起点（断点续跑已经含在里面），`final_segment`
+    /// 决定这段的终态是「这一段跑完了」还是「整个业务任务结束」。发新 `5000` 前先清掉
+    /// 旧的本体任务号：上一段终态帧可能还在 `recent_terminal_tasks` 里，留着会被当成
+    /// 当前段的状态。
+    async fn mark_active_nav(
+        &self,
+        plan: &FlightPlan,
+        offset: i64,
+        total: i64,
+        final_segment: bool,
+        return_trip: bool,
+    ) {
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        let Some(task) = guard.as_mut() else {
+            return;
+        };
+        if task.task_code != plan.task_code {
+            return;
+        }
+        task.nav_mode = true;
+        task.nav_offset = offset;
+        task.nav_total = total.max(1);
+        task.nav_final_segment = final_segment;
+        task.nav_return_trip = return_trip;
+        task.nav_task_id = None;
+    }
+
+    /// 把新的本体任务号绑到业务任务上下文（5009 跟随的前提，见 `state::bind_nav_task`）。
+    async fn bind_active_nav_task(&self, plan: &FlightPlan, task_id: &str) {
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        if let Some(task) = guard.as_mut()
+            && task.task_code == plan.task_code
+        {
+            task.nav_task_id = Some(task_id.to_string());
+        }
     }
 
     /// 起步卡住时补一对 `5004` → `5006`：等价现场人工在平台上点「暂停 → 继续」。
@@ -1072,6 +1260,473 @@ impl RouteRunner {
         {
             Ok(_) => info!("起步卡住：已发 5006 恢复 {task_id}，等本体重新驱动底盘"),
             Err(e) => warn!("起步卡住，恢复（5006）没送出去: {e}"),
+        }
+    }
+
+    /// 导航模式（`5000 kind=2`）执行整条航线：按段下发有序目标点，到点作业由 5009 pump 驱动。
+    ///
+    /// 与巡检的三点区别：
+    /// 1. 不需要 `4024/4028`（坐标直接写在 `params.goals` 里）；
+    /// 2. 一条导航任务到齐目标点就结束，所以只有「段尾」的点能停住做作业；段与段之间
+    ///    由客户端在这里按停留时长压节奏（`hold_at_point`）；
+    /// 3. 返程不再由本体的 `end_task` 处理：返充走 `5014`，返起点再发一段单目标导航
+    ///    （`nav_return_trip` 让 pump 不把起点航点的作业重跑一遍）。
+    async fn run_navigation(
+        &self,
+        plan: &FlightPlan,
+        total: usize,
+    ) -> Result<ExecutionOutcome, String> {
+        // 断点续跑：只跑断点之后的航点，`offset` 是它们到原始下标的偏移。
+        let Some(offset) = plan.resume_offset() else {
+            return Ok(self
+                .outcome(
+                    false,
+                    format!(
+                        "断点位置 P{} 超出航点数（共 {total} 个）：请从起点重跑",
+                        plan.start_index + 1
+                    ),
+                    total,
+                )
+                .await);
+        };
+        let points: Vec<Waypoint> = plan.waypoints.iter().skip(offset).cloned().collect();
+        if points.is_empty() {
+            return Ok(self.outcome(false, "航线没有航点".to_string(), total).await);
+        }
+        if offset > 0 {
+            info!(
+                "断点续跑（导航模式）：跳过前 {offset} 个航点，从 P{} 开始（本轮 {} 个点，共 {total} 个）",
+                offset + 1,
+                points.len()
+            );
+        }
+
+        // 低电守卫 / 断链守卫与巡检完全一致（理由见 `run_patrol`）
+        let threshold = *self.min_recharge_battery.lock().await;
+        let battery = *self.battery_percent.lock().await;
+        match low_battery_check(battery, threshold) {
+            LowBattery::Reject(message) => {
+                warn!("导航任务拒绝下发: {message}");
+                return Ok(self.outcome(false, message, total).await);
+            }
+            LowBattery::Unknown => warn!(
+                "导航任务 {}：本体可用电量未知（坏帧 / 过期），跳过低电守卫，\
+                 由本体 min_recharge_battery 兜底",
+                plan.task_code
+            ),
+            LowBattery::Pass => {}
+        }
+        if self.body_link_lost() {
+            warn!("导航任务 {} 拒绝下发: 本体链路已断", plan.task_code);
+            return Err(BODY_LINK_LOST.to_string());
+        }
+
+        // `4044/5000` 都在 4000~5999 非白名单区间，没控制权网关不转发。
+        // 定位与导航模式由派单链路（`body::locate::ensure_localized`）先做好，
+        // 这里**不再**补 `1302 cmd=62`（切模式会重置刚收敛的定位，见 `run_patrol`）。
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+        }
+        self.apply_avoid_level(plan.avoid_level).await;
+
+        let segments = plan_segments(&points);
+        // 结束后是不是要回起点（显式「返回起点」或闭环兜底）。
+        // ⚠️ 不管要不要返程，**路线各段的终态都不是业务终态**：段尾航点还要按
+        // dwell / recordSeconds 停住做作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温），
+        // 提前当终态处理会把它们当场收掉。业务终态统一由 runner 收尾上报
+        // （handler 里 `report_progress(已完成/异常)` + `finish_*` 收口）；
+        // 只有返程段（`navigate_back_to_start`）才标 `final=true`。
+        let return_to_start = ends_at_start(plan);
+        info!(
+            "航线执行计划（导航模式 5000 kind=2）: {} 个航点 → {} 段导航任务\
+             （本体同一时刻只允许一个导航任务）{}",
+            points.len(),
+            segments.len(),
+            if return_to_start {
+                "，结束后返回起点"
+            } else {
+                ""
+            }
+        );
+        // 先标成导航模式：第一段的 5000 之前 pump 就可能收到帧
+        self.mark_active_nav(plan, offset as i64, total as i64, false, false)
+            .await;
+
+        for (seg_index, range) in segments.iter().enumerate() {
+            self.wait_while_paused().await;
+            if self.is_cancelled() {
+                return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+            }
+            if self.body_link_lost() {
+                return Err(BODY_LINK_LOST.to_string());
+            }
+            let seg_points = &points[range.clone()];
+            let absolute_start = offset + range.start;
+            // 派单链路已经 `ensure_localized`（「这张图 + 100」）才走到这里：
+            // 再让本体载一次图白花 10~30s、还会重置位姿，所以 `need_locate=false`。
+            // `final_segment=false`：路线段的终态只代表「这一段跑完了」，后面还有段尾作业，
+            // 或者还要返程。
+            self.mark_active_nav(plan, absolute_start as i64, total as i64, false, false)
+                .await;
+            info!(
+                "执行导航段 {}/{}: 第 {}-{} 点（{} 个目标，need_locate=false）",
+                seg_index + 1,
+                segments.len(),
+                range.start + offset + 1,
+                range.end + offset,
+                seg_points.len(),
+            );
+            match self
+                .run_navigation_segment(plan, seg_points, absolute_start, total)
+                .await
+            {
+                Ok(()) => {
+                    *self.completed.lock().await = offset + range.end;
+                    if self.is_cancelled() {
+                        return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+                    }
+                    // 段尾有作业：狗已停在点上（导航任务结束），按停留 / 录像时长
+                    // 压住节奏；pump 在这段时间里跑 AI / 拍照 / 录像 / 播报 / 灯光 / 测温。
+                    // 下一段一开（`navigation.navigating`）或 runner 收尾时才收口。
+                    if let Some(last) = seg_points.last() {
+                        self.hold_at_point(last).await;
+                        if self.is_cancelled() {
+                            return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.abort_task().await;
+                    if self.is_cancelled() {
+                        return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+                    }
+                    let failed = seg_points.last();
+                    let name = failed.map(|point| point.name.as_str()).unwrap_or("");
+                    return Ok(self
+                        .outcome(
+                            false,
+                            format!(
+                                "航点 {name} 执行失败: {e}（导航模式 5000 kind=2，第 {}/{} 点起 {} 个目标）",
+                                range.start + offset + 1,
+                                total,
+                                seg_points.len()
+                            ),
+                            total,
+                        )
+                        .await);
+                }
+            }
+        }
+
+        if self.is_cancelled() {
+            return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+        }
+
+        // 结束动作：导航模式没有本体的 `end_task`，返程由客户端再发一段导航任务。
+        match plan.end_task() {
+            EndTask::ReturnToCharge => {
+                info!("航线结束（导航模式），返回充电点");
+                // 5014 的 `map_id` 是本体目录名，不是业务地图 ID
+                if let Err(e) = self
+                    .client
+                    .call(
+                        T_RETURN_TO_CHARGE,
+                        json!({ "map_id": plan.robot_map_dir() }),
+                    )
+                    .await
+                {
+                    warn!("返回充电点失败: {e}");
+                }
+            }
+            EndTask::ReturnToStart => {
+                self.navigate_back_to_start(plan, &plan.waypoints, total, offset)
+                    .await?;
+            }
+            // 闭环且没有显式结束动作：与巡检 `end_task=1` 的兑底一致，回起点。
+            EndTask::None if return_to_start => {
+                self.navigate_back_to_start(plan, &plan.waypoints, total, offset)
+                    .await?;
+            }
+            EndTask::None => info!("航线结束（导航模式），原地待命"),
+        }
+
+        *self.nav_task_id.lock().await = None;
+        Ok(self
+            .outcome(true, "巡检完成（导航模式）".to_string(), total)
+            .await)
+    }
+
+    /// 返起点：再发一段单目标导航任务。
+    ///
+    /// 进度/上报仍按「最后一个航点」算（`nav_total` 做分母），并打上 `nav_return_trip`：
+    /// 位姿、里程都还在，但**不能再跑一遍起点航点的作业**（AI / 拍照 / 录像 / 播报 /
+    /// 灯光 / 测温）——巡检路线返程也一样不重跑作业。
+    async fn navigate_back_to_start(
+        &self,
+        plan: &FlightPlan,
+        route_points: &[Waypoint],
+        total: usize,
+        offset: usize,
+    ) -> Result<(), String> {
+        let Some(first) = route_points.first().cloned() else {
+            return Ok(());
+        };
+        info!("航线结束（导航模式），返回起点 {}", first.name);
+        let last_index = (total.saturating_sub(1)) as i64;
+        self.mark_active_nav(plan, last_index, total as i64, true, true)
+            .await;
+        match self
+            .run_navigation_segment(plan, std::slice::from_ref(&first), offset, total)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.abort_task().await;
+                // 返程失败不改任务结论：航点都跑完了，只是没回起点（与巡检
+                // `end_task=1` 失败一致），只记日志、留给平台看进度。
+                warn!("返回起点失败（不影响已完成航点的结论）: {e}");
+                Ok(())
+            }
+        }
+    }
+
+    /// 段尾停留：把「停留时长」与「录像时长」里更长的那个等完（与巡检路径点的
+    /// `tasks` 展开同一口径：`dwell` 与 `recordSeconds` 取大）。
+    async fn hold_at_point(&self, point: &Waypoint) {
+        let dwell = point.dwell.max(0) as u64;
+        let record = point.record_seconds().map(u64::from).unwrap_or(0);
+        let hold = dwell.max(record);
+        if hold == 0 {
+            return;
+        }
+        info!(
+            "导航段尾 {}：停留 {}s（dwell={dwell}s，录像={record}s），到点作业在这一段里完成",
+            point.name, hold
+        );
+        self.sleep_checked(Duration::from_secs(hold)).await;
+    }
+
+    /// 下发一段导航任务（`5000 kind=2`）并跟到终态。
+    ///
+    /// `absolute_start` 是本段第一个目标点对应的**原始路线下标**（进度用），
+    /// `total` 是整条路线的点数。
+    async fn run_navigation_segment(
+        &self,
+        plan: &FlightPlan,
+        points: &[Waypoint],
+        absolute_start: usize,
+        total: usize,
+    ) -> Result<(), String> {
+        let data = navigation_task_payload(plan, points, false);
+        debug!(
+            "5000 kind=2 载荷（第 {} 点起 {} 个目标，路线共 {total} 个）: {data}",
+            absolute_start + 1,
+            points.len()
+        );
+        let round_points = points.len().max(1);
+        let budget = Duration::from_secs(patrol_timeout_secs(points, speed_vx(plan), round_points));
+        let mut busy_waits = 0_u32;
+        loop {
+            if self.is_cancelled() {
+                return Err("任务已取消".to_string());
+            }
+            if self.body_link_lost() {
+                return Err(BODY_LINK_LOST.to_string());
+            }
+            self.wait_body_idle(IDLE_WAIT).await;
+            let error = match self
+                .create_navigation_task(plan, &data, absolute_start, total, budget)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(e) => e,
+            };
+            if self.is_cancelled() {
+                return Err("任务已取消".to_string());
+            }
+            self.abort_task().await;
+            if is_capability_busy(&error) {
+                busy_waits += 1;
+                if busy_waits > BUSY_RETRIES {
+                    return Err(format!(
+                        "导航任务失败: {error}（本体上仍有未结束的任务，请先取消或重启本体）"
+                    ));
+                }
+                warn!(
+                    "本体能力忙（13897），{}s 后重试 {busy_waits}/{BUSY_RETRIES}",
+                    BUSY_BACKOFF.as_secs()
+                );
+                tokio::time::sleep(BUSY_BACKOFF).await;
+                // 与巡检同理：第一次只补控制权（切模式会重置刚收敛的定位），
+                // 连续 2 次以上才怀疑本体停在通用模式。
+                if busy_waits == 1 {
+                    if let Err(e) = self.client.ensure_control().await {
+                        warn!("重试前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+                    }
+                } else if let Err(e) = super::teleop::enter_navigation_mode(&self.client).await {
+                    warn!("连续能力忙，重试前切导航模式失败: {e}");
+                }
+                continue;
+            }
+            return Err(format!(
+                "导航任务失败: {error}（map={} 目标 {} 个，第 {} 点起）",
+                plan.robot_map_dir(),
+                points.len(),
+                absolute_start + 1
+            ));
+        }
+    }
+
+    /// 下发一次 `5000 kind=2` 并跟到终态。
+    ///
+    /// 进度取 `5009 detail.last_arrived_goal.index`（段内 0 基，加回段起点才是路线下标）；
+    /// 导航的终态只是「这一段跑完了」，业务任务是否结束由外层继续发下一段决定。
+    async fn create_navigation_task(
+        &self,
+        plan: &FlightPlan,
+        data: &Value,
+        absolute_start: usize,
+        total: usize,
+        budget: Duration,
+    ) -> Result<(), String> {
+        let mut rx = self.client.subscribe();
+        let reply = self.client.call(T_TASK_CREATE, data.clone()).await?;
+        debug!("5001 应答（导航）: {reply}");
+        let task_id = reply
+            .get("task_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if task_id.is_empty() {
+            return Err("导航任务未返回 task_id".to_string());
+        }
+        *self.nav_task_id.lock().await = Some(task_id.clone());
+        // 5009 跟随（航点作业 / 段终态判定）要先有本体任务号
+        self.bind_active_nav_task(plan, &task_id).await;
+        info!(
+            "导航任务已受理: {task_id}（第 {} 点起，路线共 {total} 个航点）",
+            absolute_start + 1
+        );
+        if let Some(elapsed) = self.dispatch_elapsed_ms().await {
+            info!(
+                "任务下发耗时：收到 task_dispatch → 本体受理 5000 共 {elapsed}ms（含等本体空闲）"
+            );
+        }
+
+        let deadline = tokio::time::Instant::now() + budget;
+        let accepted_at = tokio::time::Instant::now();
+        let mut started = false;
+        let mut gate = super::status::SeqGate::default();
+        loop {
+            if self.is_cancelled() {
+                return Err("任务已取消".to_string());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(format!(
+                    "导航任务超时（本轮 {} 个目标，超时预算 {}s）",
+                    total.saturating_sub(absolute_start).max(1),
+                    budget.as_secs()
+                ));
+            }
+            let mut down = self.body_down.clone();
+            let env = tokio::select! {
+                () = wait_link_down(&mut down) => return Err(BODY_LINK_LOST.to_string()),
+                result = tokio::time::timeout(remaining, rx.recv()) => match result {
+                    Ok(Ok(env)) => env,
+                    Ok(Err(_)) => return Err("推送通道关闭".to_string()),
+                    Err(_) => {
+                        return Err(format!(
+                            "导航任务超时（本轮 {} 个目标，超时预算 {}s）",
+                            total.saturating_sub(absolute_start).max(1),
+                            budget.as_secs()
+                        ));
+                    }
+                },
+            };
+            if env.head.msg_type != T_TASK_STATUS {
+                continue;
+            }
+            let Some(frame) = super::status::StatusFrame::parse(&env.data) else {
+                continue;
+            };
+            let gate_result = gate.accept(&frame);
+            if !gate_result.accepted {
+                continue;
+            }
+            if gate_result.boot_changed {
+                return Err("算法节点重启（boot_id 变化），本体任务已失效".to_string());
+            }
+            let Some(task) = frame.task_for(&task_id) else {
+                continue;
+            };
+            // 起步看门狗（精简版）：已受理但一直停在排队 / 载图定位，就当场给结论，
+            // 不要对着一条没开始的任务等到 180s/点 的段预算用完（巡检那边会补
+            // 5004→5006，导航段干脆直接报，减少与本体状态机的互相干扰）。
+            let starting = task.lifecycle == "pending" || task.stage == "navigation.localizing";
+            if starting && !started {
+                let waited = accepted_at.elapsed();
+                if waited >= START_STALL_TIMEOUT {
+                    return Err(format!(
+                        "本体受理了导航任务但 {}s 都没开始执行（lifecycle={} stage={} \
+                         task_state={}）：确认本体不在通用（手动）模式、没有残留任务/遥控器抢权",
+                        waited.as_secs(),
+                        task.lifecycle,
+                        task.stage,
+                        frame.robot_task_state
+                    ));
+                }
+            } else if !started {
+                started = true;
+                info!(
+                    "导航段起步：本体开始执行（{}，受理后 {}ms）",
+                    task.stage,
+                    accepted_at.elapsed().as_millis()
+                );
+            }
+            if let Some(index) = task.detail_index.filter(|index| *index >= 0) {
+                let done = absolute_start.saturating_add(index as usize + 1);
+                let mut completed = self.completed.lock().await;
+                if done > *completed && done <= total {
+                    *completed = done;
+                }
+            }
+            if task.is_terminal() {
+                let result = terminal_result(task);
+                let result = match result {
+                    Err(error) if is_cancel_failure(&error) => Err(error),
+                    Err(error) if is_localization_failure(&error) => {
+                        Err(format!("定位失效：{error}"))
+                    }
+                    Err(error) => {
+                        let faults = self
+                            .client
+                            .recent_fault_codes(LOCALIZATION_FAULT_WINDOW)
+                            .await;
+                        Err(describe_terminal_failure(&error, &faults))
+                    }
+                    ok => ok,
+                };
+                if result.is_ok() {
+                    *self.nav_task_id.lock().await = None;
+                }
+                return result;
+            }
+        }
+    }
+
+    /// 暂停时原地等（业务侧点「暂停」= 客户端作业暂停 + 5004 暂停本体任务）
+    async fn wait_while_paused(&self) {
+        while self.paused.load(Ordering::SeqCst) && !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// 分片 sleep：取消后尽快退出（不要睡满 300 s 的录像/停留）
+    async fn sleep_checked(&self, duration: Duration) {
+        let deadline = tokio::time::Instant::now() + duration;
+        while tokio::time::Instant::now() < deadline && !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
@@ -2676,5 +3331,162 @@ mod tests {
             log.iter().filter(|event| *event == "5000:4").count() >= 2,
             "应该有一次 5000 被 13897 拒、重试后再发一次：{log:?}"
         );
+    }
+
+    /// 导航模式分段：只在「到点要做作业」的航点（或最后一个点）切段。
+    #[test]
+    fn navigation_segments_break_at_work_points() {
+        let mut points = vec![
+            point("A", 0.0),
+            point("B", 1.0),
+            point("C", 2.0),
+            point("D", 3.0),
+        ];
+        // 全都只有纯导航 → 一条任务跑完
+        assert_eq!(plan_segments(&points), vec![0..4]);
+
+        // B 停留 / C 拍照 → 切成 A-B（B 停作业）、C、D 三段
+        points[1].dwell = 5;
+        points[2].actions.push(WaypointAction {
+            action_type: "可见光拍照".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(plan_segments(&points), vec![0..2, 2..3, 3..4]);
+    }
+
+    /// 导航载荷严格按协议 §2.5.1.4：`kind=2` + 有序 `goals` + `map_type/goal_type` 一致。
+    #[test]
+    fn navigation_payload_matches_protocol() {
+        let mut p = plan("往返");
+        p.map_path = "/ota/alg_data/map/history_map/M".to_string();
+        p.road_network = true;
+        // 服务端可能透传 0（SDK 的 kGrid）：导航协议只认 1/3，必须归一化
+        p.map_type = 0;
+        let points = p.waypoints.clone();
+        let data = navigation_task_payload(&p, &points, false);
+
+        assert_eq!(data["kind"], TaskKind::Navigation.code());
+        assert_eq!(data["record"], false);
+        let params = &data["params"];
+        assert_eq!(params["map_path"], "/ota/alg_data/map/history_map/M");
+        assert_eq!(params["need_locate"], false);
+        assert_eq!(params["map_type"], 1, "0 要归一化成 2D 栅格的 1");
+        assert_eq!(params["goal_type"], 1, "goal_type 必须与 map_type 一致");
+        assert_eq!(params["goals"].as_array().map(Vec::len), Some(3));
+        assert_eq!(params["goals"][1]["position"]["x"], 1.0);
+        assert!(
+            params.get("fence_path").is_none(),
+            "没配置围栏就不能带 fence_path（空串会被固件当成非法路径）"
+        );
+
+        // 路网地图 → 3/3；有围栏才带 fence_path
+        p.map_type = 3;
+        p.fence_path = Some("/ota/alg_data/map/fence.geojson".to_string());
+        let data = navigation_task_payload(&p, &points, true);
+        assert_eq!(data["params"]["map_type"], 3);
+        assert_eq!(data["params"]["goal_type"], 3);
+        assert_eq!(data["params"]["need_locate"], true);
+        assert_eq!(
+            data["params"]["fence_path"],
+            "/ota/alg_data/map/fence.geojson"
+        );
+    }
+
+    /// 导航模式真跑一遍（假本体）：按段下发 `5000 kind=2`、不写本体路径、进度按整条路线算。
+    #[tokio::test]
+    async fn navigation_mode_runs_one_task_per_segment() {
+        let (host, events) =
+            crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+                .await
+                .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+
+        // 把业务任务上下文接上：导航模式按段写段起点 / 最后一段标记
+        let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+            Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+                task_code: "TK-1".to_string(),
+                ..Default::default()
+            })));
+        runner.set_active(active.clone()).await;
+
+        let mut p = plan("往返");
+        p.end_task = "原地".to_string();
+        // P2 停留 1s → 第一段停在 P2，第二段跑 P3
+        p.waypoints[1].dwell = 1;
+        runner.prepare(p).await;
+        let out = runner.run().await.expect("导航模式应该能跑完");
+
+        assert!(out.success, "导航模式应该成功: {}", out.message);
+        assert_eq!(out.completed_points, 3);
+        let log = events.lock().await.clone();
+        assert_eq!(
+            log.iter().filter(|event| *event == "5000:2").count(),
+            2,
+            "P2 有停留 → 切成两段导航任务：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "4024" || event == "4028"),
+            "导航模式不需要写本体 nav_paths：{log:?}"
+        );
+
+        let guard = active.lock().await;
+        let task = guard.as_ref().expect("业务上下文还在");
+        assert!(task.nav_mode);
+        assert_eq!(task.nav_total, 3);
+        assert_eq!(task.nav_offset, 2, "最后一段从 P3（下标 2）开始");
+        assert!(
+            !task.nav_final_segment,
+            "路线段的终态不是业务终态（段尾还要停住做作业）"
+        );
+        assert!(!task.nav_return_trip);
+    }
+
+    /// 导航模式的「返回起点」：最后一段路线**不算**业务终态（active 留着），
+    /// 返程另发一段单目标导航，并打上 `nav_return_trip`（不重跑起点作业）。
+    #[tokio::test]
+    async fn navigation_mode_returns_to_start_as_a_separate_segment() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+            Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+                task_code: "TK-1".to_string(),
+                ..Default::default()
+            })));
+        runner.set_active(active.clone()).await;
+
+        let mut p = plan("往返");
+        p.end_task = "返回起点".to_string();
+        runner.prepare(p).await;
+        let out = runner.run().await.expect("导航模式应该能跑完");
+        assert!(out.success, "导航模式应该成功: {}", out.message);
+        assert_eq!(out.completed_points, 3);
+
+        let log = events.lock().await.clone();
+        assert_eq!(
+            log.iter().filter(|event| *event == "5000:2").count(),
+            2,
+            "整条路线一段 + 返程一段：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| *event == "5014"),
+            "返回起点不该走 5014（那是返充）：{log:?}"
+        );
+
+        let guard = active.lock().await;
+        let task = guard.as_ref().expect("返程结束前 active 不能被业务终态清掉");
+        assert!(task.nav_return_trip, "返程段不能重跑起点航点的作业");
+        assert!(task.nav_final_segment);
+        assert_eq!(task.nav_offset, 2, "返程期间进度保持在最后一个航点");
     }
 }

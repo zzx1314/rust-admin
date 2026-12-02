@@ -612,32 +612,65 @@ pub(crate) async fn handle_status_frame(
     }
 
     // 断点续跑：本体路径里只有断点之后的航点，`detail_index` 是**本轮**下标；
+    // 导航模式（`5000 kind=2`）更细一层：每段是一条独立任务，`detail_index` 是**段内**下标。
     // 本地动作表（AI / 灯光 / 录像 / 播报 / 拍照）与平台侧的 `routeData.points` 都是
-    // **原始**下标，这里加回偏移。不加的话续跑那一轮会把 P4 当成 P1——
+    // **原始**下标，这里按 `ActiveTask::route_index` 加回偏移（导航用段起点，
+    // 巡检用断点偏移）。不加的话「段内第 0 个目标」会被当成路线 P1——
     // 该拍照的点没拍、该识别的点跑了别的动作表。
-    let start_index = active
-        .lock()
-        .await
-        .as_ref()
-        .map(|task| task.start_index)
-        .unwrap_or(0);
-    let index = task.detail_index.map(|index| index + start_index);
+    let (start_index, nav_mode, nav_final_segment, nav_return_trip, nav_total, index) = {
+        let guard = active.lock().await;
+        match guard.as_ref() {
+            Some(active_task) => (
+                active_task.start_index,
+                active_task.nav_mode,
+                active_task.nav_final_segment,
+                active_task.nav_return_trip,
+                active_task.nav_total,
+                // 导航模式下 `detail_index` 可能在第一个目标到达前为空（段首 / 返程刚起步）：
+                // 这时当前位置就是段起点（返程段 = 最后一个航点），用它保证
+                // 「离开航点」这一帧能查到航段（含 returnLeg）的动作表。
+                match task.detail_index {
+                    Some(index) => Some(active_task.route_index(index)),
+                    None if active_task.nav_mode => Some(active_task.nav_offset),
+                    None => None,
+                },
+            ),
+            None => (0, false, true, false, 0, task.detail_index),
+        }
+    };
+    // 导航模式的「中间段」终态：这一段跑完了，但业务任务还在继续（后面还有段）。
+    // 5009 里这时只是本段任务的 `navigation.succeeded/failed`，不能当业务终态处理——
+    // 否则会提前关 AI 窗口 / 收灯 / 停录像回传，平台也会把任务翻成「已完成」。
+    let segment_end = nav_mode && task.is_terminal() && !nav_final_segment;
     {
         let mut guard = active.lock().await;
         if let Some(a) = guard.as_mut() {
-            a.nav_task_id = Some(task.task_id.clone());
+            // 导航模式的本体任务号由 runner 按段写（`mark_active_nav` / `bind_active_nav_task`），
+            // pump 不去改：段与段之间旧任务的终态帧还在 `recent_terminal_tasks` 里，
+            // 拿它覆盖会把 5009 的跟随绑回上一段。
+            if !a.nav_mode {
+                a.nav_task_id = Some(task.task_id.clone());
+            }
             a.stage = Some(task.stage.clone());
             a.point_index = index;
         }
     }
 
     // 阶段 → 业务状态
-    let (status, message) = classify_stage(&task);
+    let (status, message) = if segment_end {
+        ("执行中", "航段完成".to_string())
+    } else {
+        classify_stage(&task)
+    };
     // 断点续跑时本体的百分比只覆盖**本轮**（切片后的）航点，直接上报会让进度条
     // 在「已完成 3/10 = 30%」和「本轮第 1/7 = 14%」之间来回跳。按偏移换算成
     // 整条路线的百分比，与 5s 定时摘要（`progress_pct(done, total)`）同一口径。
+    // 导航模式同理：分母是整条路线（`nav_total`），不能拿段内 `detail_total`。
     let progress = match (index, task.detail_total) {
-        (Some(absolute), Some(round_total)) if start_index > 0 && round_total > 0 => {
+        (Some(absolute), _) if nav_mode && nav_total > 0 => {
+            ((absolute + 1) * 100 / nav_total).clamp(0, 100)
+        }
+        (Some(absolute), Some(round_total)) if !nav_mode && start_index > 0 && round_total > 0 => {
             let total = round_total + start_index;
             ((absolute + 1) * 100 / total).clamp(0, 100)
         }
@@ -671,7 +704,14 @@ pub(crate) async fn handle_status_frame(
         point_index: index,
         waypoint_index: index,
         message: Some(message),
-        stage: Some(task.stage.clone()),
+        // 段终态在平台看来仍是「停在段尾航点」：`navigation.goal_arrived` 是
+        // `is_point_stage`，平台据此保留 AI 窗口，等下一段起步（`navigation.navigating`）
+        // 再收口；报 `navigation.succeeded` 会让它当场把窗口关掉（数量结论还没出）。
+        stage: Some(if segment_end {
+            "navigation.goal_arrived".to_string()
+        } else {
+            task.stage.clone()
+        }),
         robot_task_id: Some(task.task_id.clone()),
         total_points: None,
         failure_kind,
@@ -684,7 +724,12 @@ pub(crate) async fn handle_status_frame(
     // 与服务端版本同一条规则（`patrol.point_arrived` / `patrol.waiting` + 该点有 AI 动作），
     // 只是把「谁去调 Agent」从公网平台换成了同机的客户端。
     // 识别失败只打日志，绝不影响巡检本身。
-    if task.is_terminal() {
+    if segment_end {
+        // 导航模式路线段的终态：狗正停在段尾航点上，客户端还在压节奏
+        // （`RouteRunner::hold_at_point`）—— AI / 录像 / 播报 / 灯光 / 拍照都要继续。
+        // 下一段一开（`navigation.navigating`）才走「离开航点」收口；
+        // 业务终态由 runner 收尾上报（handler 里 finish_* 收口）。
+    } else if task.is_terminal() {
         ai.stop("任务终态").await;
         // 任务跑完了（成功 / 失败 / 取消都一样）：整个计划的板端存证都没用了。
         // 只靠「推过图就删这个航点」（`ai_cleanup`）清不干净——数量任务的检出不建单
@@ -737,6 +782,12 @@ pub(crate) async fn handle_status_frame(
             });
         }
         if is_arrival_stage(&task.stage) {
+            if nav_return_trip {
+                // 返程到达起点：位姿 / 进度照报，但**起点航点的作业不重跑**
+                // （与巡检 `end_task=1` 一致）。返程段自己的动作（returnLeg 的 AI /
+                // 录像 / 播报 / 灯光）在「离开航点」那一帧已经开了，这里不再动。
+                return None;
+            }
             let current = active.lock().await.clone();
             if let (Some(current), Some(index)) = (current, index) {
                 // 语音播报**必须排在到点分支的最前面**（2026-11-25 现场：狗在 P3 停住
@@ -790,7 +841,9 @@ pub(crate) async fn handle_status_frame(
                     // 这个点没有 AI 动作：上一个点的窗口别继续跑（画面已经变了）
                     None => ai.stop("到达无 AI 动作的航点").await,
                 }
-                if task.stage == "patrol.waiting" {
+                if task.stage == "patrol.waiting" || task.stage == "navigation.goal_arrived" {
+                    // 导航模式没有 `patrol.waiting`：`navigation.goal_arrived` 就表示
+                    // 已经到了目标点且停稳（段尾航点会一直停到下一段下发），可以直接开始计数。
                     ai.mark_settled(&current.task_code, index).await;
                 }
                 // 航点拍照：这个点配了「可见光拍照」就抓一张（同步等：狗可能马上就走）
@@ -907,7 +960,7 @@ pub(crate) async fn handle_status_frame(
         .await;
     }
 
-    // 终态：清空占用
+    // 终态：清空占用（导航中间段不算业务终态，只把导航能力还给下一段）
     if task.is_terminal() {
         // 现场对账最重要的一行：终态时本体到底把导航能力放掉了没有。
         // `task_state` 不是 idle 就是「本体还占着任务/SDK 控制」——下一单 5000 会回
@@ -920,6 +973,26 @@ pub(crate) async fn handle_status_frame(
                 st.robot_mode.clone(),
             )
         };
+        if segment_end {
+            // 中间段：**不能**清 `active`（业务任务还在跑，5009 还要继续跟随），
+            // 但本体能力要还给下一段（下一段 5000 前 runner 也会等 idle）。
+            info!(
+                "导航分段完成: {}（本段 task_state={}，业务任务继续）",
+                task.task_id,
+                if body.0.is_empty() {
+                    "—"
+                } else {
+                    body.0.as_str()
+                }
+            );
+            if !body.0.is_empty() && body.0 != "idle" {
+                return Some(TerminalCleanup {
+                    task_id: task.task_id.clone(),
+                    task_state: body.0.clone(),
+                });
+            }
+            return None;
+        }
         let mut guard = active.lock().await;
         if let Some(a) = guard.as_ref() {
             info!(
@@ -993,6 +1066,9 @@ pub(crate) fn classify_stage(task: &TaskSnapshot) -> (&'static str, String) {
         "mapping.saving" => "地图保存中".to_string(),
         "navigation.localizing" => "定位中".to_string(),
         "navigation.navigating" | "patrol.navigating" => "前往航点".to_string(),
+        "navigation.goal_arrived" => "已到达航点".to_string(),
+        "navigation.settling" => "到达后收尾中".to_string(),
+        "navigation.paused" => "任务已暂停".to_string(),
         "patrol.point_arrived" => "已到达航点".to_string(),
         "patrol.waiting" => "航点停留".to_string(),
         "patrol.photographing" => "拍照采集".to_string(),
@@ -1472,6 +1548,92 @@ mod tests {
             Some(Some(4)),
             "本地动作表（AI / 灯光 / 拍照 / 播报）也按原始下标查"
         );
+    }
+
+    /// 导航模式（`5000 kind=2`）的中间段终态只是「这一段跑完了」：
+    /// 要上报「执行中」、保留业务上下文、把阶段报成「停在段尾航点」让平台保留 AI 窗口。
+    /// 当成业务终态会让后面几段根本没人跟（5009 不再跟随），平台也会提前通知「已完成」。
+    #[tokio::test]
+    async fn navigation_segment_terminal_keeps_the_task_running() {
+        let mut task = active_task("TK-1", Some("nav-1"));
+        task.nav_mode = true;
+        // 这一段的起点是路线 P3（下标 2），整条路线 5 个点
+        task.nav_offset = 2;
+        task.nav_total = 5;
+        task.nav_final_segment = false;
+        let mut h = Harness::new(task);
+
+        // 段内第 1 个目标到达后本段结束（success）= 路线 P3
+        let mut nav = task_at("nav-1", "success", "navigation.succeeded", 0);
+        nav["type"] = json!("navigation");
+        h.feed(&frame(nav, Value::Null, json!([]))).await;
+
+        let sent = h.drain_progress();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0]["status"], "执行中",
+            "中间段终态不是业务终态，不能报已完成: {sent:?}"
+        );
+        assert_eq!(sent[0]["waypointIndex"], json!(2), "段内 0 + 段起点 2");
+        assert_eq!(sent[0]["progress"], json!(60), "(2+1)/5，按整条路线算");
+        assert_eq!(
+            sent[0]["stage"], "navigation.goal_arrived",
+            "平台据此保留 AI 窗口（报 succeeded 会当场关掉，数量结论就没了）"
+        );
+        let guard = h.active.lock().await;
+        let active = guard.as_ref().expect("业务上下文不能清：后面还有几段要跑");
+        assert_eq!(active.nav_task_id.as_deref(), Some("nav-1"));
+    }
+
+    /// 最后一段的终态才是业务终态：照常报「已完成」并清掉上下文。
+    #[tokio::test]
+    async fn navigation_final_segment_terminal_finishes_the_task() {
+        let mut task = active_task("TK-1", Some("nav-9"));
+        task.nav_mode = true;
+        task.nav_offset = 4;
+        task.nav_total = 5;
+        task.nav_final_segment = true;
+        let mut h = Harness::new(task);
+
+        let mut nav = task_at("nav-9", "success", "navigation.succeeded", 0);
+        nav["type"] = json!("navigation");
+        h.feed(&frame(nav, Value::Null, json!([]))).await;
+
+        let sent = h.drain_progress();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["status"], "已完成");
+        assert_eq!(sent[0]["progress"], json!(100));
+        assert!(
+            h.active.lock().await.is_none(),
+            "最后一段结束后业务上下文要清掉"
+        );
+    }
+
+    /// 导航任务刚起步、还没到第一个目标时 `detail` 里没有 `last_arrived_goal`：
+    /// 当前位置就是**段起点**（返程段 = 最后一个航点），不能报成空下标——
+    /// 否则「离开航点」查不到航段动作表（returnLeg 的 AI / 录像 / 播报 / 灯光全不生效）。
+    #[tokio::test]
+    async fn navigation_navigating_without_a_goal_uses_the_segment_start_index() {
+        let mut active = active_task("TK-1", Some("nav-1"));
+        active.nav_mode = true;
+        active.nav_offset = 3;
+        active.nav_total = 5;
+        active.nav_final_segment = false;
+        let mut h = Harness::new(active);
+
+        h.feed(&frame(
+            task("nav-1", "navigation", "running", "navigation.navigating"),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+
+        let sent = h.drain_progress();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(sent[0]["status"], "执行中");
+        assert_eq!(sent[0]["waypointIndex"], json!(3));
+        assert_eq!(sent[0]["pointIndex"], json!(3));
+        assert_eq!(sent[0]["progress"], json!(80), "(3+1)/5");
     }
 
     /// `pending_task` 是「已受理、等旧任务停稳 / 释放资源」：必须能跟随、能上报，

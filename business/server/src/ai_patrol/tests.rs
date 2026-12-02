@@ -96,7 +96,10 @@ fn ai_cameras_are_parsed_from_the_action() {
 
     // 脏数据不能把帧率摊薄：超过 5 路按顺序截断
     let many = (0..8).map(|i| format!("c{i}")).collect::<Vec<_>>();
-    assert_eq!(parse_cameras(Some(&json!(many)), None).len(), MAX_AI_CAMERAS);
+    assert_eq!(
+        parse_cameras(Some(&json!(many)), None).len(),
+        MAX_AI_CAMERAS
+    );
 }
 
 #[test]
@@ -247,6 +250,7 @@ fn ai_action_is_recognized_and_others_are_not() {
 fn arrival_stages_are_the_patrol_point_events() {
     assert!(is_arrival_stage("patrol.point_arrived"));
     assert!(is_arrival_stage("patrol.waiting"));
+    assert!(is_arrival_stage("navigation.goal_arrived"));
     assert!(!is_arrival_stage("patrol.navigating"));
     assert!(!is_arrival_stage("patrol.completed"));
 }
@@ -283,6 +287,7 @@ fn point_stages_keep_window_others_do_not() {
         "patrol.waiting",
         "patrol.photographing",
         "patrol.point_completed",
+        "navigation.goal_arrived",
     ] {
         assert!(is_point_stage(stage), "{stage} 是在航点上");
     }

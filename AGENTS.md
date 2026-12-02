@@ -747,6 +747,22 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 没有 `endTaskMode` 时客户端按 `loop_mode == "闭环"` 兜底返回起点（老行为），
 所以新增 `endTaskMode` 时**不能**让服务端对所有任务默认下发 `none`，否则升级即全量停返航。
 
+**航线下发形态是配置项（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`），两种都保留**：
+`patrol`（默认，`5000 kind=4`：写 `nav_paths`，航点 / 到点等待与拍照由本体执行）与
+`navigation`（`5000 kind=2`：按「到点有作业」切成若干段，每段一条带 `params.goals` 的导航任务）。
+⚠️ **导航模式按段下发，段内 `detail_index` 不是路线下标**：runner 在每段 `5000` 前把
+`ActiveTask.nav_mode / nav_offset / nav_total / nav_final_segment` 写给 5009 pump，pump 用
+`ActiveTask::route_index` 换算回原始下标再查 AI / 灯光 / 录像 / 播报 / 拍照 / 测温的动作表；
+**路线各段（含最后一段）的终态都不是业务终态**（只报「执行中 · 航段完成」、阶段仍报
+`navigation.goal_arrived`，AI 窗口 / 录像 / 播报 / 灯光都继续），段尾按 `max(dwell, recordSeconds)`
+停住做作业，下一段 `navigation.navigating` 才走「离开航点」收口；业务终态由 runner 收尾上报。
+返起点另发一段单目标导航并打 `nav_return_trip` / `nav_final_segment`（**不重跑起点作业**）；
+返充仍走 `5014`。服务端 `ai_patrol::is_point_stage / is_arrival_stage /
+is_travel_stage` 都要认 `navigation.*`（否则中断续跑会跳过当前点 / 航段窗口不开）。
+切 `navigation` 前先确认 `.234` 与 `.1` 的 `robots_dog_msgs/NavigationState.msg` 一致（历史坑见
+`deploy/robodog-issues-2026-11-14.md` §3）；回归 `zhpro::route::tests::navigation_mode_runs_one_task_per_segment` /
+`task::pump::tests::navigation_segment_terminal_keeps_the_task_running` / `config_tests::task_mode_*`。
+
 **「原地待命」的停车位就是最后一个航点**（`end_task = 0` = 停在最后一点），所以终点
 必须留 ≥0.5 m 净空：本体规划器把贴障碍的目标判成被占据（`13377 无有效绕障轨迹` /
 `13446 目标被障碍物占据`），5009 会停在「前往 P{n}」，既不终态也不报错。服务端

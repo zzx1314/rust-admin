@@ -248,11 +248,8 @@ jq -c 'select(.frame.head.type==5001)' /tmp/frames.jsonl     # 只看 5001 应�
 jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 ```
 
-巡检（`5000 kind=4`）的字段对照见本文「航线执行流程」；旧的 `kind=2` 导航载荷
-（`map_path/need_locate/goals/goal_tolerance` 那套）随导航模式一起移除了。
-
-> `goal_tolerance.y` 用的是航点 `radius`（不是示例里的 0）：到达判定是圆形半径，
-> x/y 必须一致，否则只在一个方向上算到点。
+巡检（`5000 kind=4`）与导航（`5000 kind=2`）的字段对照见本文「航线执行流程」；
+两种载荷由 `[robot] task_mode` 选择，同时保留。
 
 ### 边界
 
@@ -292,6 +289,7 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 | `--robot` | `192.168.234.234` | **智航 Pro 本体地址**；填 `sim`/`none`/`off` = 纯模拟模式（不生成任何本体报文），填 `mock` = 进程内假本体（离线联调，见上文） |
 | `--map-root` | `/ota/alg_data/map` | 本体地图根目录 |
 | `--road-network` | `off` | `5000` 的 `map_type`/`goal_type`：`off`=强制 `1`（2D 栅格，默认，与协议文档示例一致）、`auto`=按航段与本体地图能力判定、`on`=强制 `3`（路网）；也可用 `ROBODOG_ROAD_NETWORK` 或 `client.toml` 的 `[robot] road_network` |
+| `--task-mode` | `patrol` | 航线下发形态：`patrol`=`5000 kind=4` 巡检（默认，与官方 App 一致）、`navigation`=`5000 kind=2` 按段导航；也可用 `ROBODOG_TASK_MODE` 或 `client.toml` 的 `[robot] task_mode`（见本文「航线执行流程」） |
 | `--model` | 空 | 设备型号：本体 `1201.type` 为空时用它（注册/心跳上报，中台台账展示） |
 | `--map-only` | false | 只执行一次建图后退出 |
 | `--map-name` | 时间戳 | `--map-only` 时的地图名 |
@@ -378,19 +376,20 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 | taskType | 智航动作 | 说明 |
 |----------|----------|------|
 | `建图` / `地图构建` | 5000 `kind=1` | 建图任务，结束触发 4001 保存 |
-| `巡检` / 其它 | 航线执行引擎 | 先 `4024` 把路线写成本体 `nav_paths/<前缀>-<任务号>`，再下发 `5000 kind=4` 巡检任务（航点与到点动作由本体执行） |
+| `巡检` / 其它 | 航线执行引擎 | `patrol`：先 `4024` 把路线写成本体 `nav_paths/<前缀>-<任务号>`，再下发 `5000 kind=4`；`navigation`：按段下发带 `params.goals` 的 `5000 kind=2` |
 | `返航` / `返回充电` | 5014 | 返回已标定的回充点 |
 | `回充` / `充电` | 5000 `kind=3` | 对桩充电 |
 | `出桩` | 5000 `kind=5` | 从充电桩驶出 |
 
-> 智航 v1.0.3 的 `kind=4`（patrol 原生巡检）**尚未开放**，因此巡检拆成
-> 「导航任务 + 客户端侧作业」。这样不受 `tasks` 动作闭集（只有 `0=等待`、`1=拍照`）
-> 的限制，后续接拍照/云台/红外都可以在客户端扩展。
+> 两种下发形态见本文「航线执行流程」：`patrol`（`kind=4`，航点 / 到点等待与拍照由本体
+> 按 `nav_paths` 执行）与 `navigation`（`kind=2`，客户端分段下发 `goals`）。
+> 到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）两种形态都由客户端在 5009 帧上驱动，
+> 不受 `tasks` 动作闭集（只有 `0=等待`、`1=拍照`）的限制。
 >
-> ⚠️ **一段连续航点只下发一条 `5000`**（`params.goals` 是有序数组）：本体同一时刻
-> **只允许一个导航任务**，逐点下发时上一个点还没结束，下一个点就会被回
-> `13897 capability busy`（现场 5 点航线的后 4 点全中）。分段规则：只在需要停点作业
-> （`dwell>0` / 拍照 / 其它动作）的航点处断开，纯导航点全部合并——和官方 App 一样。
+> ⚠️ 导航模式：**一段连续航点只下发一条 `5000`**（`params.goals` 是有序数组）：
+> 本体同一时刻**只允许一个导航任务**，逐点下发时上一个点还没结束，下一个点就会被回
+> `13897 capability busy`。分段规则：只在需要停点作业（`dwell>0` / 拍照 / 其它动作）的
+> 航点处断开，纯导航点全部合并（与已删除的旧实现同一套规则）。
 
 ## 业务侧下发载荷
 
@@ -755,8 +754,16 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 
 ## 航线执行流程
 
-下发形态只有一种：**巡检 `5000 kind=4`**（与官方 App 一致）。
-（旧的 `5000 kind=2` 导航模式已移除，原因见本文件末尾「导航模式为什么去掉」。）
+下发形态由**配置**决定（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`）：
+
+| `task_mode` | 下发 | 适用 |
+|-------------|------|------|
+| `patrol`（默认） | `5000 kind=4` 巡检 | 现场一直跑的形态，与官方 App 一致 |
+| `navigation` | `5000 kind=2` 导航（按段带 `params.goals`） | 固件 / 机型只支持逐点导航时 |
+
+两种实现**同时保留**，只切配置、不用换二进制。默认 `patrol` 保证升级行为不变。
+
+### `patrol`（`5000 kind=4`，默认）
 
 字段与调用顺序全部按 2026-11-14 抓到的官方报文实现（见
 [`../docs/official-app-parity.md`](../docs/official-app-parity.md) §三.1）。
@@ -838,7 +845,8 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 会报一条「任务已取消」把平台任务翻成「异常」，新一轮的「执行中」上报被「终态不可回退」
 全部丢掉（现场 17:12~17:16 平台一条进度都没有）。
 
-可调项：`--patrol-path-prefix`（默认 `平台`，本体路径名 = `<前缀>-<task_code>`）、
+可调项：`--task-mode`（默认 `patrol`，见「航线执行流程」）、
+`--patrol-path-prefix`（默认 `平台`，本体路径名 = `<前缀>-<task_code>`，只对 patrol 生效）、
 `--min-recharge-battery`（默认 25）。
 
 **低电守卫（2026-11-14 现场踩过）**：`min_recharge_battery` 在本体侧的语义是
@@ -863,55 +871,45 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
 > `battery_min`（较低那节）。两节差异 ≥5% 时会打 WARN——现场出现过「平台显示 52%、本体 ALG 读 23%」
 > 的误判，就是因为平台取的是较高那节。
 
-### 导航模式为什么去掉
+### `navigation`（`5000 kind=2`）
 
-`.1`（运控机）的 `dog_task` 是按 `robots_dog_msgs 0.9.0` 编的，而 `.234`（算法机）的
-`waypoint_follower` 用 `0.9.8` 发 `/navigation_state`，两份 `NavigationState.msg` 差一个末尾字段
-`uint8 current_floor` → CDR 错位 → 偶发 `bad_alloc` 让 `dog_task` SIGABRT（表现为任务首点就失败、
-`sdk_node`/`estop` 每 5~15 秒抖）。巡检链路（`kind=4`）走本体自己的状态机，同样收这个话题
-但只记 ERROR 不崩，所以现在只保留巡检。
+把路线按「到点要做作业的航点」切成若干段（`plan_segments`），每段下发一条带
+`params.goals` 有序目标点的导航任务；连续纯导航点合并进同一条任务。
 
-等厂商给出与 `0.9.8` 匹配的 `.1` 包（或 `.234` 的兼容回退包）后，再谈是否恢复逐点导航。
-完整证据链见 [`../../deploy/robodog-issues-2026-11-14.md`](../../deploy/robodog-issues-2026-11-14.md) §3。
-
-#### 以后要恢复逐点导航：回退一条提交即可，不用改代码
-
-导航实现（`5000 kind=2` 的载荷、分段下发、到点作业、定位复用等）整块都在
-「**移除 kind=2 导航模式**」那次提交之前，恢复它**不需要写代码**：
-
-```bash
-# 就是这次提交：58538330「Remove navstate_bridge …client has removed the `kind=2` navigation mode」
-git log --oneline -- business/client/src/zhpro/route.rs | head -5
-# 58538330 Remove navstate_bridge: …client has removed the `kind=2` navigation mode…
-
-# 整体回退（一条命令还原全部：客户端导航实现 + --task-mode 配置 + 相关测试）
-git revert 58538330
-# 想先看再决定：git revert --no-commit 58538330 && git diff
-
-# 重新构建 + 部署（aarch64）
-cd business/client && ./deploy/build-aarch64.sh
-scp target/aarch64-unknown-linux-gnu/release/robodog-device-client \
-    root@192.168.41.246:/tmp/rdc.new
-ssh root@192.168.41.246 'mv /tmp/rdc.new /opt/robodog/client/robodog-device-client && \
-  systemctl restart robodog-device-client'
+```text
+1. 派单链路已 ensure_localized（「这张图 + 100」）→ 每段都 need_locate=false
+   （再载一次图白花 10~30s，还会把位姿重置掉）
+2. 段内 goals = 这一段的航点位姿（position + orientation），map_type = goal_type = 1|3
+3. 5009 跟到本段终态（success）；路线各段的终态**不是**业务终态：
+   上报「执行中 · 航段完成」，阶段仍报 navigation.goal_arrived，AI 窗口 / 录像 / 播报 /
+   灯光都继续（狗正停在段尾）；业务终态由 runner 收尾上报
+4. 段尾按 max(dwell, recordSeconds) 停住（`hold_at_point`），下一段一开
+   （navigation.navigating）才走「离开航点」收口
+5. 本体任务号 / 段起点 / 终态是否直接收口业务任务（`nav_final_segment`）由 runner 实时写给
+   5009 pump（`ActiveTask.nav_offset` / `nav_final_segment`），段内下标换算回原始路线下标
+6. 结束动作：返充 5014；返起点再发一段单目标导航（`nav_return_trip`，不重跑起点作业）；
+   原地待命不发
 ```
 
-回退后 `--task-mode navigation` / `ROBODOG_TASK_MODE` / `[robot] task_mode` 会一起回来，
-把配置切成 `navigation` 即可继续用逐点导航。
+⚠️ 导航模式的历史坑仍在：`.1` 的 `dog_task`（`robots_dog_msgs 0.9.0`）与 `.234`
+（`0.9.8`）的 `NavigationState` 消息定义不一致时会 `bad_alloc`，表现是任务首点就失败、
+`sdk_node`/`estop` 每 5~15 秒抖（巡检 `kind=4` 走本体自己的状态机，只记 ERROR 不崩）。
+切 `navigation` 前先确认两台机器消息定义一致：
 
-**恢复前必须确认（缺一不可）**：
+```bash
+md5sum /opt/ros/humble/share/robots_dog_msgs/msg/NavigationState.msg   # .234 与 .1 各跑一次
+bash deploy/robodog-body/check-nav-mode.sh                            # A~E 全 PASS
+```
 
-0. 先跑一遍只读体检（省掉手工一条条比）：在 `.246` 上执行
-   `bash deploy/robodog-body/check-nav-mode.sh`，A~E 全 PASS 再往下；
-   判据与功能验证步骤见 [`deploy/robodog-body.md`](../../deploy/robodog-body.md) §11；
-1. 两台机器的消息定义已经一致：
-   `md5sum /opt/ros/humble/share/robots_dog_msgs/msg/NavigationState.msg`（`.234` 与 `.1` 各跑一次，值必须相同）；
-2. 用 `5000 kind=2` 跑一次短任务，`.1` 的 `dog_task.stdout` 不再出现
-   `could not deserialize ROS message ... /navigation_state`，`robot-launch list` 里 `retry` 不涨（`/dev/shm` 不暴涨）；
-3. 只在确认 ①② 之后再把配置切到 `navigation`——否则会立刻回到「任务首点就失败 + `sdk_node`/`estop` 抖动」的老状态。
+完整证据链见 [`../../deploy/robodog-issues-2026-11-14.md`](../../deploy/robodog-issues-2026-11-14.md) §3；
+功能验证步骤见 [`../../deploy/robodog-body.md`](../../deploy/robodog-body.md) §11。
+
+导航实现已经在树里（`route.rs` 的 `run_navigation` / `plan_segments` / `navigation_task_payload`），
+**不需要回退历史提交**：把配置改成 `task_mode = "navigation"`（或 `--task-mode navigation` /
+`ROBODOG_TASK_MODE=navigation`）后重启客户端即可。回滚同样只改这一行配置。
 
 > 那条 `/navigation_state` 裁剪桥（`deploy/navstate-bridge/`）已经删掉了：厂商修好版本后它就没用了；
-> 真要再拿它应急，从 git 历史里取（同一个删除提交里）。
+> 真要再拿它应急，从 git 历史里取（`58538330` 那次删除提交里）。
 
 ## 业务协议速查
 

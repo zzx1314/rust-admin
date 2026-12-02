@@ -72,7 +72,8 @@ SmartSdk connect
 ## 三、尚未对齐（需要下一步）
 
 1. ~~**巡检任务模型（5000 kind=4）**~~ —— **已抓到真实报文（2026-11-14 13:36）并已实现**
-   （客户端 `--task-mode patrol` 为默认，见 `business/client/README.md`「航线执行流程 A」）
+   （客户端 `--task-mode patrol` 为默认；`--task-mode navigation` 保留旧 `kind=2` 按段导航，
+   两种形态由 `[robot] task_mode` 切换，见 `business/client/README.md`「航线执行流程」）
 
    官方 App（0.8 手机 `192.168.234.8`）下发的完整请求（`wsniff.py` 抓包原文）：
 

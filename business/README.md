@@ -1757,7 +1757,8 @@ POST /api/devices/{id}/teleop/take
 
 任务能不能跑，取决于机器人**在地图坐标系里知不知道自己在哪**。
 
-巡检（`kind=4`，现在是唯一会跑航线的任务）走**自动定位**，不需要人工点「重新定位」：派单时
+巡检（`patrol`，默认形态）与导航（`navigation`，`5000 kind=2`，由
+`[robot] task_mode` / `--task-mode` 切换）都走**自动定位**，不需要人工点「重新定位」：派单时
 客户端判「这条路线绑的图 + `loc_state.status == 100`」，缺一项就自己发 `4030` 载图重定位
 （`initial_pose` 缺省发**零四元数** = 读上一份位姿文件做完整重定位），不收敛再自动重试一次；
 两次都不成才把任务置「异常」并写清原因。细节见 `client/README.md`「巡检起步前的定位守卫」。
@@ -1779,7 +1780,7 @@ POST /api/devices/{id}/teleop/take
 原点」——2026-11 已改成缺省发零四元数，回归用例
 `business/client/src/zhpro/mapping.rs::tests::load_map_without_pose_sends_zero_quaternion`。
 
-历史 `kind=2` 导航链路的细节（客户端已不再使用）保留如下：
+`kind=2` 导航模式（`task_mode = navigation`）的细节：
 
 链路是：
 
@@ -2309,10 +2310,13 @@ mediamtx，同样是 WHEP）。
 - 设备状态、电量、心跳来自本服务数据库；演示数据由启动播种生成。
 - 设备网关（`server/src/device/gateway/`）已接入：注册、心跳、任务下发、任务控制、
   远程指令、进度与事件回传。客户端在 `client/`，接入真实本体需传 `--robot`。
-- 智航 v1.0.3 的 `kind=4`（原生巡检）尚未开放，巡检采用
-  「分段导航任务（一段 = 一条 `5000`，`params.goals` 放该段全部航点）+ 客户端侧点位动作」
-  实现，见 `client/README.md`。**不要逐点下发**：本体同一时刻只允许一个导航任务，
-  逐点时第 2 个点起会全部回 `13897 capability busy`。
+- 智航 v1.0.3 的 `kind=4`（原生巡检）与 `kind=2`（导航）都已在客户端实现，用
+  `[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE` 切换（默认 `patrol`）：
+  `patrol` = 一条 `5000 kind=4`，航点 / 到达等待与拍照由本体按 `nav_paths` 执行；
+  `navigation` = 按「到点有作业」分段下发 `5000 kind=2`（`params.goals` 放该段全部航点）。
+  两种形态的到点作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）都由客户端在 5009 帧上驱动，
+  见 `client/README.md`「航线执行流程」。**导航模式不要逐点下发**：本体同一时刻只允许
+  一个导航任务，逐点时第 2 个点起会全部回 `13897 capability busy`。
 - 视频：唯一来源是背包前置 `dogcam`（板端 relay → mediamtx WHEP 直连，或推到平台
   mediamtx 走 WebRTC 中继），支持多观看者与按需起停；设备客户端不再参与拉流。
   中继没有做录制 / 回放，也不做多路混流。

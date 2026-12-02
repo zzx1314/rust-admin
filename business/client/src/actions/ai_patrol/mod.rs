@@ -356,6 +356,9 @@ pub fn is_point_stage(stage: &str) -> bool {
             | "patrol.waiting"
             | "patrol.photographing"
             | "patrol.point_completed"
+            // 导航模式（`5000 kind=2`）：每个目标点到达时本体会发这个阶段。
+            // 段尾航点就停在这里等客户端做作业；中间纯导航点没有动作表，什么都不做。
+            | "navigation.goal_arrived"
     )
 }
 
@@ -364,7 +367,12 @@ pub fn is_point_stage(stage: &str) -> bool {
 /// 同一个点会连报多帧（`point_arrived` 一次，`waiting` 每秒数次），
 /// 去重交给 [`AiPatrol::point_arrived`] 里的 `requested` 记录。
 pub fn is_arrival_stage(stage: &str) -> bool {
-    matches!(stage, "patrol.point_arrived" | "patrol.waiting")
+    matches!(
+        stage,
+        // 导航模式：每个目标点到达（`detail.last_arrived_goal.index`）。
+        // 与巡检的 `patrol.point_arrived` 同一语义，到点作业从这里开。
+        "patrol.point_arrived" | "patrol.waiting" | "navigation.goal_arrived"
+    )
 }
 
 /// 平台下发的开窗指令（`ai_start`）

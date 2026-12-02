@@ -12,7 +12,12 @@ pub(crate) fn is_terminal_status(status: &str) -> bool {
 }
 
 pub(crate) fn is_arrival_stage(stage: &str) -> bool {
-    matches!(stage, "patrol.point_arrived" | "patrol.waiting")
+    matches!(
+        stage,
+        // 导航模式（`5000 kind=2`）的目标点到达事件（§2.6.8）：index/total 在
+        // `last_event.data` 与 `detail.last_arrived_goal` 里，客户端已换算成路线下标。
+        "patrol.point_arrived" | "patrol.waiting" | "navigation.goal_arrived"
+    )
 }
 
 /// 动作是否属于「AI 识别」：动作名含 `AI` 或 `识别`。
@@ -43,17 +48,27 @@ pub(crate) fn is_point_stage(stage: &str) -> bool {
             | "patrol.waiting"
             | "patrol.photographing"
             | "patrol.point_completed"
+            // 导航模式的到点阶段：段尾航点停在这里等客户端作业；
+            // 中断在点上时平台要重跑这个点（`resume_point_index`）。
+            | "navigation.goal_arrived"
     )
 }
 
 /// 5009 阶段是不是「正在走某一段」（航段窗口该活着的时候）。
 ///
-/// 只认巡检的行进 / 返航阶段：`navigation.navigating`（导航 / 建图任务）、
-/// `recharge.*` 这些不是路线航段，不能拿来开航段窗口。
+/// 巡检的行进 / 返航阶段，加上导航模式（`5000 kind=2`）的 `navigation.navigating`
+/// ——客户端把路线切成段后，段与段之间就是靠它起步。`recharge.*` / `mapping.*`
+/// 不是路线航段，不能拿来开航段窗口。
 pub(crate) fn is_travel_stage(stage: &str) -> bool {
     matches!(
         stage,
-        "patrol.navigating" | "patrol.returning" | "patrol.returning_to_charge"
+        "patrol.navigating"
+            | "patrol.returning"
+            | "patrol.returning_to_charge"
+            // 导航模式（`5000 kind=2`）的「前往目标点」：客户端把路线切成段后，
+            // 段与段之间就是靠这个阶段起步（航段 AI / 录像 / 播报 / 灯光都从这里开始）。
+            // 建图任务是 `mapping.*`，普通导航任务也不会绑业务 taskCode，不会误触发。
+            | "navigation.navigating"
     )
 }
 

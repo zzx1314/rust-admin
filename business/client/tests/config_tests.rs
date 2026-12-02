@@ -7,8 +7,8 @@
 
 use robodog_device_client::core::config::{
     CliArgs, Config, ConfigError, DEFAULT_API_PASSWORD, DEFAULT_MAP_ROOT, DEFAULT_ROBOT_HOST,
-    DEFAULT_SERVER_URL, ENV_BODY_SSH_PASSWORD, ENV_ROAD_NETWORK, ENV_SN_PATH, EnvConfig,
-    FileConfig,
+    DEFAULT_SERVER_URL, DispatchMode, ENV_BODY_SSH_PASSWORD, ENV_ROAD_NETWORK, ENV_SN_PATH,
+    ENV_TASK_MODE, EnvConfig, FileConfig,
 };
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -482,6 +482,84 @@ device_id = "RD-042"
 }
 
 #[test]
+fn task_mode_defaults_to_patrol_and_accepts_navigation() {
+    // 不写这个键 → 巡检（历史行为不变：升级当天不能把现场全量切成导航）
+    let config = Config::load(
+        CliArgs {
+            device_id: Some("RD-1".to_string()),
+            ..CliArgs::default()
+        },
+        EnvConfig::default(),
+    )
+    .expect("默认配置应可解析");
+    assert_eq!(config.task_mode, DispatchMode::Patrol);
+
+    // 环境变量
+    let config = Config::load(
+        CliArgs {
+            device_id: Some("RD-1".to_string()),
+            ..CliArgs::default()
+        },
+        EnvConfig::default().with(ENV_TASK_MODE, "navigation"),
+    )
+    .expect("ROBODOG_TASK_MODE=navigation 应可解析");
+    assert_eq!(config.task_mode, DispatchMode::Navigation);
+
+    // 命令行优先于环境变量（两种写法都认）
+    let config = Config::load(
+        CliArgs {
+            device_id: Some("RD-1".to_string()),
+            task_mode: Some(DispatchMode::Patrol),
+            ..CliArgs::default()
+        },
+        EnvConfig::default().with(ENV_TASK_MODE, "navigation"),
+    )
+    .expect("命令行优先");
+    assert_eq!(config.task_mode, DispatchMode::Patrol);
+
+    // 配置文件（`[robot] task_mode`，与 deploy/external-hz 的现场模板一致）
+    let file: FileConfig =
+        toml::from_str("[robot]\ntask_mode = \"navigation\"\n").expect("配置应可解析");
+    let config = Config::resolve(
+        &file,
+        &EnvConfig::default(),
+        &CliArgs {
+            device_id: Some("RD-1".to_string()),
+            ..CliArgs::default()
+        },
+        None,
+    )
+    .expect("[robot] task_mode 应可解析");
+    assert_eq!(config.task_mode, DispatchMode::Navigation);
+
+    // 中文别名（现场手写配置时容易写成中文）
+    assert_eq!(
+        "巡检".parse::<DispatchMode>().unwrap(),
+        DispatchMode::Patrol
+    );
+    assert_eq!(
+        "导航".parse::<DispatchMode>().unwrap(),
+        DispatchMode::Navigation
+    );
+}
+
+#[test]
+fn task_mode_invalid_value_is_rejected() {
+    let err = Config::load(
+        CliArgs {
+            device_id: Some("RD-1".to_string()),
+            ..CliArgs::default()
+        },
+        EnvConfig::default().with(ENV_TASK_MODE, "fly"),
+    )
+    .expect_err("非法取值应报错");
+    assert!(
+        err.to_string().contains("task_mode") || err.to_string().contains("ROBODOG_TASK_MODE"),
+        "实际 {err}"
+    );
+}
+
+#[test]
 fn road_network_defaults_to_off_and_accepts_overrides() {
     use robodog_device_client::core::config::RoadNetworkMode;
 
@@ -567,7 +645,9 @@ fn road_network_mode_maps_to_protocol_values() {
 /// `--no-map-sync` / `sync_interval_secs = 0` 必须是真的关掉（不发 4012）。
 #[test]
 fn map_sync_interval_defaults_and_overrides() {
-    use robodog_device_client::core::config::{DEFAULT_MAP_SYNC_INTERVAL_SECS, ENV_MAP_SYNC_INTERVAL};
+    use robodog_device_client::core::config::{
+        DEFAULT_MAP_SYNC_INTERVAL_SECS, ENV_MAP_SYNC_INTERVAL,
+    };
 
     // 默认值
     let config = Config::resolve(
