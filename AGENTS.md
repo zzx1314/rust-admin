@@ -638,7 +638,16 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 本体本来就在载图重定位，一次全量重定位现场就是 30s 上下，拿它算「定位失效」等于在刚收敛的那一刻
 把任务判异常；回归 `client zhpro::route::tests::start_stages_do_not_count_as_localization_lost`），
 终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
-「定位 / localiz」关键字兜底。回归 `tests/task_locate_retry.rs`、
+「定位 / localiz」关键字兜底。
+⚠️ **取消不算定位失败**（2026-12-02 现场 `TK-1127-21`）：遥控器抢 RoamerX 控制权
+（`RoamerX 控制权已切换到其他客户端` → `ctrl_source=3`）→ 任务暂停 → 客户端发 `5002` →
+本体回 `task cancelled: task cancelled by user`。以前这句会走到「回看 4021 故障码」的兜底，
+只要最近 120s 里擦到 `13120`（定位精度差，长直道常刷的**告警级**码）就被改写成
+「定位失效：…（本体故障码 13120）」→ `failureKind=localization` → 平台按计划级「定位重试」
+自动重派 → **「抢权 → 取消 → 自动重派 → 再被抢权」可以无限循环**。现在
+`route::is_cancel_failure`（`cancel…by user` / 用户取消）先行短路，取消原文返回、
+不去回看故障码；判定收口到纯函数 `route::describe_terminal_failure(error, fault_codes)`。
+回归 `route::tests::a_user_cancel_is_never_reported_as_a_localization_failure`。回归 `tests/task_locate_retry.rs`、
 `client zhpro::route::tests::classifies_localization_failures` / `loc_status_loss_classification`。
 
 **航点「异常策略」（迁移 041：`tasks.waypoint_round_start` / `waypoint_retry_point` /

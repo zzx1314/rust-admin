@@ -499,6 +499,48 @@ pub fn is_localization_failure(message: &str) -> bool {
     })
 }
 
+/// 这条失败是不是「人干的」：遥控器抢权 / 平台或 App 点取消。
+///
+/// ⚠️ 取消**绝不能**被改写成「定位失效」：一旦写上那个前缀，`is_localization_failure`
+/// 又为真（它只要看到「定位」二字），`pump` 会打 `failureKind=localization`，平台就按
+/// 计划级「定位重试」自动从断点重派——现场 2026-12-02 11:50 `TK-1127-21`：遥控器
+/// （`client_id=6`）抢了 RoamerX 控制权 → 任务暂停 → 我们发 `5002` → 本体回
+/// `task cancelled: task cancelled by user`；而最近 120s 里恰好擦了一下 `13120`
+/// （定位精度差）告警，兜底回看就把它写成了「定位失效」，于是变成
+/// 「抢权 → 取消 → 自动重派 → 再被抢权」的循环。
+pub fn is_cancel_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    // 本体原文：`task cancelled: task cancelled by user`（见 `terminal_result`）
+    (lower.contains("cancel") && (lower.contains("by user") || lower.contains("by remote")))
+        || message.contains("用户取消")
+        || message.contains("人为取消")
+}
+
+/// 终态失败的最终文案（含是否标「定位失效」）
+///
+/// 抽成纯函数是为了能单测三条边界：**取消**（原文返回，不打标）/ 文案里就能看出定位
+/// （直接打标）/ 只能靠回看故障码（`13120` 这种告警级，只在真的不是取消时才当证据）。
+pub fn describe_terminal_failure(error: &str, fault_codes: &[i64]) -> String {
+    if is_cancel_failure(error) {
+        return error.to_string();
+    }
+    if is_localization_failure(error) {
+        return format!("定位失效：{error}");
+    }
+    let mut codes: Vec<i64> = fault_codes
+        .iter()
+        .copied()
+        .filter(|code| LOCALIZATION_FAULT_CODES.contains(code))
+        .collect();
+    if codes.is_empty() {
+        return error.to_string();
+    }
+    codes.sort_unstable();
+    codes.dedup();
+    let codes: Vec<String> = codes.into_iter().map(|code| code.to_string()).collect();
+    format!("定位失效：{error}（本体故障码 {}）", codes.join(" / "))
+}
+
 /// 5000 `params.speed_limit` 缺省线速度（航线没配速度时用）
 const DEFAULT_SPEED_LIMIT: f64 = 1.2;
 
@@ -1500,6 +1542,10 @@ impl RouteRunner {
                 let result =
                     terminal_result(task).map_err(|e| explain_patrol_error(&e, threshold, battery));
                 let result = match result {
+                    // 取消就是取消（遥控器抢权 / 人工取消）：**不**去回看故障码，更不能
+                    // 打「定位失效」——否则平台会按计划级「定位重试」自动重派，变成
+                    // 「抢权 → 取消 → 自动重派 → 再被抢权」的循环。
+                    Err(error) if is_cancel_failure(&error) => Err(error),
                     // 文案已经能认出定位类失败：直接打标，平台按计划级预算从断点重派
                     Err(error) if is_localization_failure(&error) => {
                         Err(format!("定位失效：{error}"))
@@ -1512,22 +1558,7 @@ impl RouteRunner {
                             .client
                             .recent_fault_codes(LOCALIZATION_FAULT_WINDOW)
                             .await;
-                        let mut codes: Vec<i64> = faults
-                            .into_iter()
-                            .filter(|code| LOCALIZATION_FAULT_CODES.contains(code))
-                            .collect();
-                        if codes.is_empty() {
-                            Err(error)
-                        } else {
-                            codes.sort_unstable();
-                            codes.dedup();
-                            let codes: Vec<String> =
-                                codes.into_iter().map(|code| code.to_string()).collect();
-                            Err(format!(
-                                "定位失效：{error}（本体故障码 {}）",
-                                codes.join(" / ")
-                            ))
-                        }
+                        Err(describe_terminal_failure(&error, &faults))
                     }
                     ok => ok,
                 };
@@ -2264,6 +2295,48 @@ mod tests {
         assert!(!is_capability_busy(
             "5001 响应失败: code=13898 map not found or invalid"
         ));
+    }
+
+    /// 取消**不能**被写成「定位失效」（现场 2026-12-02 11:50 `TK-1127-21`）
+    ///
+    /// 真实经过：遥控器（`client_id=6`）抢 RoamerX 控制权 → 任务暂停 → 客户端发 5002 →
+    /// 本体回 `task cancelled: task cancelled by user`；最近 120s 里恰好擦了一下 `13120`
+    /// （定位精度差）告警，兜底回看就把它写成了「定位失效」→ `failureKind=localization`
+    /// → 平台按计划级「定位重试」自动重派 → 可以无限循环。取消就是取消。
+    #[test]
+    fn a_user_cancel_is_never_reported_as_a_localization_failure() {
+        let cancelled = "导航被取消: task cancelled: task cancelled by user";
+        assert!(is_cancel_failure(cancelled));
+        // 就算最近 120s 里擦到了定位类的告警码，也不能改写成定位失效
+        assert_eq!(
+            describe_terminal_failure(cancelled, &[13120]),
+            cancelled,
+            "取消要原样返回（不打「定位失效」、不带故障码）"
+        );
+        // 也不该被 `is_localization_failure` 认成定位问题（否则 failureKind=localization）
+        assert!(!is_localization_failure(&describe_terminal_failure(
+            cancelled,
+            &[13120]
+        )));
+
+        // 反例：本体是因为**定位失败**取消的，仍按定位失效处理
+        let loc_cancel = "导航被取消: 13138 Relocalization failed, please reset";
+        assert!(!is_cancel_failure(loc_cancel));
+        assert!(is_localization_failure(&describe_terminal_failure(
+            loc_cancel,
+            &[]
+        )));
+
+        // 反例：普通失败 + 最近有定位类告警码 → 仍然是定位失效（这条老行为别弄丢）
+        assert_eq!(
+            describe_terminal_failure("导航失败: step AwaitArrival aborted", &[13120, 13136]),
+            "定位失效：导航失败: step AwaitArrival aborted（本体故障码 13120 / 13136）"
+        );
+        // 没有定位类告警码就保持原文
+        assert_eq!(
+            describe_terminal_failure("导航失败: step AwaitArrival aborted", &[12608]),
+            "导航失败: step AwaitArrival aborted"
+        );
     }
 
     /// 定位类失败的分类：中英关键词 / 故障码都认，低电不算
