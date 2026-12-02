@@ -627,7 +627,16 @@ pub(crate) async fn handle_status_frame(
     // 狗还没到 P1 就开始「航段 1→2」识别，而 P1 的点级窗口到点后又被 `settling`
     // 当成「已离开」关掉——2026-12-02 `TK-1202-28` 现场「只有航段有告警、航点一条都没有」
     // 就是这两条叠出来的。
-    let (start_index, nav_mode, nav_final_segment, nav_return_trip, nav_total, index, leg_from) = {
+    let (
+        start_index,
+        nav_mode,
+        nav_final_segment,
+        nav_return_trip,
+        nav_total,
+        index,
+        leg_from,
+        holding_point,
+    ) = {
         let guard = active.lock().await;
         match guard.as_ref() {
             Some(active_task) => {
@@ -658,9 +667,21 @@ pub(crate) async fn handle_status_frame(
                     active_task.nav_total,
                     index,
                     leg_from,
+                    // 停在航点上做作业（导航模式的 `hold_at_point`）：本体收尾期的
+                    // `navigation.navigating` 帧不算「离开航点」
+                    active_task.holding_point,
                 )
             }
-            None => (0, false, true, false, 0, task.detail_index, task.detail_index),
+            None => (
+                0,
+                false,
+                true,
+                false,
+                0,
+                task.detail_index,
+                task.detail_index,
+                false,
+            ),
         }
     };
     // 导航模式的「中间段」终态：这一段跑完了，但业务任务还在继续（后面还有段）。
@@ -676,7 +697,14 @@ pub(crate) async fn handle_status_frame(
             if !a.nav_mode {
                 a.nav_task_id = Some(task.task_id.clone());
             }
-            a.stage = Some(task.stage.clone());
+            // 段终态 / 停在航点上做作业：对外阶段一律记成 `navigation.goal_arrived`。
+            // 5s 进度定时器也读这个字段——记成 `navigation.navigating`（本体收尾那串）的话，
+            // 平台 `on_progress` 会当成「已离开航点」，把点级 AI 窗口关掉。
+            a.stage = Some(if segment_end || holding_point {
+                "navigation.goal_arrived".to_string()
+            } else {
+                task.stage.clone()
+            });
             a.point_index = index;
         }
     }
@@ -732,7 +760,10 @@ pub(crate) async fn handle_status_frame(
         // 段终态在平台看来仍是「停在段尾航点」：`navigation.goal_arrived` 是
         // `is_point_stage`，平台据此保留 AI 窗口，等下一段起步（`navigation.navigating`）
         // 再收口；报 `navigation.succeeded` 会让它当场把窗口关掉（数量结论还没出）。
-        stage: Some(if segment_end {
+        // 段终态 + 「停在航点上做作业」都报 `navigation.goal_arrived`：
+        // 平台按 `is_point_stage` 保留 AI 窗口；报 `navigation.succeeded` /
+        // 收尾那串 `navigation.navigating` 会让它当场关窗（数量结论还没出）。
+        stage: Some(if segment_end || holding_point {
             "navigation.goal_arrived".to_string()
         } else {
             task.stage.clone()
@@ -889,8 +920,8 @@ pub(crate) async fn handle_status_frame(
             {
                 ai.mark_settled(&current.task_code, index).await;
             }
-        } else if !is_point_stage(&task.stage) {
-            // 狗已经离开航点（前往下一点 / 返航 / 别的任务阶段）：窗口时长跟着停留时间走，
+        } else if !is_point_stage(&task.stage) && !holding_point {
+            // 狗真的离开航点了（前往下一点 / 返航 / 别的任务阶段）：窗口时长跟着停留时间走，
             // 收口交给这里，别让相机把路过的东西当成这个点的目标
             // 只收航点窗口：航段窗口就是在这一帧开始的（`leg_started`），
             // 用 `stop` 会把它一起掐掉、并清掉「已请求」让下一帧重复上报。
@@ -2057,7 +2088,29 @@ mod tests {
             "settling / succeeded 把点级窗口关了（重新开窗就是证据）"
         );
 
-        // ④ 第二段起步（`nav_offset = 1`）：这时才真的离开 P1 → 开 leg（起点航点下标 0）
+        // ④ 段任务收尾：本体还会发一帧 `navigation.navigating`，但狗其实停在点上
+        //    （`hold_at_point` 正在睡）→ runner 已把 `holding_point` 置 true。
+        //    这时既不能关点窗，也不能开航段窗；上报的阶段要仍是「已到达航点」，
+        //    否则平台一看到 `navigation.navigating` 就把窗口收掉。
+        h.active.lock().await.as_mut().unwrap().holding_point = true;
+        h.feed(&frame(nav_frame("robot-1", Some(0)), Value::Null, json!([])))
+            .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let progress = h.drain_progress();
+        assert!(
+            progress
+                .iter()
+                .any(|payload| payload["stage"] == "navigation.goal_arrived"),
+            "停在航点上时要按「已到达航点」上报，平台才不会关窗: {progress:?}"
+        );
+        assert!(
+            drain_ai_points(&mut h).is_empty(),
+            "停在航点上时收尾帧不能开航段窗口（停留期的检出会被算成航段）"
+        );
+
+        // ⑤ 真·第二段起步（`holding_point` 清掉 + `nav_offset = 1`）：
+        //    这时才离开 P1 → 开 leg（起点航点下标 0）
+        h.active.lock().await.as_mut().unwrap().holding_point = false;
         h.active.lock().await.as_mut().unwrap().nav_offset = 1;
         h.feed(&frame(nav_frame("robot-1", None), Value::Null, json!([])))
             .await;

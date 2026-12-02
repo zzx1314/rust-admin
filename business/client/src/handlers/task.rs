@@ -319,6 +319,8 @@ pub(crate) async fn dispatch(
         nav_total: 0,
         nav_final_segment: false,
         nav_return_trip: false,
+        // 还没起步，谈不上「停在航点上」（导航段到点后由 runner 置 true）
+        holding_point: false,
     });
     state.lock().await.current_task = Some(task_name.clone());
     // 新任务开始：清掉上一轮同 taskCode 的「已请求 / 已收尾」痕迹，否则计划灯不亮

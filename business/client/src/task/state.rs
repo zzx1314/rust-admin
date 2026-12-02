@@ -923,6 +923,15 @@ pub(crate) struct ActiveTask {
     /// 当前这条导航任务是**返程段**（回起点）：位姿要上报、进度保持 100%，
     /// 但**不能再跑一遍起点航点的作业**（AI / 拍照 / 录像 / 播报 / 灯光 / 测温）。
     pub(crate) nav_return_trip: bool,
+    /// 狗此刻**停在航点上做作业**（导航模式的 `RouteRunner::hold_at_point`）。
+    ///
+    /// 本体到达段尾目标后会连发 `goal_arrived` → `settling` → **`navigation.navigating`**
+    /// → 段终态：那串 `navigating` 是段任务在收尾，**狗根本没走**，后面还有 `dwell` 停留。
+    /// 5009 pump 拿它当「已离开航点」的话，点级 AI 窗口会被提前关掉（2026-12-02
+    /// `TK-1202-28` 17:49 现场：窗口开了 3 秒就被收，一帧都识别不完），
+    /// 航段窗口也会在停留期间提前打开、把点上的检出算成航段。
+    /// 由 runner 在「到达本段最后一个目标」时置 true、下一段起步（`mark_active_nav`）清掉。
+    pub(crate) holding_point: bool,
     /// 本条路线里带「AI 识别」动作的航点（到点时按 `detail_index` 查）
     pub(crate) ai_points: Vec<AiPoint>,
     /// 本条路线里带「AI 识别」动作的**航段**（`legs[]` / `returnLeg`）。

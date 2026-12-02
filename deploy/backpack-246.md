@@ -919,6 +919,38 @@ P1 停留期间的检出全被算成「航段 1→2」。
   不应 30~300ms 就被「窗口关闭（已离开航点）」收掉。
 - 微信群：航点动作 `exist` 的检出会出现「AI 识别：任务… 航点…检出 xxx」。
 
+## 4.17 2026-12-02 17:55：段尾收尾帧不再被当成「离开航点」（点级 AI 窗口第二次修）
+
+§4.16 之后现场又跑了一轮（17:48:59 下发）：点窗终于开出来了，但**只活了 3 秒**
+（17:49:21.656 开 → 17:49:24.617 关），航段窗口又是在 P1 停留期间就开了。看 5009 原始帧：
+
+```text
+17:49:21.611  lifecycle=running stage=navigation.succeeded
+17:49:21.618  lifecycle=running stage=navigation.goal_arrived
+17:49:21.678  lifecycle=running stage=navigation.settling
+17:49:24.617  lifecycle=running stage=navigation.navigating      ← 被当成「已离开航点」
+17:49:24.765  lifecycle=success stage=navigation.navigating      ← 段终态
+```
+
+本体到点后是 `goal_arrived → settling → navigating → 段终态` 这么收尾的：那串
+`navigation.navigating` **狗根本没走**（runner 正在 `hold_at_point` 睡 10s），
+但 `navigating` 是真正的行进阶段，不能进白名单 —— 只能靠 runner 告诉 pump。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/task/state.rs` | `ActiveTask` 新增 `holding_point`（狗停在航点上做作业） | — |
+| `business/client/src/zhpro/route.rs` | 到达**本段最后一个目标**（`goal_arrived` + `detail_index+1 >= 本段目标数`）时置 `holding_point = true`；每段开始（`mark_active_nav`）清掉 | — |
+| `business/client/src/task/pump.rs` | `holding_point` 为真时：① 不走「离开航点」分支（点窗保留、航段窗口不开）；② 对外 `stage` 与 `active.stage`（5s 定时摘要也读它）都记 `navigation.goal_arrived`，否则平台 `on_progress` 一看到 `navigating` 就关窗 | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 8cdf4cd224cd72edd02ecd3a39a88614`（上一版 `f99d6cf78a7c34a48c815d926030daaf`） | `robodog-device-client.bak-20261202-175510` |
+| 业务平台 | **这次没改**（`is_point_stage` 的修正已在 §4.16 上线） | — |
+
+回归（负向验证过：去掉 `!holding_point` 这条用例会 FAILED）：
+`client task::pump::tests::navigation_mode_keeps_the_point_window_until_the_next_segment`
+第 ④ 步（收尾帧）与第 ⑤ 步（`holding_point` 清掉 + `nav_offset=1` 才开航段窗）。
+
+**下一轮验证点**：点窗从到点一直活到 `hold_at_point` 结束（≈ `dwell+8`，本路线 18s），
+期间没有「窗口关闭（已离开航点）」；航段窗口只在第二段（离开 P1）出现。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

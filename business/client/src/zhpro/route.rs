@@ -1304,6 +1304,8 @@ impl RouteRunner {
         task.nav_final_segment = final_segment;
         task.nav_return_trip = return_trip;
         task.nav_task_id = None;
+        // 新一段开始：不再「停在航点上」（见 `ActiveTask::holding_point`）
+        task.holding_point = false;
     }
 
     /// 把新的本体任务号绑到业务任务上下文（5009 跟随的前提，见 `state::bind_nav_task`）。
@@ -1743,6 +1745,24 @@ impl RouteRunner {
             let Some(task) = frame.task_for(&task_id) else {
                 continue;
             };
+            // 到达**本段最后一个目标**：狗要在这点上做作业（`hold_at_point`）。
+            // 接下来本体还会发 `navigation.settling` / `navigation.navigating` / 段终态，
+            // 但那串 `navigating` 是段任务收尾、**狗没走**——告诉 5009 pump 别把点级
+            // AI 窗口当成「已离开航点」，也别在停留期间把航段窗口打开
+            // （2026-12-02 `TK-1202-28` 17:49：点窗开了 3 秒就被收）。
+            if task.stage == "navigation.goal_arrived"
+                && task
+                    .detail_index
+                    .is_some_and(|index| index >= 0 && index as usize + 1 >= round_points)
+                && let Some(active) = self.active.lock().await.clone()
+            {
+                let mut guard = active.lock().await;
+                if let Some(active) = guard.as_mut()
+                    && active.task_code == plan.task_code
+                {
+                    active.holding_point = true;
+                }
+            }
             // 起步看门狗（精简版）：已受理但一直停在排队 / 载图定位，就当场给结论，
             // 不要对着一条没开始的任务等到 180s/点 的段预算用完（巡检那边会补
             // 5004→5006，导航段干脆直接报，减少与本体状态机的互相干扰）。

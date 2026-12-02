@@ -784,6 +784,15 @@ is_travel_stage` 都要认 `navigation.*`（否则中断续跑会跳过当前点
 还是 running），狗其实还站着做 `hold_at_point` 停留。2026-12-02 `TK-1202-28` 现场：
 `settling` 不在白名单里 → 点级 AI 窗口开了 300ms 就被当成「已离开航点」关掉（一帧都识别
 不完），微信群只有「航段 1→2」的检出、航点一条都没有。
+⚠️ **段尾那串 `navigation.navigating` 不是「离开航点」**：本体到点后在
+`goal_arrived → settling → navigating → 段终态` 里收尾，狗根本没走（runner 正在
+`hold_at_point` 睡 dwell）。所以导航模式下 runner 到达**本段最后一个目标**时把
+`ActiveTask::holding_point` 置 true（下一段 `mark_active_nav` 清掉），pump 据此：
+① 不走「离开航点」分支（点级 AI 窗口保留、航段窗口不开）；
+② 对外阶段与 5s 定时摘要都记 `navigation.goal_arrived`（否则平台 `on_progress`
+看到 `navigating` 就把窗口关了）。回归
+`client task::pump::tests::navigation_mode_keeps_the_point_window_until_the_next_segment`
+（第 ④ 步就是这串收尾帧）。
 ⚠️ **航段窗口的起点是「从哪个航点出发」，不是「当前要去哪个点」**：导航模式段首
 `detail_index` 还是空，此时 `nav_offset` 是**本段第一个目标**，出发点是 `nav_offset - 1`
 （第一段没有上一个 → 不开航段窗口）；返程段（`nav_return_trip`）才是 `nav_offset` 本身
