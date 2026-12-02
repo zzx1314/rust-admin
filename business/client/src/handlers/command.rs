@@ -652,6 +652,8 @@ pub(crate) async fn handle(
                                 if let Err(error) = crate::body::locate::restart_locate_node(
                                     &client,
                                     state,
+                                    &map_id,
+                                    &map_path,
                                     &format!("重新定位 {map_id}"),
                                 )
                                 .await

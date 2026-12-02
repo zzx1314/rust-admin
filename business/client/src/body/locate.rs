@@ -202,7 +202,7 @@ pub(crate) async fn ensure_localized(
     }
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一次载图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
-    restart_locate_node(client, state, &format!("map={map_path}")).await?;
+    restart_locate_node(client, state, map_id, map_path, &format!("map={map_path}")).await?;
     // 登记：这之后看门狗 / 平台指令看到它就不会再插一条（失败路径都要清掉）
     if let Some(dir) = target_dir_opt.as_deref() {
         state.lock().await.begin_locate_flight(
@@ -295,28 +295,68 @@ pub(crate) async fn ensure_localized(
     Err(last_error)
 }
 
-/// 载图前把定位节点重启一次（把上一次载图占的内存还回去）
+/// 这次载图要不要**跳过**「先重启定位节点」（纯判定，便于回归）
 ///
-/// 一张图载进 `robot_localization` 就常驼 **6.5~8.8 GB**（实测 `2026_11_23_10_49_02`
-/// 6.5 GB、`2026_11_27_09_54_17` 8.8 GB），而算法机 `.234` 只有 16 GB：不重启就直接
-/// 载第二张，等于把 13 GB 塞进去 → 内核 OOM killer 只能挑最大的杀（一直是
-/// `robot_localization`），OOM 风暴里 GPS 驱动 / RealSense 的 USB 链路一起掉，平台看到
-/// 的是「12672 传感器无数据」+ 没有相机画面。
+/// - 返回 `Some(原因)` = 不重启：**同图重载**是替换（RSS 不涨），或者本体手上本来就
+///   没图（`loc=0/1`，刚重启完）；
+/// - 返回 `None` = 该重启：要载的是**另一张图**，而换图不会释放上一张图的内存。
+pub(crate) fn skip_locate_restart(
+    active_map: Option<&str>,
+    map_id: &str,
+    map_path: &str,
+    loc_status: i64,
+    status_fresh: bool,
+) -> Option<&'static str> {
+    if map_matches(active_map, map_id, map_path) {
+        return Some("本体载的就是这张图，同图重载是替换不是叠加");
+    }
+    if status_fresh && crate::zhpro::mapping::loc_status_idle(loc_status) {
+        return Some("本体当前没载图（status=0/1），直接载即可");
+    }
+    None
+}
+
+/// 载图前把定位节点重启一次（**只在换图时做**：把上一张图占的内存还回去）
 ///
-/// 只在 `[body] restart_locate_before_load = true` 时做（默认关，别的现场不该因此变慢）：
-/// 先 `robot-launch restart localization`，等它报 `0 Idle` / `1 Standby` 再让调用方发
-/// `4030`。代价是每次载图多 ~26 s（节点起来要加载 TensorRT 引擎 + 模型）。
+/// 实测（`.234`）：`2026_11_23_10_49_02` 载进去常驻 6.5 GB、`2026_11_27_09_54_17` 8.8 GB。
+/// **同一张图**重复载是「替换」（RSS 不涨），**换图不释放**（11_27 → 11_23 那次 9.86 GB
+/// 不降）。所以只在「本体手里有图、且不是要载的这张」时才值得花 ~26 s 重启：
+///
+/// | 现场 | 动作 |
+/// | --- | --- |
+/// | 已确认载的就是这张（同图重载 / 重试） | **不重启** |
+/// | `5009` 报 `0 Idle` / `1 Standby`（刚重启完、手上没图） | **不重启** |
+/// | 载的是别的图 / 不知道载的哪张（`loc=100`） | 重启 |
+///
+/// 开着 `[body] restart_locate_before_load` 才做（默认关）；关着时直接 `Ok(())`。
 pub(crate) async fn restart_locate_node(
     client: &ZhProClient,
     state: &Shared<RobotState>,
+    map_id: &str,
+    map_path: &str,
     reason: &str,
 ) -> Result<(), String> {
     let job = state.lock().await.locate_restart.clone();
     let Some(job) = job else {
         return Ok(());
     };
+    // 判「要不要重启」：同图 / 手上根本没图 → 不重启（每次载图多 26 s，没必要就不付）
+    let skipped = {
+        let guard = state.lock().await;
+        skip_locate_restart(
+            guard.active_map.as_deref(),
+            map_id,
+            map_path,
+            guard.loc_status,
+            guard.status_fresh(),
+        )
+    };
+    if let Some(skip_reason) = skipped {
+        debug!("载图前不重启定位节点（{skip_reason}；本次 {reason}）");
+        return Ok(());
+    }
     info!(
-        "载图前先重启定位节点（{reason}，{}）：一张图常驼 6.5~8.8 GB，不重启再载一张会 OOM",
+        "载图前先重启定位节点（{reason}，{}）：换图不会释放上一张图的内存（6.5~8.8 GB），不重启会 OOM",
         job.target()
     );
     // 重启之后本体手上没有任何地图了：先作废 `active_map`，否则派单会以为「已经是这张图」
@@ -615,6 +655,38 @@ mod locate_guard_tests {
             assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
             assert_eq!(guard.locate_target.as_deref(), Some("MAP-ZJ-01_v2.1"));
         }
+    }
+
+    /// 只有**换图**才重启定位节点：同图重载 / 手上没图都不重启（省那 26 s）
+    ///
+    /// 实测：同图重载是替换（RSS 不涨），换图不释放（11_27 → 11_23 那次 9.86 GB 不降）。
+    #[test]
+    fn only_a_map_change_restarts_the_locate_node() {
+        // 同图（业务 ID / 目录名两种写法）→ 跳过
+        assert!(
+            skip_locate_restart(Some(MAP_ID), MAP_ID, MAP_PATH, 100, true).is_some(),
+            "同一个业务 ID 不该重启"
+        );
+        assert!(
+            skip_locate_restart(Some("MAP-ZJ-01_v2.1"), MAP_ID, MAP_PATH, 100, true).is_some(),
+            "同一张图写成目录名也不该重启"
+        );
+        // 载的是别的图 → 重启
+        assert!(
+            skip_locate_restart(Some("OTHER@v1.0"), MAP_ID, MAP_PATH, 100, true).is_none(),
+            "换图必须清内存"
+        );
+        // 不知道载的哪张（active_map 为空 + 定位已 100）→ 保守重启
+        assert!(skip_locate_restart(None, MAP_ID, MAP_PATH, 100, true).is_none());
+        // 手上根本没图（刚重启完）→ 不用再重启一次
+        for status in [0, 1] {
+            assert!(
+                skip_locate_restart(None, MAP_ID, MAP_PATH, status, true).is_some(),
+                "status={status}（没载图）时不该多花 26s 重启"
+            );
+        }
+        // 快照不新鲜就不信 `0/1`（可能只是没收到帧）→ 保守重启
+        assert!(skip_locate_restart(None, MAP_ID, MAP_PATH, 0, false).is_none());
     }
 
     /// 已经有同一张图的载图在飞（看门狗 / 平台指令发起的）：**等它收敛**，

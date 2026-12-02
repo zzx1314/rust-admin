@@ -493,8 +493,21 @@ async fn relocalize(
     }
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一张图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
-    if let Err(error) =
-        crate::body::locate::restart_locate_node(client, state, &format!("map={target}")).await
+    // 「目标图」的业务 ID 可能没有（只拿到目录名）：map_matches 三种写法都认
+    let target_id = state
+        .lock()
+        .await
+        .locate_target_id
+        .clone()
+        .unwrap_or_default();
+    if let Err(error) = crate::body::locate::restart_locate_node(
+        client,
+        state,
+        &target_id,
+        &path,
+        &format!("map={target}"),
+    )
+    .await
     {
         warn!("定位看门狗：{error}");
         return WatchOutcome::Failed;
