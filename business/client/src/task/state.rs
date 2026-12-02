@@ -294,7 +294,16 @@ impl RobotState {
         let dir = map_dir.trim();
         let id = map_id.trim();
         let target = if dir.is_empty() { id } else { dir };
-        if target.is_empty() || self.locate_target.as_deref() == Some(target) {
+        if target.is_empty() {
+            return None;
+        }
+        if self.locate_target.as_deref() == Some(target) {
+            // 目标目录没变，但业务地图 ID 可能是刚补上的（同一张本体图有 v1.0 / v1.1
+            // 两条记录，目录一样、业务 ID 不同）：记下来，心跳才好报给平台
+            if !id.is_empty() && self.locate_target_id.as_deref() != Some(id) {
+                self.locate_target_id = Some(id.to_string());
+                return Some(target.to_string());
+            }
             return None;
         }
         let busy = self.dispatching_task.is_some() || self.current_task.is_some();
@@ -1266,11 +1275,17 @@ mod active_map_record_tests {
             Some("2026_11_27_09_54_17".to_string())
         );
         assert_eq!(state.locate_target.as_deref(), Some("2026_11_27_09_54_17"));
-        // 同一个目标再来一次：不重复写
+        // 同一个目标 + 同一个业务 ID 再来一次：不重复写
         assert_eq!(
             state.adopt_locate_target("ROS-MAP-3@v1.0", "2026_11_27_09_54_17"),
             None
         );
+        // 目录不变、业务 ID 换了（v1.0 → v1.1 指向同一张本体图）：只更新 ID
+        assert_eq!(
+            state.adopt_locate_target("ROS-MAP-3@v1.1", "2026_11_27_09_54_17"),
+            Some("2026_11_27_09_54_17".to_string())
+        );
+        assert_eq!(state.locate_target_id.as_deref(), Some("ROS-MAP-3@v1.1"));
 
         // ② 空闲、且还没确认载过图 → 平台改了基线就跟过去
         let mut state = robot();
