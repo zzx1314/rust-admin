@@ -26,6 +26,14 @@ pub(crate) const LOCATE_RETRY_BACKOFF: Duration = Duration::from_secs(5);
 /// （加载 TensorRT 引擎 + 模型），留 90 s 余量（`mapping` 一起重载时更慢）。
 pub(crate) const LOCATE_READY_TIMEOUT: Duration = Duration::from_secs(90);
 
+/// 节点报「就绪」之后再等一小会儿才发 `4030`
+///
+/// 现场（2026-12-02 11:43）：`localization` 刚起来就会推 `0 Idle`，但它的 `4030`
+/// 订阅还没建立好——我们那条 `4030` 拿到了 `4031` 回执，本体却**没有开始载图**
+/// （`loc` 一直停在 0，60 s 后判超时）。等几秒再发就正常了。
+/// 这一段只在**真的重启过**之后付（换图才走这条路）。
+pub(crate) const LOCATE_READY_SETTLE: Duration = Duration::from_secs(5);
+
 /// 平台下发的初始位姿：`initialPose: { x, y, heading }`（heading 单位度，与路线航点一致）
 ///
 /// 缺字段或未下发时返回 `None`，交给 SLAM 读取上一份位姿文件做完整重定位。
@@ -371,7 +379,11 @@ pub(crate) async fn restart_locate_node(
     let status = crate::zhpro::mapping::wait_locate_ready(client, LOCATE_READY_TIMEOUT)
         .await
         .map_err(|error| format!("定位节点重启后没有就绪，暂不载图：{error}"))?;
-    info!("定位节点已就绪（status={status}），开始载图");
+    info!(
+        "定位节点已就绪（status={status}），{}s 后再发 4030（等它的订阅建好）",
+        LOCATE_READY_SETTLE.as_secs()
+    );
+    tokio::time::sleep(LOCATE_READY_SETTLE).await;
     Ok(())
 }
 
