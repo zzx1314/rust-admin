@@ -666,6 +666,8 @@ async fn run_control<S>(
                 .get("cmd")
                 .and_then(Value::as_u64)
                 .map(|cmd| format!("1302:{cmd}")),
+            // 取 RoamerX 控制权：`4030` / `5000` 没它会被网关静默丢弃，顺序要能对账
+            T_TAKE_CONTROL => Some("1204".to_string()),
             T_LOCATE => Some("4030".to_string()),
             T_PATH_ADD => Some("4024".to_string()),
             T_PATH_MODIFY => Some("4028".to_string()),

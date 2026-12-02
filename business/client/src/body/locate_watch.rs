@@ -437,6 +437,16 @@ async fn relocalize(
             return WatchOutcome::Settled;
         }
     }
+    // 与派单守卫同一套前置（少一条就会被网关静默丢弃，现场表现为「4030 没回执、
+    // 定位状态一直不动」）：
+    //   ① `1302 cmd=62` 切导航模式（本体停在通用模式时载不了图；顺序必须是先切再载图）
+    //   ② `1204` 取 RoamerX 控制权 —— `4030` 在 4000~5999 非白名单区间，没控制权直接丢
+    if let Err(error) = crate::zhpro::teleop::enter_navigation_mode(client).await {
+        warn!("定位看门狗：载图前切导航模式失败（本体可能停在通用模式）: {error}");
+    }
+    if let Err(error) = client.ensure_control().await {
+        warn!("定位看门狗：取 RoamerX 控制权失败（4030 可能被网关丢弃）: {error}");
+    }
     // 先订阅再发 4030：否则可能漏掉「120/121 → 100」那几帧
     let mut rx = client.subscribe();
     match mapping::load_map(client, &path, None).await {
@@ -490,7 +500,9 @@ async fn relocalize(
         }
         if mapping::loc_status_fatal(last) {
             warn!(
-                "定位看门狗：SLAM 报定位失败（{}，map={target}）",
+                "定位看门狗：本体报定位失败（{}，map={target}）——多半是狗不在建图时的位置、\
+                 或位姿要重置（本体日志里常是 `13138 Relocalization failed, please reset`）。\
+                 看门狗会按退避继续重试；现场也可以用遥控器摆好位姿后手动点「重新定位」",
                 mapping::describe_loc_status(last)
             );
             return WatchOutcome::Failed;
@@ -707,9 +719,20 @@ mod watch_tests {
             Some("2026_11_10_16_15_06")
         );
         let log = events.lock().await.clone();
+        let locate = log
+            .iter()
+            .position(|event| event == "4030")
+            .unwrap_or_else(|| panic!("应该发过 4030：{log:?}"));
+        // `4030` 之前必须先切导航模式、拿 RoamerX 控制权，否则网关会静默丢弃
+        // （现场 2026-12-02 首次上线就是这么「4030 没回执、loc 一直 0」的）
+        let control = log
+            .iter()
+            .position(|event| event == "1204")
+            .unwrap_or_else(|| panic!("4030 之前应取控制权：{log:?}"));
+        assert!(control < locate, "取控制权要在 4030 之前：{log:?}");
         assert!(
-            log.iter().any(|event| event == "4030"),
-            "应该发过 4030：{log:?}"
+            log[..locate].iter().any(|event| event == "1302:62"),
+            "载图前要先切导航模式：{log:?}"
         );
     }
 
