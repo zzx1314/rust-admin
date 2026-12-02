@@ -193,7 +193,8 @@ pub async fn list_tasks(
     if !claims.is_admin {
         builder.push(" AND t.created_by = ").push_bind(claims.sub);
     }
-    builder.push(" ORDER BY t.created_at DESC, t.id DESC");
+    // 计划管理按「修改时间」倒序：刚改过 / 刚跑过（进度上报也会刷新 updated_at）的排在最前。
+    builder.push(" ORDER BY t.updated_at DESC, t.id DESC");
     let tasks: Vec<Task> = builder
         .build_query_as::<crate::domain::models::TaskRow>()
         .fetch_all(&state.db)
