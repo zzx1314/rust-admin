@@ -867,6 +867,58 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-163402 \
 表现是任务首点就失败、`sdk_node`/`estop` 每 5~15s 抖），见 `business/client/README.md`
 「航线执行流程」与 `deploy/robodog-issues-2026-11-14.md` §3。
 
+## 4.16 2026-12-02 17:40：导航模式的**点级 AI 窗口**终于活了（只有航段有告警的锅）
+
+现场反馈：`功能测试-广汇二期-完整-标注`（`TK-1202-28`）跑完，微信群只有「航段 1→2」的
+检出，航点一条消息都没有。排查结论：**航点动作本身执行了**（语音播报 17:13:26.645、
+红外测温 17:13:26.698 读数 17.7℃、`mark_settled` 也发了），但**点级 AI 窗口只活了 300ms**，
+一帧都没识别完；而航段窗口在第一段 `5000` 一发出（17:13:14，狗还没到 P1）就开了，
+P1 停留期间的检出全被算成「航段 1→2」。
+
+时间线（本体到点那一秒，`journalctl -u robodog-device-client`）：
+
+```text
+17:13:26.611  5009 revision=26 stage=navigation.goal_arrived   ← 开点级窗口
+17:13:26.664  航点 AI 识别：请求开窗 航点 0「新航点 1」
+17:13:26.665  航点 0 已停稳，开始计数/上报
+17:13:26.698  航点测温：航点 0 全屏最高温 17.7℃
+17:13:26.699  5009 revision=27 stage=navigation.settling        ← 被当成「已离开航点」
+17:13:26.942  航点 AI 识别窗口关闭（已离开航点）：航点 0        ← 只活了 278ms
+17:13:26.960  航点 AI 识别：请求开窗 航段 0「航段 1→2」          ← 航段窗口重新开
+```
+
+两条根因（客户端 / 平台**两边**都有）：
+
+1. **`navigation.settling` / `navigation.succeeded` 不在「还在航点上」的白名单里**。本体到点
+   后连发 `goal_arrived` → `settling`（`lifecycle` 还是 running），狗其实还站着做
+   `hold_at_point` 停留，但两个 `is_point_stage` 都返回 false → 点级窗口当场被关。
+   平台侧同理：17:13:26.787 开窗 → 17:13:26.876「窗口关闭（已离开航点）」。
+2. **航段窗口用「当前要去哪个点」当出发点了**。导航模式段首 `detail_index` 还是空，
+   `index` 是「本段第一个目标」（`nav_offset`），而出发点是 `nav_offset - 1`；第一段没有
+   上一个航点 → 根本不该开航段窗口。所以第一段一发出 `5000` 就开了 `legs[0]`（P1→P2）。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/actions/ai_patrol/mod.rs` | `is_point_stage` 加 `navigation.settling` / `navigation.succeeded` | — |
+| `business/client/src/task/pump.rs` | 5009 跟随里多算一个 `leg_from`（「从哪个航点出发」）：导航段首用 `nav_offset - 1`（`0` = 没有 → 不开窗）、返程段用 `nav_offset`、段内用已到达的点；航段开窗改用它，不再用 `task.point_index` | — |
+| `business/server/src/ai_patrol/parse.rs` | 平台的 `is_point_stage` 同步加这两个阶段（否则平台会把窗口提前关掉） | — |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 041c20e6a93ce4d55eda83d75b1851f5`（上一版 `cd38199b9b5ca7719a85ea34b033841b`） | 二进制无备份；回滚 = revert 这两处改动后 `push.sh --skip-web` |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 f99d6cf78a7c34a48c815d926030daaf`（上一版 `70609225e770836796b91df12246927f`） | `robodog-device-client.bak-20261202-173941` |
+
+回归：`client task::pump::tests::navigation_mode_keeps_the_point_window_until_the_next_segment`
+（第一段不许开航段窗、`settling`/`succeeded` 之后点级窗口还在、第二段起步才开 leg）、
+`client actions::ai_patrol::tests::point_stages_keep_window_others_do_not`、
+`server ai_patrol::tests::point_stages_keep_window_others_do_not`。
+（用例先按老逻辑跑过一遍：`settling` 去掉白名单就失败，是有效的回归。）
+
+**下次跑一轮的验证点**：
+
+- 客户端：到点后 `请求开窗 航点 N` → 之后**不应**紧接着出现「窗口关闭（已离开航点）」；
+  要等到下一段起步才有 `请求开窗 航段 …`；第一段出发**不应**出现航段窗口。
+- 平台：`航点 AI 识别（客户端代调）开始：… 航点 N` 之后窗口要活满停留（`dwell+8`），
+  不应 30~300ms 就被「窗口关闭（已离开航点）」收掉。
+- 微信群：航点动作 `exist` 的检出会出现「AI 识别：任务… 航点…检出 xxx」。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
