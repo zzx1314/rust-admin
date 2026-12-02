@@ -1,11 +1,12 @@
 # 部署手册
 
-三套环境、两个部署目标，全部走仓库里的脚本，不手工拷文件：
+三套环境、两个部署目标（现场设备 2 台），全部走仓库里的脚本，不手工拷文件：
 
 | 目标 | 机器 | 装什么 | 脚本 |
 | --- | --- | --- | --- |
 | 正式环境 | `root@39.107.55.13` · `/opt/hz/rust-admin` | 中台（`x-rust` + 前端）+ 业务平台（`robodog-ops-server` + 控制台） | `deploy/external-hz/push.sh` |
 | 现场设备 | `root@192.168.41.246` · `/opt/robodog/client` | 设备客户端 `robodog-device-client`（aarch64，systemd） | `business/client/deploy/build-aarch64.sh` + `scp` |
+| 现场设备（第二台） | `root@192.168.41.236` · `/opt/robodog/client` | 与上面同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3002` | 同上；`deploy/backpack-236-frpc/` |
 | 开发机 | 本机（`192.168.41.227`） | 中台 3000 / 业务平台 3100 / 前端 5198 · 5273 | `backend/run.sh`、`cargo run`、`pnpm dev` |
 
 地址细节见 [环境与地址](#环境与地址)，正式环境的历史踩坑见
@@ -30,6 +31,19 @@
 ```
 
 设备编号不用配：客户端启动时读本体 SN 分区 `/dev/mmcblk0p5`（现场实测 `0202222672400230`）。
+
+**第二台 `192.168.41.236`**（2026-12-02 装，SN `0202222672400046`）与 `.246` 同型号、同镜像，跑同一套服务，
+差异只有两处：
+
+- 外网运维隧道走 **`3002`**（`ssh -p 3002 root@39.107.55.13`，见
+  [`backpack-236-frpc/README.md`](backpack-236-frpc/README.md)；`.246` 是 `3006`）。两台
+  hostname 都叫 `ubuntu-arm64`，靠端口和 `wlp4s0` 的 IP 区分。
+- ⚠️ 这台的**狗体软件比现场那台老**（`robots_dog_msgs 0.8.0` + `robot-alg-manager 0.2.6-r4`，
+  control 通道只发 topic 信封 `{"head":{"type":"app_sub_topic",...}}`），而客户端要求数字
+  信封（首帧 `1201`、之后 5009/1315…）。所以装完之后 `robodog-device-client` 会一直重试
+  `连接智航本体失败: invalid type: string "app_sub_topic", expected u32` 并退出重启——
+  **板端/平台侧都已就绪，等本体升级到 `robots_dog_msgs 0.9.8` + 配套 alg-manager 即可自动绑上**，
+  不需要改任何配置。
 
 > 本体侧（背包 `.246` 之外的 Orin NX `.234` + RK3588 `.1`）的服务树、日志路径和排障顺序见
 > [`robodog-body.md`](robodog-body.md)——`sdk_node=false` / 任务被拒 / 本体状态抖动先查那一份。
