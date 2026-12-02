@@ -142,6 +142,15 @@ pub(crate) fn bad_grace(loc_status: i64) -> Duration {
     }
 }
 
+/// 「还在宽限期内」时给现场的具体原因：`120/121` 是本体自己在忙，其余是「观察窗口没到」
+pub(crate) fn grace_reason(loc_status: i64) -> &'static str {
+    if matches!(loc_status, 120 | 121) {
+        "本体自己在载图 / 重定位，先等它"
+    } else {
+        "短暂抖动不算，先观察满宽限窗口"
+    }
+}
+
 /// 连续失败 `failures` 次后的退避时长
 pub(crate) fn backoff_for(failures: u32) -> Duration {
     let shift = failures.saturating_sub(1).min(8);
@@ -203,7 +212,7 @@ pub(crate) fn decide(input: &WatchInput) -> Decision {
         return Decision::Wait(reason);
     }
     if input.bad_for.unwrap_or_default() < bad_grace(input.loc_status) {
-        return Decision::Wait("还在宽限期内（可能只是本体自己在重定位）");
+        return Decision::Wait(grace_reason(input.loc_status));
     }
     if backoff.is_some() {
         return Decision::Wait("上次失败还在退避");
@@ -595,10 +604,14 @@ mod watch_tests {
         assert_eq!(bad_grace(122), BAD_GRACE);
         assert_eq!(bad_grace(0), BAD_GRACE);
 
-        assert!(matches!(
+        assert_eq!(
             decide(&bad_input(121, 20)),
-            Decision::Wait("还在宽限期内（可能只是本体自己在重定位）")
-        ));
+            Decision::Wait(grace_reason(121))
+        );
+        assert_eq!(
+            decide(&bad_input(122, 5)),
+            Decision::Wait(grace_reason(122))
+        );
         assert!(matches!(
             decide(&bad_input(121, 120)),
             Decision::Relocalize { .. }
@@ -608,10 +621,7 @@ mod watch_tests {
             decide(&bad_input(122, 12)),
             Decision::Relocalize { .. }
         ));
-        assert!(matches!(
-            decide(&bad_input(122, 5)),
-            Decision::Wait("还在宽限期内（可能只是本体自己在重定位）")
-        ));
+
     }
 
     /// 不健康时：没有目标图 / 目标图不在本体上 / 退避中都等，不硬发 4030

@@ -714,6 +714,56 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261201-1900 \
 # 线上服务端：重新跑一次 ./deploy/external-hz/push.sh（用回滚后的仓库）
 ```
 
+## 4.13 2026-12-02 上午：下发链路提速（业务平台 + 设备客户端）
+
+现场诉求：**「平台点开始执行 → 狗真正开始动」太慢**。逐段排查后把「定位」从派单关键路径上
+挪走，并干掉链路上所有「为等一帧 5009 空转」。
+
+| 对象 | 改成什么 |
+| --- | --- |
+| `business/client` | ① **载图留痕**（`task/body_map_state.rs` + `RobotState::set_active_map/seed_active_map`）：`(boot_id, 确认载入的图, 目标图)` 落 `/var/lib/robodog/state.json`，客户端重启后 `boot_id` 未变 + 定位 100 + 图还在 4013 里就直接认回，不再白做一次 10~30s 全量重定位；② **定位看门狗**（`body/locate_watch.rs`）：启动 8s 后启动自检、之后每 15s 巡检，定位持续不健康（10s；`120/121` 给 90s）就按目标图自动载图定位，失败 `20/40/80…`（封顶 600s）退避；任务 / 建图 / 派单期间与遥控器接管时一律旁观；③ 三处「等一帧 5009」改成用缓存快照（`RobotState::status_fresh`，3s 窗口）；④ 取消上一轮不再硬睡 2s，改成「等本体 idle，最多 2s」；⑤ `1204` 先查标志再睡；⑥ `task_dispatch` 后台化（`handlers::dispatch_gate`）+ 下发途中的取消不丢（`cancel_while_dispatched`）；⑦ 耗时日志（`机器人地图就绪 … 4013 耗时`、`定位已就绪 … 收到任务后 Nms`、`下发前置就绪`、`任务下发耗时`、`任务起步耗时`） |
+| `business/server` | 「终点净空提醒」（`warn_parking_clearance`，首次要读整张 PGM + 算 EDT）从下发关键路径挪进 `tokio::spawn`（只写一行 `task_events`，不拦下发） |
+
+发版（09:00 / 09:02）：
+
+| 对象 | 新版本 | 备份 / 回滚 |
+| --- | --- | --- |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | `0648a97d…`（09:00，`./deploy/external-hz/push.sh --skip-web`） | `robodog-ops-server.bak.20261202-085845`（`5b1e19bd…`） |
+| `/opt/robodog/client/robodog-device-client` | `9e129ced…`（09:02，`build-aarch64.sh` → `scp -P 3006` 到 `/tmp` → `install -m 0755` → `systemctl restart`） | `robodog-device-client.bak-20261202-0900`（`4ed8e48d…`） |
+
+验证（09:00~09:03）：
+
+- 平台：`3007` / `3008` / `3443` 均 200，`/api/health` ok，`mediamtx`/两服务 active（`install.sh` 自检通过）；
+- 客户端：`本体连接就绪 client_id=4` → `wss://39.107.55.13:3443` → `设备注册成功: 0202222672400230（园区 13）`、
+  `sdk_node=true`、`本体软件急停已解除`、`定位看门狗已启动`；板上 `grep -ac 定位看门狗 <bin>` = 10（确认跑的是新包）；
+- 台账：设备 `在线待命`、`body_online=1`、`loc_status=0`（本体没载图）、无在跑任务；
+- 部署期间唯一一条 ERROR 是打服务器时预期的「业务 WS 被平台重启断开 → 原地重连」，之后无 WARN/ERROR/panic。
+
+⚠️ **第一次派单仍会重定位**：留痕文件 `/var/lib/robodog/state.json` 此时还不存在（`/var/lib/robodog`
+是空的），看门狗日志写「不知道要载哪张图（还没派过单 / 没有留痕）」，不会动定位。第一轮派单会把
+目标图写进留痕，之后（重启 / 本体重启 / 空闲漂移）才有「提前载好」的效果。
+
+下次派单时的验证点：
+
+```bash
+journalctl -u robodog-device-client | grep -E "载图留痕命中|定位看门狗|定位已就绪|前置就绪|下发耗时|起步耗时"
+```
+
+- 第一轮：`定位已就绪（…本次载图重定位…）` + `任务下发耗时：… 共 10 000~30 000ms`（本体没载图，必须定位）；
+- 之后同一张图：`定位已就绪（…本次未触发重定位…）` + `任务下发耗时：… 共 300~1500ms`；
+- 重启 / 本体重启后：`载图留痕命中：沿用上次载入的地图 …`（boot 未变）或 `定位看门狗：启动自检——…按目标图主动载一次`。
+
+回滚：
+
+```bash
+# 业务平台
+cp -a /opt/hz/rust-admin/robodog/robodog-ops-server.bak.20261202-085845 \
+      /opt/hz/rust-admin/robodog/robodog-ops-server && systemctl restart rust-admin-robodog
+# 设备客户端（.246）
+install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-0900 \
+      /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
+```
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
