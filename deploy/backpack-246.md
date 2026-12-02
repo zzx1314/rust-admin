@@ -792,6 +792,48 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-0900 \
       /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
 ```
 
+## 4.14 2026-12-02 16:25：暂停不再被判超时（客户端）+ 暂停中异常不自动重派（业务平台）
+
+两件事同一个现场：`TK-1127-21` 16:05:45 人工点「暂停」→ 16:08:22 客户端发 `5002`
+（导航段 180s 预算是纯墙钟，暂停时长照算）→ 16:08:45 上报「异常」→ 平台把它按 P1 的
+「跳过继续」20s 后自动重派（16:09:05），狗在暂停期间又跑了起来；16:10:46 只能人工取消。
+当天 16:25:50 又出现第二条：`TK-1202-28` 下发后 5s 进度定时器把 `active` 当孤儿清掉，
+一条进度都不发 → 16:28:04 平台 120s 看门狗判「超过 120s 未收到进度上报」→ 16:29:17
+任务其实跑完了。两处都在这一版修掉。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | 两个 5009 跟随循环共用 `PauseClock`：暂停期间不判超时，恢复时退回预算并后移 `accepted_at` / `pending_since` / `final_point_since` / `loc_lost_since`；暂停期间不判起步看门狗（`5004`→`5006` 会替操作员解暂停） | — |
+| `business/client/src/net/session.rs` | 进度定时器用 `no_context_action()` 分三种情况：本体任务在跑 / **后台下发中**（报「任务下发中：地图 / 定位准备（已 Ns）」）/ 真没上下文才清占位 | — |
+| `business/client/src/task/state.rs` | 新增 `dispatching_since` + `dispatching_for()`（`begin_dispatch` 记时刻、`finish_dispatch` 清） | — |
+| `business/server/src/device/gateway/tasks.rs` | 「已暂停 → 异常」只落库 + 写一条 `task_events`（「暂停期间的异常 · 不自动重派」），不再走 `maybe_auto_redispatch`（老客户端不升级也不会再把暂停的任务拉起来） | — |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 cd38199b9b5ca7719a85ea34b033841b`（上一版 `56653561b64417e0dfd03095be28fe2d`） | `robodog-ops-server.bak.20261202-162355` + `db-backup/robodog.db.pre-pause-fix.20261202-162355` |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 da576f9915c306208b340af72f38a447`（上一版 `53838166c5528889000d64b3841105d0`）；**先传 `/tmp` 再 `install`**（直接覆盖会 ETXTBSY） | `robodog-device-client.bak-20261202-163402` |
+
+发版：`./deploy/external-hz/push.sh --skip-web`（16:25 完成，`mediamtx`/`zentai` 未变）→
+`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→ `scp -P 3006` →
+`install -m 0755` → `systemctl restart robodog-device-client`（16:34 完成）。
+
+验证点（下次派单 / 下次暂停）：
+
+- 下发那一段（定位守卫 10~60s）日志应有 `→ 上报 task_progress(下发中): {…"任务下发中：地图 / 定位准备（已 5s）"…}`，
+  且**不应**再出现 `本地没有执行上下文，停止进度上报`；平台不应再报「超过 120s 未收到进度上报」。
+- 点「暂停」后日志应有 `导航段暂停 Ns（累计 Ns，本轮预算 Ns）不计入超时…`，暂停期间不应再出现
+  `导航任务超时` / `5002`；恢复后预算顺延。
+- 暂停期间若客户端仍上报异常，平台时间线是「任务 xxx 暂停期间的异常 … 平台不自动重派」，
+  且**不会** 20s 后自动 `task_dispatch`。
+
+回滚：
+
+```bash
+# 业务平台
+cp -a /opt/hz/rust-admin/robodog/robodog-ops-server.bak.20261202-162355 \
+      /opt/hz/rust-admin/robodog/robodog-ops-server && systemctl restart rust-admin-robodog
+# 设备客户端（.246）
+install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-163402 \
+      /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
+```
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

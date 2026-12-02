@@ -535,14 +535,43 @@ pub(crate) async fn run_client(
                 if runner.is_none() && mapping.is_none() {
                     // 返充 / 出桩这类本体任务没有本地 runner：进度由 5009 快照驱动，
                     // 这里不重复上报，更不能拿「已暂停」去覆盖真实阶段。
-                    if task.nav_task_id.is_some() {
-                        continue;
+                    // 「后台下发中」那一段也别当成孤儿清掉，见 [`no_context_action`]。
+                    let dispatching_for = state.lock().await.dispatching_for(&task.task_code);
+                    match no_context_action(task.nav_task_id.as_deref(), dispatching_for) {
+                        NoContext::BodyDriven => continue,
+                        NoContext::Dispatching(elapsed) => {
+                            // 地图解析 / 定位守卫 / 等本体释放能力要 10~60s，这段
+                            // `active` 已经建好、`local_runner` 还没建出来。必须照常
+                            // 报进度：平台看门狗按 `tasks.updated_at` 判 120s 静默，
+                            // 一条都不发就会被判成「超过 120s 未收到进度上报」。
+                            // 文案带已耗时，内容每 5s 变，不会被上报去重吃掉。
+                            let payload = TaskProgressPayload {
+                                task_code: task.task_code.clone(),
+                                status: "执行中".to_string(),
+                                progress: 0,
+                                point_index: None,
+                                waypoint_index: task.point_index,
+                                message: Some(format!(
+                                    "任务下发中：地图 / 定位准备（已 {}s）",
+                                    elapsed.as_secs()
+                                )),
+                                stage: task.stage.clone(),
+                                robot_task_id: None,
+                                total_points: None,
+                                failure_kind: None,
+                            };
+                            progress_reporter.report(&out_tx, &payload, "下发中").await;
+                            continue;
+                        }
+                        NoContext::Orphan => {
+                            // 既没有 runner 也没有本体任务 = 根本没有执行上下文
+                            // （下发失败 / 客户端重启过），继续上报只会每 5s 刷一条
+                            // 假「已暂停」，直接清掉本地占位。
+                            warn!("任务 {} 本地没有执行上下文，停止进度上报", task.task_code);
+                            clear_active_task(&active, &state).await;
+                            continue;
+                        }
                     }
-                    // 既没有 runner 也没有本体任务 = 根本没有执行上下文（下发失败 / 客户端重启过），
-                    // 继续上报只会每 5s 刷一条假「已暂停」，直接清掉本地占位。
-                    warn!("任务 {} 本地没有执行上下文，停止进度上报", task.task_code);
-                    clear_active_task(&active, &state).await;
-                    continue;
                 }
                 // 航线任务的导航任务 ID 只在 RouteRunner 里，必须从这里取：
                 // 服务端靠 `robot_task_id` 判断「暂停后能不能 resume」，缺了会被
@@ -693,6 +722,64 @@ pub(crate) async fn run_client(
     match close_reason {
         Some(reason) => Err(reason.into()),
         None => Ok(()),
+    }
+}
+
+/// 进度定时器遇到「既没有本地 runner、也没有建图会话」时的处置。
+///
+/// 三种情况必须分开，混在一起就会把**正在后台下发**的任务当成孤儿清掉
+/// （2026-12-02 `TK-1202-28`：16:25:50 下发 → 16:25:54 定时器清了 `active` →
+/// 5009 pump 不再绑定这条任务、进度一条都不发 → 16:28:04 平台 120s 看门狗判
+/// 「超过 120s 未收到进度上报」并推群 → 16:29:17 任务才跑完）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoContext {
+    /// 本体任务在跑（返充 / 出桩）：进度由 5009 驱动，定时器不重复上报
+    BodyDriven,
+    /// 后台下发中（`RobotState::dispatching_task`）：照常报「下发中」，**不清占位**
+    Dispatching(Duration),
+    /// 真的没有执行上下文（下发失败 / 客户端重启过）：清掉本地占位
+    Orphan,
+}
+
+/// 「下发中」最多报这么久；超过就把占位当脏的（真的没上下文）。
+///
+/// 计划级 `locateTimeoutSecs` 上限 600s，一次下发最多两次载图尝试，留足余量。
+const DISPATCH_REPORT_MAX: Duration = Duration::from_secs(1800);
+
+fn no_context_action(nav_task_id: Option<&str>, dispatching_for: Option<Duration>) -> NoContext {
+    if nav_task_id.is_some() {
+        return NoContext::BodyDriven;
+    }
+    match dispatching_for {
+        Some(elapsed) if elapsed < DISPATCH_REPORT_MAX => NoContext::Dispatching(elapsed),
+        _ => NoContext::Orphan,
+    }
+}
+
+#[cfg(test)]
+mod no_context_tests {
+    use super::{DISPATCH_REPORT_MAX, NoContext, no_context_action};
+    use std::time::Duration;
+
+    /// 后台下发期间（runner 还没建出来）不能被当成「没有执行上下文」清掉占位
+    #[test]
+    fn dispatching_task_is_not_an_orphan() {
+        assert_eq!(no_context_action(None, None), NoContext::Orphan);
+        assert_eq!(
+            no_context_action(None, Some(Duration::from_secs(12))),
+            NoContext::Dispatching(Duration::from_secs(12))
+        );
+        // 本体任务在跑（返充 / 出桩）：进度由 5009 驱动，不重复上报
+        assert_eq!(
+            no_context_action(Some("7e536cc1"), Some(Duration::from_secs(3))),
+            NoContext::BodyDriven
+        );
+        // 下发标记脏了（一直没 `finish_dispatch`）：过了上限仍按孤儿处理，
+        // 别永远报「下发中」把真正的问题遮掉
+        assert_eq!(
+            no_context_action(None, Some(DISPATCH_REPORT_MAX + Duration::from_secs(1))),
+            NoContext::Orphan
+        );
     }
 }
 

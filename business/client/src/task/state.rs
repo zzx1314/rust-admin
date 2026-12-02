@@ -118,6 +118,13 @@ pub(crate) struct RobotState {
     pub(crate) locate_restart: Option<crate::body::body_restart::RestartJob>,
     /// 已在后台开始下发、但 runner 还没建出来的任务号（见 `handlers::dispatch_gate`）
     pub(crate) dispatching_task: Option<String>,
+    /// 后台下发开始的时刻：给「下发中」进度上报算已耗时（见 `net::session` 的进度定时器）
+    ///
+    /// 下发那一段（地图解析 / 定位守卫 / 等本体释放能力）现场实测 10~60s，
+    /// 而 `active` 已经建好、`local_runner` 还是空的。进度定时器必须能把
+    /// 「正在下发」和「真的没有执行上下文」分开，否则会把占位当孤儿清掉，
+    /// 平台 120s 看门狗随之把任务判成「未收到进度上报」。
+    pub(crate) dispatching_since: Option<Instant>,
     /// 下发途中收到的「取消」（任务号）
     ///
     /// 下发是抛到后台跑的，平台在那一段里点取消时 `local_runner` 里还是上一轮的、
@@ -213,6 +220,7 @@ impl RobotState {
             locate_restart: crate::body::body_restart::RestartJob::locate_from_config(config),
             active_map_record,
             dispatching_task: None,
+            dispatching_since: None,
             cancel_while_dispatching: None,
             body_maps: None,
             body_status_at: None,
@@ -245,6 +253,7 @@ impl RobotState {
     /// 后台下发开始：记下这条任务正在下发（新一轮清掉上一轮遗留的取消标记）
     pub(crate) fn begin_dispatch(&mut self, task_code: &str) {
         self.dispatching_task = Some(task_code.to_string());
+        self.dispatching_since = Some(Instant::now());
         self.cancel_while_dispatching = None;
     }
 
@@ -252,7 +261,19 @@ impl RobotState {
     pub(crate) fn finish_dispatch(&mut self, task_code: &str) {
         if self.dispatching_task.as_deref() == Some(task_code) {
             self.dispatching_task = None;
+            self.dispatching_since = None;
         }
+    }
+
+    /// 这条任务是不是**正处在后台下发阶段**（runner 还没建出来）；是则返回已耗时。
+    ///
+    /// 进度定时器用它区分「还在下发（照常报进度，不能清占位）」与
+    /// 「真的没有执行上下文（客户端重启过 / 下发失败，清占位）」。
+    pub(crate) fn dispatching_for(&self, task_code: &str) -> Option<Duration> {
+        if self.dispatching_task.as_deref() != Some(task_code) {
+            return None;
+        }
+        self.dispatching_since.map(|at| at.elapsed())
     }
 
     /// 平台在下发途中点了取消：记一笔，交给下发流程自己收口
@@ -1670,6 +1691,24 @@ mod dispatch_cancel_tests {
         state.begin_dispatch("TK-1");
         state.finish_dispatch("TK-2");
         assert!(state.cancel_during_dispatch("TK-1"));
+    }
+
+    /// 下发期间必须能认出来（进度定时器靠它决定「报进度」而不是「清占位」）
+    #[test]
+    fn dispatching_window_is_visible_only_for_the_same_task() {
+        let mut state = robot();
+        assert!(state.dispatching_for("TK-1").is_none(), "没在下发就是 None");
+        state.begin_dispatch("TK-1");
+        assert!(
+            state.dispatching_for("TK-1").is_some(),
+            "下发中：runner 还没建出来，但 active 已经有了"
+        );
+        assert!(state.dispatching_for("TK-2").is_none(), "别的任务不受影响");
+        state.finish_dispatch("TK-1");
+        assert!(
+            state.dispatching_for("TK-1").is_none(),
+            "runner 已进槽位，再报「下发中」就是假的"
+        );
     }
 }
 

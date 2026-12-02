@@ -1054,6 +1054,18 @@ USB 链路一起掉（平台看到「`12672` 传感器无数据」+ 没有相机
 取消响应 / 摇杆 / 心跳绑在重定位上。回归：`state::dispatch_cancel_tests::*`（取消只记本任务 /
 runner 进槽位后不再记 / 新一轮下发清掉上轮取消）。
 
+⚠️ **下发那一段必须照常报进度，不能让 5s 进度定时器把 `active` 当孤儿清掉**（2026-12-02
+`TK-1202-28` 现场：16:25:50 下发 → 16:25:54 定时器打了「本地没有执行上下文」并把 `active`
+清掉 → 5009 pump 不再绑定这条任务、进度一条都不发 / AI / 灯光 / 录像 / 播报全静默 →
+16:28:04 平台 120s 看门狗判「超过 120s 未收到进度上报」+ 推群 → 16:29:17 任务其实跑完了）。
+`RobotState` 因此多一个 `dispatching_since`，`begin_dispatch` 记时刻、`finish_dispatch` 清；
+`net::session` 的进度定时器用 `no_context_action(nav_task_id, dispatching_for)` 分三种情况：
+本体任务在跑（`BodyDriven`，不重复报）/ **后台下发中**（`Dispatching`，报一条
+「任务下发中：地图 / 定位准备（已 Ns）」，内容每 5s 变所以不会被去重吃掉）/ 真没有上下文
+（`Orphan`，清占位）。`DISPATCH_REPORT_MAX`（1800s）兜住「`finish_dispatch` 漏调」的脏标记。
+回归：`net::session::no_context_tests::dispatching_task_is_not_an_orphan`、
+`state::dispatch_cancel_tests::dispatching_window_is_visible_only_for_the_same_task`。
+
 **航点灯光（补光灯 / LED）= 计划自动开灯（优先）或航点 / 航段动作 + 计划夜间开关**：
 计划表单里有「自动开灯（补光灯 / LED）+ 仅夜间 + 夜间时段」（`tasks.light_fill` /
 `light_led` / `light_night_only` / `light_night_start` / `light_night_end`，
