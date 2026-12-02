@@ -293,11 +293,16 @@ pub(crate) async fn push_map_to_body(
     }
     // 登记「这次要载图」：看门狗 / 派单守卫看到它就不会再插一条（见 `LocateFlight`）
     let map_dir = crate::zhpro::mapping::candidate_dir_name(&robot_map.path);
+    // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
+    // 一张图常驻 6.5~8.8 GB，不重启再载一张会把 16 GB 的算法机顶到 OOM。
+    crate::body::locate::restart_locate_node(client, state, &format!("下发地图 {map_id}"))
+        .await
+        .map_err(|error| format!("{summary}；但{error}"))?;
     if let Some(dir) = map_dir.as_deref() {
         state.lock().await.begin_locate_flight(
             dir,
             crate::task::state::LocateSource::Command,
-            LOCATE_TIMEOUT,
+            LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
         );
     }
     // 重新载图，让本体导航立刻使用新栅格

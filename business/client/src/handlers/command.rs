@@ -644,13 +644,25 @@ pub(crate) async fn handle(
                                 }
                                 // 登记「这次要载图」：看门狗 / 派单守卫看到它就不会再插一条
                                 // （见 `LocateFlight`：每多发一条 4030 就是一份完整地图进内存）
-                                let map_dir =
-                                    crate::zhpro::mapping::candidate_dir_name(&map_path);
+                                let map_dir = crate::zhpro::mapping::candidate_dir_name(&map_path);
+                                // 载图前先重启定位节点（`[body] restart_locate_before_load`）：
+                                // 一张图常驻 6.5~8.8 GB，不重启再载一张会 OOM。
+                                // 这里只记日志、不中断：人工「重新定位」要让他看到下面
+                                // `4030` 自己的结论（节点没起来时它会明确报 13897 / 无回执）。
+                                if let Err(error) = crate::body::locate::restart_locate_node(
+                                    &client,
+                                    state,
+                                    &format!("重新定位 {map_id}"),
+                                )
+                                .await
+                                {
+                                    warn!("{error}");
+                                }
                                 if let Some(dir) = map_dir.as_deref() {
                                     state.lock().await.begin_locate_flight(
                                         dir,
                                         crate::task::state::LocateSource::Command,
-                                        LOCATE_TIMEOUT,
+                                        LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
                                     );
                                 }
                                 let located = crate::zhpro::mapping::relocalize(

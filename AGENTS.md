@@ -961,6 +961,23 @@ RealSense 的 USB 链路一起掉**——平台看到的是「`12672 传感器�
 重试若本体还在 `120/121` 也只继续等、不重发（再发会打断它正在做的重定位，等于再来一份地图）。
 ⚠️ 取锁后判登记不要写 `if let Some(x) = state.lock().await.f()`——`MutexGuard` 的临时值会活到
 整个 `if let` 结束（含 body），后面的 `await` 直接自锁死。
+
+**⑥ 载图前先重启定位节点**（2026-12-02 起，`[body] restart_locate_before_load`，**默认关**）：
+一张图载进 `robot_localization` 就常驻 **6.5~8.8 GB**（实测 `.234`：`2026_11_23_10_49_02`
+6.5 GB / `2026_11_27_09_54_17` 8.8 GB，2 分钟不载图 RSS 一动不动 —— 所以不是「运行期泄漏」，
+就是**载一次吃一份**），而算法机只有 16 GB：不重启就载第二张 = 把 13 GB 塞进去，内核
+OOM killer 只能挑最大的杀（一直是 `robot_localization`），OOM 风暴里 GPS 驱动 / RealSense 的
+USB 链路一起掉（平台看到「`12672` 传感器无数据」+ 没有相机画面）。
+开着时每次要发 `4030` 之前先 `robot-launch restart localization`（**算法机 `.234`**，
+`[body] locate_ssh_*` / `locate_restart_cmd`，与 `.1` 的 `dog_task` 那组分开配），等 `5009`
+报 `0 Idle` / `1 Standby`（`mapping::wait_locate_ready`）再载，并把 `active_map` 作废
+（`RobotState::forget_loaded_map`：本体此刻手上没有任何地图）。代价是每次载图多 ~26 s
+（节点起来要加载 TensorRT 引擎 + 模型）。⚠️ 本体**自己**载图（巡检 `5000 kind=4` 起步的
+`load_localization_map`、遥控器手动载图）不走客户端，这条覆盖不到，那部分仍要靠周期重启
+或厂商修。回归：`body_restart::tests::locate_restart_is_off_by_default` /
+`locate_restart_targets_the_algorithm_machine`、
+`mapping::tests::only_idle_and_standby_count_as_a_restarted_node`、
+`state::locate_flight_tests` + `a_record_without_a_confirmed_map_is_not_seeded`。
 于是派单守卫的常见路径变成「问一眼状态 → 一致 → 直接放行」；只有「计划地图 ≠ 本体载的图」才
 重新载图（那是防跑错图，不是浪费时间）。关掉：`ROBODOG_LOCATE_WATCH=0`。
 回归：`body::locate_watch::watch_tests::*`（每条护栏一条用例，`decide()` 是纯函数）、
