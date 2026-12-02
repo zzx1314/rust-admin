@@ -968,11 +968,16 @@ RealSense 的 USB 链路一起掉**——平台看到的是「`12672 传感器�
 就是**载一次吃一份**），而算法机只有 16 GB：不重启就载第二张 = 把 13 GB 塞进去，内核
 OOM killer 只能挑最大的杀（一直是 `robot_localization`），OOM 风暴里 GPS 驱动 / RealSense 的
 USB 链路一起掉（平台看到「`12672` 传感器无数据」+ 没有相机画面）。
-开着时每次要发 `4030` 之前先 `robot-launch restart localization`（**算法机 `.234`**，
+开着时**只在换图时**先 `robot-launch restart localization`（**算法机 `.234`**，
 `[body] locate_ssh_*` / `locate_restart_cmd`，与 `.1` 的 `dog_task` 那组分开配），等 `5009`
 报 `0 Idle` / `1 Standby`（`mapping::wait_locate_ready`）再载，并把 `active_map` 作废
-（`RobotState::forget_loaded_map`：本体此刻手上没有任何地图）。代价是每次载图多 ~26 s
-（节点起来要加载 TensorRT 引擎 + 模型）。⚠️ 本体**自己**载图（巡检 `5000 kind=4` 起步的
+（`RobotState::forget_loaded_map`：本体此刻手上没有任何地图）。代价是**这一路**载图多 ~26 s
+（节点起来要加载 TensorRT 引擎 + 模型）。
+⚠️ **同图重载不重启**（`locate::skip_locate_restart`）：`active_map` 就是这张图 → 跳过
+（实测同图重载是**替换**，RSS 不涨）；`5009` 报 `0/1`（刚重启完、手上没图）→ 也跳过。
+只有「载的是别的图 / 不知道载的哪张且 `loc=100`」才重启——换图**不释放**旧图（11_27 → 11_23
+那次 9.86 GB 不降）才是要清的那个场景。回归
+`locate_guard_tests::only_a_map_change_restarts_the_locate_node`。⚠️ 本体**自己**载图（巡检 `5000 kind=4` 起步的
 `load_localization_map`、遥控器手动载图）不走客户端，这条覆盖不到，那部分仍要靠周期重启
 或厂商修。回归：`body_restart::tests::locate_restart_is_off_by_default` /
 `locate_restart_targets_the_algorithm_machine`、
