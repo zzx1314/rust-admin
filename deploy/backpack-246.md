@@ -951,6 +951,37 @@ P1 停留期间的检出全被算成「航段 1→2」。
 **下一轮验证点**：点窗从到点一直活到 `hold_at_point` 结束（≈ `dwell+8`，本路线 18s），
 期间没有「窗口关闭（已离开航点）」；航段窗口只在第二段（离开 P1）出现。
 
+## 4.18 2026-12-02 18:28：同一点「航点播报 + 航段播报」两条都播（先停航点、再起航段）
+
+现场反馈「航点 2 配了语音播报但没执行」，查到两层：
+
+1. 17:13 / 17:14 / 17:26 那几轮板端 asr 日志是 `启动播报` → `已停止` → **`播报已被取消`**
+   （TTS 合成还没完成就被 `call stop` 打断）——根因是「到点后本体收尾帧被当成离开航点」，
+   §4.17 的 `holding_point` 已修；17:48 / 17:57 两轮合成成功并循环播放。
+2. 真正没执行的是**航段播报**：这条路线 `legs[0]` 配了「设备巡检，请勿围观」，但起点
+   「新航点 1」自己也配了航点播报，而 `speak.rs` 的规则是「同点航点优先、航段那条忽略」
+   → 航段播报永远不播。
+
+按要求改成：**同一点两条都播** —— 到点播航点那条；离开该点时先 `stop` 掉航点循环播报、
+再起这一段的航段播报。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/actions/speak.rs` | `start_leg_here()` 不再走 `say_at`（它会优先返回同点的航点动作），改成只查 `plan.leg_at(起点)`；新增 `State::point_said_at` + `POINT_SINGLE_SHOT_TAIL`（2s）：单次航点播报（`speakSeconds = 0`）不会被 stop 收口，先等它说完再切航段播报，免得把一句话截断 | — |
+| 文档 | `business/docs/plan-speech.md`、`AGENTS.md` 的「航点优先」口径改成「按顺序两条都播」 | — |
+| 回归 | `speak::tests::point_speech_then_leg_speech_on_departure`（到点 1 条 → 离开 `speak/stop/speak` 顺序 + 不重复起播）、`leg_speech_waits_for_a_single_shot_point_speech` | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 9f8aa5bd44e9e90a1b9380332220e391`（上一版 `8cdf4cd224cd72edd02ecd3a39a88614`） | `robodog-device-client.bak-20261202-182817` |
+| 业务平台 | **未改** | — |
+
+验证点（下一轮）：
+
+- 客户端日志在到点那一帧只有一条 `航点 N 播报「…」`；到「离开航点」时应出现
+  `语音播报：已停止（已离开航点）` 紧跟一条 `航点 N 播报「<航段文本>」（航段，循环 …）`；
+- 板端 `journalctl -u asr -g ANNOUNCE` 应看到两段 `启动播报` → `合成完成 … 开始循环播放`。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-182817
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

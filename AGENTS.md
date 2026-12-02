@@ -356,7 +356,12 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 中文 ≤30 字（编辑器保存时硬拦，板端只丢字符+截断，绝不因为一句话让任务跑不起来）；
 这份白名单同时是 FIFO 的注入护栏。三条红线：**播报失败绝不影响巡检**（断网/asr 挂了
 只打日志）、**循环播报必须收尾**（客户端离开即 stop，板端 `SPEAK_MAX_SECS` 兜底）、
-**一次只播一条**（FIFO 单通道，航点播报优先于同点的航段播报）。
+**一次只播一条**（FIFO 单通道）——所以同一个点两处都配时**按顺序播**：到点播航点那条，
+离开点位先 `stop` 掉航点循环播报、再起这一段的航段播报（2026-12-02 起；以前是
+「航点优先、航段那条忽略」，航段播报在起点也配了播报的航线上永远不响）。单次航点播报
+（`speakSeconds = 0`）不会被 stop 收口，客户端等它说完（`POINT_SINGLE_SHOT_TAIL` = 2 s）
+再切。回归 `speak::tests::point_speech_then_leg_speech_on_departure` /
+`leg_speech_waits_for_a_single_shot_point_speech`。
 **任务详情页还有一个人工「呼叫」（喊话）**：`POST /tasks/{id}/call {text,loop,seconds}` →
 设备指令 `呼叫` → 客户端 `speak::manual_call` → 板端 `POST /api/speak/call`
 （`manual=true`，**不做幂等**：同一句话再点一次就是再喊一遍；循环默认 30s、上限 600s，

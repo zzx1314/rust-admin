@@ -28,6 +28,8 @@
 //!    为什么航段播报不能到点就开：那时狗还在跑这个航点的任务（AI 识别 / 拍照 /
 //!    停留 10 s），循环时长先被停留吃掉一截（`speakSeconds` 短的还没起步就喊完了），
 //!    现场听到的也是「人没走、话先说完」（与航段补光灯同一条理由，2026-11-25）。
+//!    同一个点两处都配时**两条都播**：到点是航点那条，离开点位先把它停掉、再起这一段
+//!    的航段播报（单次航点播报会等它说完，见 `POINT_SINGLE_SHOT_TAIL`）。
 //! 2. **幂等**：5009 每 500ms 一帧，`point_arrived` 按「这条任务这个点已经播过」去重；
 //!    重新下发同一条计划（`start_task`）才会重新播。
 //! 3. **播报失败不影响巡检**：Agent 404 / 没联网 / asr 起不来都只打日志，
@@ -41,6 +43,7 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -57,6 +60,13 @@ pub const MAX_SPEAK_SECS: u32 = 600;
 /// 航段动作没配 `speakSeconds` 时的默认循环时长：够覆盖大半条航段，
 /// 真离开航段（或到终态）客户端会提前 stop。
 pub const DEFAULT_LEG_SECS: u32 = 120;
+
+/// 单次航点播报（`speakSeconds = 0`）最多再等这么久，再起这一段的航段播报。
+///
+/// 单次播报不会被 `stop` 收口，板端说完自己回 voice；离开点位时它可能还在说。
+/// 直接起航段播报会把那句话截断（板端 FIFO 一写新内容就打断），所以留一点尾巴。
+/// 现场这些话术 2~3 秒，取 2 秒：短句不误伤，长句最多被切掉最后半句。
+const POINT_SINGLE_SHOT_TAIL: Duration = Duration::from_secs(2);
 
 /// 动作库里「语音播报」的占位参数：老路线只有它，没有 `speakText`，
 /// 不能拿它去播（「安全提示语音 01」不是给人听的话术）。
@@ -184,7 +194,8 @@ fn action_seconds(action: &Value, default_seconds: u32) -> u32 {
 /// 解析 `routeData` 里所有「语音播报」动作。
 ///
 /// - 同一个航点配了多条播报动作：只认第一条（板端一次只播一条，合并反而超长）；
-/// - 同一个航点既有航点播报又有航段播报：**航点优先**，航段那条忽略（见 [`Speaker::point_arrived`]）；
+/// - 同一个航点既有航点播报又有航段播报：两条都保留，播放时机不同——到点播航点那条，
+///   离开该点时先停它、接着播这一段的航段播报（见 [`Speaker::leave_point`]）；
 /// - `returnLeg.actions` 的播报算在最后一个航点上（闭环返航从那里出发）。
 pub fn parse_speak_plan(route_data: &Value) -> SpeakPlan {
     let mut plan = SpeakPlan::default();
@@ -307,6 +318,9 @@ struct State {
     /// 当前正在**循环**播报、且需要客户端收口的那条的归属（单次播报不记）。
     /// 收口时机由它决定：`Point` 离开航点停，`Leg` 走完整段才停。
     speaking: Option<Scope>,
+    /// 上一条**航点**播报的 `(起播时刻, 是否单次)`：单次播报不走 stop、可能还在说，
+    /// 离开点位切航段播报前要等它说完（见 [`POINT_SINGLE_SHOT_TAIL`]）。
+    point_said_at: Option<(Instant, bool)>,
     /// 这条任务已收尾：迟到的到点帧不许再开始播报
     finished: bool,
     /// 板端 Agent 没有播报接口（老版本）：本轮不再尝试
@@ -323,6 +337,8 @@ pub struct Speaker {
     /// 起停串行化：到点播报与紧随其后的「离开航点停播」交错会出现
     /// 「stop 先到、start 后到」→ 循环播报一直喊到板端看门狗超时。
     gate: Mutex<()>,
+    /// 单次航点播报切航段播报前的等待（默认 [`POINT_SINGLE_SHOT_TAIL`]）
+    point_tail: Duration,
 }
 
 impl Speaker {
@@ -336,7 +352,15 @@ impl Speaker {
                 .unwrap_or_default(),
             state: Mutex::new(State::default()),
             gate: Mutex::new(()),
+            point_tail: POINT_SINGLE_SHOT_TAIL,
         }
+    }
+
+    /// 回归用例用：把「单次航点播报的尾巴」压短，免得每个用例真等 2 秒
+    #[cfg(test)]
+    fn with_point_tail(mut self, tail: Duration) -> Self {
+        self.point_tail = tail;
+        self
     }
 
     pub fn agent(&self) -> &str {
@@ -493,7 +517,13 @@ impl Speaker {
                 self.state.lock().await.speaking = None;
             }
             Ok(_) => {
-                self.state.lock().await.speaking = say.looping().then_some(say.scope);
+                {
+                    let mut state = self.state.lock().await;
+                    state.speaking = say.looping().then_some(say.scope);
+                    if say.scope == Scope::Point {
+                        state.point_said_at = Some((Instant::now(), !say.looping()));
+                    }
+                }
                 info!(
                     "语音播报：任务 {task_code} 航点 {point_index} 播报「{}」（{}{}）",
                     say.text,
@@ -547,9 +577,12 @@ impl Speaker {
     /// 真正开始。到点只记账、起步才播 —— 到点时狗还在跑这个航点的任务，
     /// 循环时长会被停留先吃掉（与航段补光灯同一条理由）。
     ///
-    /// 航点动作优先：同一个点既有航点播报又有航段播报时，后者不播（板端一次只能播一条）。
+    /// 同一个点两处都配时**两条都播**：航点那条在到点已经播过（循环播报由
+    /// [`Self::leave_point`] 先 `stop` 掉），这里只查**航段**动作，接着播这一段的。
+    /// 单次航点播报不会被 `stop` 收口，先等它说完（[`POINT_SINGLE_SHOT_TAIL`]）再切，
+    /// 否则板端 FIFO 一写新内容就把那句话截断了。
     async fn start_leg_here(&self) {
-        let say = {
+        let (task_code, index, say, wait) = {
             let state = self.state.lock().await;
             if state.finished || state.unsupported {
                 return;
@@ -561,14 +594,24 @@ impl Speaker {
             let Some(index) = state.spoken_point else {
                 return;
             };
-            match say_at(&state.plan, index) {
-                Some(say) if say.scope == Scope::Leg => Some((task_code, index, say)),
-                _ => None,
-            }
+            // 只查航段动作：不能用 `say_at`，它优先返回同一点的航点动作
+            let Some(leg) = state.plan.leg_at(index) else {
+                return;
+            };
+            let say = Say {
+                text: leg.text.clone(),
+                seconds: leg.seconds,
+                scope: Scope::Leg,
+            };
+            let wait = match state.point_said_at {
+                Some((at, true)) => self.point_tail.saturating_sub(at.elapsed()),
+                _ => Duration::ZERO,
+            };
+            (task_code, index, say, wait)
         };
-        let Some((task_code, index, say)) = say else {
-            return;
-        };
+        if !wait.is_zero() {
+            tokio::time::sleep(wait).await;
+        }
         self.say(&task_code, index, &say).await;
     }
 
@@ -869,11 +912,13 @@ mod tests {
     }
 
     /// 到点播一次（单次）→ 没配播报的点不发请求 → 离开航点不发 stop（单次不收口）
+    ///
+    /// 离开点位后这一段的航段播报会接着起（两条都播），但点播报本身**不发 stop**。
     #[tokio::test]
     async fn single_shot_speaks_once_and_needs_no_stop() {
         let calls: Calls = Default::default();
         let agent = spawn_agent(calls.clone()).await;
-        let speaker = Arc::new(Speaker::new(&agent, true));
+        let speaker = Arc::new(Speaker::new(&agent, true).with_point_tail(Duration::ZERO));
         speaker.start_task("TK-1", parse_speak_plan(&route())).await;
 
         speaker.point_arrived("TK-1", 0).await;
@@ -882,21 +927,22 @@ mod tests {
         speaker.leave_point("已离开航点").await;
 
         let calls = calls.lock().await.clone();
-        let speaks: Vec<&Value> = calls
+        let point_speaks: Vec<&Value> = calls
             .iter()
-            .filter(|call| call["path"] == "speak")
+            .filter(|call| call["path"] == "speak" && call["body"]["scope"] == "point")
             .collect();
         assert_eq!(
-            speaks.len(),
+            point_speaks.len(),
             1,
             "同一个点只播一次，没有动作的点不发请求：{calls:?}"
         );
-        assert_eq!(speaks[0]["body"]["scope"], "point");
-        assert_eq!(speaks[0]["body"]["loop"], false);
-        assert_eq!(speaks[0]["body"]["text"], "前方作业，请勿靠近");
-        assert_eq!(speaks[0]["body"]["planId"], "TK-1");
+        assert_eq!(point_speaks[0]["body"]["loop"], false);
+        assert_eq!(point_speaks[0]["body"]["text"], "前方作业，请勿靠近");
+        assert_eq!(point_speaks[0]["body"]["planId"], "TK-1");
         assert!(
-            calls.iter().all(|call| call["path"] != "stop"),
+            !calls
+                .iter()
+                .any(|call| call["path"] == "stop" && call["body"].get("scope").is_none()),
             "单次播报由板端自己说完回 voice，客户端不用发 stop：{calls:?}"
         );
     }
@@ -1038,41 +1084,117 @@ mod tests {
         speaker.leave_point("已离开航点").await; // 重复收尾帧
 
         let calls = calls.lock().await.clone();
-        let speaks: Vec<&Value> = calls
+        let point_speaks: Vec<&Value> = calls
             .iter()
-            .filter(|call| call["path"] == "speak")
+            .filter(|call| call["path"] == "speak" && call["body"]["scope"] == "point")
             .collect();
-        assert_eq!(speaks.len(), 1);
-        assert_eq!(speaks[0]["body"]["loop"], true);
-        assert_eq!(speaks[0]["body"]["seconds"], 30);
+        assert_eq!(point_speaks.len(), 1);
+        assert_eq!(point_speaks[0]["body"]["loop"], true);
+        assert_eq!(point_speaks[0]["body"]["seconds"], 30);
         let stops: Vec<&Value> = calls.iter().filter(|call| call["path"] == "stop").collect();
         assert_eq!(stops.len(), 1, "循环播报只停一次：{calls:?}");
     }
 
-    /// 航段播报的归属与优先级：同一个点两处都配时航点动作优先（起步时不重复播一遍）。
+    /// 同一个点两处都配：**两条都播**——到点播航点那条，离开点位先停它、再起这一段的航段播报。
+    ///
+    /// 以前是「航点优先、航段那条忽略」，现场的感觉就是「航段播报配了但从来没响过」
+    /// （2026-12-02 广汇二期 `TK-1202-28`：`legs[0]` 配了「设备巡检，请勿围观」，
+    /// 但起点「新航点 1」自己也配了播报 → 航段那条永远不播）。
     #[tokio::test]
-    async fn leg_speech_fires_on_departure_and_point_wins() {
+    async fn point_speech_then_leg_speech_on_departure() {
         let calls: Calls = Default::default();
         let agent = spawn_agent(calls.clone()).await;
         let speaker = Arc::new(Speaker::new(&agent, true));
-        speaker.start_task("TK-1", parse_speak_plan(&route())).await;
+        let plan = parse_speak_plan(&json!({
+            "points": [
+                {"name": "P1", "actions": []},
+                {
+                    "name": "P2",
+                    "actions": [{"type": "语音播报", "speakText": "请注意安全", "speakSeconds": 30}]
+                }
+            ],
+            // legs[1] = 从 P2 出发那一段（legs[0] 是从 P1 出发）
+            "legs": [
+                {"actions": []},
+                {"actions": [{"type": "语音播报", "speakText": "设备巡检，请勿围观"}]}
+            ]
+        }));
+        speaker.start_task("TK-1", plan).await;
 
-        speaker.point_arrived("TK-1", 1).await; // 航段 legs[1] 起点 + 航点动作都有 → 航点优先
+        // 到点：先播航点那条（循环 30s）
+        speaker.point_arrived("TK-1", 1).await;
+        let after_arrive = calls.lock().await.clone();
+        let paths: Vec<&str> = after_arrive
+            .iter()
+            .map(|call| call["path"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(paths, vec!["speak"], "到点只播航点那条：{after_arrive:?}");
+        assert_eq!(after_arrive[0]["body"]["scope"], "point");
+        assert_eq!(after_arrive[0]["body"]["text"], "请注意安全");
+
+        // 离开点位：先停航点循环播报，再起这一段的航段播报
         speaker.leave_point("已离开航点").await;
-
-        let calls = calls.lock().await.clone();
-        let speaks: Vec<&Value> = calls
+        let calls_now = calls.lock().await.clone();
+        let paths: Vec<&str> = calls_now
+            .iter()
+            .map(|call| call["path"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(paths, vec!["speak", "stop", "speak"], "先停航点、再起航段：{calls_now:?}");
+        let speaks: Vec<&Value> = calls_now
             .iter()
             .filter(|call| call["path"] == "speak")
             .collect();
-        assert_eq!(speaks.len(), 1, "{calls:?}");
-        assert_eq!(
-            speaks[0]["body"]["scope"], "point",
-            "同一点既有航点播报又有航段播报时航点优先（板端一次只播一条）"
-        );
-        assert_eq!(speaks[0]["body"]["text"], "前方作业，请勿靠近");
+        assert_eq!(speaks.len(), 2);
+        assert_eq!(speaks[0]["body"]["scope"], "point");
+        assert_eq!(speaks[1]["body"]["scope"], "leg", "同一点的航段播报要接着播");
+        assert_eq!(speaks[1]["body"]["text"], "设备巡检，请勿围观");
 
-        // 只有航段动作的点：到点不播，起步才播（scope=leg，并且默认循环）
+        // 行进帧每 500ms 一帧：不能反复起播
+        speaker.leave_point("已离开航点").await;
+        let speaks_now = calls
+            .lock()
+            .await
+            .iter()
+            .filter(|call| call["path"] == "speak")
+            .count();
+        assert_eq!(speaks_now, 2, "同一条航段只起一次");
+    }
+
+    /// 单次航点播报（`speakSeconds = 0`）不会被 stop 收口：切航段播报前先等它说完
+    #[tokio::test]
+    async fn leg_speech_waits_for_a_single_shot_point_speech() {
+        let calls: Calls = Default::default();
+        let agent = spawn_agent(calls.clone()).await;
+        let tail = Duration::from_millis(150);
+        let speaker = Arc::new(Speaker::new(&agent, true).with_point_tail(tail));
+        let plan = parse_speak_plan(&json!({
+            "points": [
+                {"name": "P1", "actions": [{"type": "语音播报", "speakText": "请注意安全"}]}
+            ],
+            "legs": [{"actions": [{"type": "语音播报", "speakText": "设备巡检，请勿围观"}]}]
+        }));
+        speaker.start_task("TK-1", plan).await;
+        speaker.point_arrived("TK-1", 0).await;
+
+        let started = std::time::Instant::now();
+        speaker.leave_point("已离开航点").await;
+        assert!(
+            started.elapsed() >= tail,
+            "单次播报还没说完就切了航段播报（实际 {:?}）",
+            started.elapsed()
+        );
+        let calls_now = calls.lock().await.clone();
+        let speaks: Vec<&Value> = calls_now
+            .iter()
+            .filter(|call| call["path"] == "speak")
+            .collect();
+        assert_eq!(speaks.len(), 2, "{calls_now:?}");
+        assert_eq!(speaks[1]["body"]["scope"], "leg");
+    }
+
+    /// 只有航段动作的点：到点不播，起步才播（scope=leg，并且默认循环）
+    #[tokio::test]
+    async fn leg_only_point_starts_on_departure_with_default_length() {
         let plan = parse_speak_plan(&json!({
             "points": [{"name": "P1", "actions": []}, {"name": "P2", "actions": []}],
             "legs": [{"actions": [{"type": "语音播报", "speakText": "开始行进"}]}]
