@@ -483,8 +483,8 @@ async fn relocalize(
             return WatchOutcome::GaveWay;
         }
         if mapping::loc_status_ready(last) && std::time::Instant::now() >= ignore_before {
-            // 真载进去了才算数：`set_active_map` 会同时更新目标图并落盘
-            state.lock().await.set_active_map(target);
+            // 真载进去了才算数：确认载入的图与目标图都是这个目录名
+            state.lock().await.set_loaded_map(target, Some(target));
             info!("定位看门狗：重新载图定位成功（map={target}，status={last}）");
             return WatchOutcome::Settled;
         }
@@ -621,7 +621,6 @@ mod watch_tests {
             decide(&bad_input(122, 12)),
             Decision::Relocalize { .. }
         ));
-
     }
 
     /// 不健康时：没有目标图 / 目标图不在本体上 / 退避中都等，不硬发 4030

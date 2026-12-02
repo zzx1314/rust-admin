@@ -381,6 +381,42 @@ async fn route_message(
     }
 }
 
+/// 设备「应该载哪张图」：`devices.active_map_id`（上次上报）→ 园区地图基线。
+///
+/// 返回 `(业务地图 ID, 本体目录名)`：后者由 `map_versions.source_ref` 推出，缺了就用
+/// 业务 ID 合成名（客户端还会用 4013 列表核对，对不上就不会发 `4030`）。
+async fn locate_target_map(
+    db: &SqlitePool,
+    device: &crate::domain::models::Device,
+) -> Option<(String, String)> {
+    let map_id = match device
+        .active_map_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(active) => active.to_string(),
+        None => {
+            let park_id = device.park_id?;
+            sqlx::query_scalar::<_, Option<String>>(
+                "SELECT map_version_id FROM parks WHERE id = ?1",
+            )
+            .bind(park_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .flatten()?
+        }
+    };
+    // 目录名解析失败（比如 `active_map_id` 本身就是目录名）时就把它当目录名发下去，
+    // 客户端仍会用 4013 核对
+    let map_dir = crate::maps::mapdir::map_dir(db, &map_id)
+        .await
+        .unwrap_or_else(|_| map_id.clone());
+    Some((map_id, map_dir))
+}
+
 /// `register`：建档 / 上线、登记连接池、回 `register_ack`、补发待执行任务。
 async fn on_register(ctx: &ConnectionCtx<'_>, device_id: &mut Option<String>, payload: Value) {
     let state = ctx.state;
@@ -424,6 +460,12 @@ async fn on_register(ctx: &ConnectionCtx<'_>, device_id: &mut Option<String>, pa
             );
             let park_code = park_code_of(db, device.park_id).await;
             let unbound = device.park_id.is_none();
+            // 「应该载哪张图」：设备上次上报的地图 → 园区基线（与「重新定位」的解析顺序一致）。
+            // 客户端启动自检 / 定位看门狗靠它自动载图，否则第一次派单前它没有目标。
+            let (map_id, map_dir) = match locate_target_map(db, &device).await {
+                Some((map_id, map_dir)) => (Some(map_id), Some(map_dir)),
+                None => (None, None),
+            };
             send_msg(
                 tx,
                 "register_ack",
@@ -439,6 +481,8 @@ async fn on_register(ctx: &ConnectionCtx<'_>, device_id: &mut Option<String>, pa
                     park_id: device.park_id,
                     park_code,
                     park_name: device.park_name.clone(),
+                    map_id,
+                    map_dir,
                     server_ts: now(),
                 }),
             )
@@ -462,6 +506,8 @@ async fn on_register(ctx: &ConnectionCtx<'_>, device_id: &mut Option<String>, pa
                     park_id: None,
                     park_code: None,
                     park_name: None,
+                    map_id: None,
+                    map_dir: None,
                     server_ts: now(),
                 }),
             )

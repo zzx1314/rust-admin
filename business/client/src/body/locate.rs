@@ -84,9 +84,15 @@ pub(crate) async fn ensure_localized(
     let locate_lock = state.lock().await.locate_lock.clone();
     let _locate_guard = locate_lock.lock().await;
     // 把计划地图记成「目标图」：这次定位万一失败，看门狗会拿着它在后台继续重试
-    // （平台的「定位重试」重派过来时多半已经好了）
-    if !map_id.trim().is_empty() {
-        state.lock().await.set_locate_target(map_id.trim());
+    // （平台的「定位重试」重派过来时多半已经好了）。
+    // ⚠️ 要记**本体目录名**（`mapPath` 的末段），不能记业务 ID：看门狗按
+    // `<map_root>/history_map/<目标>` 推路径，业务 ID 合成出来的目录在本体上不存在。
+    let target_dir_opt = crate::zhpro::mapping::candidate_dir_name(map_path)
+        .or_else(|| Some(map_id.trim().to_string()).filter(|value| !value.is_empty()));
+    if let Some(target) = target_dir_opt.as_deref()
+        && !target.is_empty()
+    {
+        state.lock().await.set_locate_target(target);
     }
     // 4030 在 4000~5999 非白名单区间，必须先拿到 RoamerX 控制权，否则网关静默丢弃
     if let Err(e) = client.ensure_control().await {
@@ -150,15 +156,19 @@ pub(crate) async fn ensure_localized(
         }
         match crate::zhpro::mapping::relocalize(client, map_path, initial_pose, timeout).await {
             Ok(status) => {
-                // 只有真的载进去了才更新 active_map（它同时被心跳的 map_id、
-                // 「召回充电」5014 的校验参数复用）。`set_active_map` 还顺手落盘一份：
-                // 客户端重启后据此跳过无谓的全量重定位（见 `task::body_map_state`）。
+                // 只有真的载进去了才更新（它同时被心跳的 map_id、「召回充电」5014 的
+                // 校验参数复用）。`set_loaded_map` 还顺手落盘一份：客户端重启后据此
+                // 跳过无谓的全量重定位（见 `task::body_map_state`），并把**目录名**
+                // 留作看门狗的目标。
                 let loaded = if map_id.trim().is_empty() {
                     map_path.to_string()
                 } else {
                     map_id.trim().to_string()
                 };
-                state.lock().await.set_active_map(loaded);
+                state
+                    .lock()
+                    .await
+                    .set_loaded_map(loaded, target_dir_opt.as_deref());
                 return Ok((status, true));
             }
             // 203/210：SLAM 自己判了失败，再等一轮只是拖长异常
@@ -414,7 +424,12 @@ mod locate_guard_tests {
             .position(|event| event == "4030")
             .expect("应该发 4030 载图定位");
         assert!(mode < locate, "切模式必须在 4030 之前：{log:?}");
-        // 只有真的载进去了才写回 active_map
-        assert_eq!(state.lock().await.active_map.as_deref(), Some(MAP_ID));
+        // 只有真的载进去了才写回 active_map（业务 ID）与目标图（**本体目录名**，
+        // 看门狗按它推 4030 的路径，业务 ID 合成的目录在本体上不存在）
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
+            assert_eq!(guard.locate_target.as_deref(), Some("MAP-ZJ-01_v2.1"));
+        }
     }
 }

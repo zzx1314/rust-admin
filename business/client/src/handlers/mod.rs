@@ -22,6 +22,7 @@ use agent_relay::AgentRelay;
 use robodog_device_client::core::config::Config;
 use std::sync::Arc;
 use tokio::sync::mpsc;
+use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
@@ -80,6 +81,21 @@ pub(crate) async fn handle_server_message(
                         "设备注册成功: {}（未绑定园区：地图会先入库为设备地图，创建园区时再挑图绑定）",
                         config.device_id
                     ),
+                }
+                // 平台在回执里告诉「这台设备应该载哪张图」。客户端启动时手上可能
+                // 没有任何目标（第一次装 / 留痕被清），看门狗就不知道该载哪张、只能干等
+                // 第一次派单；有了这条，启动自检当场就能把图载好。
+                let map_id = msg.payload["mapId"].as_str().unwrap_or_default();
+                let map_dir = msg.payload["mapDir"].as_str().unwrap_or_default();
+                if !map_id.trim().is_empty() || !map_dir.trim().is_empty() {
+                    match state.lock().await.adopt_locate_target(map_id, map_dir) {
+                        Some(target) => info!(
+                            "平台下发定位目标图: {target}（mapId={map_id}）：定位看门狗会按它做启动自检"
+                        ),
+                        None => debug!(
+                            "定位目标图已是 {map_id}/{map_dir} 或正在跑任务，不改目标"
+                        ),
+                    }
                 }
                 // 注册成功后立刻打个招呼：本机 Agent 真的连得上，平台才会把背包页的
                 // 请求（模型目录 / 运行态 / AI 启停）转到这条连接上

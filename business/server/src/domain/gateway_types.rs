@@ -44,6 +44,15 @@ pub struct RegisterAckPayload {
     pub park_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub park_name: Option<String>,
+    /// 设备「应该载哪张图」：业务地图 ID（`devices.active_map_id` → 园区基线）
+    ///
+    /// 客户端启动时手上可能没有任何目标（第一次装 / 本地留痕被清），定位看门狗就不
+    /// 知道该载哪张图，只能干等第一次派单。注册回执带上它，启动自检就能当场把图载好。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_id: Option<String>,
+    /// 同一张图在本体上的**目录名**（客户端按它推 `4030` 的路径，业务 ID 合成的目录不存在）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub map_dir: Option<String>,
     pub server_ts: String,
 }
 

@@ -238,12 +238,59 @@ impl RobotState {
     /// 只有在**真的载进去了**（`4030` 收敛 / 「下发地图」/ 手动「载图」）之后才调，
     /// 不能按计划里的 `mapId` 乐观写入：这个字段同时是心跳 `map_id` 和「召回充电」
     /// `5014` 的校验参数。
+    ///
+    /// 不知道本体目录名时用这个（目标图保持原样）：知道目录的调用点一律走
+    /// [`Self::set_loaded_map`]。
+    #[allow(dead_code)] // 调用点都改走 `set_loaded_map`，这里留给只拿到业务 ID 的场景
     pub(crate) fn set_active_map(&mut self, map: impl Into<String>) {
-        let map = map.into();
-        self.active_map = Some(map.clone());
-        self.locate_target = Some(map);
+        self.active_map = Some(map.into());
+        self.persist_body_map();
+    }
+
+    /// 「真的载进去了」的统一入口：确认载入的图 + 看门狗要用的**本体目录名**
+    ///
+    /// 两个字段语义不同：`active` 是给人看 / 心跳上报 / `map_matches` 用的（业务 ID 优先）；
+    /// 看门狗要靠 `dir` 推 `4030` 的路径（`<map_root>/history_map/<dir>`）——用业务 ID
+    /// 合成出来的目录名在本体上根本不存在，会 4030 失败。
+    ///
+    /// `dir` 不知道（老调用点）时沿用已有目标；连目标都没有才退回 `active`。
+    pub(crate) fn set_loaded_map(&mut self, active: impl Into<String>, dir: Option<&str>) {
+        let active = active.into();
+        self.active_map = Some(active.clone());
+        match dir.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(dir) => self.locate_target = Some(dir.to_string()),
+            None => {
+                if self.locate_target.is_none() {
+                    self.locate_target = Some(active);
+                }
+            }
+        }
         // 落盘要在两个字段都写完**之后**：留痕里 `map` 是「确认载入」的图
         self.persist_body_map();
+    }
+
+    /// 采纳平台下发的「目标图」（`register_ack` 的 `mapId` / `mapDir`）
+    ///
+    /// 客户端启动时手上可能**没有任何**目标（第一次装、留痕被清），这时看门狗不知道该
+    /// 载哪张图，只能干等第一次派单。平台在注册回执里告诉它「这台设备应该在 X 上」，
+    /// 看门狗才能当场把图载好（这就是「启动后自动定位」的输入）。
+    ///
+    /// 采纳规则：没有目标 → 直接采纳；已有目标但不同 → 只在**空闲且没确认载图**时采纳
+    /// （跑着的任务 / 已确认的载图比平台台账更新，不能被回执覆盖）。
+    pub(crate) fn adopt_locate_target(&mut self, map_id: &str, map_dir: &str) -> Option<String> {
+        let dir = map_dir.trim();
+        let id = map_id.trim();
+        let target = if dir.is_empty() { id } else { dir };
+        if target.is_empty() || self.locate_target.as_deref() == Some(target) {
+            return None;
+        }
+        let busy = self.dispatching_task.is_some() || self.current_task.is_some();
+        if self.locate_target.is_some() && (busy || self.active_map.is_some()) {
+            return None;
+        }
+        self.locate_target = Some(target.to_string());
+        self.persist_body_map();
+        Some(target.to_string())
     }
 
     /// 记下「我们希望本体载这张图」（派单时的计划地图）：**失败也写**
@@ -1127,6 +1174,87 @@ mod active_map_record_tests {
         assert!(state.seed_active_map("", 100).is_none());
         assert!(state.seed_active_map("   ", 100).is_none());
         assert_eq!(state.active_map, None);
+    }
+
+    /// 「确认载入」存业务 ID（心跳 / 5014 / `map_matches` 用），看门狗的目标存**目录名**
+    #[test]
+    fn loaded_map_keeps_the_business_id_and_the_body_dir_apart() {
+        let mut state = robot();
+        let path = std::env::temp_dir().join(format!(
+            "robodog-loaded-map-{}-dir.json",
+            std::process::id()
+        ));
+        state.active_map_file = Some(path.clone());
+        state.body_boot_id = Some("boot-1".to_string());
+        state.set_loaded_map("ROS-MAP-3@v1.0", Some("2026_11_27_09_54_17"));
+
+        assert_eq!(state.active_map.as_deref(), Some("ROS-MAP-3@v1.0"));
+        assert_eq!(state.locate_target.as_deref(), Some("2026_11_27_09_54_17"));
+        let record = crate::task::body_map_state::load(&path).expect("应该落盘了");
+        assert_eq!(record.map, "ROS-MAP-3@v1.0");
+        assert_eq!(record.target, "2026_11_27_09_54_17");
+        let _ = std::fs::remove_file(&path);
+
+        // 不知道目录名时不能把业务 ID 写进目标（看门狗按目录推 4030 路径）
+        let mut state = robot();
+        state.locate_target = Some("2026_11_27_09_54_17".to_string());
+        state.set_loaded_map("ROS-MAP-4@v1.0", None);
+        assert_eq!(state.active_map.as_deref(), Some("ROS-MAP-4@v1.0"));
+        assert_eq!(
+            state.locate_target.as_deref(),
+            Some("2026_11_27_09_54_17"),
+            "已有目标不该被业务 ID 覆盖"
+        );
+    }
+
+    /// 平台在注册回执里给的「目标图」：没有目标就采纳，忙的时候不许覆盖
+    #[test]
+    fn adopts_the_platform_target_only_when_free() {
+        // ① 没有目标（第一次装 / 留痕被清）→ 采纳，且存的是目录名
+        let mut state = robot();
+        assert_eq!(
+            state.adopt_locate_target("ROS-MAP-3@v1.0", "2026_11_27_09_54_17"),
+            Some("2026_11_27_09_54_17".to_string())
+        );
+        assert_eq!(state.locate_target.as_deref(), Some("2026_11_27_09_54_17"));
+        // 同一个目标再来一次：不重复写
+        assert_eq!(
+            state.adopt_locate_target("ROS-MAP-3@v1.0", "2026_11_27_09_54_17"),
+            None
+        );
+
+        // ② 空闲、且还没确认载过图 → 平台改了基线就跟过去
+        let mut state = robot();
+        state.locate_target = Some("2026_11_10_16_15_06".to_string());
+        assert_eq!(
+            state.adopt_locate_target("ROS-MAP-9@v1.0", "2026_11_23_10_49_02"),
+            Some("2026_11_23_10_49_02".to_string())
+        );
+
+        // ③ 已经确认本体载着某张图 → 平台台账比现场旧，不覆盖
+        let mut state = robot();
+        state.active_map = Some("ROS-MAP-3@v1.0".to_string());
+        state.locate_target = Some("2026_11_27_09_54_17".to_string());
+        assert_eq!(
+            state.adopt_locate_target("ROS-MAP-9@v1.0", "2026_11_23_10_49_02"),
+            None
+        );
+
+        // ④ 任务在跑 / 正在派单 → 不覆盖（现场的结论比回执新）
+        for busy_setup in [0, 1] {
+            let mut state = robot();
+            state.locate_target = Some("2026_11_10_16_15_06".to_string());
+            if busy_setup == 0 {
+                state.current_task = Some("A区巡检".to_string());
+            } else {
+                state.dispatching_task = Some("TK-1".to_string());
+            }
+            assert_eq!(
+                state.adopt_locate_target("ROS-MAP-9@v1.0", "2026_11_23_10_49_02"),
+                None,
+                "忙的时候不能被注册回执改目标"
+            );
+        }
     }
 
     /// 目标图（想让它载的那张）也要落盘：启动自检 / 看门狗就靠它，没有目标图它们不动手

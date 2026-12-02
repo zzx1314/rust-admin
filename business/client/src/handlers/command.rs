@@ -651,7 +651,11 @@ pub(crate) async fn handle(
                                 .await
                                 {
                                     Ok(status) => {
-                                        state.lock().await.set_active_map(map_id.clone());
+                                        state.lock().await.set_loaded_map(
+                                            map_id.clone(),
+                                            crate::zhpro::mapping::candidate_dir_name(&map_path)
+                                                .as_deref(),
+                                        );
                                         Ok(format!("重定位完成：{map_id}（status={status}）"))
                                     }
                                     Err(e) => Err(format!("重定位失败：{e}")),
