@@ -755,8 +755,11 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261201-1900 \
 
 | 对象 | 新版本 | 备份 |
 | --- | --- | --- |
-| `robodog-ops-server`（09:12 重发，含 `register_ack` 目标图） | 见 `/opt/hz/rust-admin/robodog/robodog-ops-server` | `robodog-ops-server.bak.20261202-0909*` |
-| `robodog-device-client`（09:19，最终版） | `617449f0…` | `robodog-device-client.bak-20261202-0919`（`aa9d79dd…`） |
+| `robodog-ops-server`（09:12 重发，含 `register_ack` 的 `mapId`/`mapDir`） | `56764d63…` | `robodog-ops-server.bak.20261202-0909*` |
+| `robodog-device-client`（09:19 最终版：目标图采纳 + `4030` 前置 + 失败提示） | `617449f0…` | `robodog-device-client.bak-20261202-0918`（`aa9d79dd…`） |
+
+（当天连发了 5 次客户端：`928ded41` → `9e129ced` → `a1d2dc46` → `aa9d79dd` → `617449f0`，
+逐次修的是「日志文案 / 目标图采纳 / 4030 前置 / 失败提示」。）
 
 ⚠️ **现场遗留（不是客户端问题）**：本体的定位本身收敛不了 —— 日志里是
 `定位状态 121(重定位中) → 210(定位失败)` + 故障码 `13138 Relocalization failed, please reset`。
