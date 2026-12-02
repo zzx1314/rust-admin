@@ -230,45 +230,66 @@ pub(crate) async fn ensure_localized(
             // 本体还在载**这张**图（`120/121`）：再发一条 `4030` 会把它正在做的重定位
             // 打断，从头再来一遍 = 又一份完整地图进内存（现场 5.9 GB × 2 就是 OOM 的
             // 直接推手）。这时只继续等，不重发。
-            let still_loading = {
+            let (ours, loc_now) = {
                 let mut guard = state.lock().await;
                 let ours = target_dir_opt
                     .as_deref()
                     .is_some_and(|dir| guard.locate_flight_in_progress(dir).is_some());
                 (ours, guard.status_fresh().then_some(guard.loc_status))
             };
-            if let (true, Some(status @ (120 | 121))) = still_loading {
-                info!(
-                    "自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次：本体还在载这张图（{}），\
-                     只继续等，不重发 4030",
-                    crate::zhpro::mapping::describe_loc_status(status)
-                );
-                match crate::zhpro::mapping::wait_localized(client, timeout).await {
-                    Ok(status) => {
-                        return Ok(settle_locate(
-                            state,
-                            map_id,
-                            map_path,
-                            target_dir_opt.as_deref(),
-                            status,
-                        )
-                        .await);
-                    }
-                    Err(e) if crate::zhpro::mapping::is_fatal_locate_error(&e) => {
-                        if let Some(dir) = target_dir_opt.as_deref() {
-                            state.lock().await.finish_locate_flight(dir);
+            match locate_retry_plan(ours, loc_now) {
+                // 本体还在载这张图：只等，不重发（再发会打断它、等于再来一份地图）
+                LocateRetry::Wait => {
+                    let status = loc_now.unwrap_or_default();
+                    info!(
+                        "自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次：本体还在载这张图（{}），\
+                         只继续等，不重发 4030",
+                        crate::zhpro::mapping::describe_loc_status(status)
+                    );
+                    match crate::zhpro::mapping::wait_localized(client, timeout).await {
+                        Ok(status) => {
+                            return Ok(settle_locate(
+                                state,
+                                map_id,
+                                map_path,
+                                target_dir_opt.as_deref(),
+                                status,
+                            )
+                            .await);
                         }
-                        return Err(e);
-                    }
-                    Err(e) => {
-                        warn!("继续等定位收敛仍然失败: {e}");
-                        last_error = e;
-                        continue;
+                        Err(e) if crate::zhpro::mapping::is_fatal_locate_error(&e) => {
+                            if let Some(dir) = target_dir_opt.as_deref() {
+                                state.lock().await.finish_locate_flight(dir);
+                            }
+                            return Err(e);
+                        }
+                        Err(e) => {
+                            warn!("继续等定位收敛仍然失败: {e}");
+                            last_error = e;
+                            continue;
+                        }
                     }
                 }
+                // 图已经在里面、只是定位丢了：**不再重复载图**（一条派单最多载一次）
+                LocateRetry::RefuseLoaded => {
+                    if let Some(dir) = target_dir_opt.as_deref() {
+                        state.lock().await.finish_locate_flight(dir);
+                    }
+                    warn!(
+                        "定位丢失（status=122）但地图已经载在本体上：不再重复载图\
+                         （每载一次常驻 6.5~8.8 GB）。请把狗摆回地图范围内再「重新定位」，\
+                         或由平台「定位重试」重新派单"
+                    );
+                    return Err(format!(
+                        "定位丢失（status=122）但地图已经载入本体，客户端不再重复载图\
+                         （每载一次 6.5~8.8 GB）。上次错误：{last_error}"
+                    ));
+                }
+                LocateRetry::Reload => {
+                    info!("自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次（上次失败：{last_error}）");
+                    tokio::time::sleep(LOCATE_RETRY_BACKOFF).await;
+                }
             }
-            info!("自动重定位第 {attempt}/{LOCATE_ATTEMPTS} 次（上次失败：{last_error}）");
-            tokio::time::sleep(LOCATE_RETRY_BACKOFF).await;
         }
         match crate::zhpro::mapping::relocalize(client, map_path, initial_pose, timeout).await {
             Ok(status) => {
@@ -322,6 +343,35 @@ pub(crate) fn skip_locate_restart(
         return Some("本体当前没载图（status=0/1），直接载即可");
     }
     None
+}
+
+/// 第一次载图失败后，第二次该干什么
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocateRetry {
+    /// 本体还在载这张图（`120/121`）：**只继续等**，不重发 `4030`
+    Wait,
+    /// 图已经在里面了、只是定位丢了（`122`）：**不再重复载图**
+    RefuseLoaded,
+    /// 上一次的 `4030` 根本没生效（`0/1`）或状态不明：值得重发一次
+    Reload,
+}
+
+/// 判「第二次要不要再载一次图」（纯函数，便于回归）
+///
+/// 一次载图就常驻 **6.5~8.8 GB**（实测），16 GB 的算法机上「同一张图载第二遍」就是
+/// OOM 的推手。所以第二次只在「上一次根本没开始载」时才有意义：
+///
+/// - `120/121`：本体正在载 → 等它，再发一条会打断它、等于再来一份地图；
+/// - `122`：图已经载着，只是定位丢了 → 再载一遍解决不了「狗不在图上」这种问题，
+///   却要多吃一整份地图（选 A，2026-12-02 现场决定：**一条派单最多载一次图**，
+///   剩下的交给平台「定位重试」/ 现场摆位）；
+/// - `0/1` / 没有可信快照：`4030` 没生效，重发一次值得。
+pub(crate) fn locate_retry_plan(ours: bool, loc_status: Option<i64>) -> LocateRetry {
+    match loc_status {
+        Some(120 | 121) if ours => LocateRetry::Wait,
+        Some(122) if ours => LocateRetry::RefuseLoaded,
+        _ => LocateRetry::Reload,
+    }
 }
 
 /// 载图前把定位节点重启一次（**只在换图时做**：把上一张图占的内存还回去）
@@ -667,6 +717,41 @@ mod locate_guard_tests {
             assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
             assert_eq!(guard.locate_target.as_deref(), Some("MAP-ZJ-01_v2.1"));
         }
+    }
+
+    /// 一条派单最多载一次图：`120/121` 只等、`122` 直接不载
+    ///
+    /// 一次载图常驻 6.5~8.8 GB，16 GB 的机器上「载第二遍」就是 OOM；而 `122`（定位丢失）
+    /// 再载一遍也解决不了「狗不在图上」，只是白吃一份地图。回归 2026-12-02 现场。
+    #[test]
+    fn a_failed_load_is_only_retried_when_it_never_took_effect() {
+        // 本体正在载（120/121）→ 只等
+        for status in [120, 121] {
+            assert_eq!(
+                locate_retry_plan(true, Some(status)),
+                LocateRetry::Wait,
+                "status={status} 说明本体正在载这张图，只等不重发"
+            );
+        }
+        // 图已经载着、只是定位丢了（122）→ 不再载
+        assert_eq!(
+            locate_retry_plan(true, Some(122)),
+            LocateRetry::RefuseLoaded,
+            "122 是「图在、定位丢」，再载一遍解决不了还白吃 6.5~8.8 GB"
+        );
+        // 上一次 4030 根本没生效（0/1）→ 值得重发一次
+        for status in [0, 1, 255] {
+            assert_eq!(
+                locate_retry_plan(true, Some(status)),
+                LocateRetry::Reload,
+                "status={status} 说明上一次没载成功，重发有意义"
+            );
+        }
+        // 没有可信快照 → 按「重发」处理（信息不足，不拿它当理由阻断）
+        assert_eq!(locate_retry_plan(true, None), LocateRetry::Reload);
+        // 在飞的不是我们这张图（ours=false）→ 别替别人做决定，照常重发
+        assert_eq!(locate_retry_plan(false, Some(122)), LocateRetry::Reload);
+        assert_eq!(locate_retry_plan(false, Some(121)), LocateRetry::Reload);
     }
 
     /// 只有**换图**才重启定位节点：同图重载 / 手上没图都不重启（省那 26 s）

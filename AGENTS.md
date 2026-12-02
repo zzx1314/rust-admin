@@ -988,7 +988,16 @@ USB 链路一起掉（平台看到「`12672` 传感器无数据」+ 没有相机
 那次 9.86 GB 不降）才是要清的那个场景。回归
 `locate_guard_tests::only_a_map_change_restarts_the_locate_node`。⚠️ 本体**自己**载图（巡检 `5000 kind=4` 起步的
 `load_localization_map`、遥控器手动载图）不走客户端，这条覆盖不到，那部分仍要靠周期重启
-或厂商修。回归：`body_restart::tests::locate_restart_is_off_by_default` /
+或厂商修。
+
+**一条派单最多载一次图**（`locate::locate_retry_plan`，2026-12-02 现场选 A）：
+`LOCATE_ATTEMPTS` 是 2，但第二次只在「上一次 `4030` 根本没生效」时才重发——
+`loc=0/1`（没开始载）/ 没可信快照 → 重发；**`120/121`（本体正在载）→ 只继续等**；
+**`122`（图载着、只是定位丢了）→ 不再载**，直接报「定位丢失，客户端不再重复载图，
+请摆回地图范围内重新定位 / 由平台定位重试重派」（再载一遍解决不了「狗不在图上」，
+却要白吃一整份 6.5~8.8 GB）。回归
+`locate_guard_tests::a_failed_load_is_only_retried_when_it_never_took_effect`。
+看门狗那条空闲自愈**没有**这个限制（它的职责就是反复试，靠 20s→600s 退避限流）。回归：`body_restart::tests::locate_restart_is_off_by_default` /
 `locate_restart_targets_the_algorithm_machine`、
 `mapping::tests::only_idle_and_standby_count_as_a_restarted_node`、
 `state::locate_flight_tests` + `a_record_without_a_confirmed_map_is_not_seeded`。
