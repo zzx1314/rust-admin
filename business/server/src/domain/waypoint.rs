@@ -127,7 +127,10 @@ pub async fn route_points(db: &SqlitePool, route_id: i64) -> Option<Vec<Value>> 
 ///
 /// - 低电 / 电量：本体自己按 `min_recharge_battery` 回充，重派必然再被客户端低电守卫拦；
 /// - 急停 / 本体离线 / 未连接本体：设备不可用，重派只会得到一条失败事件；
-/// - 已取消：人工叫停，不能再自己跑起来。
+/// - 已取消：人工叫停，不能再自己跑起来；
+/// - 本体正在执行上一轮任务：客户端**根本没把这条任务下发下去**（`dispatch` 的
+///   「本体忙」门禁，文案前缀就这句），重派 20s 后还是撞在同一轮身上。
+///   注意这个 3 是**我们自己任务**造成的正常上报，不是抢权。
 ///
 /// 定位类失败不在这里判：它有自己的计划级预算（`locate_retries`），
 /// 两套预算叠加会把一次故障的重试次数放大成 10 次。
@@ -135,7 +138,7 @@ pub fn is_untouchable_failure(message: Option<&str>) -> bool {
     let Some(message) = message else {
         return false;
     };
-    const BLOCKERS: [&str; 7] = [
+    const BLOCKERS: [&str; 8] = [
         "低电",
         "电量",
         "急停",
@@ -143,6 +146,7 @@ pub fn is_untouchable_failure(message: Option<&str>) -> bool {
         "未连接本体",
         "本体链路",
         "已取消",
+        "正在执行上一轮任务",
     ];
     BLOCKERS.iter().any(|word| message.contains(word))
 }
@@ -245,6 +249,10 @@ mod tests {
         assert!(is_untouchable_failure(Some("急停未解除")));
         assert!(is_untouchable_failure(Some("本体链路已断")));
         assert!(is_untouchable_failure(Some("任务已取消")));
+        // 客户端「本体忙」门禁的文案前缀：这条任务根本没下发下去，重派一定再撞
+        assert!(is_untouchable_failure(Some(
+            "本体正在执行上一轮任务（本地仍有正在执行的本体任务）：本条未下发给本体"
+        )));
         assert!(!is_untouchable_failure(Some(
             "终点（第 4 个航点）进不去：本体连续 3 次报规划失败（code=13377）"
         )));

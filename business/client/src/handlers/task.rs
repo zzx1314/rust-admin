@@ -61,6 +61,40 @@ fn count_light_scope(points: &[lights::LightPoint], scope: lights::LightScope) -
     points.iter().filter(|point| point.scope == scope).count()
 }
 
+/// 「本体还在执行上一轮任务」时上报给平台的文案前缀。
+///
+/// 服务端 `domain::waypoint::is_untouchable_failure` 认这个词：命中就**不按航点异常
+/// 策略自动重派**——这条任务根本没下发，重派只会在上一轮身上再撞一次。
+const BUSY_MARKER: &str = "本体正在执行上一轮任务";
+
+/// 平台重复下发同一条任务的判定（见 `dispatch` 里的 ② 段）。
+///
+/// 「已经在跑」必须同时成立：`active` 里就是这条任务 + 本地 runner 还在槽位里。
+/// 只比任务号会把「上一轮刚收尾、槽位还没清」当重复；只比槽位会把「另一条任务的
+/// runner」当成本条。
+fn is_duplicate_dispatch(
+    running_code: Option<&str>,
+    has_running_runner: bool,
+    task_code: &str,
+) -> bool {
+    has_running_runner && running_code == Some(task_code)
+}
+
+/// 门禁拒单时给平台的文案。
+///
+/// 门禁原文是给**遥控页签**写的（「确认外部控制已断开后可点『强制接管』只放行摇杆」），
+/// 但任务下发这条路没有 force 通道：服务端 `device::dispatch::device_block_reason` 与
+/// 这里的 `motion_block_reason` 都只看 `ctrl_source`。照着点只会白折腾，所以补一句说清。
+fn refusal_note(reason: &str) -> String {
+    if reason.contains("强制接管") {
+        format!(
+            "{reason}。注意：「强制接管」只放行摇杆，不会让任务下发通过门禁；本条未下发给本体。"
+        )
+    } else {
+        format!("{reason}。本条未下发给本体。")
+    }
+}
+
 /// `ctrl_source = 3` 常常只是「上一轮本体任务刚结束、导航能力还没交回来」的瞬时状态：
 /// 官方 App 里任务被本体接手后也会报 `3`（见 `deploy/robodog-body.md` §7.5），
 /// 而平台台账（心跳 10s 一次）可能还停在上一次的 `1/2`，于是「平台已经派单、
@@ -272,7 +306,11 @@ pub(crate) async fn dispatch(
             record_plan.legs.len()
         );
     }
-    recorder.start_task(&task_code, record_plan).await;
+    // 下面这些 `parse_*` 都是**纯解析**（不改任何状态）：真正的 `start_task` / `active`
+    // 赋值统一放在门禁之后（见下方 ④ 段）—— 排在门禁前面的话，被拒掉的那次下发会先把
+    // **正在跑的那一轮**的上下文（含 `nav_task_id`）整个换掉，5009 从此不再跟随它、进度
+    // 定时器停报，平台看门狗再判一次「异常」（现场看到的就是「报了异常，狗还在跑」）。
+    //
     // 航点「语音播报」+ 航段「语音播报」：与 AI / 灯光 / 录像同源（路线动作），
     // 起停时机同样在 5009 上（到点 / 离开 / 终态），见 `speak` 模块。
     let speak_plan = parse_speak_plan(&msg.payload["routeData"]);
@@ -283,13 +321,11 @@ pub(crate) async fn dispatch(
             speak_plan.legs.len()
         );
     }
-    speaker.start_task(&task_code, speak_plan).await;
     // 航点「可见光拍照」：到点由客户端调板端 Agent 抓 JPEG，任务终态回传平台。
     let photo_plan = parse_photo_plan(&msg.payload["routeData"]);
     if !photo_plan.is_empty() {
         info!("任务 {task_code} 含 {} 个拍照航点", photo_plan.points.len());
     }
-    photographer.start_task(&task_code, photo_plan).await;
     // 航点「红外测温」：到点由客户端读板端热成像模组（`thermal` 模块），
     // 超阈值上报平台告警；模组不在线只记日志，不影响巡检。
     let thermal_plan = parse_thermal_plan(&msg.payload["routeData"]);
@@ -299,33 +335,6 @@ pub(crate) async fn dispatch(
             thermal_plan.points.len()
         );
     }
-    thermal.start_task(&task_code, thermal_plan).await;
-    *active.lock().await = Some(ActiveTask {
-        task_code: task_code.clone(),
-        task_name: task_name.clone(),
-        nav_task_id: None,
-        stage: None,
-        point_index: None,
-        start_index,
-        ai_points,
-        ai_legs,
-        light_points,
-        light_night_only,
-        plan_lights,
-        light_window,
-        // 下发形态由 `RouteRunner::set_mode` / `mark_active_nav` 在发 5000 前写
-        nav_mode: false,
-        nav_offset: 0,
-        nav_total: 0,
-        nav_final_segment: false,
-        nav_return_trip: false,
-        // 还没起步，谈不上「停在航点上」（导航段到点后由 runner 置 true）
-        holding_point: false,
-    });
-    state.lock().await.current_task = Some(task_name.clone());
-    // 新任务开始：清掉上一轮同 taskCode 的「已请求 / 已收尾」痕迹，否则计划灯不亮
-    lights.start_task(&task_code).await;
-
     let Some(client) = zhpro.clone() else {
         warn!("未连接本体，任务仅记录不执行");
         report_progress(
@@ -356,23 +365,106 @@ pub(crate) async fn dispatch(
             }
         }
     }
-    let task_block = wait_only_ctrl_preempt(state).await;
-    if let Some(reason) = task_block {
-        warn!("任务 {task_code} 拒绝下发: {reason}");
+    // ② 同一条任务已经在跑：平台重复下发 → 忽略（不换上下文、不报异常）。
+    //
+    // 这条任务在平台上本来就是「执行中」，5009 跟随 / AI / 灯光 / 录像 / 播报都挂在
+    // 正在跑的那一轮上。以前这里会把上下文整个换成新的、再在下面的 `ctrl_source=3`
+    // 门禁处报一次「异常」—— 一条正在跑的任务就这样被翻成异常，还可能触发自动重派
+    // （2026-11-27 `TK-1127-22`：同一条任务 17:12 / 17:15 / 17:23 各被下发一次）。
+    let (has_running_runner, running_nav_task) = match local_runner.lock().await.clone() {
+        Some(runner) => (true, runner.current_nav_task().await),
+        None => (false, None),
+    };
+    let running_code = active
+        .lock()
+        .await
+        .as_ref()
+        .map(|task| task.task_code.clone());
+    if is_duplicate_dispatch(running_code.as_deref(), has_running_runner, &task_code) {
+        info!(
+            "任务 {task_code} 已在执行中（本体任务 {}），本次重复下发忽略：不换上下文、不报异常",
+            running_nav_task.as_deref().unwrap_or("待建")
+        );
+        return;
+    }
+
+    // ③ 本体还在忙（上一轮任务占着导航能力）：现在下发一定会被拒。
+    //
+    // 这时的 `ctrl_source=3` 是**我们自己那条任务**造成的（本体接手导航能力后就会报 3，
+    // 官方 App 也一样，见 `deploy/robodog-body.md` §7.5），既不是抢权也不是残留任务 ——
+    // 所以文案写「等上一轮结束」，并且**不能**让人去点「强制接管」（只放行摇杆，任务
+    // 下发这条路没有 force 通道）。文案带 [`BUSY_MARKER`]，平台据此不当成航点异常
+    // 去自动重派：这不是这条任务的错，重派只会在上一轮身上再撞一次。
+    let (body_idle, status_fresh) = {
+        let guard = state.lock().await;
+        (guard.body_idle, guard.status_fresh())
+    };
+    if running_nav_task.is_some() || (status_fresh && !body_idle) {
+        let detail = if running_nav_task.is_some() {
+            "本地仍有正在执行的本体任务"
+        } else {
+            "5009 显示本体 task_state 非 idle"
+        };
+        warn!("任务 {task_code} 拒绝下发: {BUSY_MARKER}（{detail}）");
         report_progress(
             out_tx,
             &task_code,
             "异常",
             0,
-            Some(reason),
+            Some(format!(
+                "{BUSY_MARKER}（{detail}）：本条未下发给本体。\
+                 等上一轮结束 / 取消后再重新下发，不要重复点「开始执行」"
+            )),
             None,
             None,
             None,
         )
         .await;
-        clear_active_task(active, state).await;
+        // 只清「自己这条」的占位：`active` 里可能是**正在跑的另一条任务**，
+        // 无条件 `*active = None` 会让它失去 5009 跟随（进度停报 → 看门狗再判异常）
+        clear_active_task_if(active, state, &task_code).await;
         return;
     }
+
+    let task_block = wait_only_ctrl_preempt(state).await;
+    if let Some(reason) = task_block {
+        let note = refusal_note(&reason);
+        warn!("任务 {task_code} 拒绝下发: {note}");
+        report_progress(out_tx, &task_code, "异常", 0, Some(note), None, None, None).await;
+        clear_active_task_if(active, state, &task_code).await;
+        return;
+    }
+
+    // ④ 门禁全部通过，到这里才动上下文（理由见上面解析区那段 ⚠️）。
+    recorder.start_task(&task_code, record_plan).await;
+    speaker.start_task(&task_code, speak_plan).await;
+    photographer.start_task(&task_code, photo_plan).await;
+    thermal.start_task(&task_code, thermal_plan).await;
+    *active.lock().await = Some(ActiveTask {
+        task_code: task_code.clone(),
+        task_name: task_name.clone(),
+        nav_task_id: None,
+        stage: None,
+        point_index: None,
+        start_index,
+        ai_points,
+        ai_legs,
+        light_points,
+        light_night_only,
+        plan_lights,
+        light_window,
+        // 下发形态由 `RouteRunner::set_mode` / `mark_active_nav` 在发 5000 前写
+        nav_mode: false,
+        nav_offset: 0,
+        nav_total: 0,
+        nav_final_segment: false,
+        nav_return_trip: false,
+        // 还没起步，谈不上「停在航点上」（导航段到点后由 runner 置 true）
+        holding_point: false,
+    });
+    state.lock().await.current_task = Some(task_name.clone());
+    // 新任务开始：清掉上一轮同 taskCode 的「已请求 / 已收尾」痕迹，否则计划灯不亮
+    lights.start_task(&task_code).await;
 
     match mode {
         TaskMode::Mapping => {
@@ -947,5 +1039,54 @@ pub(crate) async fn dispatch(
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod dispatch_gate_tests {
+    use super::*;
+
+    /// 同一条任务 + runner 还在槽位里 = 平台重复下发，必须忽略
+    /// （否则会把正在跑的那一轮的 `active` 换掉、再报一次「异常」）。
+    #[test]
+    fn same_task_with_a_live_runner_is_a_duplicate() {
+        assert!(is_duplicate_dispatch(Some("TK-1"), true, "TK-1"));
+    }
+
+    /// 换了任务号、或 runner 已经收尾，都不是重复下发：
+    /// 前者要按「上一轮还在忙」拒单，后者是正常的重新下发。
+    #[test]
+    fn another_task_or_a_finished_runner_is_not_a_duplicate() {
+        assert!(!is_duplicate_dispatch(Some("TK-2"), true, "TK-1"));
+        assert!(!is_duplicate_dispatch(Some("TK-1"), false, "TK-1"));
+        assert!(!is_duplicate_dispatch(None, true, "TK-1"));
+    }
+
+    /// 门禁原文里提到「强制接管」时，文案必须说明它救不了任务下发
+    /// —— 服务端与客户端的下发门禁都没有 force 通道。
+    #[test]
+    fn refusal_note_says_forced_takeover_does_not_unblock_dispatch() {
+        let note = refusal_note(
+            "本体控制权不在平台（ctrl_source=3）：…确认外部控制已断开后可点「强制接管」只放行摇杆",
+        );
+        assert!(
+            note.contains("只放行摇杆，不会让任务下发通过门禁"),
+            "{note}"
+        );
+        assert!(note.ends_with("本条未下发给本体。"), "{note}");
+    }
+
+    /// 其他门禁原因（急停 / sdk_node …）原样带出，只补「未下发」这句。
+    #[test]
+    fn refusal_note_keeps_other_reasons_intact() {
+        let note = refusal_note("本体软件急停已触发，请先点「解除急停」");
+        assert!(note.starts_with("本体软件急停已触发"), "{note}");
+        assert!(note.ends_with("本条未下发给本体。"), "{note}");
+    }
+
+    /// 服务端 `waypoint::is_untouchable_failure` 靠这个词识别「不是任务的错」。
+    #[test]
+    fn busy_marker_is_the_word_the_platform_looks_for() {
+        assert!(BUSY_MARKER.contains("正在执行上一轮任务"), "{BUSY_MARKER}");
     }
 }
