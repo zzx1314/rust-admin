@@ -1,0 +1,24 @@
+# `.170` 背包机 → 公网 39.107.55.13（frps v0.68.0，bindPort 8090）
+# 用途：把本机 22 端口映射到公网 39.107.55.13:3002，外网直接 ssh 运维
+#   ssh -p 3002 root@39.107.55.13   →   192.168.40.170:22
+# 装到：/etc/frp/frpc.toml（600）；unit 见同目录 frpc.service
+serverAddr = "39.107.55.13"
+serverPort = 8090
+
+# frps 未配 auth.token（历史遗留，见 deploy/backpack-246.md §4.2）。
+# 首连失败不退出：路由切换 / Wi-Fi 抖动期间靠 frpc 自己重试。
+loginFailExit = false
+
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+# ⚠️ 远端端口：3006 = .246（现场）、3005 = .249、3002 = .236（实验室，当前离线）。
+# 阿里云安全组只放通 3000~3007，其余端口 SYN 直接被丢，所以只能在这几个里挑。
+# 这台与 .236 的 3002 有冲突风险：.236 重新上线时两边只能通一个，
+# 换端口就改这里 + systemctl restart frpc（公网侧不用动）。
+name = "backpack-170-ssh"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 3002
