@@ -44,9 +44,13 @@ rustup target add x86_64-unknown-linux-musl      # 一次性
 ## 一键发布
 
 ```bash
-./deploy/external-hz/push.sh              # 打包 + 上传 + 安装重启
+./deploy/external-hz/push.sh              # 按需发布：只发改过的组件，只重启受影响的服务
+./deploy/external-hz/push.sh --all        # 全量（中台 + 业务平台 + mediamtx）
+./deploy/external-hz/push.sh --plan       # 只看会构建 / 重启哪些组件
 ./deploy/external-hz/push.sh --skip-web   # 前端没改时的快速发布
 ```
+
+详见下一节「按需发布」。
 
 分步等价于：
 
@@ -61,6 +65,43 @@ ssh root@39.107.55.13 'rm -rf /tmp/ra-deploy && mkdir /tmp/ra-deploy &&
 
 `install.sh` 幂等：重复执行即升级。数据库（`data/`）与密钥（`*.env`）保留，
 旧配置文件先备份成 `*.bak.<时间戳>`。
+
+## 按需发布（只发 / 只重启改过的组件）
+
+```bash
+./deploy/external-hz/push.sh                 # 默认：只发上次上线之后改过的组件
+./deploy/external-hz/push.sh --plan          # 只预览会构建 / 重启哪些组件
+./deploy/external-hz/push.sh --all           # 全量（老行为）
+./deploy/external-hz/push.sh --only robodog-web,zentai-server
+./deploy/external-hz/push.sh --since <commit> # 手工指定基线
+```
+
+怎么算「改过的」：`install.sh` 每次上线把 commit 写到目标机
+`/opt/hz/rust-admin/DEPLOY_REV`，`push.sh` ssh 读回来当基线，交给
+`build.sh --since` 做 `git diff <rev>`（含工作区未提交 + 未跟踪文件），再按目录
+映射成组件：
+
+| 组件 | 对应目录 | 安装内容 |
+| --- | --- | --- |
+| `zentai-server` | `backend/src`、`backend/migrations`、`backend/Cargo.*`、`config/zentai.config.toml`、其 unit | 二进制 + migrations + 配置 |
+| `zentai-web` | `frontend/` | `zentai/web/` 静态产物 |
+| `robodog-server` | `business/server/`、`config/robodog.server.toml`、其 unit | 二进制 + migrations + 配置 |
+| `robodog-web` | `business/web/` | `robodog/web/` 静态产物 |
+| `mediamtx` | `deploy/external-hz/mediamtx/`、其 unit | SFU 二进制 + 渲染后的 yml |
+| （meta） | `install.sh` / `build.sh` / `push.sh` / 客户端配置样例 | 只随包上传，**不重启任何服务** |
+
+要点：
+
+- 发布包里的 `MANIFEST` 写清本次组件；`install.sh` 据此**只停 / 只装 / 只重启**那几个
+  服务 —— 改个控制台前端不会再顺手重启 mediamtx（视频流）和另一个后端（设备 WS）。
+  没有 `MANIFEST` 的老包 / 手工组包 = 全量，行为与以前一致。
+- 只改了 `deploy/external-hz/` 里的脚本时，仍会打一个 `components=` 为空的小包
+  上传（安装脚本是随包在服务器上直接执行的），只做目录 / 密钥 / 证书的幂等检查，
+  不重启服务。
+- `business/client/`、`business/backpack_dashboard/`、`deploy/backpack*/` 的改动
+  **不在这一套发布里**（板端现场单独发），`build.sh` 会把这些文件列出来只提示不打包。
+- 读不到 `DEPLOY_REV`（首次发布 / 换机器）或显式 `--all` → 全量，不会漏东西。
+- 体积差很大：全量包 ~90MB（mediamtx 56MB + 两个二进制），只发 `robodog-web` 约 3MB。
 
 ## 背包视频的 WebRTC 出口（mediamtx）
 

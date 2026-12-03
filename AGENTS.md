@@ -1347,8 +1347,23 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 <https://39.107.55.13:3443>（**公网明文 `3008` 从 2026-11-26 起已关闭**）。一键发布：
 
 ```bash
-./deploy/external-hz/push.sh          # 打包 + 上传 + 安装重启
+./deploy/external-hz/push.sh          # 按需发布（只发改过的组件，只重启受影响的服务）
+./deploy/external-hz/push.sh --all    # 全量；--plan 只看不干；--only <组件> 手工指定
 ```
+
+**发布是「按组件」的（2026-12-03 起）**：目标机 `/opt/hz/rust-admin/DEPLOY_REV` 记着上次
+上线的 commit（`install.sh` 写的），`push.sh` 读回来交给 `build.sh --since` 做
+`git diff <rev>`（含工作区未提交与未跟踪文件），按目录映射成
+`zentai-server / zentai-web / robodog-server / robodog-web / mediamtx` 五个组件，
+只构建、只打包、只重启这几个：改 `business/web` 就只重启业务平台，
+**不会再把 mediamtx（视频流）和中台一起重启**。发布包里的 `MANIFEST` 是唯一依据，
+没有它就是全量（老包行为）。三条别改坏：① `install.sh` 要按组件**先停再装再启**
+（运行中的二进制不能覆盖，ETXTBSY），不相关服务不许跟着断；② `components=` 为空但
+`MANIFEST` 存在 = 只更新安装脚本 / 配置样例，一个服务都不重启（`DEPLOY_REV` 照写）；
+③ 读不到 `DEPLOY_REV` / 换机器 / 显式 `--all` 一律全量，宁可多编不能漏发。
+`business/client/`、`business/backpack_dashboard/`、`deploy/backpack*/` 不在这套发布里
+（板端现场单独发），`build.sh` 只把这些文件列出来提示。
+详情：`deploy/external-hz/README.md` “按需发布”。
 
 ⚠️ 设备客户端随之改成 `wss://39.107.55.13:3443` + `server.tls_ca`（平台证书是自签的，
 必须钉住；客户端 `src/tls.rs` 做的是「钉死那张证书 + webpki 标准链兜底」）。只关 3008

@@ -3,10 +3,16 @@
 # 在目标服务器（CentOS 7 · root@39.107.55.13）上安装 /opt/hz/rust-admin。
 #
 # 由 build.sh 打进发布包，随包上传后在包目录里以 root 执行：
-#   cd /tmp/rust-admin-deploy && ./install.sh
+#   cd /tmp/ra-deploy && ./install.sh
 #
 # 幂等：可重复执行用于升级。会保留 data/ 下的数据库与已生成的密钥，
 # 只替换二进制、前端产物、migrations 与配置文件（旧配置先备份）。
+#
+# **按需安装**：发布包里的 `MANIFEST` 列出本次发的是哪几个组件
+# （zentai-server / zentai-web / robodog-server / robodog-web / mediamtx），
+# 这里只安装这些组件、只重启受影响的 systemd 服务 —— 改个控制台前端不会再把
+# mediamtx 和另一个后端一起重启（视频流 / 设备 WS 不白断）。
+# 没有 MANIFEST（老发布包 / 手工组包）= 全量安装，行为与以前一致。
 set -Eeuo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,42 +30,94 @@ warn() { printf '\033[33m[install]\033[0m %s\n' "$*"; }
 
 random_hex() { od -An -tx1 -N32 /dev/urandom | tr -d ' \n'; }
 
+# ---------------------------------------------------------------- 发布清单
+COMPONENTS=""
+REV=""
+HAS_MANIFEST=false
+if [[ -f "$HERE/MANIFEST" ]]; then
+  HAS_MANIFEST=true
+  COMPONENTS="$(sed -n 's/^components=//p' "$HERE/MANIFEST" | head -1)"
+  REV="$(sed -n 's/^rev=//p' "$HERE/MANIFEST" | head -1)"
+fi
+if ! $HAS_MANIFEST; then
+  warn "发布包里没有 MANIFEST：按**全量**安装（老包行为）"
+  COMPONENTS="zentai-server,zentai-web,robodog-server,robodog-web,mediamtx"
+fi
+if [[ -n "$COMPONENTS" ]]; then
+  info "本次组件：$COMPONENTS${REV:+（rev ${REV}）}"
+else
+  info "本次组件：无（只更新安装脚本 / 配置样例，不装二进制、不重启服务）"
+fi
+
+has() { [[ ",$COMPONENTS," == *",$1,"* ]]; }
+NEED_ZENTAI=false
+NEED_ROBODOG=false
+NEED_MEDIAMTX=false
+{ has zentai-server || has zentai-web; } && NEED_ZENTAI=true
+{ has robodog-server || has robodog-web; } && NEED_ROBODOG=true
+has mediamtx && NEED_MEDIAMTX=true
+
 # ---------------------------------------------------------------- 目录与用户
 info "准备目录 $BASE"
 mkdir -p "$ZENTAI"/{config,migrations,web,data/device_uploads} "$ROBODOG"/{migrations,web,data/map_ingest} "$MEDIAMTX"
 
 # ---------------------------------------------------------------- 停旧服务
-for unit in rust-admin-zentai rust-admin-robodog mediamtx; do
-  if systemctl list-unit-files "$unit.service" >/dev/null 2>&1; then
-    systemctl stop "$unit" 2>/dev/null || true
-  fi
-done
+# 只停要替换文件的服务：运行中的可执行文件不能直接覆盖（ETXTBSY），
+# 但没改动的服务不必跟着断（mediamtx 一停，现场所有视频流都要重连）。
+if $NEED_ZENTAI; then systemctl stop rust-admin-zentai 2>/dev/null || true; fi
+if $NEED_ROBODOG; then systemctl stop rust-admin-robodog 2>/dev/null || true; fi
+if $NEED_MEDIAMTX; then systemctl stop mediamtx 2>/dev/null || true; fi
 
 # ---------------------------------------------------------------- 二进制
-info "安装二进制"
-install -m 0755 "$HERE/zentai/x-rust" "$ZENTAI/x-rust"
-install -m 0755 "$HERE/robodog/robodog-ops-server" "$ROBODOG/robodog-ops-server"
+if has zentai-server && [[ -f "$HERE/zentai/x-rust" ]]; then
+  info "安装二进制：zentai/x-rust"
+  install -m 0755 "$HERE/zentai/x-rust" "$ZENTAI/x-rust"
+fi
+if has robodog-server && [[ -f "$HERE/robodog/robodog-ops-server" ]]; then
+  info "安装二进制：robodog/robodog-ops-server"
+  install -m 0755 "$HERE/robodog/robodog-ops-server" "$ROBODOG/robodog-ops-server"
+fi
 # mediamtx：平台侧 WebRTC 出口。二进制只有一个，配置由下面按口令渲染（带 *.bak 备份）
-install -m 0755 "$HERE/mediamtx/mediamtx" "$MEDIAMTX/mediamtx"
+if has mediamtx && [[ -f "$HERE/mediamtx/mediamtx" ]]; then
+  info "安装二进制：mediamtx"
+  install -m 0755 "$HERE/mediamtx/mediamtx" "$MEDIAMTX/mediamtx"
+fi
 
 # ---------------------------------------------------------------- 前端与迁移
-info "同步前端产物与 migrations"
-rsync -a --delete "$HERE/zentai/web/" "$ZENTAI/web/"
-rsync -a --delete "$HERE/robodog/web/" "$ROBODOG/web/"
-rsync -a "$HERE/zentai/migrations/" "$ZENTAI/migrations/"
-rsync -a "$HERE/robodog/migrations/" "$ROBODOG/migrations/"
+if has zentai-web && [[ -d "$HERE/zentai/web" ]]; then
+  info "同步中台前端产物"
+  rsync -a --delete "$HERE/zentai/web/" "$ZENTAI/web/"
+fi
+if has robodog-web && [[ -d "$HERE/robodog/web" ]]; then
+  info "同步业务平台控制台产物"
+  rsync -a --delete "$HERE/robodog/web/" "$ROBODOG/web/"
+fi
+if has zentai-server && [[ -d "$HERE/zentai/migrations" ]]; then
+  info "同步中台 migrations（启动时自动迁移）"
+  rsync -a "$HERE/zentai/migrations/" "$ZENTAI/migrations/"
+fi
+if has robodog-server && [[ -d "$HERE/robodog/migrations" ]]; then
+  info "同步业务平台 migrations（启动时自动迁移）"
+  rsync -a "$HERE/robodog/migrations/" "$ROBODOG/migrations/"
+fi
 
 # ---------------------------------------------------------------- 配置
-for target in "$ZENTAI/config/config.toml" "$ROBODOG/server.toml"; do
+CONFIGS=()
+if has zentai-server; then CONFIGS+=("$HERE/config/zentai.config.toml:$ZENTAI/config/config.toml"); fi
+if has robodog-server; then CONFIGS+=("$HERE/config/robodog.server.toml:$ROBODOG/server.toml"); fi
+for pair in "${CONFIGS[@]+"${CONFIGS[@]}"}"; do
+  src="${pair%%:*}"; target="${pair#*:}"
+  [[ -f "$src" ]] || continue
   if [[ -f "$target" ]]; then
     cp -a "$target" "$target.bak.$STAMP"
     warn "已备份旧配置：$target.bak.$STAMP"
   fi
+  install -m 0644 "$src" "$target"
 done
-install -m 0644 "$HERE/config/zentai.config.toml" "$ZENTAI/config/config.toml"
-install -m 0644 "$HERE/config/robodog.server.toml" "$ROBODOG/server.toml"
-# 现场机器人要用的客户端配置片段（外网地址已填好）
-install -m 0644 "$HERE/config/client.toml.example" "$BASE/client.toml.example"
+# 现场机器人要用的客户端配置片段（外网地址已填好）：与包同行，不重启服务
+if [[ -f "$HERE/config/client.toml.example" ]]; then
+  install -m 0644 "$HERE/config/client.toml.example" "$BASE/client.toml.example"
+fi
 
 # ---------------------------------------------------------------- mediamtx 配置
 # 推流口令只放这里（600），模板里是占位符：进 git 的配置文件不含任何密钥。
@@ -79,17 +137,15 @@ else
   warn "沿用已有推流口令：$MEDIAMTX_ENV"
 fi
 PUBLIC_HOST="${MEDIAMTX_PUBLIC_HOST:-39.107.55.13}"
-if [[ -f "$MEDIAMTX/mediamtx.yml" ]]; then
-  cp -a "$MEDIAMTX/mediamtx.yml" "$MEDIAMTX/mediamtx.yml.bak.$STAMP"
+if has mediamtx && [[ -f "$HERE/mediamtx/mediamtx.yml" ]]; then
+  if [[ -f "$MEDIAMTX/mediamtx.yml" ]]; then
+    cp -a "$MEDIAMTX/mediamtx.yml" "$MEDIAMTX/mediamtx.yml.bak.$STAMP"
+  fi
+  sed -e "s|__PUBLISH_PASS__|$PUBLISH_PASS|g" \
+      -e "s|__PUBLIC_HOST__|$PUBLIC_HOST|g" \
+      "$HERE/mediamtx/mediamtx.yml" > "$MEDIAMTX/mediamtx.yml"
+  chmod 0640 "$MEDIAMTX/mediamtx.yml"
 fi
-sed -e "s|__PUBLISH_PASS__|$PUBLISH_PASS|g" \
-    -e "s|__PUBLIC_HOST__|$PUBLIC_HOST|g" \
-    "$HERE/mediamtx/mediamtx.yml" > "$MEDIAMTX/mediamtx.yml"
-chmod 0640 "$MEDIAMTX/mediamtx.yml"
-# 板端 relay 要填的地址（含口令）。靠界面/文档传口令必然出错，落成文件让现场直接抄。
-printf 'RTSP 推流地址（板端 .246 的 /etc/robodog/relay.env）：\nRELAY_RTSP_URL=rtsp://relay:%s@%s:8554/bp_\n' \
-  "$PUBLISH_PASS" "$PUBLIC_HOST" > "$BASE/mediamtx-publish-url.txt"
-chmod 0600 "$BASE/mediamtx-publish-url.txt"
 
 # ---------------------------------------------------------------- HTTPS 证书（自签）
 # 浏览器只在安全上下文（https / localhost / 手动加白的源）里开放麦克风与 AudioWorklet，
@@ -169,13 +225,44 @@ ensure_env() {
 ensure_env "$BASE/robodog.env" ROBODOG_MEDIAMTX_URL "http://127.0.0.1:8889"
 
 # ---------------------------------------------------------------- systemd
-info "安装 systemd 服务"
-install -m 0644 "$HERE/systemd/rust-admin-zentai.service" /etc/systemd/system/
-install -m 0644 "$HERE/systemd/rust-admin-robodog.service" /etc/systemd/system/
-install -m 0644 "$HERE/systemd/mediamtx.service" /etc/systemd/system/
-systemctl daemon-reload
-systemctl enable mediamtx.service rust-admin-zentai.service rust-admin-robodog.service >/dev/null
-systemctl restart mediamtx.service rust-admin-zentai.service rust-admin-robodog.service
+# 没改动的服务也要 reload 一次（unit 文件可能随包更新），但只 restart 本次动过的
+UNITS=()
+if has zentai-server && [[ -f "$HERE/systemd/rust-admin-zentai.service" ]]; then
+  UNITS+=("rust-admin-zentai.service"); install -m 0644 "$HERE/systemd/rust-admin-zentai.service" /etc/systemd/system/
+fi
+if has robodog-server && [[ -f "$HERE/systemd/rust-admin-robodog.service" ]]; then
+  UNITS+=("rust-admin-robodog.service"); install -m 0644 "$HERE/systemd/rust-admin-robodog.service" /etc/systemd/system/
+fi
+if has mediamtx && [[ -f "$HERE/systemd/mediamtx.service" ]]; then
+  UNITS+=("mediamtx.service"); install -m 0644 "$HERE/systemd/mediamtx.service" /etc/systemd/system/
+fi
+if [[ ${#UNITS[@]} -gt 0 ]]; then
+  info "安装 systemd 服务：${UNITS[*]}"
+  systemctl daemon-reload
+  systemctl enable "${UNITS[@]}" >/dev/null
+else
+  info "systemd unit 未变更"
+fi
+
+# ---------------------------------------------------------------- 启动
+STARTED=()
+if $NEED_MEDIAMTX; then
+  systemctl restart mediamtx.service; STARTED+=(mediamtx)
+fi
+if $NEED_ZENTAI; then
+  systemctl restart rust-admin-zentai.service; STARTED+=(rust-admin-zentai)
+fi
+if $NEED_ROBODOG; then
+  systemctl restart rust-admin-robodog.service; STARTED+=(rust-admin-robodog)
+fi
+if [[ ${#STARTED[@]} -eq 0 ]]; then
+  info "本次没有需要重启的服务"
+fi
+
+# 记下本次上线的 commit：下次 build.sh --since 用它算「只发哪些组件」
+if [[ -n "$REV" ]]; then
+  printf '%s\n' "$REV" > "$BASE/DEPLOY_REV"
+fi
 
 sleep 3
 info "服务状态"
@@ -184,25 +271,37 @@ for unit in mediamtx rust-admin-zentai rust-admin-robodog; do
 done
 
 info "本机自检"
-for port in 3007 3008; do
-  code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$port/" || true)"
-  printf '  :%s / → HTTP %s\n' "$port" "${code:-无响应}"
-done
-curl -s --max-time 5 http://127.0.0.1:3008/api/health || true
-echo
-# HTTPS（自签）：本机不看证书，只看端口能不能握手、页面能不能出来
-https_code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://127.0.0.1:3443/" || true)"
-printf '  https://127.0.0.1:3443 / → HTTP %s\n' "${https_code:-无响应}"
-if [[ "${https_code}" != "200" ]]; then
-  warn "HTTPS 没起来：journalctl -u rust-admin-robodog | grep -i tls / HTTPS（证书路径见 server.toml）"
+check_http() {
+  local url="$1" label="$2"
+  local code
+  code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "$url" || true)"
+  printf '  %s → HTTP %s\n' "$label" "${code:-无响应}"
+}
+if $NEED_ZENTAI; then check_http "http://127.0.0.1:3007/" ":3007 /"; fi
+if $NEED_ROBODOG; then
+  check_http "http://127.0.0.1:3008/" ":3008 /"
+  curl -s --max-time 5 http://127.0.0.1:3008/api/health || true
+  echo
+  # HTTPS（自签）：本机不看证书，只看端口能不能握手、页面能不能出来
+  code="$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 "https://127.0.0.1:3443/" || true)"
+  printf '  https://127.0.0.1:3443 / → HTTP %s\n' "${code:-无响应}"
+  if [[ "${code}" != "200" ]]; then
+    warn "HTTPS 没起来：journalctl -u rust-admin-robodog | grep -i tls / HTTPS（证书路径见 server.toml）"
+  fi
 fi
-# mediamtx 控制 API 只绑回环：能列出 path 就说明 SFU 起来了
-paths="$(curl -s --max-time 5 http://127.0.0.1:9997/v3/paths/list || true)"
-if [[ -n "$paths" ]]; then
-  printf '  mediamtx :9997/v3/paths/list → %s…\n' "${paths:0:120}"
-else
-  printf '  mediamtx :9997/v3/paths/list → 无响应（看 journalctl -u mediamtx）\n'
+if $NEED_MEDIAMTX; then
+  # mediamtx 控制 API 只绑回环：能列出 path 就说明 SFU 起来了
+  paths="$(curl -s --max-time 5 http://127.0.0.1:9997/v3/paths/list || true)"
+  if [[ -n "$paths" ]]; then
+    printf '  mediamtx :9997/v3/paths/list → %s…\n' "${paths:0:120}"
+  else
+    printf '  mediamtx :9997/v3/paths/list → 无响应（看 journalctl -u mediamtx）\n'
+  fi
 fi
+if ! $NEED_ZENTAI && ! $NEED_ROBODOG && ! $NEED_MEDIAMTX; then
+  info "本次只更新了安装脚本 / 配置样例，服务未重启"
+fi
+
 info "完成。中台 http://<本机IP>:3007 ，业务平台/设备网关 :3008"
 info "业务平台 HTTPS（自签，操作员用这个：网页对讲/麦克风需要安全上下文）：https://$PUBLIC_HOST:3443"
 info "  首次打开浏览器会提示「不安全」→ 继续前往即可；想不再提示：把 $BASE/tls/server.crt 导入到"
