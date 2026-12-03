@@ -483,3 +483,131 @@ async fn manual_status_change_records_the_operator() {
         "事件接口要带 actor 字段：{body}"
     );
 }
+
+/// 客户端门禁拒发（「本体正在执行上一轮任务」）不是这条计划的错，**不能吃掉熔断预算**。
+///
+/// 现场 2026-12-03 `TK-1203-30`：一条**已删计划**的暂停任务挂在本体上占着导航能力，
+/// 连点五次「开始执行」都被客户端当场拒掉（一条都没发给本体），平台却按「执行中 → 异常」
+/// 记了五次连续失败，时间线上写着「先排查本体定位/导航」，实际跟定位一点关系都没有。
+///
+/// 这类失败（`waypoint::is_untouchable_failure`）本来就不会触发自动重派，
+/// 计数只会让别人的问题把这条计划熔断掉。
+#[tokio::test]
+async fn busy_rejections_do_not_burn_the_breaker_budget() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    let client = reqwest::Client::new();
+    let dispatch = |client: reqwest::Client, token: String| async move {
+        client
+            .post(format!("http://127.0.0.1:{port}/api/tasks/{id}/dispatch"))
+            .bearer_auth(token)
+            .send()
+            .await
+            .expect("下发请求失败")
+            .status()
+            .as_u16()
+    };
+
+    // 连点 BREAKER + 1 次：每次都「下发成功 → 客户端拒收报异常」。
+    for attempt in 1..=BREAKER + 1 {
+        assert_eq!(dispatch(client.clone(), token.clone()).await, 200);
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| panic!("第 {attempt} 次下发没有收到 task_dispatch"));
+
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "异常", "progress": 0,
+                "message": "本体正在执行上一轮任务（5009 显示本体 task_state 非 idle）：\
+                            本条未下发给本体。等上一轮结束 / 取消后再重新下发，不要重复点「开始执行」",
+            }),
+        )
+        .await;
+
+        let (status, streak, _) = task_row(&state).await;
+        assert_eq!(status, "异常");
+        assert_eq!(
+            streak, 0,
+            "第 {attempt} 次「被客户端拒发」不该计入连续失败（任务根本没下发）"
+        );
+    }
+
+    // 时间线里不该出现熔断：它要留给「真的在失败」的计划
+    let trail = events(&state, id).await;
+    assert!(
+        !trail.iter().any(|(kind, _, _)| kind == "auto_retry_blocked"),
+        "被拒发不触发自动重派，也不该写熔断事件：{trail:?}"
+    );
+
+    // 对照：换成真的失败（定位失效）就要正常计数。
+    // 注意先重新下发一次把它拉回「执行中」——连续失败只在「执行中 → 异常」这一跳计。
+    assert_eq!(dispatch(client.clone(), token.clone()).await, 200);
+    next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("对照那次下发没有收到 task_dispatch");
+    report_localization_failure(&mut ws, 10).await;
+    let (_, streak, _) = task_row(&state).await;
+    assert_eq!(streak, 1, "真实失败仍要计入连续失败");
+}
+
+/// 删除「执行中 / 已暂停」的计划，必须先通知客户端把本体上那条任务收掉。
+///
+/// 2026-12-03 现场：`TK-1202-26` 停在 `navigation.paused` 时被删，只删了库、没发取消，
+/// 本体上那条任务一直挂着（`task_state=paused`），之后每一条新下发都被客户端门禁拒成
+/// 「本体正在执行上一轮任务」——删一条计划把整个设备堵了十几分钟。
+#[tokio::test]
+async fn deleting_a_paused_task_cancels_it_on_the_body() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    let client = reqwest::Client::new();
+    // 先置成「已暂停」：这条计划的本体任务正停在 paused 上
+    let response = client
+        .put(format!("http://127.0.0.1:{port}/api/tasks/{id}/status"))
+        .bearer_auth(&token)
+        .json(&json!({"taskStatus": "已暂停", "progress": 50}))
+        .send()
+        .await
+        .expect("改状态请求失败");
+    assert_eq!(response.status().as_u16(), 200);
+    // 暂停本身也会推一条 task_control(pause)，先取走
+    let pause = next_msg(&mut ws, "task_control", Duration::from_secs(5))
+        .await
+        .expect("暂停没有推给设备");
+    assert_eq!(pause["payload"]["action"], "pause");
+
+    let response = client
+        .delete(format!("http://127.0.0.1:{port}/api/tasks/{id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .expect("删除请求失败");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let cancel = next_msg(&mut ws, "task_control", Duration::from_secs(5))
+        .await
+        .expect("删计划时没给本体发取消：本体上的任务会一直挂着，后续下发全被拒");
+    assert_eq!(cancel["payload"]["action"], "cancel");
+    assert_eq!(cancel["payload"]["taskCode"], TASK_CODE);
+    assert_eq!(cancel["payload"]["reason"], "计划被删除");
+
+    // 库里的行确实没了
+    let remaining: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tasks WHERE id = ?1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .expect("查任务失败");
+    assert_eq!(remaining, 0);
+}

@@ -2775,9 +2775,33 @@ impl RouteRunner {
 /// 2. 有真的发出去的，再等一次 `idle`，让紧接着的 `5000` 不会因能力没释放被
 ///    `13897` 拒。
 ///
-/// 补发失败的重新登记，下一轮重连再试。
+/// 补发失败的会重新登记，下一拍（定时重试 / 下次重连）再补。
 pub async fn flush_pending_cancels(client: &ZhProClient, wait: Duration) -> usize {
     let pending = crate::body::orphan::take_all().await;
+    flush_cancels(client, pending, wait, "链路恢复后补发").await
+}
+
+/// 定时补发（链路**没断**但 `5002` 没回执，见 [`crate::body::orphan`]）：
+/// 只取等够 `after` 的那几条，别把刚登记的立刻重发一遍。
+///
+/// 2026-12-03 现场：暂停中的本体任务对 `5002` 不回 `5003`，以前只有「重连后补发」
+/// 一个时机，那条任务就一直挂着占住导航能力，后面每条下发都被门禁拒掉。
+pub(crate) async fn flush_due_cancels(
+    client: &ZhProClient,
+    after: Duration,
+    wait: Duration,
+) -> usize {
+    let pending = crate::body::orphan::take_due(after).await;
+    flush_cancels(client, pending, wait, "定时重试补发").await
+}
+
+/// 真正发 `5002` 的那一半（两个入口共用）
+async fn flush_cancels(
+    client: &ZhProClient,
+    pending: Vec<String>,
+    wait: Duration,
+    tag: &str,
+) -> usize {
     if pending.is_empty() {
         return 0;
     }
@@ -2789,13 +2813,13 @@ pub async fn flush_pending_cancels(client: &ZhProClient, wait: Duration) -> usiz
         {
             Ok(_) => {
                 sent += 1;
-                info!("链路恢复后补发 5002 取消本体任务 {task_id}");
+                info!("{tag} 5002 取消本体任务 {task_id}");
             }
             Err(e) if is_task_not_found(&e) => {
                 debug!("补 5002：本体上已没有任务 {task_id}（13896），视为已收尾");
             }
             Err(e) => {
-                warn!("补发 5002 取消 {task_id} 失败: {e}（保留登记，下次重连再补）");
+                warn!("补发 5002 取消 {task_id} 失败: {e}（保留登记，下一拍再补）");
                 crate::body::orphan::remember(task_id).await;
             }
         }

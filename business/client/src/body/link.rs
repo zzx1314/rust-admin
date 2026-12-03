@@ -231,6 +231,8 @@ pub(crate) struct BodyLink {
     pub(crate) republisher: Option<tokio::task::JoinHandle<()>>,
     /// 定位看门狗（启动自检 + 空闲自愈，见 [`crate::body::locate_watch`]）
     pub(crate) locate_watch: Option<tokio::task::JoinHandle<()>>,
+    /// 孤儿任务的 `5002` 定时补发（见 [`crate::body::orphan::spawn_retry`]）
+    pub(crate) orphan_retry: Option<tokio::task::JoinHandle<()>>,
     /// 链路断开信号（任一通道读到 EOF 或写失败即置 `true`）
     pub(crate) down: Option<tokio::sync::watch::Receiver<bool>>,
     /// 本次链路挂上的时刻，用于识别「刚挂上就被踢」的抖动
@@ -244,6 +246,7 @@ impl BodyLink {
             pump: None,
             republisher: None,
             locate_watch: None,
+            orphan_retry: None,
             down: None,
             attached_at: None,
         }
@@ -288,6 +291,9 @@ impl BodyLink {
                 ctx.config.map_root.clone(),
             ));
         }
+        // 孤儿任务的 5002 定时补发：链路**没断**也会丢取消（本体对暂停中的任务不回 5003），
+        // 那条任务一直挂着就会把后面每一条下发都堵死（2026-12-03 `TK-1203-30`）。
+        self.orphan_retry = Some(crate::body::orphan::spawn_retry(client.clone()));
         self.attached_at = Some(Instant::now());
         self.client = Some(client);
     }
@@ -307,6 +313,9 @@ impl BodyLink {
         if let Some(handle) = self.locate_watch.take() {
             handle.abort();
         }
+        if let Some(handle) = self.orphan_retry.take() {
+            handle.abort();
+        }
         self.down = None;
         self.attached_at = None;
         self.client.take()
@@ -321,6 +330,9 @@ impl BodyLink {
             handle.abort();
         }
         if let Some(handle) = self.locate_watch.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.orphan_retry.take() {
             handle.abort();
         }
     }

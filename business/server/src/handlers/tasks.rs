@@ -1415,6 +1415,18 @@ pub async fn delete_task(
 ) -> Result<Json<ApiResponse<bool>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
+    // 删计划之前先把本体上那条导航任务收掉。
+    //
+    // 只删库不发取消的话，本体上的任务会一直挂着占住导航能力（`task_state` 非 idle），
+    // 之后**每一条**新下发都会被客户端门禁拒成「本体正在执行上一轮任务」——
+    // 2026-12-03 现场：`TK-1202-26` 停在 `navigation.paused` 时被删，`TK-1203-30`
+    // 连点五次全被拒，还把熔断计数刷满（平台看起来像「计划一直报错」）。
+    //
+    // 取消只是「尽力送达」：设备离线 / 客户端已经没有本地上下文时它不会生效，
+    // 那半边由客户端「孤儿任务定时补发 5002」（`business/client/src/body/orphan.rs`）兜底。
+    if task.task_status == crate::core::status::RUNNING || task.task_status == "已暂停" {
+        push_task_control(&state, &task, "cancel", Some("计划被删除")).await;
+    }
     sqlx::query("DELETE FROM task_events WHERE task_id = ?1")
         .bind(id)
         .execute(&state.db)

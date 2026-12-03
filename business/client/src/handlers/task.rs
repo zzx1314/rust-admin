@@ -95,6 +95,47 @@ fn refusal_note(reason: &str) -> String {
     }
 }
 
+/// 「本体上那条任务是什么」：写进拒单文案 / 日志的那一截
+///
+/// 现场 2026-12-03：日志里只有一句「本体正在执行上一轮任务」，而本体上挂的其实是
+/// **一条已删计划**的任务（`拒圾溢出…`）——没任务名和任务号就只能去抓 5009 全帧。
+fn describe_busy_task(busy: Option<&(String, String)>) -> String {
+    match busy {
+        Some((id, name)) if !name.trim().is_empty() => format!("（{name} · {id}）"),
+        Some((id, _)) => format!("（{id}）"),
+        None => String::new(),
+    }
+}
+
+/// 本体上挂着一条**孤儿任务**：本地没有任何执行上下文，但它占着导航能力。
+/// 能确定是我们自己留下的就先发 `5002` 收尾，返回收尾后本体是否已空闲。
+///
+/// 只补发**登记簿里的那几条**（[`crate::body::orphan`]）：那些任务号是客户端自己起的，
+/// 取消它们绝不会误伤「有人正在 APP 上跑的任务」。所以这里**不拿 5009 里的任务号去发
+/// 5002**，只把它写进日志与拒单文案，让人一眼看出该去取消谁。
+///
+/// 为什么需要这一步：链路**没断**也会丢 5002（本体对暂停中的任务不回 `5003`），
+/// 那条任务就一直挂在那。以前只能等人工去点取消，而现场看到的是“点了开始执行没用、
+/// 一直报本体在忙”（`TK-1203-30` 连点五次全被拒、还把熔断计数刷满了）。
+async fn clear_orphan_body_task(
+    client: &ZhProClient,
+    state: &Shared<RobotState>,
+    task_code: &str,
+    busy_task: Option<&(String, String)>,
+) -> bool {
+    let pending = crate::body::orphan::len().await;
+    if pending == 0 {
+        return false;
+    }
+    info!(
+        "任务 {task_code} 下发前发现本体上残留任务{}（登记簿 {pending} 条待补发 5002）：先补发取消再继续",
+        describe_busy_task(busy_task)
+    );
+    crate::zhpro::route::flush_pending_cancels(client, crate::zhpro::route::IDLE_WAIT).await;
+    let guard = state.lock().await;
+    guard.status_fresh() && guard.body_idle
+}
+
 /// `ctrl_source = 3` 常常只是「上一轮本体任务刚结束、导航能力还没交回来」的瞬时状态：
 /// 官方 App 里任务被本体接手后也会报 `3`（见 `deploy/robodog-body.md` §7.5），
 /// 而平台台账（心跳 10s 一次）可能还停在上一次的 `1/2`，于是「平台已经派单、
@@ -395,15 +436,32 @@ pub(crate) async fn dispatch(
     // 所以文案写「等上一轮结束」，并且**不能**让人去点「强制接管」（只放行摇杆，任务
     // 下发这条路没有 force 通道）。文案带 [`BUSY_MARKER`]，平台据此不当成航点异常
     // 去自动重派：这不是这条任务的错，重派只会在上一轮身上再撞一次。
-    let (body_idle, status_fresh) = {
+    let (body_idle, status_fresh, busy_task) = {
         let guard = state.lock().await;
-        (guard.body_idle, guard.status_fresh())
+        (guard.body_idle, guard.status_fresh(), guard.busy_body_task())
+    };
+    // ③-a 本体上挂着一条**孤儿任务**：本地既没有 runner 也没有 `active` 上下文
+    //（计划被删 / 上一轮 5002 没送达 / 客户端重启过）。它占着导航能力，不先收掉的话
+    // 下面那条门禁会把每一次下发都拒掉。能确定是我们自己留下的才动手，判定见
+    // [`clear_orphan_body_task`]。
+    let orphan_busy = status_fresh
+        && !body_idle
+        && running_nav_task.is_none()
+        && running_code.is_none()
+        && local_mapping.lock().await.is_none();
+    let body_idle = if orphan_busy {
+        clear_orphan_body_task(&client, state, &task_code, busy_task.as_ref()).await
+    } else {
+        body_idle
     };
     if running_nav_task.is_some() || (status_fresh && !body_idle) {
         let detail = if running_nav_task.is_some() {
-            "本地仍有正在执行的本体任务"
+            "本地仍有正在执行的本体任务".to_string()
         } else {
-            "5009 显示本体 task_state 非 idle"
+            format!(
+                "5009 显示本体 task_state 非 idle{}",
+                describe_busy_task(busy_task.as_ref())
+            )
         };
         warn!("任务 {task_code} 拒绝下发: {BUSY_MARKER}（{detail}）");
         report_progress(
@@ -1088,5 +1146,24 @@ mod dispatch_gate_tests {
     #[test]
     fn busy_marker_is_the_word_the_platform_looks_for() {
         assert!(BUSY_MARKER.contains("正在执行上一轮任务"), "{BUSY_MARKER}");
+    }
+
+    /// 「本体忙」的文案要能直接看出本体上是哪条任务在占导航能力。
+    ///
+    /// 2026-12-03 现场：一条**已删计划**的暂停任务把后续下发全堵住，日志里只有的
+    /// 「本体正在执行上一轮任务」这句，得去抓 5009 全帧才知道是谁。
+    #[test]
+    fn busy_detail_names_the_body_task() {
+        let busy = (
+            "d033a775-df33-4f32-be33-250799fa88f9".to_string(),
+            "拒圾溢出、路上拒圾-广汇二期-标注 · 前往 新航点 3".to_string(),
+        );
+        let text = describe_busy_task(Some(&busy));
+        assert!(text.contains("前往 新航点 3"), "{text}");
+        assert!(text.contains("d033a775"), "{text}");
+        // 只拿到任务号（旧版本体没给名字）也要能用
+        let only_id = ("body-task-1".to_string(), String::new());
+        assert_eq!(describe_busy_task(Some(&only_id)), "（body-task-1）");
+        assert_eq!(describe_busy_task(None), "");
     }
 }

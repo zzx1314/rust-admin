@@ -361,8 +361,14 @@ pub(crate) async fn handle_task_progress(
             .flatten();
     // 「这一次异常」= 状态真的从别的值跳到异常。只有这一跳才计一次连续失败
     // （同一轮的两条异常上报不能算两次，否则熔断阈值还没到就先翻倍了）。
+    //
+    // 但「根本不是这条任务的错」的那类不计数（`is_untouchable_failure`：本体在跑上一轮 /
+    // 设备离线 / 急停未解除…）：它们**从不触发**自动重派，计进去只会让别人的问题吃掉
+    // 这条计划的熔断预算——2026-12-03 `TK-1203-30` 被一条已删计划的孤儿任务连续拒了
+    // 五次就熔断了，时间线上却写着「先排查本体定位/导航」。
     let counts_as_failure = status == crate::core::status::ABNORMAL
-        && previous_status.as_deref() != Some(crate::core::status::ABNORMAL);
+        && previous_status.as_deref() != Some(crate::core::status::ABNORMAL)
+        && !crate::domain::waypoint::is_untouchable_failure(payload.message.as_deref());
 
     let result = sqlx::query(
         "UPDATE tasks SET task_status = ?1, progress = ?2, updated_at = ?3,

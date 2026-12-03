@@ -574,8 +574,15 @@ pub(crate) async fn record_snapshot(
     let idle = frame.robot_task_state == "idle"
         && frame.current.is_none()
         && frame.pending.is_none();
+    // 本体上挂着的那条任务（空闲时没有）：给「本体忙」拒单文案用，现场一眼看得出
+    // 是谁占着导航能力（可能是**已删计划**留下的孤儿任务）。
+    let body_task = frame
+        .current
+        .as_ref()
+        .or(frame.pending.as_ref())
+        .map(|task| (task.task_id.clone(), task.name.clone()));
     let mut guard = state.lock().await;
-    guard.on_status_snapshot(idle, &frame.boot_id, frame.loc_status)
+    guard.on_status_snapshot(idle, &frame.boot_id, frame.loc_status, body_task)
 }
 
 #[allow(clippy::too_many_arguments)]

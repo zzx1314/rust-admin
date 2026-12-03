@@ -91,6 +91,12 @@ pub(crate) struct RobotState {
     pub(crate) status_at: Option<Instant>,
     /// 最近一帧 5009 里本体是否**空闲**（`task_state=idle` 且没有 current / pending）
     pub(crate) body_idle: bool,
+    /// 最近一帧 5009 里本体上挂着的那条任务：`(任务号, 名字)`
+    ///
+    /// 只在 `body_idle = false` 时有值。用途是「本体忙」拒单时把**到底是谁占着导航
+    /// 能力**写进文案（2026-12-03 现场：一条**已删计划**的暂停任务把后续下发全堵住，
+    /// 日志里只有一句「本体正在执行上一轮任务」，查了半天才在 5009 里看到任务名）。
+    pub(crate) body_task: Option<(String, String)>,
     /// 1315 `ctrl_source`：谁在控制本体（遥控器 / APP / SDK）
     pub(crate) ctrl_source: Option<i64>,
     pub(crate) active_map: Option<String>,
@@ -233,6 +239,7 @@ impl RobotState {
             loc_fresh: false,
             status_at: None,
             body_idle: false,
+            body_task: None,
             ctrl_source: None,
             active_map: None,
             body_boot_id: None,
@@ -323,20 +330,27 @@ impl RobotState {
         false
     }
 
-    /// 一帧 5009 的快照：快照时刻、本体是否空闲、定位状态
+    /// 一帧 5009 的快照：快照时刻、本体是否空闲、定位状态、本体上挂着哪条任务
     pub(crate) fn on_status_snapshot(
         &mut self,
         idle: bool,
         boot_id: &str,
         loc_status: i64,
+        body_task: Option<(String, String)>,
     ) -> Option<String> {
         self.status_at = Some(Instant::now());
         self.body_idle = idle;
+        self.body_task = body_task;
         // `boot_id` 是「载图留痕」能不能认的依据，空值不当真值写
         if !boot_id.trim().is_empty() {
             self.body_boot_id = Some(boot_id.to_string());
         }
         self.seed_active_map(boot_id, loc_status)
+    }
+
+    /// 本体上挂着的那条任务（任务号, 名字）：给「本体忙」的拒单文案用
+    pub(crate) fn busy_body_task(&self) -> Option<(String, String)> {
+        self.body_task.clone()
     }
 
     /// 记下「本体此刻载的是这张图」，并落盘一份（重启后据此跳过无谓的全量重定位）
