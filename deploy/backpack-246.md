@@ -1084,6 +1084,52 @@ a_human_who_picks_up_the_remote_before_the_4030_is_left_alone}`、
 3. `.236`（`:3002`）/ `.249`（`:3005`）两台隧道 `Connection refused`（机器不在线），
    本次**未**发；它们上线后同样发 `eeebe093…` 即可（同架构同 GLIBC 2.35）。
 
+## 4.21 2026-12-03 18:49：删计划不再留孤儿任务 + 起步不动上「强制恢复」（平台 + 客户端）
+
+现场复盘（`TK-1202-26` → `TK-1203-30`）：18:05:41 人工暂停、18:06:48 取消，
+`5002` 发两次本体**不回 `5003`**，那条暂停任务在本体上挂了 11 分钟（`task_state=paused`），
+之后每次下发都被客户端门禁拒成「本体正在执行上一轮任务」，连点 5 次还把熔断计数刷满；
+18:09 之后那条计划又被删掉 —— 删计划只删库、不给本体发取消，孤儿任务彻底没人收。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/server/src/handlers/tasks.rs` | `delete_task`：`执行中 / 已暂停` 的计划**先推 `cancel`** 再删（`reason=计划被删除`） | — |
+| `business/server/src/device/gateway/tasks.rs` | 「本体正在执行上一轮任务」这类被拒下发**不再计入 `fail_streak`**（它本来就不触发自动重派，计进去只会让别人的问题把计划熔断掉） | — |
+| `business/client/src/body/orphan.rs` / `link.rs` | 登记簿带时刻 + **60s 定时补发 `5002`**（`spawn_retry`，随链路 abort）；链路没断也会补，不再只等重连 | — |
+| `business/client/src/handlers/task.rs` | 派单门禁：本体忙但**本地没有任何执行上下文** → 先补发登记过的 `5002` 再判；拒单文案带上本体任务名 + 任务号（`describe_busy_task`） | — |
+| `business/client/src/zhpro/route.rs` | 「起步不动」强制恢复阶梯：60s → `1204` + **`1302 cmd=62`** + `5004/5006`；150s → **重启 `.1` 的 `dog_task`** → 等定位节点就绪 → **重新载图** → **重发本段**（一条任务只重启一次） | — |
+| `business/client/src/core/config.rs` | 新增 `[body] force_control` / `auto_restart`（`ROBODOG_BODY_FORCE_CONTROL` / `ROBODOG_BODY_AUTO_RESTART`），**默认都开** | — |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 3f26308520bc513663c8b3deffdc7e20`（rev `cf7e6fcf`，上一版 `450987e5`） | 发布脚本自动备份 |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 eb17830237711ffa380aadba26b6cfcb`（上一版 `eeebe09391803d593424a3b254a1b12b`）；**先传 `/tmp` 再 `install`** | `robodog-device-client.bak-20261203-1849` |
+
+发版：`./deploy/external-hz/push.sh`（按需，只重建 `robodog-server` / `robodog-web`，18:49 完成）→
+`business/client/deploy/build-aarch64.sh`（cargo-zigbuild，GLIBC 2.35）→ `scp -P 3006` →
+`install -m 0755` → `systemctl restart robodog-device-client`（18:50 完成）。
+
+验证点：
+
+- 启动日志（`--print-config` 段）应出现 `body.force_control = true` / `body.auto_restart = true`；
+- 段起步 60s 不动：日志 `导航段起步卡住 … 强制拿控制权` → `已切导航模式（控制权已持有，1302 cmd=62）`
+  → `起步卡住：已发 5004 暂停` / `5006 恢复`；
+- 150s 还不动：`强制恢复：在 firefly@192.168.234.1 执行 robot-launch restart dog_task` →
+  `定位节点已就绪` → `重新载图完成` → `重发本段`；同一条任务不应出现第二次重启；
+- 删「执行中 / 已暂停」的计划：设备收到 `task_control cancel`（服务端日志
+  `task control 'cancel' pushed …`），本体不再留暂停任务。
+
+回滚：
+
+```bash
+# 业务平台
+git -C /opt/hz/rust-admin checkout 450987e5 2>/dev/null || true   # 或用发布包里的旧二进制
+# 设备客户端（.246）
+install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261203-1849 \
+      /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
+```
+
+⚠️ 现场仍待处理（与本次发布无关）：`estop_software=1`（狗处于软件急停，`motion_control` 是
+`JOINT_FREE`）、`loc` 在 `120/121/210` 之间循环。**先解除急停、让狗站起来、等 `loc=100`**，
+否则任何任务都会栽在 `CheckLocalization`。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
