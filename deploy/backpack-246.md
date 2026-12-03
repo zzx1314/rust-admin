@@ -1030,6 +1030,60 @@ P1 停留期间的检出全被算成「航段 1→2」。
 `.234` 的 nav2 / `localization` 日志按 5MB 截断，`nav2.stdout` 里故障时段的记录会被冲掉
 （这次只剩 16:08:49 之后的），排查时要先把日志拉出来再复现。
 
+## 4.20 2026-12-03 17:46 / 17:51：遥控着「走着走着就停了、要重新拿控制权」——定位看门狗抢权
+
+现场反馈：**没有任务在跑**，用遥控器操控狗，走一会儿就停（要重新去取控制权）。
+
+排查结论（`.246` 上 PID 36266 的日志是铁证）：
+
+- 同一个进程里**同时活着 4 个定位看门狗**。`journalctl | grep "本轮不动作"` 的 15s 节拍
+  分成 4 条**互不重合**的时间线（同毫秒偏移、各自维护自己的 `bad_since` / 退避），
+  `定位看门狗已启动` 在 17:21 / 17:28:18 / 17:29:44 / 17:30:19 各打一次；
+- 这 3 次多余启动与 **3 次 `业务连接断开`**（17:28:16 / 17:29:43 / 17:30:17）一一对应：
+  业务 WS 断开后 `main` 重新 `run_client`，新的 `BodyLink` 再 `attach` 一个看门狗，
+  而旧的 `BodyLink` 是被 **drop** 掉的 —— `JoinHandle` 被 drop **不会**取消任务；
+- 每个僵尸看门狗都会自己动手：`1204`（抢 RoamerX 控制权）+ `1302 cmd=62`（切导航模式）
+  + `4030`（重置位姿）。于是「谁到点谁抢一次」—— 人正遥控着走，狗每隔十几秒被抢一次
+  控制权、当场停住（页面上还要重新接管）；
+- 为什么当时定位一掉就动手：本地定位是 `210 定位失败`（`13138 Relocalization failed,
+  please reset`），看门狗永远修不好，退避到 600s 又继续，一直循环。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/body/link.rs` | ① `impl Drop for BodyLink` + `abort_background()`：链路被丢掉时把 `pump` / `republisher` / `locate_watch` 一起 abort（业务重连不再漏僵尸循环）；② `attach()` 开头先幂等 abort 旧的三条，任何路径都只能有一套 | — |
+| `business/client/src/body/locate_watch.rs` | ③ **人在控制 / 人正在开就不动手**：`ctrl_source=3` 一律不动；本体动过（里程或 `speed`）后 `MOVED_GRACE`=120s 内不动；④ 真正发 `1204` 前再判一次（`takeover_guard`，等锁 / 重启定位节点最长 ~26s 里人可能刚拿起遥控器），现场变了就 `GaveWay`（不进退避、不登记载图在飞） | — |
+| `business/client/src/task/state.rs` | ⑤ 「本体在动」的记账：1315 `mile_data` 单帧涨 ≥5cm **或** `speed{x,y}` ≥0.05 m/s、`yaw` ≥0.15 rad/s 都刷新 `moved_at`。⚠️ `.246` 实测 **`mile_data` 恒为 0**，只看里程永远判不出人在开 | — |
+| `/opt/robodog/client/robodog-device-client` | 17:46:12 发 `9f72032708c832aeb0afc1621234c65d`（上一版 `11d39bda70e1297620109bdcf9c0a2c0`，备份 `bak-20261203-174612`）；17:51:12 再发 `eeebe09391803d593424a3b254a1b12b`（补 `speed` 判定，备份 `bak-20261203-175112`）。两次都是 `build-aarch64.sh`（zigbuild GLIBC 2.35）→ `scp -P 3006` 到 `/tmp` → `install -m 0755` → `systemctl restart` | 见左 |
+| 业务平台 / 中台 | **未改** | — |
+
+回归：`body::link::body_reconnect_tests::dropping_the_link_aborts_its_background_tasks`、
+`body::locate_watch::watch_tests::{a_body_that_just_moved_is_never_relocalized,
+startup_pass_does_not_interrupt_someone_driving,
+the_last_check_before_taking_control_catches_a_human,
+a_human_who_picks_up_the_remote_before_the_4030_is_left_alone}`、
+`task::state::moved_tests::*`（含「里程恒 0 靠 speed 判」）。
+
+部署校验：`systemctl is-active` = active、`设备注册成功: 0202222672400230（园区 14）`、
+`定位看门狗已启动` **只有 1 条**、二进制 md5 与本地构建产物一致。
+
+现场验证方式（下一轮遥控）：`journalctl -u robodog-device-client | grep -E
+"本体刚在动|动手前现场变了|定位看门狗已启动"` —— 人开着狗时应看到
+`本轮不动作（本体刚在动（人工遥控还没收手），不重位姿）`，且 `定位看门狗已启动` 在
+**多次 `业务连接断开` 之后仍然只有 1 条**。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261203-175112
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
+⚠️ 本次**未解决**的现场问题（与看门狗无关，需现场处理）：
+
+1. 定位是 `210 定位失败`（本体 `13138 Relocalization failed, please reset`），看门狗怎么重载
+   都好不了 —— 要用遥控器把狗摆回建图时的位置（P1 附近）再点平台「重新定位」，
+   或先「同步地图 / 下发到狗体」把 `2026_11_27_09_54_17` 补回本体 4013 列表（当天日志出现过
+   `目标图不在本体上`）；
+2. 电量只剩 **12%**，先充电；
+3. `.236`（`:3002`）/ `.249`（`:3005`）两台隧道 `Connection refused`（机器不在线），
+   本次**未**发；它们上线后同样发 `eeebe093…` 即可（同架构同 GLIBC 2.35）。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |

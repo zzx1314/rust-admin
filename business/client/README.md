@@ -1299,8 +1299,17 @@ ROBODOG_STATE_FILE=/opt/robodog/state.json   # 或任何可写路径
 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相推翻。
 
 「本体动过」的记账在 `RobotState`：1315 `mile_data` 单帧涨 ≥ `MOVED_STEP_METERS`（5cm）
-就刷新 `moved_at`（`moved_for()` 供看门狗判），**第一帧只当基准**——否则客户端刚起来时
-里程从 0 跳到 42 m 会白等一整个宽限窗口。
+**或** `speed{x,y}` ≥ `MOVED_SPEED_MPS`（0.05 m/s）/ `yaw` ≥ `MOVED_TURN_RPS`（0.15 rad/s）
+都刷新 `moved_at`（`moved_for()` 供看门狗判），**第一帧只当基准**——否则客户端刚起来时
+里程从 0 跳到 42 m 会白等一整个宽限窗口。⚠️ 只看里程不够：现场 `.246` 那台的 `mile_data`
+**恒为 0**，只有 `speed` 能判出「人在开」。
+
+⚠️ **一个进程只允许一个看门狗**（`body::link`）：`BodyLink::drop` 与 `attach()` 都会先把
+`pump` / `republisher` / `locate_watch` abort 掉。`JoinHandle` 被 drop **不会**取消任务，
+而 `main` 在业务连接断开后是重新 `run_client`（旧的 `body` 直接丢）——漏了这一步就是
+**每次平台重连多一个僵尸看门狗**：现场 2026-12-03 `.246` 一个进程里活着 4 个，各自到点就
+发 `1204` + `1302 cmd=62` + `4030`，人正遥控时狗每隔十几秒被抢一次控制权。回归：
+`body::link::body_reconnect_tests::dropping_the_link_aborts_its_background_tasks`。
 
 于是派单时的定位守卫（`body/locate.rs::ensure_localized`）常见路径就是「**问一眼状态 →
 一致 → 直接放行**」；只有「计划地图 ≠ 本体载的图」才重新载图（那不是浪费时间，是防跑错图）。

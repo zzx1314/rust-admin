@@ -1099,16 +1099,28 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 要重新过去控制权」）：`ctrl_source=1`（APP / 平板）**待命时也是 1**（`deploy/robodog-body.md`
 §4.7 在线待命就报 1），分不出「人正在开」和「App 只是挂着」，于是人开车时（那时定位最容易掉到
 `122`）看门狗照样发 `1204`→抢走 RoamerX 控制权、`1302 cmd=62`→切导航模式、`4030`→重置位姿。
-现在两条一起判：`ctrl_source=3` 一律不动；**本体动过（1315 `mile_data` 单帧涨 ≥ 5cm）之后
-`MOVED_GRACE`=120s 内一律不动**（`RobotState::moved_at` / `moved_for()`，第一帧只当基准）。
+现在两条一起判：`ctrl_source=3` 一律不动；**本体动过（1315 `mile_data` 单帧涨 ≥ 5cm，
+或 `speed{x,y}` ≥ 0.05 m/s / `yaw` ≥ 0.15 rad/s）之后 `MOVED_GRACE`=120s 内一律不动**
+（`RobotState::moved_at` / `moved_for()`，第一帧只当基准）。⚠️ **只看里程不够**：现场 2026-12-03
+`.246` 实测 `mile_data` **恒为 0**，必须靠 `speed` 才判得出「人在开」。
 再加一道：**真正发 `1204` 之前重判一次**（`locate_watch::takeover_guard`）——`decide()` 看到的是
 最多 3s 前的快照，动手前还要等锁、甚至重启定位节点（`restart_locate_before_load` 开着时 ~26s），
 这段时间里人完全可能把遥控器拿起来；现场变了就 `GaveWay`（不进退避、不写 `active_map`、
-不登记载图在飞）。回归：`watch_tests::a_body_that_just_moved_is_never_relocalized` /
+不登记载图在飞）。
+
+⛔ **一个进程只允许一个看门狗**（`body::link` 的 `impl Drop for BodyLink` + `attach()` 开头的
+`abort_background()`）。`JoinHandle` 被 drop **不会**取消任务，而 `main` 在**业务连接断开**后是
+重新 `run_client`（旧的 `body` 直接被丢）——漏了 abort 就是每次平台重连多一个僵尸看门狗。
+现场 2026-12-03 `.246`（PID 36266）：3 次 `业务连接断开` → 一个进程里**同时活着 4 个看门狗**
+（`journalctl | grep 本轮不动作` 的 15s 节拍分成 4 条互不重合的时间线），各自维护自己的
+`bad_since` / 退避，于是「谁到点谁发 `1204` + `1302 cmd=62` + `4030`」—— 正是现场报的
+「没有任务、遥控着走着走着就停了、要重新去拿控制权」。回归：
+`body::link::body_reconnect_tests::dropping_the_link_aborts_its_background_tasks`、
+`watch_tests::a_body_that_just_moved_is_never_relocalized` /
 `startup_pass_does_not_interrupt_someone_driving` /
 `a_human_who_picks_up_the_remote_before_the_4030_is_left_alone` /
 `the_last_check_before_taking_control_catches_a_human`、
-`state::moved_tests::odometer_growth_marks_the_body_as_moving`。
+`state::moved_tests::*`（含「里程恒 0 靠 speed 判」）。
 
 **⑤ 同一张图同一时刻只允许一次载图在飞**（2026-12-02 起，`RobotState::locate_flight` +
 `begin/finish_locate_flight`）。锁只挡「同时发」，挡不住「一前一后各发一条」：现场那张
