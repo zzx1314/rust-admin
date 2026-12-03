@@ -1481,6 +1481,31 @@ function copyPreviousLegActions() {
   ElMessage.success(`已把上一段的 ${current.actions.length} 项任务复制到本段`);
 }
 
+/**
+ * 把**上一个航点**的航点动作整份复制到当前航点。
+ *
+ * 用途：相邻航点要做同一套作业（AI 识别 / 可见光拍照 / 语音播报 / 补光 / 红外测温）时
+ * 不用一个个重配。复制的是**航点动作**，不含「从这里出发那一段」的段任务——
+ * 段任务要复制请用航段面板的「复制上一段任务」（两套动作表，别混）。
+ * **深拷贝**：直接引用会让「改一个点等于改两个点」（与段任务复制同一口径）。
+ */
+function copyPreviousPointActions() {
+  const route = draft.value;
+  if (!route || selType.value !== "point") return;
+  const pointIndex = selIdx.value;
+  const previous = route.data.points[pointIndex - 1];
+  const current = route.data.points[pointIndex];
+  if (!previous || !current) return;
+  if (!previous.actions.length) {
+    ElMessage.info("上一个航点没有航点动作可复制");
+    return;
+  }
+  snapshot();
+  current.actions = JSON.parse(JSON.stringify(previous.actions)) as typeof current.actions;
+  autoSave("复制上一航点动作");
+  ElMessage.success(`已把 P${pointIndex} 的 ${current.actions.length} 项航点动作复制到 P${pointIndex + 1}`);
+}
+
 // 切回「选择」模式时把落点提示清掉，否则残影会留在画布上
 watch(mode, () => {
   insertPreview.value = null;
@@ -3254,8 +3279,18 @@ onBeforeUnmount(() => {
                 <button class="act-add" @click="openActionDialog('point')">
                   <AppIcon name="plus" />添加航点动作
                 </button>
+                <button
+                  v-if="selIdx > 0 && (draft.data.points[selIdx - 1]?.actions.length ?? 0) > 0"
+                  class="act-add"
+                  style="margin-top: 8px; border-style: solid"
+                  title="把上一个航点的航点动作（AI 识别 / 拍照 / 语音播报 / 补光 / 红外测温）整份复制到本点"
+                  @click="copyPreviousPointActions"
+                >
+                  <AppIcon name="file" />复制上一点任务（{{ draft.data.points[selIdx - 1].actions.length }} 项）
+                </button>
                 <div class="rt-hint">
                   点动作在到达该航点后按序执行；阈值超限时自动创建告警并关联本航点编号，便于回溯定位。
+                  相邻航点要做同一套作业时，用上面的「复制上一点任务」（深拷贝，改一个点不影响另一个）。
                 </div>
               </template>
               <div v-else class="empty-box">请在画布中点选一个航点</div>
