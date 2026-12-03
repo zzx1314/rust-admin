@@ -854,6 +854,21 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 `navigation_segment_owned_by_the_body_is_never_nudged` /
 `navigation_budget_counts_the_leg_into_the_segment` /
 `motion_watch_needs_real_movement_not_the_stage_string`。
+**强制恢复阶梯（现场口径 2026-12-03，`[body] force_control` / `auto_restart` 默认都开）**：
+「起步不动 + 平台没有完整控制权（`ctrl_source != 3`）」时不许只报结论，要按强度逐级上手段：
+① 60s 没动 → `1204` + **`1302 cmd=62`（切导航模式）** + `5004`→`5006`（`force_take_control`；
+只补 `1204` 不行：现场第一次本体回了 `1205`（`client_id=3`）但 1315 一直报
+`ctrl_source=1`/`mode=remote`，nav2 的 `cmd_vel` 全被丢，狗 60s 一厘米没动，同一条路走第二遍
+才生效）；② 150s 还是没动 → `run_navigation` 里 **重启 `.1` 的 `dog_task`**
+（`robot-launch restart dog_task`，不动 `motion_control`、腿不掉力、清掉卡死的急停/残留任务）
+→ **等定位节点就绪（`wait_locate_ready`）→ 重新载图（`ensure_localized`）→ 重发本段**。
+三条不能松：**一条任务只重启一次**（`should_restart_body`，再不动就按原逻辑报错，别把狗
+反复重启）；**重启完必须先重新载图**再发 `5000`（新 `dog_task` 手里没图，`loc=0`，直接发
+只会拿到 `localization not ready: not converged`，2026-12-03 18:17:43 就是这么挂的）；
+**只认「没驱动底盘」这条结论**（`is_no_drive_failure`，跑得慢 / 定位失效 / 取消 / 断链
+一律不碰本体）。回归 `zhpro::route::tests::only_a_no_drive_failure_restarts_the_body_once` /
+`navigation_segment_nudges_when_the_body_never_moves`（断言 `1302:62` 在 `5004` 之前）、
+`client tests/config_tests.rs::body_force_recovery_defaults_on_and_can_be_disabled`。
 ⚠️ **`navigation.settling` / `navigation.succeeded` 也算「还在航点上」**（客户端与平台两
 份 `is_point_stage` 都不能漏）：本体到点后连发 `goal_arrived` → `settling`（`lifecycle`
 还是 running），狗其实还站着做 `hold_at_point` 停留。2026-12-02 `TK-1202-28` 现场：

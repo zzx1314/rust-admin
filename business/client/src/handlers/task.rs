@@ -942,6 +942,12 @@ pub(crate) async fn dispatch(
             runner.set_active(active.clone()).await;
             // 下发形态：`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`（默认 navigation）
             runner.set_mode(config.task_mode).await;
+            // 起步一直不动 / 拿不到完整控制权时的强制恢复（现场口径 2026-12-03）：
+            // 先强制拿控制权（1204 + 切导航模式），还不动就重启 `.1` 的 `dog_task`
+            // 并重发本段（`[body] force_control` / `auto_restart`，默认都开）。
+            runner
+                .set_recovery(RouteRunner::recovery_from_config(config, locate_timeout))
+                .await;
             runner.set_dispatch_started(dispatch_started).await;
             // 巡检下发前用它和 min_recharge_battery 做低电守卫（双电池取较低那节）；
             // 只认**可信**读数：坏帧 / 过期最多等 [`BATTERY_GRACE`]，仍拿不到就放行

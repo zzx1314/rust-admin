@@ -526,6 +526,53 @@ fn describe_ctrl_source(source: Option<i64>) -> String {
     }
 }
 
+/// 结论里出现它 = 「本体受理了任务但底盘没被驱动」（不是跑得慢）。
+///
+/// 段循环拿它区分「这次失败要不要上强制手段」（重启算法服务 + 重发本段），
+/// 文案本身见 [`nav_stall_message`]（现场 `grep 没驱动底盘` 能直接找到）。
+const NO_DRIVE_MARKER: &str = "没驱动底盘";
+
+pub(crate) fn is_no_drive_failure(message: &str) -> bool {
+    message.contains(NO_DRIVE_MARKER)
+}
+
+/// 这次失败要不要上「重启算法服务 + 重发本段」。
+///
+/// 三个条件同时成立才动手：
+/// - 确实是「底盘没被驱动」（跑得慢 / 定位失效 / 被取消 / 断链都不算）；
+/// - 这条任务还没重启过（**一条任务只重启一次**，别把狗反复重启）；
+/// - 开关 / ssh 都齐了（`[body] auto_restart`）。
+fn should_restart_body(error: &str, already_restarted: bool, can_restart: bool) -> bool {
+    can_restart && !already_restarted && is_no_drive_failure(error)
+}
+
+/// 「起步不动 / 拿不到完整控制权」时的强制恢复手段（现场口径 2026-12-03）。
+///
+/// 顺序就是强度：先 `1204`（必要时 `1302 cmd=62` 切导航模式）→ 再补一次
+/// 「暂停 → 继续」→ 还不动就重启 `.1` 的 `dog_task` 并重发本段。
+/// 配置见 `[body] force_control` / `[body] auto_restart`。
+pub struct Recovery {
+    /// 卡住时除了 `1204` 再补一发切导航模式（`1302 cmd=62`）
+    pub force_control: bool,
+    /// 还不动就重启算法服务并重发本段（`None` = 关掉 / 没配 ssh）
+    pub restart: Option<crate::body::body_restart::RestartJob>,
+    /// 重启后重载图用的 `map_root`（`plan.resolve_map_path` 要用）
+    pub map_root: String,
+    /// 重启后单次载图重定位等收敛的上限（计划级 `locateTimeoutSecs`）
+    pub locate_timeout: Duration,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            force_control: true,
+            restart: None,
+            map_root: String::new(),
+            locate_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
 /// 导航段「这一段到底有没有往前走」的判据。
 ///
 /// 只判**起步**（一次都没动），不判中途停一下（让行 / 绕障 / 等路径都可能是正常的）：
@@ -1182,6 +1229,8 @@ pub struct RouteRunner {
     state: Mutex<Option<crate::task::state::Shared<crate::task::state::RobotState>>>,
     /// 收到 `task_dispatch` 的时刻：只用来在日志里拆「下发耗时」
     dispatch_started: Mutex<Option<std::time::Instant>>,
+    /// 起步不动 / 拿不到完整控制权时的强制恢复手段（`[body] force_control` / `auto_restart`）
+    recovery: Mutex<Recovery>,
 }
 
 impl RouteRunner {
@@ -1207,7 +1256,34 @@ impl RouteRunner {
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
             state: Mutex::new(None),
             dispatch_started: Mutex::new(None),
+            recovery: Mutex::new(Recovery::default()),
         }
+    }
+
+    /// 接上强制恢复手段（`[body] force_control` / `auto_restart`）：
+    /// 起步一直不动时先强制拿控制权，还不动就重启 `.1` 的 `dog_task` 并重发本段。
+    pub async fn set_recovery(&self, recovery: Recovery) {
+        *self.recovery.lock().await = recovery;
+    }
+
+    /// 从客户端配置组装强制恢复手段（`[body] force_control` / `auto_restart`）
+    pub fn recovery_from_config(
+        config: &robodog_device_client::core::config::Config,
+        locate_timeout: Duration,
+    ) -> Recovery {
+        Recovery {
+            force_control: config.body_force_control,
+            restart: config
+                .body_auto_restart
+                .then(|| crate::body::body_restart::RestartJob::from_config(config)),
+            map_root: config.map_root.clone(),
+            locate_timeout,
+        }
+    }
+
+    /// 是不是允许「强制重启算法服务」：开关开着 + 配了 ssh（否则只按原逻辑报错）。
+    async fn can_restart_body(&self) -> bool {
+        self.recovery.lock().await.restart.is_some()
     }
 
     /// 接上本体状态（可选）：`wait_body_idle` 据此用最近的 5009 快照短路。
@@ -1609,11 +1685,48 @@ impl RouteRunner {
             // 之前如果还没回到「本体内部任务」，底盘就不会执行算法指令，任务会一直停在
             // `navigating` 上不动（2026-12-03 `TK-1203-30` 第 10 点就是这样）。所以每段
             // 下发前先把控制权对齐一次（本地标记失效时重发 `1204`）。
-            self.ensure_segment_control().await;
-            match self
-                .run_navigation_segment(plan, entry, seg_points, absolute_start, total)
-                .await
-            {
+            //
+            // 「底盘一直不动」→ 强制恢复阶梯（现场口径 2026-12-03）：
+            // ① 段内看门狗已经补过「强制拿控制权 + 暂停→继续」；
+            // ② 还不动 → 在这里重启 `.1` 的 `dog_task`、重新载图，然后**重发本段**；
+            // ③ 一条任务只重启一次，再不动就按原逻辑报错（不把狗反复重启）。
+            let mut body_restarted = false;
+            let result = loop {
+                self.ensure_segment_control().await;
+                match self
+                    .run_navigation_segment(plan, entry, seg_points, absolute_start, total)
+                    .await
+                {
+                    Ok(()) => break Ok(()),
+                    Err(e) => {
+                        let can_restart = self.can_restart_body().await;
+                        if !should_restart_body(&e, body_restarted, can_restart) {
+                            break Err(e);
+                        }
+                        body_restarted = true;
+                        warn!(
+                            "导航段 {}/{} 起步一直不动，按现场口径上强制手段：重启算法服务后重发本段\
+                             （{e}）",
+                            seg_index + 1,
+                            segments.len()
+                        );
+                        self.abort_task().await;
+                        if self.is_cancelled() {
+                            return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+                        }
+                        match self.restart_body_and_wait(plan).await {
+                            Ok(note) => {
+                                info!("强制恢复完成（{note}），重发本段");
+                                continue;
+                            }
+                            Err(e2) => {
+                                break Err(format!("{e}；自动重启算法服务也失败：{e2}"));
+                            }
+                        }
+                    }
+                }
+            };
+            match result {
                 Ok(()) => {
                     *self.completed.lock().await = offset + range.end;
                     if self.is_cancelled() {
@@ -2023,7 +2136,7 @@ impl RouteRunner {
                         nudged = true;
                         warn!(
                             "导航段起步卡住：{}s 内底盘一点没动（lifecycle={} stage={} \
-                             progress={:?} {} 模式={:?}）：先对齐控制权，再补一次「暂停 → 继续」",
+                             progress={:?} {} 模式={:?}）：强制拿控制权，再补一次「暂停 → 继续」",
                             waited.as_secs(),
                             task.lifecycle,
                             task.stage,
@@ -2031,7 +2144,7 @@ impl RouteRunner {
                             describe_ctrl_source(ctrl_source),
                             robot_mode
                         );
-                        self.ensure_segment_control().await;
+                        self.force_take_control().await;
                         Self::nudge_stalled_start(&self.client, &task_id).await;
                     }
                 }
@@ -2449,12 +2562,13 @@ impl RouteRunner {
                         nudged = true;
                         warn!(
                             "巡检任务 {task_id} 已受理 {}s 但本体一直没驱动底盘（{detail}，\
-                             task_state={} loc={}）：自动补一次「暂停 / 恢复」\
+                             task_state={} loc={}）：强制拿控制权，再补一次「暂停 / 恢复」\
                              （5004 → 5006，等价现场点「暂停 → 继续」）",
                             waited.as_secs(),
                             frame.robot_task_state,
                             frame.loc_status
                         );
+                        self.force_take_control().await;
                         Self::nudge_stalled_start(&self.client, &task_id).await;
                     } else if waited >= stall_timeout {
                         let nudge_note = if nudged {
@@ -2693,6 +2807,78 @@ impl RouteRunner {
         if let Err(e) = self.client.ensure_control().await {
             warn!("本段下发前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
         }
+    }
+
+    /// 卡住时的**强制手段**（现场口径 2026-12-03）：重发 `1204` 拿 RoamerX 控制权，
+    /// 按配置再补一发 `1302 cmd=62` 切导航模式（与「远程接管 → 开导航」同一条路）。
+    ///
+    /// 为什么不能只发 `1204`：现场第一次 `1204` 本体回了 `1205`（`client_id=3`），
+    /// 但 1315 一直报 `ctrl_source=1` / `mode=remote`，nav2 的 `cmd_vel` 全被丢掉，
+    /// 狗 60 s 一厘米没动；同一条路再走一遍（并切一次导航模式）才真的拿到控制权。
+    /// 切模式的代价是定位上下文重置（要重新收敛 10~40 s），所以只在**已经卡住**时才做
+    /// （`[body] force_control`，默认开）。
+    async fn force_take_control(&self) {
+        let force = self.recovery.lock().await.force_control;
+        self.client.invalidate_control().await;
+        if force {
+            match super::teleop::enter_navigation_mode(&self.client).await {
+                Ok(_) => info!("强制恢复：已重发 1204 + 1302 cmd=62（切导航模式）"),
+                Err(e) => warn!("强制恢复：切导航模式失败（退回只重发 1204）: {e}"),
+            }
+            return;
+        }
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("强制恢复：重发 1204 失败: {e}");
+        }
+    }
+
+    /// 强制手段都用完还不走：重启算法服务（`.1` 的 `dog_task`），再重新载图。
+    ///
+    /// `robot-launch restart dog_task` 是「拿不到完整控制权」时的最后一步（不动
+    /// `motion_control`、腿不掉力、会一并清掉卡死的急停 / 残留任务）。
+    /// ⚠️ 重启完**必须重新载图**再发 `5000`：新起的 `dog_task` 手里没有图
+    /// （`loc=0`），直接发导航任务只会拿到 `localization not ready: not converged`
+    /// （2026-12-03 18:17:43 就是这样失败的）。
+    async fn restart_body_and_wait(&self, plan: &FlightPlan) -> Result<String, String> {
+        let (job, map_root, locate_timeout) = {
+            let guard = self.recovery.lock().await;
+            (
+                guard.restart.clone(),
+                guard.map_root.clone(),
+                guard.locate_timeout,
+            )
+        };
+        let Some(job) = job else {
+            return Err("未启用自动重启（[body] auto_restart 关着或没配 ssh）".to_string());
+        };
+        info!(
+            "强制恢复：在 {} 执行 `{}`（只重启 dog_task，不动 motion_control）",
+            job.target(),
+            job.command()
+        );
+        let note = job.restart().await?;
+        info!("强制恢复：{note}");
+        // 等新节点起来：`loc` 回到 0 Idle / 1 Standby（活着、还没载图）
+        match super::mapping::wait_locate_ready(&self.client, Duration::from_secs(90)).await {
+            Ok(status) => info!("强制恢复：定位节点已就绪（status={status}），重新载图"),
+            Err(e) => return Err(format!("重启后等定位节点就绪失败: {e}")),
+        }
+        let state = self.state.lock().await.clone();
+        let Some(state) = state else {
+            return Err("重启后无法重新载图（客户端没有接上本体状态）".to_string());
+        };
+        let map_path = plan.resolve_map_path(&map_root);
+        let (status, _) = crate::body::locate::ensure_localized(
+            &self.client,
+            &state,
+            &plan.map_id,
+            &map_path,
+            None,
+            locate_timeout,
+        )
+        .await?;
+        info!("强制恢复：重新载图完成（loc={status}），准备重发本段");
+        Ok(note)
     }
 
     /// 等本体的导航能力回到 idle（`5009 robot.task_state`），最多 `max_wait`。
@@ -3818,6 +4004,16 @@ mod tests {
             .iter()
             .position(|event| event == "5004")
             .unwrap_or_else(|| panic!("底盘没动必须自动补一次暂停（5004）：{log:?}"));
+        // 现场口径（2026-12-03）：光重发 1204 不够（第一次会「回了 1205 但没真生效」），
+        // 卡住时要连切导航模式一起做（与远程接管同一条路），而且要在补暂停之前。
+        let mode_switch = log
+            .iter()
+            .position(|event| event == "1302:62")
+            .unwrap_or_else(|| panic!("卡住时必须强制切一次导航模式（1302 cmd=62）：{log:?}"));
+        assert!(
+            mode_switch < pause,
+            "顺序应该是「先强制拿控制权 + 切模式，再补暂停/恢复」：{log:?}"
+        );
         assert!(
             log.iter().skip(pause + 1).any(|event| event == "5006"),
             "暂停之后必须补恢复（5006），否则本体一直停在暂停态：{log:?}"
@@ -4279,5 +4475,71 @@ mod tests {
         assert!(task.nav_return_trip, "返程段不能重跑起点航点的作业");
         assert!(task.nav_final_segment);
         assert_eq!(task.nav_offset, 2, "返程期间进度保持在最后一个航点");
+    }
+
+    /// 「本体没驱动底盘」这条结论要能被段循环识别出来（它决定要不要重启算法服务）。
+    /// 触发重启却认不出文案 = 强制手段永远不生效，所以这条文案与识别用同一个词。
+    #[test]
+    fn no_drive_failure_is_recognisable_from_the_message() {
+        let message = nav_stall_message(
+            1,
+            Duration::from_secs(180),
+            "running",
+            "navigation.navigating",
+            Some(19.1),
+            Some(1),
+            Some("remote"),
+        );
+        assert!(message.contains("没驱动底盘"), "{message}");
+        assert!(is_no_drive_failure(&message), "{message}");
+        assert!(message.contains("ctrl_source=1"), "{message}");
+        // 「跑得慢」类的超时不算：那是另一条结论，不该触发重启本体
+        let timeout = nav_timeout_message(3, Duration::from_secs(540));
+        assert!(!is_no_drive_failure(&timeout), "{timeout}");
+    }
+
+    /// 强制恢复默认开、但没配 ssh 时 `can_restart_body()` 必须为假：
+    /// 现场没配 `[body] ssh_password` 的时候不能去 ssh 一顿乱试。
+    #[tokio::test]
+    async fn recovery_without_a_restart_job_never_restarts_the_body() {
+        let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        assert!(!runner.can_restart_body().await, "默认没有重启任务");
+
+        let mut recovery = Recovery::default();
+        assert!(recovery.force_control, "强制拿控制权默认开");
+        recovery.force_control = false;
+        runner.set_recovery(recovery).await;
+        assert!(!runner.can_restart_body().await);
+    }
+
+    /// 强制恢复阶梯的决策：只有「底盘没被驱动 + 还没重启过 + 配了 ssh」才重启本体。
+    /// 别的失败（跑得慢、定位失效、取消、断链）一条都不能去动狗。
+    #[test]
+    fn only_a_no_drive_failure_restarts_the_body_once() {
+        let stalled = nav_stall_message(
+            1,
+            Duration::from_secs(180),
+            "running",
+            "navigation.navigating",
+            Some(19.1),
+            Some(1),
+            Some("remote"),
+        );
+        assert!(should_restart_body(&stalled, false, true));
+        assert!(
+            !should_restart_body(&stalled, true, true),
+            "一条任务只重启一次，第二次仍不动就报结论"
+        );
+        assert!(
+            !should_restart_body(&stalled, false, false),
+            "没配 ssh / 关掉开关时不能去重启"
+        );
+        assert!(!should_restart_body("任务已取消", false, true));
+        assert!(!should_restart_body(BODY_LINK_LOST, false, true));
+        assert!(!should_restart_body("定位失效：not converged", false, true));
     }
 }

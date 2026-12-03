@@ -800,3 +800,46 @@ keep_evidence = true
     );
     assert!(config.ai_keep_evidence, "环境变量要压过配置文件");
 }
+
+/// 起步不动的强制恢复开关：默认都开（现场口径 2026-12-03 —— 平台拿不到完整控制权时
+/// 要重发 1204 / 切导航模式，还不动就重启 `.1` 的 `dog_task` 再重发本段），
+/// 并且能被文件 / 环境变量关掉（没配 ssh、或现场明确不许重启时）。
+#[test]
+fn body_force_recovery_defaults_on_and_can_be_disabled() {
+    use robodog_device_client::core::config::{ENV_BODY_AUTO_RESTART, ENV_BODY_FORCE_CONTROL};
+
+    let path = write_config("[body]\nssh_password = \"firefly\"\n");
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(
+        config.body_force_control,
+        "默认要允许强制拿控制权（1204 + 切导航模式）"
+    );
+    assert!(
+        config.body_auto_restart,
+        "默认要允许「还不动就重启算法服务」"
+    );
+    let report = config.redacted_report();
+    assert!(report.contains("body.force_control"), "{report}");
+    assert!(report.contains("body.auto_restart"), "{report}");
+
+    // 文件关掉
+    let path = write_config(
+        "[body]\nssh_password = \"firefly\"\nforce_control = false\nauto_restart = false\n",
+    );
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(!config.body_force_control);
+    assert!(!config.body_auto_restart);
+
+    // 环境变量优先（现场临时禁掉重启不用改文件）
+    let path = write_config("[body]\nssh_password = \"firefly\"\n");
+    let config = load_file(
+        &path,
+        EnvConfig::default()
+            .with(ENV_BODY_FORCE_CONTROL, "0")
+            .with(ENV_BODY_AUTO_RESTART, "false"),
+        CliArgs::default(),
+    );
+    assert!(!config.body_force_control);
+    assert!(!config.body_auto_restart);
+}
+

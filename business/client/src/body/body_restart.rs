@@ -74,6 +74,11 @@ impl RestartJob {
         format!("{}@{}", self.user, self.host)
     }
 
+    /// 固定命令原文（日志用；不接受外部参数）
+    pub fn command(&self) -> &str {
+        &self.cmd
+    }
+
     /// 执行固定命令，返回可读结论（成功 / 失败的 ssh 退出码与输出）。
     pub async fn restart(&self) -> Result<String, String> {
         validate(self)?;

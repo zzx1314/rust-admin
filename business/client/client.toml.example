@@ -107,6 +107,15 @@ ssh_user = "firefly"
 ssh_password = "firefly"          # 板端出厂默认；现场改过密码必须覆盖
 restart_cmd = "robot-launch restart dog_task"
 
+# 「起步不动 / 平台拿不到完整控制权」时的强制恢复（现场口径 2026-12-03）
+# force_control = true：段起步 60s 内底盘没动 → 重发 1204 + 切导航模式（1302 cmd=62），
+#                      再补一次「暂停 → 继续」（等价现场人工点两下）
+# auto_restart  = true：上面都试过还不走 → 用上面那组 ssh 重启 .1 的 dog_task，
+#                      重新载图后重发本段（一条任务只重启一次）
+# 关掉：ROBODOG_BODY_FORCE_CONTROL=0 / ROBODOG_BODY_AUTO_RESTART=0
+force_control = true
+auto_restart = true
+
 [simulation]
 # 未接本体（或本体指标缺失）时的模拟值
 battery = 86

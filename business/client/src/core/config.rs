@@ -133,6 +133,33 @@ pub const ENV_BODY_SSH_USER: &str = "ROBODOG_BODY_SSH_USER";
 pub const ENV_BODY_SSH_PASSWORD: &str = "ROBODOG_BODY_SSH_PASSWORD";
 pub const ENV_BODY_RESTART_CMD: &str = "ROBODOG_BODY_RESTART_CMD";
 
+/// 「段起步一直不动 → 用强制手段拿控制权」（`[body] force_control`）。
+///
+/// 现场 2026-12-03：每段 `5000` 受理后本体仍是 `ctrl_source=1`（APP / 平板占着）、
+/// `mode=remote`，nav2 的 `cmd_vel` 被网关丢掉，狗 60 s 一厘米没动。客户端只补
+/// `1204` 时**第一次还会被本体“回了 1205 但没真生效”**，要靠第二发才拿到控制权。
+///
+/// 打开后：卡住时除了 `1204`，再补一发 `1302 cmd=62`（切导航模式）——
+/// 与「远程接管」用的是同一条路（[`crate::zhpro::teleop::enter_navigation_mode`]）。
+/// 代价：切模式会把已收敛的定位上下文重置（要重新收敛 10~40 s），所以只在
+/// 「已经卡住 ≥ 60 s、反正也跑不动」时才做。默认**开**。
+pub const DEFAULT_BODY_FORCE_CONTROL: bool = true;
+pub const ENV_BODY_FORCE_CONTROL: &str = "ROBODOG_BODY_FORCE_CONTROL";
+
+/// 「强制拿控制权之后还不走 → 自动重启算法服务」（`[body] auto_restart`）。
+///
+/// 现场口径（2026-12-03）：
+/// - 起步不动 + 平台没有完整控制权（`ctrl_source != 3`）= 强制手段的适用场景；
+/// - 重发 `1204` / 切导航模式 / 暂停恢复都不动，就重启 `.1` 的 `dog_task`
+///   （`robot-launch restart dog_task`，不动 `motion_control`、腿不掉力、会清掉卡死的
+///   急停和残留任务），再重载图 + 重发本段；
+/// - **一条任务只自动重启一次**，第二次仍不动就当场报结论（避免把狗反复重启）。
+///
+/// 用的是「重启算法服务」那组 `[body] ssh_*`（`.1`，默认 firefly）。
+/// 没配密码 / 关掉开关时不重启，只按原逻辑报错。默认**开**。
+pub const DEFAULT_BODY_AUTO_RESTART: bool = true;
+pub const ENV_BODY_AUTO_RESTART: &str = "ROBODOG_BODY_AUTO_RESTART";
+
 /// 「载图前先重启定位节点」（`localization` egg，在算法机 `.234`）：
 ///
 /// 一张图载进 `robot_localization` 就常驻 **6.5~8.8 GB**（实测：`2026_11_23_10_49_02`
@@ -351,6 +378,10 @@ pub struct BodySection {
     pub ssh_password: Option<String>,
     /// 重启命令（固定模板，不接受平台传参），默认 `robot-launch restart dog_task`
     pub restart_cmd: Option<String>,
+    /// 段起步一直不动时用强制手段拿控制权（`1204` + 切导航模式），默认开
+    pub force_control: Option<bool>,
+    /// 强制拿控制权还不走 → 自动重启 `.1` 的 `dog_task` 并重发本段，默认开
+    pub auto_restart: Option<bool>,
     /// 载图前先重启定位节点（`localization`）：一张图常驻 6.5~8.8 GB，不重启就载第二张
     /// 会把 16 GB 的算法机顶到 OOM（详见 `DEFAULT_RESTART_LOCATE_BEFORE_LOAD`）。默认关。
     pub restart_locate_before_load: Option<bool>,
@@ -806,6 +837,10 @@ pub struct Config {
     /// 密码只在 `body_restart` 里用，`redacted_report` 只打掩码
     pub body_ssh_password: String,
     pub body_restart_cmd: String,
+    /// 段起步一直不动时用强制手段拿控制权（`[body] force_control`，默认开）
+    pub body_force_control: bool,
+    /// 强制拿控制权还不走就自动重启 `.1` 的 `dog_task`（`[body] auto_restart`，默认开）
+    pub body_auto_restart: bool,
     /// 载图前先重启定位节点（`[body] restart_locate_before_load`，默认关）
     pub body_restart_locate_before_load: bool,
     /// 算法机 `.234` 的 ssh 目标与「只重启 localization」的固定命令
@@ -1152,6 +1187,19 @@ impl Config {
             ));
         }
 
+        // 起步不动 / 拿不到完整控制权时的强制恢复（现场口径 2026-12-03）：
+        // 先强制拿控制权（1204 + 切导航模式），还不动就自动重启 `.1` 的 `dog_task`。
+        let body_force_control = env
+            .get(ENV_BODY_FORCE_CONTROL)
+            .map(parse_bool)
+            .or(file.body.force_control)
+            .unwrap_or(DEFAULT_BODY_FORCE_CONTROL);
+        let body_auto_restart = env
+            .get(ENV_BODY_AUTO_RESTART)
+            .map(parse_bool)
+            .or(file.body.auto_restart)
+            .unwrap_or(DEFAULT_BODY_AUTO_RESTART);
+
         // 载图前重启定位节点：目标机换成**算法机 `.234`**（`localization` egg 在那），
         // 与上面「重启算法服务」那组（`.1` / `dog_task`）分开配。
         let body_restart_locate_before_load = env
@@ -1272,6 +1320,8 @@ impl Config {
             body_ssh_user,
             body_ssh_password,
             body_restart_cmd,
+            body_force_control,
+            body_auto_restart,
             body_restart_locate_before_load,
             body_locate_ssh_host,
             body_locate_ssh_user,
@@ -1345,6 +1395,8 @@ body.ssh_host           = {body_ssh_host}
 body.ssh_user           = {body_ssh_user}
 body.ssh_password       = {body_ssh_password}
 body.restart_cmd        = {body_restart_cmd}
+body.force_control      = {body_force_control}
+body.auto_restart       = {body_auto_restart}
 body.restart_locate     = {body_restart_locate_before_load}
 body.locate_ssh_host    = {body_locate_ssh_host}
 body.locate_ssh_user    = {body_locate_ssh_user}
@@ -1403,6 +1455,8 @@ log.filter              = {log_filter}",
             body_ssh_user = self.body_ssh_user,
             body_ssh_password = mask(&self.body_ssh_password),
             body_restart_cmd = self.body_restart_cmd,
+            body_force_control = self.body_force_control,
+            body_auto_restart = self.body_auto_restart,
             body_restart_locate_before_load = self.body_restart_locate_before_load,
             body_locate_ssh_host = self.body_locate_ssh_host,
             body_locate_ssh_user = self.body_locate_ssh_user,
