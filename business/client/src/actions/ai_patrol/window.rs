@@ -243,13 +243,16 @@ impl AiPatrol {
         let mut pending: Vec<(String, f64)> = Vec::new();
         // 本窗口已拿到的命中帧（板端路径, base64）：同一窗口后来再命中别的类别直接复用
         let mut evidence: Option<(String, String)> = None;
-        // 按类别存的命中帧（`plan_hit.evidence_by_label`）：不同类别各用自己的图。
-        // 整帧图只有一张，图上往往只有其中一类的框（见 [`plan_hit_label_evidence`]）。
+        // 整帧图上画着哪几类（`plan_hit.counts`）：`None` = 不知道（老板端没这个字段）。
+        // 只有图上真有它的类别才能拿整帧图当证据，见 [`evidence_for_label`]。
+        let mut frame_labels: Option<HashSet<String>> = None;
+        // 按类别存的命中帧（`evidence_by_label`）：不同类别各用自己的图。
+        // 整帧图只有一张，图上往往只有其中一类的框（见 [`event_label_evidence`]）。
         let mut label_evidence: HashMap<String, (String, String)> = HashMap::new();
         // 挂起检出的兜底上报时刻：一直等不到证据图也要把告警发出去
         let mut pending_deadline: Option<Instant> = None;
-        // 有没有「卡片已经发出去、但没带上图」的检出：窗口收尾时补一张图（`ai_evidence`）
-        let mut image_missing = false;
+        // 卡片已经发出去、但没带上图的类别（板端到窗口收尾才落盘）：收尾按类别补图
+        let mut missing: Vec<String> = Vec::new();
 
         let stopped_early = loop {
             let flush_at = pending_deadline.unwrap_or(deadline);
@@ -271,9 +274,16 @@ impl AiPatrol {
                         evidence = Some(found);
                     }
                     for (label, conf) in std::mem::take(&mut pending) {
-                        // 这一类自己那张图优先（没有就退回整帧图）
-                        let found = label_evidence.get(&label).or(evidence.as_ref());
-                        image_missing |= found.is_none();
+                        // 这一类自己那张图优先；没有就不拿别人的画面顶替
+                        let found = evidence_for_label(
+                            &label,
+                            &label_evidence,
+                            evidence.as_ref(),
+                            &frame_labels,
+                        );
+                        if found.is_none() {
+                            missing.push(label.clone());
+                        }
                         send_detect(out_tx, start, &label, conf, found).await;
                     }
                     pending_deadline = None;
@@ -341,14 +351,41 @@ impl AiPatrol {
                                 }
                                 // 板端按类别落的那份命中帧（车 / 垃圾桶各一张）：先学下来，
                                 // 这一类的检出（含已挂起的）都用它自己的图。
-                                if event.get("type").and_then(Value::as_str) == Some("plan_hit") {
-                                    for (label, found) in plan_hit_label_evidence(&event).await {
-                                        label_evidence.insert(label, found);
+                                // 每帧 `detect` 事件也可能带（航段窗口里第二类命中是在窗口
+                                // 中间才落盘的），别只看 `plan_hit`。
+                                let mut learned = false;
+                                for (label, found) in event_label_evidence(&event).await {
+                                    learned |= label_evidence.insert(label, found).is_none();
+                                }
+                                if learned {
+                                    // 挂起的检出等到自己那张图了：立刻补发（不用等到 8s 兜底）
+                                    let ready: Vec<usize> = pending
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, (label, _))| label_evidence.contains_key(label))
+                                        .map(|(index, _)| index)
+                                        .collect();
+                                    for index in ready.into_iter().rev() {
+                                        let (label, conf) = pending.remove(index);
+                                        let found = label_evidence.get(&label);
+                                        send_detect(out_tx, start, &label, conf, found).await;
+                                    }
+                                    if pending.is_empty() {
+                                        // `flush_at` 取的就是它：留着会让循环以为已经到期
+                                        pending_deadline = None;
                                     }
                                 }
                                 // 板端 `plan_hit` 才是「命中帧已画框落盘」的信号（检出那一刻
                                 // 还在采样）：拿它把挂起的检出补上图再上报。路径优先用事件里
                                 // 的 `evidence`，读不到（bind-mount / 换了盘符）就退回扫存证目录。
+                                if event.get("type").and_then(Value::as_str) == Some("plan_hit") {
+                                    // 整帧图上画着哪几类（`best_counts`）：只有它们能拿它当证据
+                                    if let Some(counts) =
+                                        event.get("counts").and_then(Value::as_object)
+                                    {
+                                        frame_labels = Some(counts.keys().cloned().collect());
+                                    }
+                                }
                                 if event.get("type").and_then(Value::as_str) == Some("plan_hit")
                                     && !pending.is_empty()
                                 {
@@ -365,11 +402,18 @@ impl AiPatrol {
                                             "航点 AI 识别：plan_hit 没有可读的证据图，{} 类检出只发卡片",
                                             pending.len()
                                         );
-                                        image_missing = true;
                                     }
                                     for (label, conf) in std::mem::take(&mut pending) {
-                                        // 每类用自己的图；板端没给这一类（老板端 / 该类没写成功）退整帧图
-                                        let found = label_evidence.get(&label).or(evidence.as_ref());
+                                        // 每类用自己的图；没有自己的图就不拿别人的画面顶替
+                                        let found = evidence_for_label(
+                                            &label,
+                                            &label_evidence,
+                                            evidence.as_ref(),
+                                            &frame_labels,
+                                        );
+                                        if found.is_none() {
+                                            missing.push(label.clone());
+                                        }
                                         send_detect(out_tx, start, &label, conf, found).await;
                                     }
                                     pending_deadline = None;
@@ -384,7 +428,12 @@ impl AiPatrol {
                                     if evidence.is_none() && !label_evidence.contains_key(&label) {
                                         evidence = self.window_evidence(start, since, 1).await;
                                     }
-                                    let found = label_evidence.get(&label).or(evidence.as_ref());
+                                    let found = evidence_for_label(
+                                        &label,
+                                        &label_evidence,
+                                        evidence.as_ref(),
+                                        &frame_labels,
+                                    );
                                     if let Some(found) = found {
                                         send_detect(out_tx, start, &label, conf, Some(found)).await;
                                         continue;
@@ -410,8 +459,9 @@ impl AiPatrol {
             stopped_early,
             Leftover {
                 pending,
-                image_missing,
+                missing,
                 label_evidence,
+                frame_labels,
             },
         )
     }
@@ -454,19 +504,24 @@ impl AiPatrol {
         // 到窗口结束还没等到 `plan_hit` 的检出（命中后板端还在采样）：停识别会让板端
         // `_plan_flush` 把采样中的命中画框存证，所以**先停再扫**一次盘，往往能补上图。
         // 停之前扫是白扫——那时图根本还没写。
-        if !leftover.pending.is_empty() || leftover.image_missing {
+        if !leftover.pending.is_empty() || !leftover.missing.is_empty() {
             let evidence = self.window_evidence(start, since, 4).await;
-            // 已经发过卡片的（`image_missing`）由后面单独补一张图，所以这里补发的卡片
-            // 就不再带图了——否则同一窗口会在群里冒出两张一样的命中帧。
-            let attach = if leftover.image_missing {
-                None
-            } else {
+            let Leftover {
+                pending,
+                missing,
+                mut label_evidence,
+                frame_labels,
+            } = leftover;
+            // 已经发过卡片的（`missing`）由后面按类别单独补图，所以这里补发的卡片
+            // 就不再带整帧图了——否则同一窗口会在群里冒出两张一样的命中帧。
+            let attach = if missing.is_empty() {
                 evidence.as_ref()
+            } else {
+                None
             };
-            let mut label_evidence = leftover.label_evidence;
             // 板端到收尾才落盘时 `plan_hit` 已经赶不上读事件流了：按类别各扫一张
             // （`pt<n>/labels/<类别>_<时间戳>.jpg`），别让两条告警共用整帧那张图。
-            for (label, _) in leftover.pending.iter() {
+            for label in pending.iter().map(|(label, _)| label).chain(missing.iter()) {
                 if label_evidence.contains_key(label) {
                     continue;
                 }
@@ -474,24 +529,27 @@ impl AiPatrol {
                     label_evidence.insert(label.clone(), found);
                 }
             }
-            if !leftover.pending.is_empty() && attach.is_none() {
-                debug!(
-                    "航点 AI 识别：窗口收尾时仍没有证据图，{} 类检出只发卡片",
-                    leftover.pending.len()
-                );
-            }
-            for (label, conf) in leftover.pending {
-                // 每类用自己的图（扫到 / `plan_hit` 给过），没有才退整帧图
-                let found = label_evidence.get(&label).or(attach);
+            for (label, conf) in pending {
+                // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片
+                let found = evidence_for_label(&label, &label_evidence, attach, &frame_labels);
+                if found.is_none() {
+                    debug!("航点 AI 识别：窗口收尾时 {label} 还没有自己的证据图，只发卡片");
+                }
                 send_detect(out_tx, start, &label, conf, found).await;
             }
-            if leftover.image_missing {
-                match evidence {
+            for label in missing {
+                let found =
+                    evidence_for_label(&label, &label_evidence, evidence.as_ref(), &frame_labels);
+                match found {
                     Some((path, image)) => {
-                        debug!("航点 AI 识别：卡片已发、图才落盘，单独补一张证据图（{path}）");
-                        send_evidence(out_tx, start, &path, &image).await;
+                        debug!(
+                            "航点 AI 识别：卡片已发、{label} 的图才落盘，单独补一张证据图（{path}）"
+                        );
+                        send_evidence(out_tx, start, Some(&label), path, image).await;
                     }
-                    None => debug!("航点 AI 识别：窗口收尾时仍没有证据图，不再补图"),
+                    None => {
+                        debug!("航点 AI 识别：窗口收尾时仍没有 {label} 的证据图，不再补图")
+                    }
                 }
             }
         }
@@ -638,3 +696,29 @@ pub(crate) fn count_matched(event: &Value, start: &AiStart) -> Option<Value> {
 }
 
 /* ------------------------------- 证据图 ------------------------------- */
+
+/// 某一类命中该用哪张证据图：优先它自己那张（`labels/<类别>_*.jpg`），退整帧图。
+///
+/// 整帧图**只给图上真有它的类别**：`plan_hit.counts` 记着那张图上画着哪几类（
+/// `frame_labels`）。航段窗口能开几十分钟，第二类命中时板端那张整帧图还是**第一类**
+/// 的（`_plan_write` 一个窗口只写一次），拿它顶替 → 群里两条告警内容不同、图一模一样
+/// （2026-12-03 现场 AL-1715 / AL-1716，导航模式航段 1→2）。
+///
+/// `frame_labels` 是 `None`（老板端没有 `counts`）时退回老行为：整帧图谁都能用。
+fn evidence_for_label<'a>(
+    label: &str,
+    label_evidence: &'a HashMap<String, (String, String)>,
+    evidence: Option<&'a (String, String)>,
+    frame_labels: &Option<HashSet<String>>,
+) -> Option<&'a (String, String)> {
+    if let Some(found) = label_evidence.get(label) {
+        return Some(found);
+    }
+    let image = evidence?;
+    if let Some(labels) = frame_labels
+        && !labels.contains(label)
+    {
+        return None;
+    }
+    Some(image)
+}

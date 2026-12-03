@@ -1233,6 +1233,23 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 `old_board_without_label_evidence_falls_back_to_the_frame` /
 `late_evidence_is_filled_per_label_when_the_window_closes`。
+⚠️ **航段窗口里 `plan_hit` 只写一次，后面命中的类别要各自补一张**（2026-12-03 现场
+AL-1715 / AL-1716，导航模式「航段 1→2」：先检出 `fire_extinguisher` 0.81、3s 后检出
+`trash_bin` 0.79，两条企业微信的图一模一样）。根因是 `_plan_write` 打完结论就把
+`plan["done"]` 置真、此后 `_plan_frame` 直接返回——航段窗口能开几十分钟，整个窗口的
+证据图就被**第一类**锁死了（那个 `plan_hit` 的 `counts` 里也只有第一类）。现在板端
+`_track_label_evidence` **不受 `done` 限制**：每个类别各采 3 帧、写自己的
+`pt<n>/labels/<类别>_<时间戳>.jpg`，路径登记在 `plan["evidence_paths"]` 里**挂在之后
+每帧 `detect` 事件的 `evidence_by_label` 上**（不是只在 `plan_hit` 上）——客户端收事件时
+学到就立刻把这一类挂起的检出补发出去。配套两条别退回去：① 客户端只把整帧图给
+`plan_hit.counts` 里**真有它**的类别（`evidence_for_label`），别的类别拿不到自己的图就
+**只发卡片**，绝不拿别人的画面顶替（那张图上是另一个类别、甚至几十秒前另一个地方）；
+② `ai_evidence` 现在带 `label`（`AiEvidencePayload.label`），服务端
+`claim_alert_for_evidence` 按类别认领，类别对不上就不补——否则「补图」会挂到另一条
+告警下面。回归 `plan_count_selftest`（航段窗口那段）、`client
+ai_patrol::agent_flow::later_label_in_a_leg_window_uses_its_own_frame` /
+`later_label_without_its_own_frame_is_not_given_the_first_one`、
+`cargo test --test ai_client_mode late_evidence_lands_on_the_alert_of_its_own_label`。
 ⚠️ 检出的图**不是检出那一刻就有的**：板端 `_plan_frame` 要先连采 3 帧命中、画框存证，
 才发带 `evidence` 的 `plan_hit`（实测比第一帧检出晚 **4.6s**）。所以客户端把命中**先挂起**、
 拿到 `plan_hit.evidence` 再上报（`ai_detect` 晚几秒，换来卡片后面必有图；8s 等不到就先发

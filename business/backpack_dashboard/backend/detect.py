@@ -318,6 +318,64 @@ def _track_label_best(st, cam, record):
         }
 
 
+def _track_label_evidence(plan, cam, record, need):
+    """按类别各收一份证据图（每个类别一张、只画它自己的框），返回待落盘的 `[(类别, 该帧)]`。
+
+    为什么要独立于数量结论（`plan["done"]`）：`_plan_write` 是「命中后连采几帧就把
+    本窗口的结论写完」，此后 `_plan_frame` 直接返回——而**航段窗口能开几十分钟**
+    （起步开、到达下一个航点才收），第一类命中（灭火器）就把整个窗口的证据图定死，
+    后面命中的另一类（垃圾桶）只能共用那一张：群里两条告警内容不同、图一模一样
+    （2026-12-03 现场 AL-1715 / AL-1716，导航模式航段 1→2）。
+
+    与整帧图的关系：`plan_hit` 那一帧里出现的类别已经由整帧图覆盖（`evidence_labels`，
+    客户端按 `plan_hit.counts` 判断「这张图上有没有它」），`labels/` 里已经有文件的
+    类别也不重复写；这里只补「之后新出现的类别」，一个类别一个窗口只写一次。
+    写盘失败 / 画框失败只丢这一类（调用方会在 `_plan_write_label` 里撤销登记），
+    客户端退回整帧图，告警本身照发。
+    """
+    out = []
+    covered = plan.setdefault("evidence_labels", set())
+    # 本窗口已经处理过的类别（写入成功与否都算）：一个类别只采样一轮、只写一张，
+    # 写失败就交给下一个窗口（否则每帧都会重试一次画框）
+    tracked = plan.setdefault("labels_tracked", set())
+    state = plan.setdefault("label_sampling", {})
+    boxes = record.get("boxes") or []
+    for label, count in (record.get("counts") or {}).items():
+        try:
+            count = int(count)
+        except (TypeError, ValueError):
+            continue
+        if count <= 0 or label in covered or label in tracked:
+            continue
+        own = [b for b in boxes if b.get("label") == label]
+        if not own:
+            continue
+        frame = {
+            "count": count,
+            "boxes": own,
+            "jpg": record.get("jpg") or b"",
+            "frame": dict(record.get("frame") or {}),
+        }
+        st = state.get(label)
+        if st is None:
+            st = {"cam": cam, "left": need - 1, "best": frame}
+            state[label] = st
+        elif st["cam"] != cam:
+            # 另一路的命中先进来了：以先命中的那一路为准（同 `_plan_frame` 的采样）
+            continue
+        else:
+            # 同类框数最多的一帧；并列时留先出现的那帧（更接近「刚看到它」的画面）
+            if count > st["best"]["count"]:
+                st["best"] = frame
+            st["left"] -= 1
+        if st["left"] > 0:
+            continue
+        state.pop(label, None)
+        tracked.add(label)
+        out.append((label, st["best"]))
+    return out
+
+
 # 任务类型：只判「有没有」，或判「数量对不对」
 CHECK_EXIST = "exist"
 CHECK_COUNT = "count"
@@ -929,6 +987,17 @@ class DetectManager:
             "capture_enabled": _capture_enabled(capture_enabled),
             "sampling": None,
             "done": False,
+            # 已经有「自己那份证据图」的类别：`plan_hit` 整帧图上画着的（`best_counts`）
+            # 与 `labels/` 里已经写过的。其余类别由 `_track_label_evidence` 各自补一张。
+            "evidence_labels": set(),
+            # 本窗口已经按类别采样过的（成功与否都算）：一个类别只写一次，见
+            # `_track_label_evidence`
+            "labels_tracked": set(),
+            # 类别 → 采样态：`{类别: {"cam", "left", "best"}}`，见 `_track_label_evidence`
+            "label_sampling": {},
+            # 类别 → `labels/<类别>_<时间戳>.jpg`：随每帧 `detect` 事件的
+            # `evidence_by_label` 下发，客户端按类别取图
+            "evidence_paths": {},
             "t_start": time.monotonic(),
         }
         with self._lock:
@@ -936,17 +1005,22 @@ class DetectManager:
         return plan
 
     def _plan_frame(self, cam, jpg, boxes, counts, frame):
-        """计划模式的一帧命中：采样 `DETECT_PLAN_COUNT_SAMPLE` 帧后收尾。
+        """计划模式的一帧命中：按类别收证据图 + 采样 `DETECT_PLAN_COUNT_SAMPLE` 帧出结论。
 
         为什么采样：数量核对只看一帧时，遮挡 / 运动模糊少画一个框就会误报
         「数量不一致」。这里在同一路连采几帧，取检出数量最大的那一帧作为结论
         （存证图也用那一帧），单帧少框不会影响结论。
+
+        按类别收证据图**不受「结论已经写完」限制**（见 `_track_label_evidence`）：
+        航段窗口里第二类命中往往比第一类晚几十秒甚至几分钟，那时 `plan["done"]`
+        早就为真了，不能因此让它去用前一类那张图。
         """
         total = len(boxes)
         final = None
+        label_items = []
         with self._lock:
             plan = self.plan
-            if not plan or plan["done"]:
+            if plan is None:
                 return
             save_frames = max(1, min(10, int(plan.get("save_frames") or
                                               config.DETECT_PLAN_SAVE_FRAMES)))
@@ -960,44 +1034,50 @@ class DetectManager:
                 "total": total,
                 "frame": dict(frame or {}),
             }
-            st = plan["sampling"]
-            if st is None:
-                st = {
-                    "cam": cam,
-                    "left": need - 1,
-                    # 本次窗口内看到的命中帧（最多 save_frames 张），媒体归档用
-                    "frames": [record],
-                    "best_total": total,
-                    "best_counts": dict(counts or {}),
-                    "best_boxes": boxes,
-                    "best_jpg": jpg,
-                    "best_frame": dict(frame or {}),
-                    # 每个类别自己那帧（框数最多的一帧）：证据图按类别各出一份，见
-                    # `_track_label_best` / `_plan_write_labels`
-                    "best_by_label": {},
-                }
-                plan["sampling"] = st
-                _track_label_best(st, cam, record)
-                if st["left"] > 0:
-                    return
-            elif st["cam"] != cam:
-                # 另一路的采样还没采完：以先命中的那一路为准，不抢同一份存证
-                return
-            else:
-                st["frames"].append(record)
-                del st["frames"][:-save_frames]
-                _track_label_best(st, cam, record)
-                if total >= st["best_total"]:
-                    st.update(best_total=total, best_counts=dict(counts or {}),
-                              best_boxes=boxes, best_jpg=jpg,
-                              best_frame=dict(frame or {}))
-                st["left"] -= 1
-                if st["left"] > 0:
-                    return
-            plan["sampling"] = None
-            plan["done"] = True
-            final = (plan, st)
-        self._plan_write(final[0], final[1], "命中目标")
+            label_items = _track_label_evidence(plan, cam, record, need)
+            if not plan["done"]:
+                st = plan["sampling"]
+                if st is None:
+                    st = {
+                        "cam": cam,
+                        "left": need - 1,
+                        # 本次窗口内看到的命中帧（最多 save_frames 张），媒体归档用
+                        "frames": [record],
+                        "best_total": total,
+                        "best_counts": dict(counts or {}),
+                        "best_boxes": boxes,
+                        "best_jpg": jpg,
+                        "best_frame": dict(frame or {}),
+                        # 每个类别自己那帧（框数最多的一帧）：证据图按类别各出一份，见
+                        # `_track_label_best` / `_plan_write_labels`
+                        "best_by_label": {},
+                    }
+                    plan["sampling"] = st
+                    _track_label_best(st, cam, record)
+                elif st["cam"] != cam:
+                    # 另一路的采样还没采完：以先命中的那一路为准，不抢同一份存证
+                    st = None
+                else:
+                    st["frames"].append(record)
+                    del st["frames"][:-save_frames]
+                    _track_label_best(st, cam, record)
+                    if total >= st["best_total"]:
+                        st.update(best_total=total, best_counts=dict(counts or {}),
+                                  best_boxes=boxes, best_jpg=jpg,
+                                  best_frame=dict(frame or {}))
+                    st["left"] -= 1
+                if st is not None and st["left"] <= 0:
+                    plan["sampling"] = None
+                    plan["done"] = True
+                    final = (plan, st)
+        if final:
+            self._plan_write(final[0], final[1], "命中目标")
+        for label, item in label_items:
+            # 整帧图（`plan_hit.counts`）/ `labels/` 里已经写过的那一类不再重复写：
+            # 单类别窗口的整帧图就是它自己那张，不必多跑一次 ffmpeg
+            if label in (plan.get("evidence_labels") or ()):
+                continue
+            self._plan_write_label(plan, label, item)
 
     def _plan_flush(self, reason="窗口结束"):
         """把采样中的命中收尾；没命中也要收尾（未命中同样写 result.json）。"""
@@ -1140,6 +1220,12 @@ class DetectManager:
         # 按类别各写一份（只画这一类的框）：群里「检出 X」「检出 Y」两条告警各带各的图。
         # 失败只丢那一类（客户端退回上面那张整帧图），不影响告警。
         label_evidence = self._plan_write_labels(st, out_dir)
+        # 这一帧上画着的类别（`best_counts`）由整帧图覆盖，`labels/` 里已经有文件的
+        # 类别也算「有自己的图」：之后新出现的类别才由按类别采样补（`_plan_frame`）。
+        with self._lock:
+            covered = plan.setdefault("evidence_labels", set())
+            covered.update((st.get("best_counts") or {}).keys())
+            covered.update(label_evidence.keys())
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
@@ -1185,6 +1271,42 @@ class DetectManager:
         # 「找到目标」与「数量不一致告警」。框数据也带上，页面可以直接回放。
         self._emit_sse({k: v for k, v in result.items() if k != "boxes"})
         return result
+
+    def _plan_write_label(self, plan, label, item):
+        """把某一类的命中帧（只画这一类的框）落到 `pt<n>/labels/`，并登记给客户端。
+
+        文件名口径与设备客户端 `ai_patrol::label_evidence` 扫 `labels/` 时一致
+        （`<类别>_<时间戳>.jpg`），改这里要同步改那边（`_safe_label`）。
+
+        写盘 / 画框失败只丢这一类：撤销 `evidence_labels` 里的登记（后续该类别
+        还能再试），客户端退回整帧图，告警本身照发。
+        """
+        out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
+        label_dir = os.path.join(out_dir, "labels")
+        stamp = time.strftime("%Y%m%d_%H%M%S")
+        path = os.path.join(label_dir, "%s_%s.jpg" % (_safe_label(label), stamp))
+        try:
+            os.makedirs(label_dir, exist_ok=True)
+            os.makedirs(FRAME_DIR, exist_ok=True)
+            src = os.path.join(FRAME_DIR, "_plan_label.jpg")
+            with open(src, "wb") as f:
+                f.write(item.get("jpg") or b"")
+            frame = item.get("frame") or {}
+            evidence.save_frame(
+                src, item.get("boxes") or [],
+                frame.get("w") or config.CAPTURE_WIDTH,
+                frame.get("h") or config.CAPTURE_HEIGHT,
+                path)
+        except Exception as e:
+            print("[detect] 按类别证据图写失败 %s: %s" % (path, e), flush=True)
+            with self._lock:
+                plan.get("evidence_labels", set()).discard(label)
+            return None
+        with self._lock:
+            plan.setdefault("evidence_paths", {})[label] = path
+            # 这一类别已经有自己那张图了，后续命中不再重复写（`_plan_frame`）
+            plan.setdefault("evidence_labels", set()).add(label)
+        return path
 
     def _plan_write_labels(self, st, out_dir):
         """按类别写 `pt<n>/labels/<类别>_<时间戳>.jpg`，返回 `{类别: 路径}`。
@@ -1234,6 +1356,9 @@ class DetectManager:
             info = self._task_info or {}
             conf = float(self.cfg["conf"])
             enabled = self.cfg["labels"]
+            # 按类别存的命中帧（`plan["evidence_paths"]`）：跟每帧一起下发，客户端按
+            # 类别取图。命中那一刻往往还没落盘，下一帧的 detect 事件就能带上。
+            label_paths = dict((self.plan or {}).get("evidence_paths") or {})
         lmap = {l["name"]: l for l in (info.get("labels") or [])}
         boxes = []
         for b in resp.get("boxes") or []:
@@ -1292,6 +1417,8 @@ class DetectManager:
             # {模型原始类别名: 本帧数量}，平台可直接消费，无需自己再数框
             "counts": counts,
         }
+        if label_paths:
+            event["evidence_by_label"] = label_paths
         self._emit_sse(event)
         # 版本 2：把框交给板端 OSD 烧进视频；osd 未启用/未就绪时它自己忽略，
         # SSE 事件仍然发出（落盘、排错、以及浏览器回退叠加都还要用）。

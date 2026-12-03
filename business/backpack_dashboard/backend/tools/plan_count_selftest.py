@@ -226,6 +226,32 @@ def main():
               set(saved.get("evidence_by_label") or {}) == {"car", "trash_bin"},
               str(saved.get("evidence_by_label")))
 
+    # ---- 航段窗口：结论写完以后新命中的类别也要有自己的图 ----
+    # 2026-12-03 现场 AL-1715 / AL-1716（导航模式 航段 1→2）：先检出 fire_extinguisher，
+    # 板端 3 帧就打完结论（`done=True`）并发 `plan_hit`，几十秒后航段中途又检出
+    # trash_bin——那时 `_plan_frame` 直接返回，整个窗口只剩第一类那张整帧图，
+    # 群里两条告警内容不同、图一模一样。
+    manager.set_plan("SELFTEST-LEG-LABELS", 0, None, "exist")
+    _sample(manager, "dogcam", 1, events)          # 灭火器：结论帧（整帧图）
+    leg = manager.plan or {}
+    check("航段窗口：结论写完 done=True", bool(leg.get("done")))
+    check("航段窗口：单个类别先不写 labels/", not leg.get("evidence_paths"),
+          str(leg.get("evidence_paths")))
+    for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE)):
+        _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
+    paths = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段窗口：后出现的类别有自己的证据图", set(paths) == {"trash_bin"},
+          str(sorted(paths)))
+    check("航段窗口：落在 labels/ 子目录",
+          all(os.path.basename(os.path.dirname(p)) == "labels" for p in paths.values()),
+          str(paths))
+    check("航段窗口：都落盘", all(os.path.isfile(p) for p in paths.values()), str(paths))
+    for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE)):
+        _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
+    check("航段窗口：同一类别只写一次",
+          len(dict((manager.plan or {}).get("evidence_paths") or {})) == 1,
+          str((manager.plan or {}).get("evidence_paths")))
+
     # ---- 任务类型 2：数量不一致 ----
     manager.set_plan("SELFTEST-PLAN", 2, 5, "count")
     hit = _sample(manager, "cam0", 3, events)

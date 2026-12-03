@@ -357,6 +357,13 @@ pub struct AiEvidencePayload {
     /// 证据图路径（板端本地绝对路径，仅作运维线索）
     #[serde(default)]
     pub evidence: String,
+    /// 这张图属于哪一类（`ai_detect` 的 `label`）：一个窗口里两类告警各自补图时
+    /// 按它认领（`claim_alert_for_evidence`），不带就退回「本窗口刚上报、还没带图的那条」。
+    ///
+    /// 为什么需要：航段窗口里「检出灭火器」「检出垃圾桶」两条告警可能都是先发卡片、
+    /// 后补图（板端到窗口收尾才落盘），不带类别就会把后一张图挂到前一条告警上。
+    #[serde(default)]
+    pub label: Option<String>,
     /// 证据图本体（JPG/PNG 字节的 base64）：校验与约束同
     /// [`AiAlertPayload::evidence_image`]
     #[serde(default)]

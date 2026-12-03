@@ -373,6 +373,12 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
      现场 AL-1673 / AL-1674）。路径随 `plan_hit.evidence_by_label` 下发，客户端
      `ai_patrol` 按类别取图；**文件名前缀口径在两边各一份**（板端 `_safe_label` /
      客户端 `safe_label`），改一边要同步改另一边；
+     ⚠️ **航段窗口里 `plan_hit` 只写一次**（写完 `plan["done"]` 置真），航段却能开
+     几十分钟——后面才命中的类别由 `_track_label_evidence` 各写一张（**不受 `done`
+     限制**），路径挂到之后每帧 `detect` 事件的 `evidence_by_label` 上
+     （`plan["evidence_paths"]`）。不这么做的现场后果：2026-12-03 AL-1715 / AL-1716
+     两条告警共用第一类那张图；
+
   2. `MEDIA_DATA_DIR/<plan_id>/pt<航点下标>/<cam>_<序号>_<时间戳>.jpg` + `result.json`
      —— **媒体归档**，给中台「媒体资源」用。命中时固定保存 `save_frames` 帧
      （取采样窗口里检出数最大的前 N 帧，**一律存原始帧、不画框**——它是训练数据，

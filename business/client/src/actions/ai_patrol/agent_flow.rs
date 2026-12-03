@@ -831,6 +831,158 @@ async fn each_detect_uses_its_own_label_evidence_frame() {
     assert_eq!(decode(trash_payload), trash_bytes);
 }
 
+/// 航段窗口里第二类命中：板端 `_plan_write` **一个窗口只写一次**整帧图（`plan_hit`
+/// 的 `counts` 只有第一类），航段窗口却能开几十分钟——后面那类（垃圾桶）是在窗口
+/// 中间才落自己的 `labels/trash_bin_*.jpg`，随后每帧 `detect` 事件带着
+/// `evidence_by_label` 下发（`detect.py` 的 `plan["evidence_paths"]`）。
+///
+/// 2026-12-03 现场 AL-1715 / AL-1716（导航模式 航段 1→2）：先检出
+/// `fire_extinguisher`（0.81），3s 后检出 `trash_bin`（0.79），两条企业微信的图一样。
+#[tokio::test]
+async fn later_label_in_a_leg_window_uses_its_own_frame() {
+    let root = temp_jobs_dir("labels-leg");
+    let point_dir = root.join("TK-1").join("pt0");
+    let labels_dir = point_dir.join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let overall = point_dir.join("dogcam_20261203_110125.jpg");
+    let trash = labels_dir.join("trash_bin_20261203_110131.jpg");
+    let trash_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x13];
+    std::fs::write(&overall, [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("写整帧图失败");
+    std::fs::write(&trash, trash_bytes).expect("写垃圾桶证据图失败");
+
+    // 第一段：灭火器检出 + 板端结论（整帧图上只有灭火器的框，`counts` 也只记它）
+    let head = format!(
+        "data: {}\n\ndata: {}\n\n",
+        detect_event("fire_extinguisher", 0.81),
+        json!({
+            "type": "plan_hit",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "found": true,
+            "found_count": 1,
+            "counts": {"fire_extinguisher": 1},
+            "count_alert": false,
+            "evidence": overall.to_string_lossy().to_string(),
+        }),
+    );
+    // 第二段：几十秒后另一类命中，这一帧的 detect 事件带上按类别存的图
+    let tail = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "detect",
+            "cam": "dogcam",
+            "task": "firextinguisher",
+            "boxes": [{"label": "trash_bin", "zh": "垃圾桶", "conf": 0.79}],
+            "evidence_by_label": {"trash_bin": trash.to_string_lossy().to_string()},
+        })
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, head, Some((Duration::from_millis(400), tail)), None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload_secs(2)).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(6)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "两个类别各报一条检出: {messages:?}");
+    let find = |label: &str| {
+        detects
+            .iter()
+            .find(|payload| payload["label"] == label)
+            .unwrap_or_else(|| panic!("缺 {label} 的检出: {messages:?}"))
+    };
+    assert_eq!(
+        find("fire_extinguisher")["evidence"]
+            .as_str()
+            .unwrap_or_default(),
+        overall.to_string_lossy(),
+        "灭火器带整帧图（那张图上就是它的框）: {messages:?}"
+    );
+    let trash_payload = find("trash_bin");
+    assert_eq!(
+        trash_payload["evidence"].as_str().unwrap_or_default(),
+        trash.to_string_lossy(),
+        "垃圾桶要带自己那张图，不能是灭火器那张: {trash_payload}"
+    );
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trash_payload["evidenceImage"].as_str().expect("要带图字节"))
+        .expect("证据图应是合法 base64");
+    assert_eq!(decoded, trash_bytes, "发出去的必须是垃圾桶那张原图");
+}
+
+/// 老板端（没有按类别存证）：航段窗口里第二类命中**不能**拿第一类的整帧图顶替。
+///
+/// 那张图上画的是另一个类别、甚至可能是几十秒前另一个地方的画面——比「没图」更
+/// 误导人（看告警的人会以为垃圾桶就在那儿）。宁可只发卡片，等升级板端。
+#[tokio::test]
+async fn later_label_without_its_own_frame_is_not_given_the_first_one() {
+    let root = temp_jobs_dir("labels-leg-old-board");
+    let point_dir = root.join("TK-1").join("pt0");
+    std::fs::create_dir_all(&point_dir).expect("建存证目录失败");
+    let overall = point_dir.join("dogcam_20261203_110125.jpg");
+    std::fs::write(&overall, [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).expect("写整帧图失败");
+
+    let head = format!(
+        "data: {}\n\ndata: {}\n\n",
+        detect_event("fire_extinguisher", 0.81),
+        json!({
+            "type": "plan_hit",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "found": true,
+            "found_count": 1,
+            "counts": {"fire_extinguisher": 1},
+            "count_alert": false,
+            "evidence": overall.to_string_lossy().to_string(),
+        }),
+    );
+    let tail = format!("data: {}\n\n", detect_event("trash_bin", 0.79));
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, head, Some((Duration::from_millis(400), tail)), None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload_secs(2)).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(6)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "两个类别各报一条检出: {messages:?}");
+    let fire = detects
+        .iter()
+        .find(|payload| payload["label"] == "fire_extinguisher")
+        .expect("缺灭火器检出");
+    assert!(
+        fire["evidenceImage"].as_str().is_some(),
+        "灭火器该带整帧图: {fire}"
+    );
+    let trash = detects
+        .iter()
+        .find(|payload| payload["label"] == "trash_bin")
+        .unwrap_or_else(|| panic!("缺垃圾桶检出: {messages:?}"));
+    assert!(
+        trash["evidenceImage"].as_str().is_none(),
+        "垃圾桶没有自己的图就只发卡片，不能拿灭火器那张: {trash}"
+    );
+}
+
 /// 老板端（没有 `plan_hit.evidence_by_label`）：退回整帧图，不能因为升级客户端就丢图。
 #[tokio::test]
 async fn old_board_without_label_evidence_falls_back_to_the_frame() {
@@ -1203,6 +1355,12 @@ async fn card_sent_without_image_is_followed_by_ai_evidence() {
     );
     assert_eq!(evidence[0]["windowId"], "AIW-1-0-2");
     assert_eq!(evidence[0]["planId"], "TK-1");
+    // 带上是哪一类的：一个窗口里两类告警都先发卡片时，平台靠它把图挂到对应那条
+    assert_eq!(
+        evidence[0]["label"], "extinguisher",
+        "补图要带类别: {}",
+        evidence[0]
+    );
     assert!(
         !rest.iter().any(|(kind, _)| kind == "ai_detect"),
         "补图不能重复发卡片: {rest:?}"

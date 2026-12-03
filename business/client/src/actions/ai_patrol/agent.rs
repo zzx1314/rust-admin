@@ -136,23 +136,27 @@ pub(crate) async fn send_detect(
 ///
 /// 只在「告警早就发出去、板端到窗口收尾才把图落盘」时用（见 [`Leftover`]）：
 /// 平台不会重发卡片，所以群里看到的就是「卡片在前、图在后」，与正常情况一致。
+///
+/// `label` = 这张图属于哪一类（新版客户端都带）：一个窗口里两类告警各自补图时，
+/// 平台按它把图挂到**对应那条**告警上（`AiEvidencePayload.label`）——不带的话就只能
+/// 「本窗口还没带过图的那条」，两类都会往后错一位。
 pub(crate) async fn send_evidence(
     out_tx: &mpsc::Sender<WsMessage>,
     start: &AiStart,
+    label: Option<&str>,
     path: &str,
     image: &str,
 ) {
-    send(
-        out_tx,
-        "ai_evidence",
-        json!({
-            "windowId": start.window_id,
-            "taskCode": start.task_code,
-            "planId": start.plan_id,
-            "pointIndex": start.point_index,
-            "evidence": path,
-            "evidenceImage": image,
-        }),
-    )
-    .await;
+    let mut payload = json!({
+        "windowId": start.window_id,
+        "taskCode": start.task_code,
+        "planId": start.plan_id,
+        "pointIndex": start.point_index,
+        "evidence": path,
+        "evidenceImage": image,
+    });
+    if let Some(label) = label {
+        payload["label"] = json!(label);
+    }
+    send(out_tx, "ai_evidence", payload).await;
 }

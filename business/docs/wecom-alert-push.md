@@ -449,13 +449,14 @@ AI 识别**检出**、以及**数量核对不一致**时，群里会多一条图
         │    → 服务端 ai_patrol::on_client_alert
         └─ 实时检出（SSE detect 只有框、没有路径）
              命中先挂起（不发空卡片），等板端 plan_hit（图在它之前已落盘）
-             ai_patrol::plan_hit_label_evidence() 按类别取图（evidence_by_label），
-             这一类没有就退整帧图（plan_hit.evidence）；都读不到再
-             window_evidence() 扫 <jobs_dir>/<plan>/pt<n>/ 取本轮最新一张
+             ai_patrol::event_label_evidence() 按类别取图（evidence_by_label），
+             这一类没有就退整帧图（plan_hit.evidence **且它的 counts 里有这一类**）；
+             都读不到再 window_evidence() 扫 <jobs_dir>/<plan>/pt<n>/ 取本轮最新一张
              → ai_detect.evidence（路径）+ ai_detect.evidenceImage（base64）
              → 服务端 ai_patrol::on_client_detect
              等不到图（板端只命中 1 帧、采样跑不完 → plan_hit 到窗口收尾才发）：
-             8s 兜底先发卡片；停识别后按类别扫 labels/ 补图 → ai_evidence（只补图）
+             8s 兜底先发卡片；停识别后按类别扫 labels/ 补图 → ai_evidence（只补图，
+             带 label，服务端按类别挂到对应那条告警）
              → 服务端 ai_patrol::on_client_evidence → notify::alert_evidence
         ▼
 notify::evidence_image()（校验）→ Notice.image
@@ -474,6 +475,15 @@ notify::evidence_image()（校验）→ Notice.image
   与 AL-1674（trash_bin）两条消息内容不同、图一模一样，看图的人根本分不清哪条是哪条。
   老版本板端没有这个字段 → 空表，客户端退回整帧图（行为与以前一致，升级客户端不丢图）。
   文件名前缀口径在板端 `_safe_label` / 客户端 `safe_label` 各一份，改一边要同步改另一边。
+- **航段窗口里 `plan_hit` 只写一次，后面命中的类别要各自补一张**（2026-12-03 现场
+  AL-1715 / AL-1716，导航模式「航段 1→2」）：`_plan_write` 打完结论就把
+  `plan["done"]` 置真、之后 `_plan_frame` 直接返回，而航段窗口能开几十分钟 ——
+  先检出的灭火器把整个窗口的证据图锁死，3 秒后检出的垃圾桶只能共用那张（图上画的
+  是灭火器）。现在板端 `_track_label_evidence` 不受 `done` 限制，每个类别各写
+  `labels/<类别>_<时间戳>.jpg`，并把路径挂到**之后每帧 `detect` 事件**的
+  `evidence_by_label` 上（不只在 `plan_hit` 上）。客户端两条例规：整帧图只给
+  `plan_hit.counts` 里真有它的类别；没有自己的图就只发卡片，**不拿别人的画面顶替**。
+  补图 `ai_evidence` 带 `label`，服务端按类别认领，类别对不上就不补。
 - **有人能读盘的时候两类 AI 告警都带图**：检出（实时）+ 数量核对。未检出、设备故障
   这类本来就没有命中帧，仍然只发卡片（卡片里有路径就写路径）。
 - **检出告警的图要等板端「采样收尾」**：板端 `_plan_frame` 命中后要连采

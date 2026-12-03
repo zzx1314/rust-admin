@@ -475,6 +475,13 @@ fn late_evidence(window_id: &str) -> Value {
     })
 }
 
+/// 同上，但指明这张图是哪一类的（新版客户端都带 `label`）。
+fn late_evidence_for_label(window_id: &str, label: &str) -> Value {
+    let mut payload = late_evidence(window_id);
+    payload["payload"]["label"] = json!(label);
+    payload
+}
+
 /// 只数 AI 识别写出来的告警（播种数据里还有一批别的告警）
 async fn alert_count(state: &AppState) -> i64 {
     sqlx::query_scalar("SELECT COUNT(*) FROM alerts WHERE content LIKE 'AI 识别%'")
@@ -2097,6 +2104,121 @@ async fn late_evidence_is_pushed_as_an_image_only_message() {
             .is_err(),
         "重复补发不该再入队"
     );
+
+    state.ai_patrol.stop("用例结束").await;
+}
+
+/// 等一条「只发图」的补发消息（跳过卡片）。
+async fn next_image_notice(
+    rx: &mut tokio::sync::mpsc::Receiver<robodog_ops_server::alert::notify::Notice>,
+) -> robodog_ops_server::alert::notify::Notice {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(notice) if notice.image.is_some() => return notice,
+                Some(_) => continue,
+                None => panic!("推送通道提前关闭"),
+            }
+        }
+    })
+    .await
+    .expect("等补发的图片入队超时")
+}
+
+/// 按内容找一条 AI 告警的告警码（补图该挂到哪条上就靠它断言）
+async fn ai_alert_code(state: &AppState, label: &str) -> String {
+    sqlx::query_scalar::<_, String>(
+        "SELECT alert_code FROM alerts WHERE content LIKE ?1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(format!("%{label}%"))
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or_else(|error| panic!("{label} 告警应已落库: {error}"))
+}
+
+/// 一个窗口里两类检出都「先卡片、后补图」（航段窗口最常见）：`ai_evidence` 必须按
+/// `label` 挂到**对应那条**告警上，而不是「本窗口最近一条还没带图的」。
+///
+/// 2026-12-03 现场 AL-1715 / AL-1716（导航模式 航段 1→2）：航段中途先后检出
+/// `fire_extinguisher`（0.81）与 `trash_bin`（0.79），两条企业微信的图一模一样。
+/// 板端（按类别各写一张）+ 客户端（按类别取图）+ 这里（按类别认领）三处缺一不可：
+/// 补图挂错告警的话，卡片和图对不上号，排查时比「没图」更坑。
+#[tokio::test]
+async fn late_evidence_lands_on_the_alert_of_its_own_label() {
+    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
+    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["fire_extinguisher", "trash_bin"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    // 两条检出都没带图（板端还在采样 / 航段窗口里图还没落盘）→ 两张卡片先发出去
+    for label in ["fire_extinguisher", "trash_bin"] {
+        ws.send(Message::Text(detect(&window_id, label, 0.5).to_string()))
+            .await
+            .expect("发送检出失败");
+        let card = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("等告警入队超时")
+            .expect("推送通道提前关闭");
+        assert!(card.image.is_none(), "这条卡片本来就没有图: {card:?}");
+    }
+    let fire_code = ai_alert_code(&state, "fire_extinguisher").await;
+    let trash_code = ai_alert_code(&state, "trash_bin").await;
+
+    // 故意先补「第一类」的图：老代码按「最近一条还没带图的」认领，会挂到垃圾桶那条上
+    ws.send(Message::Text(
+        late_evidence_for_label(&window_id, "fire_extinguisher").to_string(),
+    ))
+    .await
+    .expect("发送 ai_evidence 失败");
+    let fire_image = next_image_notice(rx).await;
+    assert_eq!(
+        fire_image.dedupe_key,
+        format!("alert-image:{fire_code}"),
+        "灭火器那张图得挂在灭火器那条告警上"
+    );
+
+    ws.send(Message::Text(
+        late_evidence_for_label(&window_id, "trash_bin").to_string(),
+    ))
+    .await
+    .expect("发送 ai_evidence 失败");
+    let trash_image = next_image_notice(rx).await;
+    assert_eq!(
+        trash_image.dedupe_key,
+        format!("alert-image:{trash_code}"),
+        "垃圾桶那张图得挂在垃圾桶那条告警上"
+    );
+
+    // 类别对不上（老客户端 / 传错）就不补：宁可少一张图，也不能挂到别人头上
+    ws.send(Message::Text(
+        late_evidence_for_label(&window_id, "polar_bear").to_string(),
+    ))
+    .await
+    .expect("发送 ai_evidence 失败");
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .is_err(),
+        "类别对不上的图不该再入队"
+    );
+    assert_eq!(alert_count(&state).await, 2, "补图不能重复落告警");
 
     state.ai_patrol.stop("用例结束").await;
 }

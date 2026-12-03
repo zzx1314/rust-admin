@@ -519,19 +519,25 @@ impl AiStart {
 /// 所以图只能在停识别之后才拿到，收尾时按下面两种情况补：
 ///
 /// - `pending`：卡片都还没发（命中后 8s 内没等到图），补发时直接带上图；
-/// - `image_missing`：卡片早就发了（8s 兜底），图只能单独再发一条（`ai_evidence`）。
+/// - `missing`：卡片早就发了（8s 兜底），图只能单独再发一条（`ai_evidence`）。
 #[derive(Default)]
 pub(crate) struct Leftover {
     /// 还没上报的检出（label, 置信度）
     pending: Vec<(String, f64)>,
-    /// 有卡片发出时没带上图：收尾拿到图就补发一张
-    image_missing: bool,
-    /// 按类别落盘的命中帧（`plan_hit.evidence_by_label`）：`label → (路径, base64)`。
+    /// 卡片发出时没带上图的类别（按类别补 `ai_evidence`，别拿别人的画面顶替）
+    missing: Vec<String>,
+    /// 按类别落盘的命中帧（`evidence_by_label`）：`label → (路径, base64)`。
     ///
     /// 一个航点板端只写一张整帧图时，「检出车」「检出垃圾桶」两条告警会共用同一张图，
-    /// 而那张图上往往只有其中一类的框。新版板端按类别另存一份，收尾补发时每类各用
-    /// 自己的图；老板端没有这个字段（空表）就退回整帧图。
+    /// 而那张图上往往只有其中一类的框。新版板端按类别另存一份，每类各用自己的图；
+    /// 老板端没有这个字段（空表）就退回整帧图。
     label_evidence: HashMap<String, (String, String)>,
+    /// 整帧图上画着哪几类（`plan_hit.counts`）：`None` = 不知道（老板端没这个字段）。
+    ///
+    /// 航段窗口里第二类命中常常比第一类晚几十秒甚至几分钟，那时板端的整帧图是
+    /// **第一类**的（`_plan_write` 一个窗口只写一次，`plan["done"]` 之后不再写）：
+    /// 拿它给后面那类当证据就是「两条告警一张图」（2026-12-03 现场 AL-1715 / AL-1716）。
+    frame_labels: Option<HashSet<String>>,
 }
 
 /// 当前窗口（进程内唯一：Agent 单路推理）
@@ -1044,15 +1050,20 @@ async fn plan_hit_evidence(event: &Value) -> Option<(String, String)> {
     Some((path, image))
 }
 
-/// 板端 `plan_hit.evidence_by_label` 指向的「按类别存的命中帧」：`label → (路径, base64)`。
+/// 任何事件里带的「按类别存的命中帧」（`evidence_by_label`）：`label → (路径, base64)`。
 ///
 /// 同一个航点检出多个类别时，整帧图（[`plan_hit_evidence`]）只能挂一条告警：板端写的
 /// 是「总框数最多的那一帧」，图上往往只有其中一类的框（2026-11-30 现场 AL-1673 /
 /// AL-1674：检出 car 和 trash_bin 两条告警的图一模一样）。新版板端按类别各写一份，
 /// 客户端按类别取图，每条检出带自己那类的画面。
 ///
+/// ⚠️ 不止 `plan_hit` 带这个字段：航段窗口能开几十分钟，第二类命中（垃圾桶）是在
+/// **窗口中间**才落盘的，板端把它挂在之后每帧的 `detect` 事件上下发（`detect.py`
+/// 的 `evidence_paths`）。只看 `plan_hit` 会让这条告警退回整帧图 —— 而那张图是第一类
+/// 的（2026-12-03 现场 AL-1715 / AL-1716 就是这么来的）。
+///
 /// 老版本板端没有这个字段 → 空表，调用方退回整帧图（行为与今天一致）。
-async fn plan_hit_label_evidence(event: &Value) -> HashMap<String, (String, String)> {
+async fn event_label_evidence(event: &Value) -> HashMap<String, (String, String)> {
     let mut out: HashMap<String, (String, String)> = HashMap::new();
     let Some(items) = event.get("evidence_by_label").and_then(Value::as_object) else {
         return out;

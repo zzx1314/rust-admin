@@ -579,7 +579,7 @@ impl AiPatrol {
             return;
         };
         let Some(alert_code) = self
-            .claim_alert_for_evidence(device_code, &payload.window_id)
+            .claim_alert_for_evidence(device_code, &payload.window_id, payload.label.as_deref())
             .await
         else {
             // 窗口既不在 `active` 也不在 `recent`，或者本窗口的检出都带过图：

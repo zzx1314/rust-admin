@@ -725,7 +725,18 @@ impl AiPatrol {
     ///
     /// 先看还开着的窗口，再看刚关掉的（`recent`）——后者才是常态，因为平台
     /// 「已离开航点」关窗在先，客户端收尾扫盘在后（见 [`ClosedWindow`]）。
-    async fn claim_alert_for_evidence(&self, device_code: &str, window_id: &str) -> Option<String> {
+    ///
+    /// `label` = 这张图是哪一类的（新版客户端都带）：一个窗口里两类告警都先发卡片、
+    /// 后补图时（航段窗口尤其常见），按类别认领才不会把垃圾桶那张图挂到灭火器那条上。
+    /// 带了类别却找不到那条检出（已被清 / 类别对不上）就**不补**——宁可少一张图，
+    /// 也不能把别人的画面挂上去。
+    async fn claim_alert_for_evidence(
+        &self,
+        device_code: &str,
+        window_id: &str,
+        label: Option<&str>,
+    ) -> Option<String> {
+        let label = label.map(str::trim).filter(|label| !label.is_empty());
         {
             let guard = self.active.lock().await;
             if let Some(window) = guard.as_ref()
@@ -733,7 +744,7 @@ impl AiPatrol {
                 && (window.window_id.is_empty() || window.window_id == window_id)
             {
                 let mut hits = window.hits.lock().await;
-                let hit = hits.iter_mut().rev().find(|hit| !hit.image)?;
+                let hit = claim_hit(&mut hits, label)?;
                 hit.image = true;
                 return hit.alert_code.clone();
             }
@@ -744,8 +755,21 @@ impl AiPatrol {
                 && (window_id.is_empty() || item.window_id == window_id)
                 && item.closed_at.elapsed() < RECENT_WINDOW_TTL
         })?;
-        let hit = window.hits.iter_mut().rev().find(|hit| !hit.image)?;
+        let hit = claim_hit(&mut window.hits, label)?;
         hit.image = true;
         hit.alert_code.clone()
+    }
+}
+
+/// 从本窗口的检出里挑「这张图该归的那条」：带了类别就只认那一类。
+///
+/// 不带类别（老客户端）保持原样：本窗口最近一条还没带图的检出。
+fn claim_hit<'a>(hits: &'a mut [Hit], label: Option<&str>) -> Option<&'a mut Hit> {
+    match label {
+        Some(label) => hits
+            .iter_mut()
+            .rev()
+            .find(|hit| !hit.image && hit.label == label),
+        None => hits.iter_mut().rev().find(|hit| !hit.image),
     }
 }
