@@ -982,12 +982,60 @@ P1 停留期间的检出全被算成「航段 1→2」。
 回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261202-182817
 /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
 
+## 4.19 2026-12-03 16:42：导航段「受理了但没驱动底盘」看门狗 + 段预算算上进入腿
+
+现场背景：`TK-1203-30`（广汇二期-完整-标注，17 点）15:52 下发，跑到**第 10 点**失败，
+群里是「航点 新航点 10 执行失败: 导航任务失败: 导航任务超时（本段 1 个目标，超时预算 180s）」。
+排查结论：**不是跑得慢，是底盘一厘米没动**——
+
+- `.234` 的 `localization.stdout`（`base2map`）从 16:05:45 到 16:13:40 一直 `(-97.40,-130.33)`
+  （= 第 9 点），而这一段目标 `(-16.984,-136.827)` 在 80.8 m 外；
+- 5009 一路 `lifecycle=running stage=navigation.navigating`、`point=None`，取消时 `progress=3.2%`；
+- 平台 `task_events`：16:05:03 本体 `unknown → remote`、`ctrl_source 3 → 1`（「控制权已收回」），
+  直到 16:16:07 才回到 `unknown`；期间**没有**任何「控制权被本体内部任务占用」——
+  其它每个航段下发后 5~10s 必有那一条，所以这一次本体根本没把控制权交给算法，
+  nav2 在 16:08:49 已经在发 `CMD: [1.00, 0.00, -0.05]`（collision_monitor 也放行），底盘不执行；
+- 客户端两个缺口：导航段第一帧就是 `running` + `navigating`，旧的起步看门狗（只认
+  `pending` / `navigation.localizing`）永远不会触发；段预算用 `patrol_timeout_secs(points)`
+  只算目标之间的里程，漏了「上一个航点 → 本段第一个目标」这条腿，单目标段永远只有 180 s。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | ① `patrol_timeout_secs_from(entry, …)`：段预算算上进入腿（**只算里程、不算作业**），`run_navigation` 传 `plan.waypoints[absolute_start-1]`、返起点段传最后一个点；② 每段 `5000` 前 `ensure_segment_control()`（`ctrl_source` 已知且 ≠ 3 就作废本地 RoamerX 标记 + 重发 `1204`）；③ `MotionWatch`（`progress` +3 点 / 1315 里程 +0.5 m / 到点下标 ≥ 1）+ 60 s 没动补 `5004`→`5006`、150 s 还不动给「没驱动底盘」结论（带 `lifecycle/stage/progress/ctrl_source/模式`），只在 `ctrl_source` 已知且 ≠ 3 时判；④ 预算耗尽且一次没动时也改用这条文案 | — |
+| `business/client/src/body/mock_body.rs` | 假本体新增 `StallNavigation`（`UntilNudge` / `Forever`）与 `MockOptions::ctrl_source`；跑任务时 1315 `mile_data` 跟着涨（否则看门狗把健康任务判成「没动」） | — |
+| 回归 | `client zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` / `navigation_segment_reports_no_drive_instead_of_a_bare_timeout` / `navigation_segment_owned_by_the_body_is_never_nudged` / `navigation_budget_counts_the_leg_into_the_segment` / `motion_watch_needs_real_movement_not_the_stage_string`（关掉看门狗时前两条会 FAIL，负向验证过） | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 39a61e90cd79ed57b611cc548a3efca3`（上一版 `77722d827bfb54ffa5532f0418328090`）；`./deploy/build-aarch64.sh`（zigbuild GLIBC 2.35）→ `scp -P 3006` 到 `/tmp` → `install -m 0755` | `robodog-device-client.bak-20261203-164200` |
+| 业务平台 | **未改** | — |
+
+发版记录：16:42 构建（`build-aarch64.sh`，GLIBC 2.35）/ 上传到 `/tmp` / `install`（备份
+`bak-20261203-164200`），16:42:37 重启（PID 10237）。校验：
+`systemctl is-active` = active、`设备注册成功: 0202222672400230`、`--print-config` → 
+`task.mode = navigation`、二进制 md5 与本地构建产物一致。下发时设备无执行中任务
+（`tasks` 里 执行中 / 待执行 / 已暂停 都是 0）。
+
+验证点（下一轮巡检）：
+
+- 健康航段：日志里不应出现 `导航段起步卡住` / `本段下发前 ctrl_source=…`，也不应多出
+  5004/5006；单目标长航段应打一行 `导航段超时预算 351s（1 个目标，含进入本段的那条腿）`
+  （80.8 m 那种腿；老逻辑是 180s）。
+- 再遇到「本体受理了但不动」：60 s 内应看到 `导航段起步卡住：… 先对齐控制权，再补一次
+  「暂停 → 继续」`，然后 5004→5006；群里的异常文案变成「本体受理了导航任务但一直没驱动底盘
+  （… progress=… ctrl_source=1（APP / 平板占着控制权），模式=remote）…」，不再是「超时」。
+
+回滚：`install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261203-164200
+/opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client`。
+
+⚠️ 本次**没动**的两件事：本体（`.1` / `.234`）时钟比平台 / 背包快 **~48 s**（16:26:15 vs 16:25:26），
+跨设备对日志会错位（这次「已到达航点」看起来比实际早 45 s 就是它），需要在两台机器上修 NTP；
+`.234` 的 nav2 / `localization` 日志按 5MB 截断，`nav2.stdout` 里故障时段的记录会被冲掉
+（这次只剩 16:08:49 之后的），排查时要先把日志拉出来再复现。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
 | --- | --- | --- |
 | `/opt/backpack-relay/relay_push.py.bak*` | 9 份，约 0.5M | 11-18 反复调试留下的，**留最近 2 份即可** |
-| `/opt/robodog/client/robodog-device-client.bak*` | 11 份，约 110M | 每次发布都留一份（最新 `bak-20261201-1447`），建议只留最近 3 份 |
+| `/opt/robodog/client/robodog-device-client.bak*` | **40 份，`/opt/robodog/client/` 整目录 406M** | 每次发布都留一份（最新 `bak-20261203-164200`），建议只留最近 3 份（`ls -t … \| tail -n +4 \| xargs rm -f`），腾出 ~380M |
 | `/var/snap/mediamtx/common/mediamtx.yml.bak*` | 5 份 | 现状稳定，留 1 份即可 |
 | `/etc/systemd/system/*.service.bak-*` | 4 份 | 与本仓库 unit 重复，可删（最新一份是 2026-11-20 迁移前的 `backpack-agent.service.bak-20261120-151458`） |
 | `/etc/robodog/client.toml.bak-*` | 1 份 | 2026-11-20 迁移前（没有 `[ai] jobs_dir`）的副本，确认新配置生效后可删 |
