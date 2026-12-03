@@ -467,6 +467,17 @@ document.getElementById('btn-led').onclick = async () => {
   await postJson('/api/led/blink');
   setTimeout(() => { b.textContent = old; b.disabled = false; }, 1500);
 };
+// 「LED 熄灭」：只关灯带，补光灯不受影响（区别于计划收尾用的 /api/lights/off）。
+// 成功后立刻刷一次「计划灯」那行，把 LED 从「亮」改成「关」，不用等 5s 轮询。
+document.getElementById('btn-led-off').onclick = async () => {
+  const b = document.getElementById('btn-led-off');
+  const old = b.textContent;
+  b.disabled = true; b.textContent = '熄灭中…';
+  const r = await postJson('/api/led/off');
+  b.textContent = old; b.disabled = false;
+  b.title = r.ok ? '' : (r.error || 'LED 熄灭失败');
+  refreshLights();
+};
 document.getElementById('btn-fill-on').onclick = async () => {
   const r = await postJson('/api/filllight', { state: true });
   document.getElementById('fill-state').textContent = r.ok && r.state === 'on' ? '开启' : '—';
