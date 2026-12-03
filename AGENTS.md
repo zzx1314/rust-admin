@@ -1156,6 +1156,18 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 `handlers/workorders.rs` 的 `append_visible_filter` / `ensure_visible` 与
 `staff.user_id` 的唯一索引，回归用例：`tests/workorder_scope.rs`。
 
+工单列表**服务端分页**（`GET /api/workorders?page=1&pageSize=20`，上限
+`MAX_PAGE_SIZE`=200，回 `Paged{items,total,page,pageSize}`），与告警列表同一套口径：
+工单随告警自动派单只增不减，前端全量拉取会让看板四列 + 列表一起变慢。三条约定别改坏：
+① 列表视图翻页 / 换 `pageSize` / 切状态 tab 全部落到服务端（`web/src/views/workorders/index.vue`
+的 `load()`，带请求序号防止后发先至盖掉新数据）；② **看板每列只放最近一页**
+（`BOARD_COLUMN_LIMIT`=50），列头数字 / 顶部统计一律取 `/workorders/stats`
+（`total` + `counts`，不受截断影响），超出部分在列尾给「共 N 条 · 列表查看全部」；
+③ 「导出」是把当前筛选下的**全部**工单分页拉完再打 CSV（上限
+`EXPORT_MAX_PAGES`×200），不是只导当前这一页；`?focus=<id>` 深链接（企业微信 / 告警中心）
+改成按 id 取详情，因为目标单可能不在当前页 / 当前列里。
+回归：`api_smoke::work_orders_are_listed_page_by_page`。
+
 **告警白名单（`settings.alert_ignore_fault_codes`，默认 `12608,13440`）是落库前的一道门**：
 命中白名单的**本体故障码**（`code=12608` RS/lidar 时间不同步、`code=13440` 导航指令非法）
 **不落 `alerts`、不自动建单、不推企业微信**，只在 `task_events` 事件流留一行。
