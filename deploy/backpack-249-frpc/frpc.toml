@@ -1,0 +1,29 @@
+# `.249` 背包机（192.168.41.249）→ 公网 39.107.55.13（frps v0.68.0，bindPort 8090）
+# 用途：把本机 22 端口映射到公网 39.107.55.13:3005，外网直接 ssh 运维
+#   ssh -p 3005 root@39.107.55.13   →   192.168.41.249:22
+# 装到：/etc/frp/frpc.toml（600）；unit 见同目录 frpc.service
+#
+# 为什么是 3005：阿里云安全组只放通了 3000~3007 / 3443（3012 及以上从公网超时）。
+# 2026-12-03 实测占用：3000/3003/3004 = frps 上其它代理，3001 = docker（happy chat），
+# 3007 = 中台 x-rust，3008/3443 = 业务平台；`.246` 的配置写的是 3006、`.236` 写的是 3002，
+# 两台都可能随时回来，所以这台取 **3005**（当时 frps 上无人监听）。
+serverAddr = "39.107.55.13"
+serverPort = 8090
+
+# frps 目前未配 auth.token（历史遗留，见 deploy/backpack-246.md §4.2）。
+# ⚠️ 隧道里**只走 key 登录**（frps 没有 token，别在隧道里传明文密码）；
+#    `/root/.ssh/authorized_keys` 里是开发机的 `id_ed25519.pub`。
+#
+# 首连失败不退出：Wi-Fi / 4G 切换期间靠 frpc 自己重试，别让 systemd 打出一堆
+# start-stop 日志。
+loginFailExit = false
+
+log.level = "info"
+log.maxDays = 7
+
+[[proxies]]
+name = "backpack-249-ssh"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 22
+remotePort = 3005
