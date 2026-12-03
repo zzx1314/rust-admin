@@ -351,6 +351,8 @@ impl AiPatrol {
             &hits,
             &payload.evidence,
             image,
+            &payload.cam,
+            &payload.cam_title,
         )
         .await;
     }
@@ -471,7 +473,17 @@ impl AiPatrol {
                 }
             }
         });
-        record_count_alert(state, &cfg, found, expect, &payload.evidence, image).await;
+        record_count_alert(
+            state,
+            &cfg,
+            found,
+            expect,
+            &payload.evidence,
+            image,
+            &payload.found_cam,
+            &payload.found_cam_title,
+        )
+        .await;
     }
 
     /// 客户端转发的「数量核对一致」（`ai_count`）：**只推企业微信回执**。
@@ -549,7 +561,17 @@ impl AiPatrol {
                 }
             }
         });
-        record_count_ok(state, &cfg, found, expect, &payload.evidence, image).await;
+        record_count_ok(
+            state,
+            &cfg,
+            found,
+            expect,
+            &payload.evidence,
+            image,
+            &payload.found_cam,
+            &payload.found_cam_title,
+        )
+        .await;
     }
 
     /// 客户端补发的命中帧（`ai_evidence`）：告警卡片早就发过，这里**只补一张图**。

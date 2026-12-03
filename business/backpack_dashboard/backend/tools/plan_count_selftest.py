@@ -115,6 +115,11 @@ def main():
         check("存在性：check_type=exist", hit.get("check_type") == "exist", str(hit.get("check_type")))
         check("存在性：count_ok=None（不判数量）", hit.get("count_ok") is None, str(hit.get("count_ok")))
         check("存在性：count_alert=false", hit.get("count_alert") is False)
+        # 告警要写清是哪一路相机识别的（客户端转成 `ai_detect.cam/camTitle`）
+        check("存在性：plan_hit 带相机 id + 中文名",
+              hit.get("found_cam") == "dogcam"
+              and hit.get("found_cam_title") == config.CAMERAS["dogcam"]["title"],
+              "%s / %s" % (hit.get("found_cam"), hit.get("found_cam_title")))
         check("存在性：存证目录 = 计划/航点",
               os.path.basename(os.path.dirname(hit["dir"])) == "SELFTEST-PLAN"
               and os.path.basename(hit["dir"]) == "pt0", hit["dir"])

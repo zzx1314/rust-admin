@@ -638,11 +638,13 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
         .to_string();
 
     // 2) 检出：同一类别只写一条告警（客户端已去重，服务端再兜一层）
-    ws.send(Message::Text(
-        detect(&window_id, "extinguisher", 0.92).to_string(),
-    ))
-    .await
-    .expect("发送检出失败");
+    //    带上是哪一路拍的（`cam` / `camTitle`）：告警正文要写「摄像头 左后(cam3)」
+    let mut hit = detect(&window_id, "extinguisher", 0.92);
+    hit["payload"]["cam"] = json!("cam3");
+    hit["payload"]["camTitle"] = json!("左后");
+    ws.send(Message::Text(hit.to_string()))
+        .await
+        .expect("发送检出失败");
     tokio::time::sleep(Duration::from_millis(300)).await;
     ws.send(Message::Text(
         detect(&window_id, "extinguisher", 0.95).to_string(),
@@ -662,6 +664,11 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
     assert!(
         contents[0].contains("检出 extinguisher") && contents[0].contains("0.92"),
         "告警内容要带任务/航点/类别/置信度: {}",
+        contents[0]
+    );
+    assert!(
+        contents[0].contains("摄像头 左后(cam3)"),
+        "告警要写清是哪一路相机识别的（现场多路，按它去回看）: {}",
         contents[0]
     );
     assert_eq!(alert_count(&state).await, 1);
@@ -997,6 +1004,8 @@ async fn count_mismatch_alert_is_recorded_once() {
                 "pointIndex": 0,
                 "expectCount": 3,
                 "foundCount": 2,
+                "foundCam": "cam1",
+                "foundCamTitle": "右前",
                 "evidence": "/root/backpack_dashboard/backend/detect_jobs/TK-AI-C/pt0/dogcam_1.jpg"
             }
         })
@@ -1018,6 +1027,11 @@ async fn count_mismatch_alert_is_recorded_once() {
     assert!(
         contents[0].contains("dogcam_1.jpg"),
         "证据图路径要带上，便于回溯: {}",
+        contents[0]
+    );
+    assert!(
+        contents[0].contains("摄像头 右前(cam1)"),
+        "数量结论也要写清是哪一路拍到的（`plan_hit.found_cam`）: {}",
         contents[0]
     );
     // 文案里**不写**航点下标（页面上航点从 P1 开始编号，写「航点 0」会让人

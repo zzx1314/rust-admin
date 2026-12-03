@@ -341,30 +341,41 @@ pub(crate) async fn consume_events(
                                 continue;
                             };
                             // 板端已判定的「数量不一致」：每个窗口只落一条告警
-                            if let Some((expect, found, evidence)) = plan_hit_alert(&event) {
+                            if let Some((expect, found, evidence, cam, cam_title)) =
+                                plan_hit_alert(&event)
+                            {
                                 if !alerted.swap(true, Ordering::Relaxed) {
-                                    record_count_alert(state, config, found, expect, &evidence, None)
-                                        .await;
+                                    record_count_alert(
+                                        state, config, found, expect, &evidence, None, &cam,
+                                        &cam_title,
+                                    )
+                                    .await;
                                 }
                                 continue;
                             }
                             // 板端已判定的「数量一致」：勾了「一致也通知」才推一条企业微信回执
                             // （不落告警、不建工单，见 [`record_count_ok`]）
-                            if let Some((expect, found, evidence)) = plan_hit_count_ok(&event, config)
+                            if let Some((expect, found, evidence, cam, cam_title)) =
+                                plan_hit_count_ok(&event, config)
                             {
                                 if !alerted.swap(true, Ordering::Relaxed) {
-                                    record_count_ok(state, config, found, expect, &evidence, None)
-                                        .await;
+                                    record_count_ok(
+                                        state, config, found, expect, &evidence, None, &cam,
+                                        &cam_title,
+                                    )
+                                    .await;
                                 }
                                 continue;
                             }
-                            let Some((label, conf)) = detect_hit(&event, threshold) else {
+                            let Some((label, conf, cam, cam_title)) = detect_hit(&event, threshold)
+                            else {
                                 continue;
                             };
                             if !seen.insert(label.clone()) {
                                 continue;
                             }
-                            record_hit(state, config, &label, conf, hits, "", None).await;
+                            record_hit(state, config, &label, conf, hits, "", None, &cam, &cam_title)
+                                .await;
                         }
                     }
                     Ok(None) => return false,
@@ -375,6 +386,25 @@ pub(crate) async fn consume_events(
                 }
             }
         }
+    }
+}
+
+/// 告警正文里的「是哪一路相机识别的」：` · 摄像头 左后(cam3)`；没有就空串。
+///
+/// 现场是多路（机器狗前置 `dogcam` + 背包四路 `cam0`~`cam3`，路线动作里还能多选），
+/// 只写「检出灭火器」看不出这张证据图该去哪一路回看（2026-12-03 现场反馈）。
+/// `title` 是板端 `config.CAMERAS[*].title`（如「左后」）；老客户端 / 直连模式不带
+/// 就返回空串，**文案保持原样、不出现空括号**。
+pub(crate) fn cam_note(cam: &str, title: &str) -> String {
+    let cam = cam.trim();
+    let title = title.trim();
+    if cam.is_empty() {
+        return String::new();
+    }
+    if title.is_empty() || title == cam {
+        format!(" · 摄像头 {cam}")
+    } else {
+        format!(" · 摄像头 {title}({cam})")
     }
 }
 
@@ -390,6 +420,7 @@ pub(crate) async fn consume_events(
 /// （`notify::without_evidence_path`：图就紧跟在卡片后面，路径是噪点）。
 /// 客户端代调模式下由客户端扫板端存证目录给出；服务端直连模式
 /// （`ROBODOG_BACKPACK_URL`）读不到板端磁盘，两个都是空 → 只发卡片。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_hit(
     state: &AppState,
     config: &WindowConfig,
@@ -398,16 +429,19 @@ pub(crate) async fn record_hit(
     hits: &Arc<Mutex<Vec<Hit>>>,
     evidence: &str,
     image: Option<NoticeImage>,
+    cam: &str,
+    cam_title: &str,
 ) {
     let at = now();
     let key = ai_dedup_key(config, label);
     let mut content = format!(
-        "AI 识别：任务「{}」{}「{}」检出 {}（置信度 {:.2}）",
+        "AI 识别：任务「{}」{}「{}」检出 {}（置信度 {:.2}{}）",
         config.task_name,
         scope_label(config),
         config.point_name,
         label,
-        conf
+        conf,
+        cam_note(cam, cam_title)
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -457,6 +491,7 @@ pub(crate) async fn record_hit(
 /// `image` 是板端证据图（客户端从磁盘读出后随 `ai_alert` 带上）：企业微信的图片消息
 /// 要字节不要路径，见 [`crate::alert::notify::evidence_image`]。服务端直连板端 Agent 的模式下
 /// 平台读不到板端磁盘，这时只有路径、没有图，卡片照发。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_count_alert(
     state: &AppState,
     config: &WindowConfig,
@@ -464,15 +499,18 @@ pub(crate) async fn record_count_alert(
     expect: i64,
     evidence: &str,
     image: Option<NoticeImage>,
+    cam: &str,
+    cam_title: &str,
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对不一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个",
+        "AI 识别数量核对不一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个{}",
         config.task_name,
         scope_label(config),
         config.point_name,
         expect,
-        found
+        found,
+        cam_note(cam, cam_title)
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -500,6 +538,7 @@ pub(crate) async fn record_count_alert(
 /// 为什么不能复用 `insert_alert` + `alert_created`：那条链路的第一步就是自动派单
 /// （`alert_flow::on_alert`），工单列表里多一条「检查 3 个、检出 3 个」只会让真正
 /// 要处置的单淹掉。
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_count_ok(
     state: &AppState,
     config: &WindowConfig,
@@ -507,15 +546,18 @@ pub(crate) async fn record_count_ok(
     expect: i64,
     evidence: &str,
     image: Option<NoticeImage>,
+    cam: &str,
+    cam_title: &str,
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个",
+        "AI 识别数量核对一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个{}",
         config.task_name,
         scope_label(config),
         config.point_name,
         expect,
-        found
+        found,
+        cam_note(cam, cam_title)
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -614,7 +656,8 @@ pub(crate) async fn settle_no_hit(
         if let Some(expect) = config.expect_count
             && !alerted.swap(true, Ordering::Relaxed)
         {
-            record_count_alert(state, config, 0, expect, "", None).await;
+            // 未命中/数量为 0：没有结论帧，也就没有「哪一路拍的」
+            record_count_alert(state, config, 0, expect, "", None, "", "").await;
         }
     } else if config.check_type == "exist"
         && config.alert_when_missing

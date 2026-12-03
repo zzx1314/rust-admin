@@ -239,8 +239,8 @@ impl AiPatrol {
         let mut hits = 0usize;
         // 数量核对告警每个窗口只上报一条（板端 `plan_hit` 也只发一次，双保险）
         let alerted = AtomicBool::new(false);
-        // 等着带上证据图的检出（`label`, 置信度），见 [`EVIDENCE_PENDING_WAIT`] 的注释
-        let mut pending: Vec<(String, f64)> = Vec::new();
+        // 等着带上证据图的检出（带是哪一路相机拍的），见 [`EVIDENCE_PENDING_WAIT`] 的注释
+        let mut pending: Vec<Detected> = Vec::new();
         // 本窗口已拿到的命中帧（板端路径, base64）：同一窗口后来再命中别的类别直接复用
         let mut evidence: Option<(String, String)> = None;
         // 整帧图上画着哪几类（`plan_hit.counts`）：`None` = 不知道（老板端没这个字段）。
@@ -273,18 +273,18 @@ impl AiPatrol {
                     if let Some(found) = self.window_evidence(start, since, 1).await {
                         evidence = Some(found);
                     }
-                    for (label, conf) in std::mem::take(&mut pending) {
+                    for detected in std::mem::take(&mut pending) {
                         // 这一类自己那张图优先；没有就不拿别人的画面顶替
                         let found = evidence_for_label(
-                            &label,
+                            &detected.label,
                             &label_evidence,
                             evidence.as_ref(),
                             &frame_labels,
                         );
                         if found.is_none() {
-                            missing.push(label.clone());
+                            missing.push(detected.label.clone());
                         }
-                        send_detect(out_tx, start, &label, conf, found).await;
+                        send_detect(out_tx, start, &detected, found).await;
                     }
                     pending_deadline = None;
                 }
@@ -379,13 +379,15 @@ impl AiPatrol {
                                     let ready: Vec<usize> = pending
                                         .iter()
                                         .enumerate()
-                                        .filter(|(_, (label, _))| label_evidence.contains_key(label))
+                                        .filter(|(_, detected)| {
+                                            label_evidence.contains_key(&detected.label)
+                                        })
                                         .map(|(index, _)| index)
                                         .collect();
                                     for index in ready.into_iter().rev() {
-                                        let (label, conf) = pending.remove(index);
-                                        let found = label_evidence.get(&label);
-                                        send_detect(out_tx, start, &label, conf, found).await;
+                                        let detected = pending.remove(index);
+                                        let found = label_evidence.get(&detected.label);
+                                        send_detect(out_tx, start, &detected, found).await;
                                     }
                                     if pending.is_empty() {
                                         // `flush_at` 取的就是它：留着会让循环以为已经到期
@@ -411,51 +413,58 @@ impl AiPatrol {
                                         None => self.window_evidence(start, since, 4).await,
                                     };
                                     if evidence.is_none()
-                                        && pending
-                                            .iter()
-                                            .all(|(label, _)| !label_evidence.contains_key(label))
+                                        && pending.iter().all(|detected| {
+                                            !label_evidence.contains_key(&detected.label)
+                                        })
                                     {
                                         debug!(
                                             "航点 AI 识别：plan_hit 没有可读的证据图，{} 类检出只发卡片",
                                             pending.len()
                                         );
                                     }
-                                    for (label, conf) in std::mem::take(&mut pending) {
+                                    for detected in std::mem::take(&mut pending) {
                                         // 每类用自己的图；没有自己的图就不拿别人的画面顶替
                                         let found = evidence_for_label(
-                                            &label,
+                                            &detected.label,
                                             &label_evidence,
                                             evidence.as_ref(),
                                             &frame_labels,
                                         );
                                         if found.is_none() {
-                                            missing.push(label.clone());
+                                            missing.push(detected.label.clone());
                                         }
-                                        send_detect(out_tx, start, &label, conf, found).await;
+                                        send_detect(out_tx, start, &detected, found).await;
                                     }
                                     pending_deadline = None;
                                 }
-                                for (label, conf) in take_hits(&event, start.conf, &mut seen) {
+                                for detected in take_hits(&event, start.conf, &mut seen) {
                                     hits += 1;
-                                    debug!("航点 AI 识别：检出 {label}（{conf:.2}）");
+                                    debug!(
+                                        "航点 AI 识别：检出 {}（{:.2}，相机 {}）",
+                                        detected.label,
+                                        detected.conf,
+                                        detected.cam_label()
+                                    );
                                     // 证据图这时通常还没落盘（见 [`EVIDENCE_PENDING_WAIT`]）。
                                     // 先探一次盘（`plan_hit` 后来的那些命中，图已经在盘上），
                                     // 探不到就先挂起等 `plan_hit`——群里那条卡片晚几秒，
                                     // 但后面跟得上证据图。这一类已经拿到自己的图就不用再探。
-                                    if evidence.is_none() && !label_evidence.contains_key(&label) {
+                                    if evidence.is_none()
+                                        && !label_evidence.contains_key(&detected.label)
+                                    {
                                         evidence = self.window_evidence(start, since, 1).await;
                                     }
                                     let found = evidence_for_label(
-                                        &label,
+                                        &detected.label,
                                         &label_evidence,
                                         evidence.as_ref(),
                                         &frame_labels,
                                     );
                                     if let Some(found) = found {
-                                        send_detect(out_tx, start, &label, conf, Some(found)).await;
+                                        send_detect(out_tx, start, &detected, Some(found)).await;
                                         continue;
                                     }
-                                    pending.push((label, conf));
+                                    pending.push(detected);
                                     pending_deadline.get_or_insert_with(|| {
                                         Instant::now() + EVIDENCE_PENDING_WAIT
                                     });
@@ -538,7 +547,11 @@ impl AiPatrol {
             };
             // 板端到收尾才落盘时 `plan_hit` 已经赶不上读事件流了：按类别各扫一张
             // （`pt<n>/labels/<类别>_<时间戳>.jpg`），别让两条告警共用整帧那张图。
-            for label in pending.iter().map(|(label, _)| label).chain(missing.iter()) {
+            for label in pending
+                .iter()
+                .map(|detected| &detected.label)
+                .chain(missing.iter())
+            {
                 if label_evidence.contains_key(label) {
                     continue;
                 }
@@ -546,13 +559,17 @@ impl AiPatrol {
                     label_evidence.insert(label.clone(), found);
                 }
             }
-            for (label, conf) in pending {
+            for detected in pending {
                 // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片
-                let found = evidence_for_label(&label, &label_evidence, attach, &frame_labels);
+                let found =
+                    evidence_for_label(&detected.label, &label_evidence, attach, &frame_labels);
                 if found.is_none() {
-                    debug!("航点 AI 识别：窗口收尾时 {label} 还没有自己的证据图，只发卡片");
+                    debug!(
+                        "航点 AI 识别：窗口收尾时 {} 还没有自己的证据图，只发卡片",
+                        detected.label
+                    );
                 }
-                send_detect(out_tx, start, &label, conf, found).await;
+                send_detect(out_tx, start, &detected, found).await;
             }
             for label in missing {
                 let found =
@@ -673,6 +690,9 @@ pub(crate) fn count_alert(event: &Value, start: &AiStart) -> Option<Value> {
             .and_then(Value::as_i64)
             .or(start.expect_count),
         "foundCount": event.get("found_count").and_then(Value::as_i64).unwrap_or(0),
+        // 数量结论用的是「命中帧最多的那一帧」，它来自哪一路（`plan_hit.found_cam`）
+        "foundCam": event.get("found_cam").and_then(Value::as_str).unwrap_or_default(),
+        "foundCamTitle": event.get("found_cam_title").and_then(Value::as_str).unwrap_or_default(),
         "evidence": event.get("evidence").and_then(Value::as_str).unwrap_or_default(),
     }))
 }
@@ -708,6 +728,8 @@ pub(crate) fn count_matched(event: &Value, start: &AiStart) -> Option<Value> {
         "pointIndex": start.point_index,
         "expectCount": expect,
         "foundCount": found,
+        "foundCam": event.get("found_cam").and_then(Value::as_str).unwrap_or_default(),
+        "foundCamTitle": event.get("found_cam_title").and_then(Value::as_str).unwrap_or_default(),
         "evidence": event.get("evidence").and_then(Value::as_str).unwrap_or_default(),
     }))
 }

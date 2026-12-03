@@ -870,7 +870,8 @@ async fn later_label_in_a_leg_window_uses_its_own_frame() {
         "data: {}\n\n",
         json!({
             "type": "detect",
-            "cam": "dogcam",
+            "cam": "cam3",
+            "cam_title": "左后",
             "task": "firextinguisher",
             "boxes": [{"label": "trash_bin", "zh": "垃圾桶", "conf": 0.79}],
             "evidence_by_label": {"trash_bin": trash.to_string_lossy().to_string()},
@@ -913,6 +914,9 @@ async fn later_label_in_a_leg_window_uses_its_own_frame() {
         trash.to_string_lossy(),
         "垃圾桶要带自己那张图，不能是灭火器那张: {trash_payload}"
     );
+    // 告警里要能看出是哪一路相机识别的（现场按它去回看那一路画面）
+    assert_eq!(trash_payload["cam"], "cam3", "{trash_payload}");
+    assert_eq!(trash_payload["camTitle"], "左后", "{trash_payload}");
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(trash_payload["evidenceImage"].as_str().expect("要带图字节"))
@@ -1200,7 +1204,8 @@ async fn late_evidence_is_filled_per_label_when_the_window_closes() {
 fn detect_event(label: &str, conf: f64) -> Value {
     json!({
         "type": "detect",
-        "cam": "dogcam",
+        "cam": "cam3",
+        "cam_title": "左后",
         "task": "firextinguisher",
         "boxes": [{"label": label, "zh": label, "conf": conf}],
     })

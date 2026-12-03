@@ -253,6 +253,16 @@ pub struct AiDetectPayload {
     /// 服务端用 `notify::evidence_image` 再校一次；不合格就只发卡片。
     #[serde(default)]
     pub evidence_image: Option<String>,
+    /// 是哪一路相机识别的（`dogcam` / `cam0`~`cam3`，板端 `detect.cam`）。
+    ///
+    /// 现场多路（机器狗前置 + 背包四路，动作里还能多选），告警只写类别的话
+    /// 不知道这张图该去哪一路回看 —— 正文里带上「摄像头 左后(cam3)」
+    /// （2026-12-03 现场反馈）。老客户端不带 → 空串，文案保持原样。
+    #[serde(default)]
+    pub cam: String,
+    /// 板端给的中文名（`config.CAMERAS[*].title`，如「左后」）
+    #[serde(default)]
+    pub cam_title: String,
 }
 
 /// 客户端 → 服务端：识别窗口结束
@@ -305,6 +315,12 @@ pub struct AiAlertPayload {
     /// 板端给的描述（可选，服务端会自己拼一条更全的）
     #[serde(default)]
     pub message: String,
+    /// 结论帧是哪一路拍到的（`plan_hit.found_cam`）
+    #[serde(default)]
+    pub found_cam: String,
+    /// 那一路的中文名（`plan_hit.found_cam_title`，如「左后」）
+    #[serde(default)]
+    pub found_cam_title: String,
 }
 
 /// 客户端 → 服务端：AI 检出数量与「检查目标数量」**一致**
@@ -335,6 +351,11 @@ pub struct AiCountPayload {
     /// 证据图本体（JPG/PNG 字节的 base64）：约束同 [`AiAlertPayload::evidence_image`]
     #[serde(default)]
     pub evidence_image: Option<String>,
+    /// 结论帧是哪一路拍到的（`plan_hit.found_cam` / `found_cam_title`）
+    #[serde(default)]
+    pub found_cam: String,
+    #[serde(default)]
+    pub found_cam_title: String,
 }
 
 /// 客户端 → 服务端：补发本窗口的命中帧（卡片已经发过，只补一张图）

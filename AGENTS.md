@@ -1241,6 +1241,16 @@ ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 的图、而它的卡片已经发出去（`Leftover.missing`）时，**当场**补一条 `ai_evidence`，不等窗口
 收尾（航段窗口能开几十分钟）。回归
 `client ai_patrol::agent_flow::late_label_frame_is_pushed_as_soon_as_it_lands`。
+⚠️ **告警要写清「是哪一路相机识别的」**（2026-12-03 现场反馈：只写「检出灭火器」，
+拿着证据图不知道该去回看哪一路画面）。链路：板端 `detect` 事件带 `cam` +
+`cam_title`（`config.CAMERAS[*].title`，如「左后」）→ 客户端 `take_hits` 收进
+`Detected` → `ai_detect.cam` / `camTitle` → 平台 `record_hit` 拼进正文
+`（置信度 0.81 · 摄像头 左后(cam3)）`。数量结论同理走 `plan_hit.found_cam` /
+`found_cam_title` → `ai_alert|ai_count.foundCam|foundCamTitle`。**老客户端/老板端不带
+这两个字段**：`cam_note()` 返回空串，文案保持原样、不出现空括号（升级平台不能把老现场
+的告警文案搞坏）。回归 `client ai_patrol::tests::hits_filter_by_conf_and_dedupe`、
+`ai_patrol::tests::detect_hit_needs_type_and_threshold`（含 `cam_note`）、
+`tests/ai_client_mode.rs` 的检出与数量告警两条。
 ⚠️ **航段窗口里 `plan_hit` 只写一次，后面命中的类别要各自补一张**（2026-12-03 现场
 AL-1715 / AL-1716，导航模式「航段 1→2」：先检出 `fire_extinguisher` 0.81、3s 后检出
 `trash_bin` 0.79，两条企业微信的图一模一样）。根因是 `_plan_write` 打完结论就把

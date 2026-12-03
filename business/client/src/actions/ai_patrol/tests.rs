@@ -362,6 +362,8 @@ fn hits_filter_by_conf_and_dedupe() {
     let mut seen = HashSet::new();
     let frame = json!({
         "type": "detect",
+        "cam": "cam3",
+        "cam_title": "左后",
         "boxes": [
             {"label": "extinguisher", "conf": 0.92},
             {"label": "extinguisher", "conf": 0.91},
@@ -369,7 +371,24 @@ fn hits_filter_by_conf_and_dedupe() {
         ]
     });
     let first = take_hits(&frame, 0.35, &mut seen);
-    assert_eq!(first, vec![("extinguisher".to_string(), 0.92)]);
+    // 检出要带「是哪一路相机拍的」：告警正文写「摄像头 左后(cam3)」
+    assert_eq!(
+        first,
+        vec![Detected {
+            label: "extinguisher".to_string(),
+            conf: 0.92,
+            cam: "cam3".to_string(),
+            cam_title: "左后".to_string(),
+        }]
+    );
+    assert_eq!(first[0].cam_label(), "左后(cam3)");
+    // 老板端没有 `cam_title`：只写 id，不能出现空括号
+    let legacy = take_hits(
+        &json!({"type": "detect", "cam": "dogcam", "boxes": [{"label": "smoke", "conf": 0.9}]}),
+        0.35,
+        &mut HashSet::new(),
+    );
+    assert_eq!(legacy[0].cam_label(), "dogcam");
     // 同一类别只报一次（窗口内 3~6fps 会重复出现）
     assert!(take_hits(&frame, 0.35, &mut seen).is_empty());
     // 低于阈值的不算

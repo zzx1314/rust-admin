@@ -1233,7 +1233,7 @@ class DetectManager:
             "conf": self.cfg["conf"],
             "cams": list(self.cfg["cams"]),
             "found_cam": cam,
-            "found_cam_title": config.CAMERAS.get(cam, {}).get("title"),
+            "found_cam_title": config.CAMERAS.get(cam, {}).get("title") or cam,
             "found_count": found_count,
             "counts": dict(counts),
             "expect_count": expect,
@@ -1405,7 +1405,11 @@ class DetectManager:
 
         frame = resp.get("frame") or {}
         event = {
-            "type": "detect", "cam": cam, "ts": ts,
+            # `cam` = 这一帧是哪一路相机推理出来的（多路分时轮询，每帧只有一路）；
+            # `cam_title` 是 `config.CAMERAS` 里的中文名，客户端在告警正文里标出来
+            # （「摄像头 左后(cam3)」）——只写类别，现场不知道图该去哪一路回看。
+            "type": "detect", "cam": cam,
+            "cam_title": config.CAMERAS.get(cam, {}).get("title") or cam, "ts": ts,
             "frame_w": frame.get("w") or config.CAPTURE_WIDTH,
             "frame_h": frame.get("h") or config.CAPTURE_HEIGHT,
             "task": resp.get("task") or self.cfg["task"],

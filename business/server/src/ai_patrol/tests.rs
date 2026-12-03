@@ -140,14 +140,21 @@ fn plan_hit_alerts_only_when_count_flagged() {
     );
     // 普通检出帧不告警
     assert!(plan_hit_alert(&json!({"type": "detect", "boxes": []})).is_none());
-    // 数量不一致：拿得到期望/实际/证据
-    let (expect, found, evidence) = plan_hit_alert(&json!({
+    // 数量不一致：拿得到期望/实际/证据/**结论帧是哪一路拍的**
+    let (expect, found, evidence, cam, cam_title) = plan_hit_alert(&json!({
         "type": "plan_hit", "count_alert": true, "expect_count": 3,
-        "found_count": 1, "evidence": "/x/y.jpg"
+        "found_count": 1, "evidence": "/x/y.jpg",
+        "found_cam": "cam3", "found_cam_title": "左后"
     }))
     .expect("数量不一致要告警");
     assert_eq!((expect, found), (3, 1));
     assert_eq!(evidence, "/x/y.jpg");
+    assert_eq!((cam.as_str(), cam_title.as_str()), ("cam3", "左后"));
+    // 相机标注拼进正文：` · 摄像头 左后(cam3)`；没有就空串（不出现空括号）
+    assert_eq!(cam_note("cam3", "左后"), " · 摄像头 左后(cam3)");
+    assert_eq!(cam_note("cam3", ""), " · 摄像头 cam3");
+    assert_eq!(cam_note("cam3", "cam3"), " · 摄像头 cam3");
+    assert_eq!(cam_note("", "左后"), "");
 }
 
 /// 数量**一致**的回执：只有「数量任务 + 动作里勾了 notifyWhenCountOk + 真的对上了」
@@ -179,10 +186,12 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         "type": "plan_hit", "count_ok": true, "count_alert": false,
         "expect_count": 3, "found_count": 3, "evidence": "/x/y.jpg"
     });
-    let (expect, found, evidence) =
+    let (expect, found, evidence, cam, cam_title) =
         plan_hit_count_ok(&hit, &cfg("count", true)).expect("勾了开关且一致时应该发回执");
     assert_eq!((expect, found), (3, 3));
     assert_eq!(evidence, "/x/y.jpg");
+    // 没有 `found_cam` 的老板端：空串，正文保持原样
+    assert_eq!((cam.as_str(), cam_title.as_str()), ("", ""));
     // 没勾：默认安静（数量任务只报不一致）
     assert!(plan_hit_count_ok(&hit, &cfg("count", false)).is_none());
     // 存在性任务没有「数量一致」这种结论
@@ -334,14 +343,25 @@ fn sse_blocks_are_split_and_partial_stays() {
 fn detect_hit_needs_type_and_threshold() {
     let event = json!({
         "type": "detect",
+        "cam": "cam3",
+        "cam_title": "左后",
         "boxes": [
             {"zh": "烟", "conf": 0.4},
             {"zh": "火焰", "conf": 0.91}
         ]
     });
-    assert_eq!(detect_hit(&event, 0.8), Some(("火焰".to_string(), 0.91)));
+    // 第 3、4 项是「这一帧是哪一路拍的」：告警正文写「摄像头 左后(cam3)」
+    assert_eq!(
+        detect_hit(&event, 0.8),
+        Some(("火焰".to_string(), 0.91, "cam3".to_string(), "左后".to_string()))
+    );
     assert_eq!(detect_hit(&event, 0.95), None);
     assert_eq!(detect_hit(&json!({"type": "telemetry"}), 0.1), None);
+    // 老板端不带 cam：空串（正文不出现「摄像头」）
+    assert_eq!(
+        detect_hit(&json!({"type": "detect", "boxes": [{"zh": "火焰", "conf": 0.9}]}), 0.8),
+        Some(("火焰".to_string(), 0.9, String::new(), String::new()))
+    );
 }
 
 #[test]

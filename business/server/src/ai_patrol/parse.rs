@@ -229,9 +229,24 @@ pub(crate) fn cam_label(cameras: &[String]) -> String {
     }
 }
 
+/// `plan_hit` 里的「结论帧是哪一路拍的」：`(found_cam, found_cam_title)`。
+fn plan_hit_cam(event: &Value) -> (String, String) {
+    let cam = event
+        .get("found_cam")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let title = event
+        .get("found_cam_title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    (cam, title)
+}
+
 /// 板端 `plan_hit` 事件里的数量核对结论：只在 `countAlert` 为真时返回
-/// （期望数量, 实际检出, 证据图路径）。
-pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String)> {
+/// （期望数量, 实际检出, 证据图路径, 相机, 相机中文名）。
+pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String, String, String)> {
     if event.get("type").and_then(Value::as_str) != Some("plan_hit") {
         return None;
     }
@@ -248,18 +263,19 @@ pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String)> {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Some((expect, found, evidence))
+    let (cam, cam_title) = plan_hit_cam(event);
+    Some((expect, found, evidence, cam, cam_title))
 }
 
 /// 板端 `plan_hit` 事件里的「数量核对一致」：只有**数量任务 + 开了「一致也通知」+
-/// `count_ok=true`** 才返回（期望数量, 实际检出, 证据图路径）。
+/// `count_ok=true`** 才返回（期望数量, 实际检出, 证据图路径, 相机, 相机中文名）。
 ///
 /// 服务端直连板端时走这条路；客户端代调模式下由客户端把同一事件转成 `ai_count`
 /// （见 [`AiPatrol::on_client_count`]），两边最后都到 [`record_count_ok`]。
 pub(crate) fn plan_hit_count_ok(
     event: &Value,
     config: &WindowConfig,
-) -> Option<(i64, i64, String)> {
+) -> Option<(i64, i64, String, String, String)> {
     if config.check_type != "count" || !config.notify_when_count_ok {
         return None;
     }
@@ -282,15 +298,32 @@ pub(crate) fn plan_hit_count_ok(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    Some((expect, found, evidence))
+    let (cam, cam_title) = plan_hit_cam(event);
+    Some((expect, found, evidence, cam, cam_title))
 }
 
 /// `[name, {properties:{...}}]` 之类都无所谓的宽松查找：把 SSE 里的一帧 `detect` 事件
 /// 翻成「第一个超过阈值的类别」。
-pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64)> {
+///
+/// 返回（类别, 置信度, 相机, 相机中文名）：`cam` 是**这一帧**是哪一路推理出来的
+/// （多路分时轮询，每帧只有一路），告警正文靠它写「摄像头 左后(cam3)」。
+pub(crate) fn detect_hit(
+    event: &Value,
+    threshold: f64,
+) -> Option<(String, f64, String, String)> {
     if event.get("type").and_then(Value::as_str) != Some("detect") {
         return None;
     }
+    let cam = event
+        .get("cam")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let cam_title = event
+        .get("cam_title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let boxes = event.get("boxes").and_then(Value::as_array)?;
     boxes.iter().find_map(|item| {
         let conf = item.get("conf").and_then(Value::as_f64)?;
@@ -303,7 +336,7 @@ pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64)>
             .filter(|value| !value.trim().is_empty())
             .or_else(|| item.get("label").and_then(Value::as_str))
             .unwrap_or("未知目标");
-        Some((label.to_string(), conf))
+        Some((label.to_string(), conf, cam.clone(), cam_title.clone()))
     })
 }
 

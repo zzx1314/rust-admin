@@ -512,6 +512,40 @@ impl AiStart {
     }
 }
 
+/// 一条待上报的检出：类别 + 置信度 + **是哪一路相机拍的**。
+///
+/// 现场是多路（机器狗前置 `dogcam` + 背包四路 `cam0`~`cam3`，路线动作里还能多选），
+/// 只写「检出灭火器」看不出该去哪一路画面回看（2026-12-03 现场反馈）。
+/// 板端 `detect` 事件带 `cam` / `cam_title`，这里原样带下去，平台写进告警正文。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Detected {
+    pub(crate) label: String,
+    pub(crate) conf: f64,
+    /// 板端相机 id（`dogcam` / `cam0`~`cam3`）
+    pub(crate) cam: String,
+    /// 板端给的中文名（`左后` / `机器狗前置`）；老板端没有这个字段时为空
+    pub(crate) cam_title: String,
+}
+
+impl Detected {
+    /// 日志 / 告警里怎么称呼这一路：`左后(cam3)`，只有 id 时就写 id。
+    pub(crate) fn cam_label(&self) -> String {
+        cam_label(&self.cam, &self.cam_title)
+    }
+}
+
+/// 相机标注：`左后(cam3)` / `cam3` / 空串。
+pub(crate) fn cam_label(cam: &str, title: &str) -> String {
+    let cam = cam.trim();
+    let title = title.trim();
+    match (cam.is_empty(), title.is_empty()) {
+        (true, _) => String::new(),
+        (_, true) => cam.to_string(),
+        _ if cam == title => cam.to_string(),
+        _ => format!("{title}({cam})"),
+    }
+}
+
 /// 窗口收尾要补的活（[`AiPatrol::consume`] → [`AiPatrol::finish`]）。
 ///
 /// 板端命中帧不是检出那一刻就落盘：`_plan_frame` 要连采 3 帧命中才画框存证。命中帧
@@ -522,8 +556,8 @@ impl AiStart {
 /// - `missing`：卡片早就发了（8s 兜底），图只能单独再发一条（`ai_evidence`）。
 #[derive(Default)]
 pub(crate) struct Leftover {
-    /// 还没上报的检出（label, 置信度）
-    pending: Vec<(String, f64)>,
+    /// 还没上报的检出（带是哪一路相机拍的）
+    pending: Vec<Detected>,
     /// 卡片发出时没带上图的类别（按类别补 `ai_evidence`，别拿别人的画面顶替）
     missing: Vec<String>,
     /// 按类别落盘的命中帧（`evidence_by_label`）：`label → (路径, base64)`。
@@ -1297,10 +1331,21 @@ pub(crate) fn take_sse_events(buffer: &mut String) -> Vec<String> {
 ///
 /// 阈值过滤与去重都在客户端做：SSE 帧率是 3~6fps，原样转发 30s 窗口会往平台
 /// 推上百条同样的框；平台只负责落告警，不再重复判断。
-fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<(String, f64)> {
+fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<Detected> {
     if event.get("type").and_then(Value::as_str) != Some("detect") {
         return Vec::new();
     }
+    // 这一帧是哪一路拍出来的：板端多路分时轮询，`cam` 每帧只有一路
+    let cam = event
+        .get("cam")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let cam_title = event
+        .get("cam_title")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
     let mut out = Vec::new();
     let Some(boxes) = event.get("boxes").and_then(Value::as_array) else {
         return out;
@@ -1316,7 +1361,12 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<(
             continue;
         }
         seen.insert(label.to_string());
-        out.push((label.to_string(), conf));
+        out.push(Detected {
+            label: label.to_string(),
+            conf,
+            cam: cam.clone(),
+            cam_title: cam_title.clone(),
+        });
     }
     out
 }

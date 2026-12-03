@@ -110,11 +110,13 @@ impl AiPatrol {
 ///
 /// `evidence` = （板端路径, base64）：拿到命中帧就带图，没拿到就只发卡片
 /// （见 [`EVIDENCE_PENDING_WAIT`]——先挂起等板端落盘，等不到也不能把告警拖没了）。
+///
+/// `detected` 里带着是哪一路相机拍的（`cam` / `cam_title`）：平台写进告警正文，
+/// 现场才知道该去回看哪一路画面（多路时只写类别根本对不上号）。
 pub(crate) async fn send_detect(
     out_tx: &mpsc::Sender<WsMessage>,
     start: &AiStart,
-    label: &str,
-    conf: f64,
+    detected: &Detected,
     evidence: Option<&(String, String)>,
 ) {
     let mut detect = json!({
@@ -122,9 +124,15 @@ pub(crate) async fn send_detect(
         "task": start.task,
         "planId": start.plan_id,
         "pointIndex": start.point_index,
-        "label": label,
-        "conf": conf,
+        "label": detected.label,
+        "conf": detected.conf,
     });
+    if !detected.cam.is_empty() {
+        detect["cam"] = json!(detected.cam);
+    }
+    if !detected.cam_title.is_empty() && detected.cam_title != detected.cam {
+        detect["camTitle"] = json!(detected.cam_title);
+    }
     if let Some((path, image)) = evidence {
         detect["evidence"] = json!(path);
         detect["evidenceImage"] = json!(image);
