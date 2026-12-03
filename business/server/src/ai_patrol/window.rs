@@ -420,6 +420,13 @@ pub(crate) fn cam_note(cam: &str, title: &str) -> String {
 /// （`notify::without_evidence_path`：图就紧跟在卡片后面，路径是噪点）。
 /// 客户端代调模式下由客户端扫板端存证目录给出；服务端直连模式
 /// （`ROBODOG_BACKPACK_URL`）读不到板端磁盘，两个都是空 → 只发卡片。
+///
+/// ⛔ **正文不写置信度**（2026-12-03 现场 AL-1735）：文字里那个 `conf` 是客户端
+/// **这一帧**（第一次命中）的分值，而证据图是板端采样 3 帧后挑出来的「检出最多」
+/// 那一帧（并列时取最后一帧），图上画的框带的是**那一帧**的分值 —— 两张不是同一帧，
+/// 同一条告警里「文字 0.61、图上 0.78」，现场没法解释。板端默认把分值画在证据图的
+/// 每个框上（`DETECT_SHOW_CONF`），图上的才是可以对着框看的那个数，正文不重复。
+/// `conf` 仍保留在 `Hit` 里（窗口状态 / `ai_evidence` 认领用），只是不进文案。
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn record_hit(
     state: &AppState,
@@ -435,12 +442,11 @@ pub(crate) async fn record_hit(
     let at = now();
     let key = ai_dedup_key(config, label);
     let mut content = format!(
-        "AI 识别：任务「{}」{}「{}」检出 {}（置信度 {:.2}{}）",
+        "AI 识别：任务「{}」{}「{}」检出 {}{}",
         config.task_name,
         scope_label(config),
         config.point_name,
         label,
-        conf,
         cam_note(cam, cam_title)
     );
     if !evidence.trim().is_empty() {

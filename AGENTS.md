@@ -1249,12 +1249,18 @@ ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 拿着证据图不知道该去回看哪一路画面）。链路：板端 `detect` 事件带 `cam` +
 `cam_title`（`config.CAMERAS[*].title`，如「左后」）→ 客户端 `take_hits` 收进
 `Detected` → `ai_detect.cam` / `camTitle` → 平台 `record_hit` 拼进正文
-`（置信度 0.81 · 摄像头 左后(cam3)）`。数量结论同理走 `plan_hit.found_cam` /
+`检出 fire_extinguisher · 摄像头 左后(cam3)`。数量结论同理走 `plan_hit.found_cam` /
 `found_cam_title` → `ai_alert|ai_count.foundCam|foundCamTitle`。**老客户端/老板端不带
-这两个字段**：`cam_note()` 返回空串，文案保持原样、不出现空括号（升级平台不能把老现场
-的告警文案搞坏）。回归 `client ai_patrol::tests::hits_filter_by_conf_and_dedupe`、
+这两个字段**：`cam_note()` 返回空串，正文就是「检出 X」，不会留一段空的「· 摄像头」
+（升级平台不能把老现场的告警文案搞坏）。回归 `client ai_patrol::tests::hits_filter_by_conf_and_dedupe`、
 `ai_patrol::tests::detect_hit_needs_type_and_threshold`（含 `cam_note`）、
 `tests/ai_client_mode.rs` 的检出与数量告警两条。
+⛔ **正文不写置信度**（2026-12-03 现场 AL-1735）：正文里那个数来自客户端**首帧**
+（第一次命中），而证据图是板端采样 3 帧后挑的「检出最多」那一帧（框数并列时取**最后**
+一帧），图上画的框带的是那一帧的分值 —— 同一条告警「文字 0.61、图上 0.78」，现场没法
+解释。分值本来就画在证据图的每个框上（板端 `DETECT_SHOW_CONF`，默认开），图上的才是能
+对着框看的那个数，正文不重复。`ai_detect.conf` 照旧传（`Hit` / 窗口状态要用），只是不进
+文案；别改成「换成证据图那个数」——同一类多个框时分值本来就不止一个。
 ⚠️ **航段窗口里 `plan_hit` 只写一次，后面命中的类别要各自补一张**（2026-12-03 现场
 AL-1715 / AL-1716，导航模式「航段 1→2」：先检出 `fire_extinguisher` 0.81、3s 后检出
 `trash_bin` 0.79，两条企业微信的图一模一样）。根因是 `_plan_write` 打完结论就把

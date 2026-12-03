@@ -662,8 +662,8 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
     let contents = alert_contents(&state).await;
     assert_eq!(contents.len(), 1, "同一类别只该有一条告警: {contents:?}");
     assert!(
-        contents[0].contains("检出 extinguisher") && contents[0].contains("0.92"),
-        "告警内容要带任务/航点/类别/置信度: {}",
+        contents[0].contains("检出 extinguisher") && !contents[0].contains("置信度"),
+        "告警内容要带任务/航点/类别，但不写置信度（文字是首帧分值，证据图是采样后那一帧）: {}",
         contents[0]
     );
     assert!(
