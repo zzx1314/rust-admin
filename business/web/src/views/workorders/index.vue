@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { deviceApi, parkApi, staffApi, workOrderApi } from "@/api/ops";
-import type { Device, Park, Staff, WorkOrder, WorkOrderDetail } from "@/api/types";
+import type {
+  Device,
+  Park,
+  Staff,
+  WorkOrder,
+  WorkOrderDetail,
+  WorkOrderStats
+} from "@/api/types";
 import PageHeader from "@/components/PageHeader.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
@@ -24,6 +31,17 @@ const WO_TYPES = ["告警处置", "巡检复核", "设备维护", "地图补采"
 const WO_PRIORITIES = ["紧急", "高", "中", "低"];
 
 const orders = ref<WorkOrder[]>([]);
+/**
+ * 看板每列只拉最近一页：工单表随告警自动派单只增不减，看板不能再全量拉。
+ * 列头数字 / 顶部统计一律取 `/workorders/stats`，所以「列里显示 N 条」与
+ * 「这一列到底有多少单」不会因为截断而混为一谈。
+ */
+const boardColumns = ref<Record<string, WorkOrder[]>>({});
+const stats = ref<WorkOrderStats>({ total: 0, counts: {}, open: 0 });
+/** 列表视图的分页状态（服务端分页） */
+const total = ref(0);
+const page = ref(1);
+const pageSize = ref(20);
 const staff = ref<Staff[]>([]);
 const parks = ref<Park[]>([]);
 const devices = ref<Device[]>([]);
@@ -36,6 +54,8 @@ const statusFilter = ref("全部");
 const mineOnly = ref(false);
 const loading = ref(true);
 const draggedId = ref<number | null>(null);
+/** 请求序号：翻页 / 切筛选时后发的请求先回来会把旧数据盖上去，只认最后一次 */
+let loadSeq = 0;
 
 const createVisible = ref(false);
 const saving = ref(false);
@@ -58,18 +78,12 @@ const detail = ref<WorkOrderDetail | null>(null);
 const progressNote = ref("");
 
 const counts = computed(() => {
-  const result: Record<string, number> = { 全部: orders.value.length };
+  const result: Record<string, number> = { 全部: stats.value.total };
   for (const status of WO_STATUSES) {
-    result[status] = orders.value.filter(order => order.status === status).length;
+    result[status] = stats.value.counts[status] ?? 0;
   }
   return result;
 });
-
-const visibleOrders = computed(() =>
-  statusFilter.value === "全部"
-    ? orders.value
-    : orders.value.filter(order => order.status === statusFilter.value)
-);
 
 const devicesOfForm = computed(() =>
   form.parkId === null
@@ -77,8 +91,15 @@ const devicesOfForm = computed(() =>
     : devices.value.filter(device => device.parkId === form.parkId)
 );
 
+/** 看板每列最多显示这么多条（列头数字不受它限制，看不过来就切列表页翻） */
+const BOARD_COLUMN_LIMIT = 50;
+/** 导出时一页拉多少（后端 `MAX_PAGE_SIZE`） */
+const EXPORT_PAGE_SIZE = 200;
+/** 导出最多拉多少页：导出是「把筛选结果全拿出来」，但不是无上限地拖垮浏览器 */
+const EXPORT_MAX_PAGES = 20;
+
 function ordersOf(status: string) {
-  return orders.value.filter(order => order.status === status);
+  return boardColumns.value[status] ?? [];
 }
 
 const prioTone = (priority: string) =>
@@ -116,12 +137,95 @@ function logIcon(action: string) {
 }
 
 async function load() {
+  const seq = ++loadSeq;
   loading.value = true;
   try {
-    orders.value = await workOrderApi.list(mineOnly.value ? { mine: true } : undefined);
+    const filters: Record<string, unknown> = {};
+    if (mineOnly.value) filters.mine = true;
+    if (viewMode.value === "board") {
+      // 看板：每列各拉一页（先前的列内容直接顶掉，不做事后 merge）
+      const [statsData, pages] = await Promise.all([
+        workOrderApi.stats(filters),
+        Promise.all(
+          WO_STATUSES.map(status =>
+            workOrderApi.list({ ...filters, status, page: 1, pageSize: BOARD_COLUMN_LIMIT })
+          )
+        )
+      ]);
+      if (seq !== loadSeq) return;
+      stats.value = statsData;
+      const next: Record<string, WorkOrder[]> = {};
+      WO_STATUSES.forEach((status, index) => {
+        next[status] = pages[index].items;
+      });
+      boardColumns.value = next;
+      total.value = statsData.total;
+      return;
+    }
+    const [statsData, paged] = await Promise.all([
+      workOrderApi.stats(filters),
+      workOrderApi.list({
+        ...filters,
+        status: statusFilter.value === "全部" ? undefined : statusFilter.value,
+        page: page.value,
+        pageSize: pageSize.value
+      })
+    ]);
+    if (seq !== loadSeq) return;
+    // 处理完 / 删完最后一页的最后一条后会剩一个空页：退到最后一页重拉，别让人对着空白页
+    const lastPage = Math.max(1, Math.ceil(paged.total / pageSize.value));
+    if (page.value > lastPage) {
+      page.value = lastPage;
+      return;
+    }
+    stats.value = statsData;
+    orders.value = paged.items;
+    total.value = paged.total;
   } finally {
-    loading.value = false;
+    if (seq === loadSeq) loading.value = false;
   }
+}
+
+// 翻页 / 改每页条数直接落到服务端：工单表只增不减，前端不再全量拉回来自己 filter。
+watch([page, pageSize], () => {
+  void load();
+});
+
+/**
+ * 筛选条件（状态 tab / 只看我负责的 / 看板↔列表）变了：回到第一页并重拉。
+ * 页码已在第一页时直接重拉 —— 不能靠 `watch(page)` 兜底，否则一次点击发两轮请求。
+ */
+function applyFilter() {
+  if (page.value !== 1) {
+    page.value = 1;
+  } else {
+    void load();
+  }
+}
+
+function pickStatus(status: string) {
+  if (statusFilter.value === status) return;
+  statusFilter.value = status;
+  // 看板四列全显示，状态 tab 只决定「切到列表后看哪一列」，不必重新拉看板
+  if (viewMode.value === "list") applyFilter();
+}
+
+function toggleMine() {
+  mineOnly.value = !mineOnly.value;
+  applyFilter();
+}
+
+function setViewMode(mode: "board" | "list") {
+  if (viewMode.value === mode) return;
+  viewMode.value = mode;
+  applyFilter();
+}
+
+/** 看板列尾的「列表查看全部」：切到列表 + 只看这一列，一次重拉（不要分两次触发） */
+function showAllOf(status: string) {
+  statusFilter.value = status;
+  viewMode.value = "list";
+  applyFilter();
 }
 
 async function loadOptions() {
@@ -182,16 +286,27 @@ async function submitCreate() {
       alertId: form.alertId
     });
     createVisible.value = false;
+    // 新建的单在最新一页：「全部」+ 第一页（页码变了就交给 watch 重拉，别发两轮请求）
     statusFilter.value = "全部";
     ElMessage.success("工单已创建并派发");
-    await load();
+    if (page.value !== 1) {
+      page.value = 1;
+    } else {
+      await load();
+    }
   } finally {
     saving.value = false;
   }
 }
 
 async function openDetail(order: WorkOrder) {
-  detail.value = await workOrderApi.get(order.id);
+  await openDetailById(order.id);
+}
+
+/** 按 id 打开详情：分页后链接里的 `?focus=` 可能不在当前这一页（甚至不在看板那页），直接按 id 取 */
+async function openDetailById(id: number) {
+  if (!Number.isFinite(id) || id <= 0) return;
+  detail.value = await workOrderApi.get(id);
   progressNote.value = "";
   detailVisible.value = true;
 }
@@ -243,11 +358,22 @@ function onDragStart(order: WorkOrder) {
   draggedId.value = order.id;
 }
 
+/** 在已加载的数据里找这张单：列表视图在本页里，看板分在四列里 */
+function findLoaded(id: number): WorkOrder | undefined {
+  const inList = orders.value.find(item => item.id === id);
+  if (inList) return inList;
+  for (const status of WO_STATUSES) {
+    const hit = ordersOf(status).find(item => item.id === id);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
 async function onDrop(status: string) {
   const id = draggedId.value;
   draggedId.value = null;
   if (!id) return;
-  const order = orders.value.find(item => item.id === id);
+  const order = findLoaded(id);
   if (!order || order.status === status) return;
   await workOrderApi.updateStatus(id, { status });
   ElMessage.success(`${order.orderCode} 已移至「${status}」`);
@@ -255,27 +381,50 @@ async function onDrop(status: string) {
   window.dispatchEvent(new CustomEvent("robodog:workorders-changed"));
 }
 
-function exportCsv() {
+/**
+ * 导出：把**当前筛选下的全部工单**导出来，而不是只导当前这一页。
+ * 分页后一页只有 20 条，只导本页会让人以为「工单就这么多」
+ * （上限 `EXPORT_MAX_PAGES × EXPORT_PAGE_SIZE` 条，超出部分在提示里说清楚）。
+ */
+async function exportCsv() {
+  const filters: Record<string, unknown> = { pageSize: EXPORT_PAGE_SIZE };
+  if (mineOnly.value) filters.mine = true;
+  // 看板不认状态 tab（四列全显示），导出也就不拿它当筛选
+  if (viewMode.value === "list" && statusFilter.value !== "全部") {
+    filters.status = statusFilter.value;
+  }
   const rows: Array<Array<unknown>> = [
     ["工单编号", "标题", "类型", "来源", "优先级", "处理人", "园区", "设备", "时限", "状态", "进度"]
   ];
-  for (const order of visibleOrders.value) {
-    rows.push([
-      order.orderCode,
-      order.title,
-      order.orderType,
-      order.source,
-      order.priority,
-      order.assignee,
-      order.parkName ?? "",
-      order.deviceCode ?? "",
-      order.deadline ?? "",
-      order.status,
-      `${order.progress}%`
-    ]);
+  let exported = 0;
+  let matched = 0;
+  for (let current = 1; current <= EXPORT_MAX_PAGES; current++) {
+    const chunk = await workOrderApi.list({ ...filters, page: current });
+    matched = chunk.total;
+    for (const order of chunk.items) {
+      rows.push([
+        order.orderCode,
+        order.title,
+        order.orderType,
+        order.source,
+        order.priority,
+        order.assignee,
+        order.parkName ?? "",
+        order.deviceCode ?? "",
+        order.deadline ?? "",
+        order.status,
+        `${order.progress}%`
+      ]);
+    }
+    exported += chunk.items.length;
+    if (!chunk.items.length || exported >= chunk.total) break;
   }
   downloadCsv(`工单列表-${currentStamp().slice(0, 10)}.csv`, rows);
-  ElMessage.success("工单列表已导出");
+  if (exported < matched) {
+    ElMessage.warning(`已导出 ${exported} 条（共 ${matched} 条，单次导出上限 ${EXPORT_MAX_PAGES * EXPORT_PAGE_SIZE} 条）`);
+  } else {
+    ElMessage.success(`工单列表已导出（${exported} 条）`);
+  }
 }
 
 onMounted(async () => {
@@ -304,8 +453,8 @@ onMounted(async () => {
   // 从告警中心「查看工单」/ 企业微信消息里的链接进来时直接打开这条工单详情
   const focus = Number(route.query.focus);
   if (Number.isFinite(focus) && focus > 0) {
-    const target = orders.value.find(order => order.id === focus);
-    if (target) await openDetail(target);
+    // 分页后目标单不一定在当前的页 / 列里，直接按 id 打开（企业微信 / 告警中心链接触达）
+    await openDetailById(focus);
     void router.replace({ path: "/workorders" });
   }
 });
@@ -330,7 +479,7 @@ onMounted(async () => {
         :key="tab.key"
         class="stat-tab"
         :class="{ on: statusFilter === tab.key }"
-        @click="statusFilter = tab.key"
+        @click="pickStatus(tab.key)"
       >
         <div class="st-label"><i :style="{ background: tab.color }" />{{ tab.key === "全部" ? "全部工单" : tab.key }}</div>
         <div class="st-val">{{ counts[tab.key] ?? 0 }} <small>单</small></div>
@@ -343,7 +492,7 @@ onMounted(async () => {
         <button
           :class="{ on: mineOnly }"
           title="只看派给「我」（当前账号绑定的责任人）的单。账号未绑定责任人时按「自己建的」算"
-          @click="mineOnly = !mineOnly; void load()"
+          @click="toggleMine()"
         >
           只看我负责的
         </button>
@@ -353,15 +502,15 @@ onMounted(async () => {
           v-for="key in ['全部', ...WO_STATUSES]"
           :key="key"
           :class="{ on: statusFilter === key }"
-          @click="statusFilter = key"
+          @click="pickStatus(key)"
         >
           {{ key }}
         </button>
         <span style="width: 8px" />
-        <button :class="{ on: viewMode === 'board' }" @click="viewMode = 'board'">
+        <button :class="{ on: viewMode === 'board' }" @click="setViewMode('board')">
           <AppIcon name="board" />看板
         </button>
-        <button :class="{ on: viewMode === 'list' }" @click="viewMode = 'list'">
+        <button :class="{ on: viewMode === 'list' }" @click="setViewMode('list')">
           <AppIcon name="list" />列表
         </button>
       </div>
@@ -378,7 +527,7 @@ onMounted(async () => {
       >
         <div class="kcol-head">
           <b><i :style="{ background: column.color }" />{{ column.key }}</b>
-          <span class="kcol-count">{{ ordersOf(column.key).length }}</span>
+          <span class="kcol-count">{{ counts[column.key] ?? 0 }}</span>
         </div>
         <div
           v-for="order in ordersOf(column.key)"
@@ -429,6 +578,16 @@ onMounted(async () => {
         >
           {{ loading ? "加载中…" : "暂无工单" }}
         </div>
+        <!-- 列里只放最近一页（服务端分页），超出的在列尾给出总数与去处 -->
+        <div
+          v-else-if="(counts[column.key] ?? 0) > ordersOf(column.key).length"
+          class="kcol-more"
+        >
+          仅显示最近 {{ ordersOf(column.key).length }} 条（共 {{ counts[column.key] }} 条）
+          <button class="link" @click="showAllOf(column.key)">
+            列表查看全部
+          </button>
+        </div>
       </div>
     </div>
 
@@ -448,7 +607,7 @@ onMounted(async () => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="order in visibleOrders" :key="order.id">
+            <tr v-for="order in orders" :key="order.id">
               <td class="mono">{{ order.orderCode }}</td>
               <td>
                 <div class="cell-main">{{ order.title }}</div>
@@ -484,7 +643,7 @@ onMounted(async () => {
                 </div>
               </td>
             </tr>
-            <tr v-if="!visibleOrders.length">
+            <tr v-if="!orders.length">
               <td colspan="8">
                 <div class="empty-box">{{ loading ? "加载中…" : "暂无工单" }}</div>
               </td>
@@ -492,7 +651,18 @@ onMounted(async () => {
           </tbody>
         </table>
       </div>
-      <div class="tfoot"><span>显示 {{ visibleOrders.length }} 条工单</span></div>
+      <div class="tfoot">
+        <span>共 {{ total }} 条工单{{ loading ? "（加载中）" : "" }}</span>
+        <el-pagination
+          v-model:current-page="page"
+          v-model:page-size="pageSize"
+          :total="total"
+          :page-sizes="[10, 20, 50, 100]"
+          layout="sizes, prev, pager, next, jumper"
+          background
+          small
+        />
+      </div>
     </div>
 
     <!-- 新建工单 -->
@@ -693,5 +863,27 @@ onMounted(async () => {
   background: #fdecec;
   border-color: #f8c9c9;
   color: #dc2626;
+}
+
+/* 看板列只放最近一页（服务端分页），超出的在列尾说明去哪看全部 */
+.kcol-more {
+  text-align: center;
+  padding: 10px 4px 2px;
+  font-size: 11px;
+  color: var(--muted);
+  line-height: 1.6;
+}
+.kcol-more .link {
+  display: block;
+  margin: 2px auto 0;
+  background: none;
+  border: none;
+  padding: 0;
+  font-size: 11px;
+  color: var(--brand);
+  cursor: pointer;
+}
+.kcol-more .link:hover {
+  text-decoration: underline;
 }
 </style>

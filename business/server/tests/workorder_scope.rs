@@ -152,9 +152,9 @@ async fn list_titles(app: &axum::Router, token: &str) -> Vec<String> {
             .unwrap(),
     )
     .unwrap();
-    body["data"]
+    body["data"]["items"]
         .as_array()
-        .expect("工单列表应是数组")
+        .expect("工单列表应是分页对象（items 是本页）")
         .iter()
         .filter_map(|item| item["title"].as_str().map(str::to_string))
         .collect()
@@ -384,9 +384,9 @@ async fn bound_assignee_scopes_orders_and_actions() {
             .unwrap(),
     )
     .unwrap();
-    let mine: Vec<&str> = body["data"]
+    let mine: Vec<&str> = body["data"]["items"]
         .as_array()
-        .expect("应是数组")
+        .expect("分页对象的 items 应是数组")
         .iter()
         .filter_map(|item| item["title"].as_str())
         .collect();

@@ -220,6 +220,9 @@ POST   /api/shifts/{id}/duplicate # 单条复制到另一天 / 班次（周视�
 GET    /api/shifts/{id}           PUT    /api/shifts/{id}       DELETE /api/shifts/{id}
 
 GET    /api/workorders            POST   /api/workorders
+                                  # 列表**服务端分页**：`?page=1&pageSize=20`（上限 200），
+                                  # 回 `{items,total,page,pageSize}`；可叠加 status / priority /
+                                  # parkId / staffId / q / mine（看板每列只用一页，数字走 stats）
 GET    /api/workorders/stats
 GET    /api/workorders/{id}       PUT    /api/workorders/{id}   DELETE /api/workorders/{id}
 PUT    /api/workorders/{id}/status   # 状态流转：待接单 → 处理中 → 待验收 → 已完成

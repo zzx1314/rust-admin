@@ -5433,7 +5433,7 @@ async fn alert_auto_dispatches_to_duty_owner() {
 
     // 工单内容：来源、原始告警编号、优先级、处理人
     let (_, orders) = send(auth("GET", "/api/workorders")).await;
-    let rows = orders["data"].as_array().unwrap();
+    let rows = orders["data"]["items"].as_array().unwrap();
     let order = rows
         .iter()
         .find(|row| row["orderCode"] == serde_json::json!(order_code))
@@ -5461,7 +5461,7 @@ async fn alert_auto_dispatches_to_duty_owner() {
         "同类告警应挂到同一张在办工单上: {repeated}"
     );
     let (_, after) = send(auth("GET", "/api/workorders")).await;
-    let same_title = after["data"]
+    let same_title = after["data"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -5496,7 +5496,7 @@ async fn alert_auto_dispatches_to_duty_owner() {
         assert_eq!(status, StatusCode::OK, "删除已派单的告警应成功: {body}");
     }
     let (_, after_delete) = send(auth("GET", "/api/workorders")).await;
-    let order_id = after_delete["data"]
+    let order_id = after_delete["data"]["items"]
         .as_array()
         .unwrap()
         .iter()
@@ -5607,6 +5607,108 @@ async fn alerts_are_listed_page_by_page() {
     assert!(
         unhandled_items.iter().any(|row| row["content"] == "分页用例 0"),
         "新建的告警应在未处理列表里: {unhandled}"
+    );
+}
+
+/// 工单管理分页：`GET /api/workorders` 只回一页 + 总条数。
+///
+/// 工单表随告警自动派单只增不减，看板 4 列 / 列表全量拉取会越来越慢；
+/// 这里钉住 `page` / `pageSize` 语义、上限 200、超尾页回空列表，
+/// 以及状态筛选在**服务端**生效（前端不再自己 filter 全量数组）。
+#[tokio::test]
+async fn work_orders_are_listed_page_by_page() {
+    let (state, _db) = test_state().await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let auth = |method: &str, path: &str| {
+        Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let send = |request: Request<Body>| {
+        let app = app.clone();
+        async move {
+            let response = app.oneshot(request).await.unwrap();
+            (response.status(), json_body(response).await)
+        }
+    };
+    let post = |path: &str, body: String| {
+        let mut request = auth("POST", path);
+        *request.body_mut() = Body::from(body);
+        request
+    };
+
+    // 基线：播种自带几条（用例不写死）。契约字段是 items / total / page / pageSize
+    let (status, first_page) = send(auth("GET", "/api/workorders?page=1&pageSize=10")).await;
+    assert_eq!(status, StatusCode::OK, "工单列表失败: {first_page}");
+    assert_eq!(first_page["data"]["page"], 1);
+    assert_eq!(first_page["data"]["pageSize"], 10);
+    let baseline = first_page["data"]["total"].as_i64().unwrap();
+    assert_eq!(
+        first_page["data"]["items"].as_array().unwrap().len() as i64,
+        baseline.min(10),
+        "一页最多 pageSize 条: {first_page}"
+    );
+
+    // 再造 3 条（新建时间递增，DESC 排序下最新的一条在前）
+    for i in 0..3 {
+        let (status, body) = send(post(
+            "/api/workorders",
+            format!(r#"{{"title":"分页用例 {i}","assignee":"分页责任人"}}"#),
+        ))
+        .await;
+        assert_eq!(status, StatusCode::OK, "建工单失败: {body}");
+    }
+    let total = baseline + 3;
+
+    let (_, p1) = send(auth("GET", "/api/workorders?page=1&pageSize=2")).await;
+    assert_eq!(p1["data"]["total"].as_i64(), Some(total));
+    let items = p1["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "pageSize=2 应只回 2 条: {p1}");
+    assert_eq!(items[0]["title"], "分页用例 2");
+    assert_eq!(items[1]["title"], "分页用例 1");
+
+    let (_, p2) = send(auth("GET", "/api/workorders?page=2&pageSize=2")).await;
+    assert_eq!(p2["data"]["total"].as_i64(), Some(total));
+    assert_eq!(p2["data"]["items"][0]["title"], "分页用例 0");
+
+    // 超尾页：回空 items，但 total 仍是总数（前端据 total 算最后一页并退页）
+    let (_, beyond) = send(auth("GET", "/api/workorders?page=99&pageSize=2")).await;
+    assert_eq!(beyond["data"]["total"].as_i64(), Some(total));
+    assert!(
+        beyond["data"]["items"].as_array().unwrap().is_empty(),
+        "超尾页应为空列表: {beyond}"
+    );
+
+    // 每页条数上限 200、页码从 1 起：看板每列一次多拉一点，但不允许一把梭拉整张表
+    let (_, clamped) = send(auth("GET", "/api/workorders?page=0&pageSize=1000")).await;
+    assert_eq!(clamped["data"]["page"], 1);
+    assert_eq!(clamped["data"]["pageSize"], 200);
+
+    // 状态筛选在服务端生效：`total` 只算过滤后的条数
+    let (_, pending) = send(auth(
+        "GET",
+        "/api/workorders?status=%E5%BE%85%E6%8E%A5%E5%8D%95&pageSize=200",
+    ))
+    .await;
+    let pending_items = pending["data"]["items"].as_array().unwrap();
+    assert_eq!(
+        pending["data"]["total"].as_i64(),
+        Some(pending_items.len() as i64)
+    );
+    assert!(
+        pending_items.iter().all(|row| row["status"] == "待接单"),
+        "status 过滤应只回待接单: {pending}"
+    );
+    assert!(
+        pending_items
+            .iter()
+            .any(|row| row["title"] == "分页用例 2"),
+        "新建的工单默认是待接单，应在列表里: {pending}"
     );
 }
 

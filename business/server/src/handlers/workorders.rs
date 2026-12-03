@@ -3,8 +3,8 @@ use crate::core::auth::Claims;
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::domain::models::{
-    WorkOrder, WorkOrderAlert, WorkOrderDetail, WorkOrderLog, WorkOrderLogRequest, WorkOrderQuery,
-    WorkOrderRequest, WorkOrderStatusRequest,
+    Paged, WorkOrder, WorkOrderAlert, WorkOrderDetail, WorkOrderLog, WorkOrderLogRequest,
+    WorkOrderQuery, WorkOrderRequest, WorkOrderStatusRequest,
 };
 use axum::Extension;
 use axum::Json;
@@ -54,24 +54,36 @@ fn action_of(status: &str) -> &'static str {
     }
 }
 
-pub async fn list_work_orders(
-    State(state): State<AppState>,
-    Query(query): Query<WorkOrderQuery>,
-    Extension(claims): Extension<Claims>,
-) -> Result<Json<ApiResponse<Vec<WorkOrder>>>, AppError> {
-    let mut builder = QueryBuilder::<sqlx::Sqlite>::new(WORK_ORDER_SELECT);
+/// 工单列表缺省每页条数（前端工单管理的列表视图默认也是这个值）
+pub const DEFAULT_PAGE_SIZE: i64 = 20;
+
+/// 每页条数上限：看板每列会一次多拉一点，但不允许「一把梭」把整张表拉进浏览器
+pub const MAX_PAGE_SIZE: i64 = 200;
+
+/// 列表 / 计数两条 SQL 共用同一份过滤条件。条件只引用 `work_orders w` 的列
+/// （可见性过滤也只碰 `w.`），所以计数用 `FROM work_orders w` 不带 JOIN 也对得上。
+fn push_filters(
+    builder: &mut QueryBuilder<'_, sqlx::Sqlite>,
+    query: &WorkOrderQuery,
+    claims: &Claims,
+    my_staff: Option<i64>,
+) {
     builder.push(" WHERE 1 = 1");
     if let Some(status) = query
         .status
-        .filter(|value| !value.is_empty() && value != "全部")
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND w.status = ").push_bind(status);
+        builder.push(" AND w.status = ").push_bind(status.to_string());
     }
     if let Some(priority) = query
         .priority
-        .filter(|value| !value.is_empty() && value != "全部")
+        .as_deref()
+        .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND w.priority = ").push_bind(priority);
+        builder
+            .push(" AND w.priority = ")
+            .push_bind(priority.to_string());
     }
     if let Some(staff_id) = query.staff_id {
         builder.push(" AND w.staff_id = ").push_bind(staff_id);
@@ -79,7 +91,7 @@ pub async fn list_work_orders(
     if let Some(park_id) = query.park_id {
         builder.push(" AND w.park_id = ").push_bind(park_id);
     }
-    if let Some(keyword) = query.q.filter(|value| !value.trim().is_empty()) {
+    if let Some(keyword) = query.q.as_deref().filter(|value| !value.trim().is_empty()) {
         let like = format!("%{}%", keyword.trim());
         builder
             .push(" AND (w.title LIKE ")
@@ -90,7 +102,6 @@ pub async fn list_work_orders(
             .push_bind(like)
             .push(")");
     }
-    let my_staff = my_staff_id(&state, &claims).await?;
     if !claims.is_admin {
         // 非管理员能看到的：
         //   1. 自己建的；
@@ -98,7 +109,7 @@ pub async fn list_work_orders(
         //      2026-11-17 现场就因为这里只认创建人，运营账号打开工单管理一片空白；
         //   3. 但**派给已经绑定了别的账号的责任人**的系统单要藏起来，
         //      否则「派给谁」在平台上没有意义（未绑定账号的责任人仍按公共待办）。
-        append_visible_filter(&mut builder, &claims, my_staff);
+        append_visible_filter(builder, claims, my_staff);
     }
     if query.mine == Some(true) {
         match my_staff {
@@ -111,12 +122,46 @@ pub async fn list_work_orders(
             }
         }
     }
-    builder.push(" ORDER BY w.created_at DESC, w.id DESC");
+}
+
+/// 工单列表：**服务端分页**（`page` / `pageSize`，`pageSize` 上限 200）。
+///
+/// 工单表随告警自动派单一路只增不减，全量拉取会把几千条塞给前端（看板 4 列各渲染一遍）。
+/// 返回 `items`（本页）+ `total`（过滤后的总条数），看板列头的数字另有 `/workorders/stats`。
+pub async fn list_work_orders(
+    State(state): State<AppState>,
+    Query(query): Query<WorkOrderQuery>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<ApiResponse<Paged<WorkOrder>>>, AppError> {
+    let page = query.page.unwrap_or(1).max(1);
+    let page_size = query
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+    let my_staff = my_staff_id(&state, &claims).await?;
+
+    let mut count = QueryBuilder::<sqlx::Sqlite>::new("SELECT COUNT(*) FROM work_orders w");
+    push_filters(&mut count, &query, &claims, my_staff);
+    let total: i64 = count.build_query_scalar().fetch_one(&state.db).await?;
+
+    let mut builder = QueryBuilder::<sqlx::Sqlite>::new(WORK_ORDER_SELECT);
+    push_filters(&mut builder, &query, &claims, my_staff);
+    builder
+        .push(" ORDER BY w.created_at DESC, w.id DESC LIMIT ")
+        .push_bind(page_size)
+        .push(" OFFSET ")
+        .push_bind((page - 1) * page_size);
     let orders = builder
         .build_query_as::<WorkOrder>()
         .fetch_all(&state.db)
         .await?;
-    Ok(ApiResponse::ok(orders))
+
+    Ok(ApiResponse::ok(Paged {
+        items: orders,
+        total,
+        page,
+        page_size,
+    }))
 }
 
 pub async fn work_order_stats(

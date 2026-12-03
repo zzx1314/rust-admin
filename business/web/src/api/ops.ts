@@ -377,7 +377,12 @@ export const shiftSlotApi = {
 
 /** 工单（执行层）：派发 → 接单 → 处理 → 验收 → 关闭 */
 export const workOrderApi = {
-  list: (params?: object) => get<WorkOrder[]>("/workorders", params),
+  /**
+   * 工单列表：**服务端分页**（`page` / `pageSize`，`pageSize` 上限 200）。
+   * 工单表随告警自动派单一路只增不减，不要再无条件全量拉取 —— 列表页分页翻、
+   * 看板每列只拉最近一页，列头数字 / 顶部统计走 `stats()`。
+   */
+  list: (params?: object) => get<Paged<WorkOrder>>("/workorders", params),
   stats: (params?: object) => get<WorkOrderStats>("/workorders/stats", params),
   get: (id: number) => get<WorkOrderDetail>(`/workorders/${id}`),
   create: (data: object) => post<WorkOrderDetail>("/workorders", data),

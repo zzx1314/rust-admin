@@ -1239,4 +1239,8 @@ pub struct WorkOrderQuery {
     /// 只看「派给我的」（当前账号绑定的责任人），见 `staff.user_id`
     #[serde(default)]
     pub mine: Option<bool>,
+    /// 页码（1 基）。缺省 1
+    pub page: Option<i64>,
+    /// 每页条数。缺省 20，上限 200（见 `handlers::workorders::MAX_PAGE_SIZE`）
+    pub page_size: Option<i64>,
 }
