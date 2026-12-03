@@ -895,6 +895,41 @@ M1 文件根 `/ota/alg_data`；文档 §2.2.4.1「4013 地图列表」明确单�
    原地待命不发
 ```
 
+**段预算把「进入本段的那条腿」算进去（2026-12-03 补，`patrol_timeout_secs_from`）**：
+段是**按目标点**切的，`points` 里只有本段的目标，从上一个航点走到本段第一个目标的
+那段路原先不在预算里 —— 于是「一段一个目标」永远只有 `180 s/点` 的下界，跟这一腿
+有多长无关。现场 `TK-1203-30`：P8→P9 直线 **114.4 m**（实际跑了 ~145 s，只差 35 s 就误判）、
+P9→P10 直线 **80.8 m**，两段预算都是 180 s（按 0.4 m/s 估 80.8 m 要 202 s，正确预算 ≈351 s）。
+现在 `run_navigation` 把 `plan.waypoints[absolute_start - 1]`（上一段的最后一个点 /
+断点前那个点）当 `entry` 传下去，**只算里程、不算作业**（那个点的停留 / 拍照 / AI 已经在
+上一段做完了）。回归：`zhpro::route::tests::navigation_budget_counts_the_leg_into_the_segment`。
+
+**导航段也会补「暂停 → 继续」（2026-12-03 补，`MotionWatch`）**：巡检那套「受理了但没驱动
+底盘」的看门狗以前只对 `lifecycle=pending` / `stage=navigation.localizing` 生效，而导航段
+第一帧就是 `lifecycle=running` + `navigation.navigating` —— 现场 2026-12-03 `TK-1203-30`
+第 10 点就是这样：本体给了 task_id、5009 一路说在跑，狗在 P9 上**一厘米没动**
+（`.234` 的 `base2map` 三分钟不变、取消时 `progress` 才 3.2%），客户端只能等满 180 s 报
+一句「导航任务超时」，而真因是本体停在 `remote` 模式、`ctrl_source=1`（APP / 平板占着
+控制权），nav2 的 `cmd_vel` 全被丢掉。现在：
+
+1. **每段 5000 前对齐控制权**（`ensure_segment_control`）：段与段之间本体会把控制权交回
+   APP（`ctrl_source` 3 → 1），这时本地「持有 RoamerX」的缓存会让 `ensure_control` 直接
+   返回、不发 `1204`；现在只要 `ctrl_source` 不是 3 就作废本地标记并重发 `1204`。
+2. **`MotionWatch` 判「到底有没有在走」**：`progress` 涨够 3 点 / 1315 里程涨够 0.5 m /
+   到点下标 ≥ 1 三个信号任一成立才算真的起步（不看阶段串）。grace（`START_STALL_GRACE`，
+   默认 60 s）内一点没动 → 对齐控制权 + 补一次 `5004` → `5006`；还不动到
+   `START_STALL_TIMEOUT`（150 s）就当场给结论，文案带 `lifecycle/stage/progress` /
+   `ctrl_source` / 模式并给出下一步，不再报成笼统的「导航任务超时」。
+3. **只在 `ctrl_source` 已知且 ≠ 3 时才判**：本体自己在跑任务时报 3，那种固件的
+   `progress` 可能是「到点数」口径（一段一个目标时永远是 0），拿它判死会错杀健康任务。
+
+回归：`zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` /
+`navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
+`navigation_segment_owned_by_the_body_is_never_nudged` /
+`motion_watch_needs_real_movement_not_the_stage_string`
+（假本体 `MockOptions::stall_navigation` / `ctrl_source` 复刻这个症状；健康任务跑起来时
+假本体的 1315 里程也跟着涨，否则看门狗会把它判成「没动」）。
+
 ⚠️ 导航模式的历史坑仍在：`.1` 的 `dog_task`（`robots_dog_msgs 0.9.0`）与 `.234`
 （`0.9.8`）的 `NavigationState` 消息定义不一致时会 `bad_alloc`，表现是任务首点就失败、
 `sdk_node`/`estop` 每 5~15 秒抖（巡检 `kind=4` 走本体自己的状态机，只记 ERROR 不崩）。

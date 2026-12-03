@@ -802,6 +802,26 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 返起点另发一段单目标导航并打 `nav_return_trip` / `nav_final_segment`（**不重跑起点作业**）；
 返充仍走 `5014`。服务端 `ai_patrol::is_point_stage / is_arrival_stage /
 is_travel_stage` 都要认 `navigation.*`（否则中断续跑会跳过当前点 / 航段窗口不开）。
+⚠️ **导航段的段预算要算「进入本段的那条腿」，并且要有「受理了但没驱动底盘」的看门狗**
+（2026-12-03 补，`route.rs` 的 `patrol_timeout_secs_from` / `MotionWatch`）：段是按目标点切
+的，`points` 里只有目标，原先 `patrol_timeout_secs(points)` 算出的里程漏了「上一个航点 →
+本段第一个目标」那段路，「一段一个目标」就永远只拿 `180 s/点` 的下界（`TK-1203-30`：
+P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑了 145 s）。现在
+`run_navigation` 把 `plan.waypoints[absolute_start - 1]` 当 `entry` 传下去（**只算里程不
+算作业**）。另一半更关键：导航段第一帧就是 `lifecycle=running` + `navigation.navigating`，
+旧的起步看门狗（只认 `pending` / `navigation.localizing`）永远不会触发 —— 现场那次狗在 P9
+上一厘米没动（本体停在 `remote`、`ctrl_source=1` APP 占着控制权，nav2 的 `cmd_vel` 全被
+丢掉），客户端只能等满 180 s 报一句「导航任务超时」。现在每段 `5000` 前先对齐控制权
+（`ensure_segment_control`：`ctrl_source` ≠ 3 就作废本地标记 + 重发 `1204`），并用
+`MotionWatch`（`progress` +3 点 / 1315 里程 +0.5 m / 到点下标 ≥ 1）判「到底有没有在走」：
+60 s 没动就补一次 `5004` → `5006`，150 s 还不动就给出带 `progress` / `ctrl_source` / 模式的
+结论。只在 `ctrl_source` **已知且 ≠ 3** 时才判（3 = 本体内部任务；那种固件的 `progress`
+可能是「到点数」口径，一段一个目标时永远是 0）。回归：
+`client zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` /
+`navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
+`navigation_segment_owned_by_the_body_is_never_nudged` /
+`navigation_budget_counts_the_leg_into_the_segment` /
+`motion_watch_needs_real_movement_not_the_stage_string`。
 ⚠️ **`navigation.settling` / `navigation.succeeded` 也算「还在航点上」**（客户端与平台两
 份 `is_point_stage` 都不能漏）：本体到点后连发 `goal_arrived` → `settling`（`lifecycle`
 还是 running），狗其实还站着做 `hold_at_point` 停留。2026-12-02 `TK-1202-28` 现场：

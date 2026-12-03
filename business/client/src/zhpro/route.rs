@@ -385,6 +385,20 @@ pub const PATROL_FIXED_OVERHEAD: f64 = 90.0;
 /// 绕障 / 让行 / 重试的余量：按「行进 + 作业」之和的 15% 加，不按点数加
 pub const PATROL_TIMEOUT_SLACK: f64 = 0.15;
 
+/// 导航段「真的往前走了」的判据：5009 `progress`（0~100）比受理时涨这么多点。
+///
+/// 导航模式是**按段**下发、按段给进度的：健康的一腿几十米在 60 s 里能涨几十点，
+/// 而「受理了但没驱动底盘」的现场是 `progress` 卡在 3.2% 一动不动
+/// （2026-12-03 `TK-1203-30` 第 10 点）。取 3 点是给只有 1~2 个目标、进度粒度很粗的
+/// 老固件留余量。
+pub const NAV_MOVED_PROGRESS: f64 = 3.0;
+
+/// 导航段「真的往前走了」的另一个判据：1315 累计里程（`mile_data`）涨这么多米。
+///
+/// 与 [`NAV_MOVED_PROGRESS`] 互为兜底：有些固件的 `progress` 是「到点数」口径
+/// （一段只有一个目标时永远是 0），那种固件只能靠里程判断狗有没有在走。
+pub const NAV_MOVED_METERS: f64 = 0.5;
+
 /// 本轮航线的总里程（米）：只算相邻航点直连，不含返程（返程由本体自己规划）
 pub fn route_length(points: &[Waypoint]) -> f64 {
     points
@@ -399,12 +413,38 @@ pub fn route_length(points: &[Waypoint]) -> f64 {
 /// 长航段按 [`PATROL_EST_SPEED`] 估的行进时间会把它顶上去。
 /// `points` 是**本轮**要走的点（断点续跑就是切片后的那几个），`round_points` 与之一致。
 pub fn patrol_timeout_secs(points: &[Waypoint], speed_limit: f64, round_points: usize) -> u64 {
+    patrol_timeout_secs_from(None, points, speed_limit, round_points)
+}
+
+/// 同 [`patrol_timeout_secs`]，但把「进入本轮/本段的那条腿」也算进里程。
+///
+/// 导航模式（`5000 kind=2`）是**按段**下发的：`points` 里只有本段的目标点，从上一个
+/// 航点走到本段第一个目标的那段路不在其中。不补的话「一段一个目标」永远只拿到
+/// `180 s/点` 的下界，与这一腿有多长无关 —— 2026-12-03 `TK-1203-30` 现场：
+///
+/// - P8→P9 直线 **114.4 m**、P9→P10 直线 **80.8 m**，两段的预算都是 180 s；
+/// - P8→P9 实际跑了 ~145 s（0.79 m/s），只差 35 s 就要误判；
+/// - P9→P10 按 [`PATROL_EST_SPEED`] 估要 202 s，正确预算 ≈351 s。
+///
+/// `entry` 是「从哪儿出发」（上一个航点），**只算里程、不算作业**：那个点的停留 /
+/// 拍照 / AI 已经在上一段里做完了，算进来会把预算白抬一截。
+pub fn patrol_timeout_secs_from(
+    entry: Option<&Waypoint>,
+    points: &[Waypoint],
+    speed_limit: f64,
+    round_points: usize,
+) -> u64 {
     let speed = if speed_limit > 0.0 {
         speed_limit.min(PATROL_EST_SPEED)
     } else {
         PATROL_EST_SPEED
     };
-    let travel = route_length(points) / speed;
+    let distance = route_length(points)
+        + match (entry, points.first()) {
+            (Some(entry), Some(first)) => (first.x - entry.x).hypot(first.y - entry.y),
+            _ => 0.0,
+        };
+    let travel = distance / speed;
     let mut work = 0.0_f64;
     for point in points {
         // 本体把「停留」拉长到至少录像时长（见 [`point_path_tasks`]），预算也要跟上
@@ -439,6 +479,105 @@ fn nav_timeout_message(round_points: usize, budget: Duration) -> String {
         "导航任务超时（本段 {round_points} 个目标，超时预算 {}s）",
         budget.as_secs()
     )
+}
+
+/// 「本体受理了导航任务，但底盘一步都没动」的结论文案。
+///
+/// 现场 2026-12-03 `TK-1203-30`：本体给了 `task_id`、5009 一路
+/// `lifecycle=running stage=navigation.navigating`，狗在 P9 上一厘米都没动（`.234` 的
+/// `base2map` 三分钟不变、取消时 `progress` 才 3.2%），180 s 后平台只看到一句
+/// 「导航任务超时（本段 1 个目标，超时预算 180s）」——没人知道真正原因是本体停在
+/// remote 模式、`ctrl_source=1`（APP/遥控器）占着控制权，nav2 的 `cmd_vel` 底盘全丢了。
+///
+/// 所以这条文案必须把「谁在控制 + 本体自己怎么说的」一起带上，并给出能照着做的下一步。
+#[allow(clippy::too_many_arguments)]
+fn nav_stall_message(
+    round_points: usize,
+    budget: Duration,
+    lifecycle: &str,
+    stage: &str,
+    progress: Option<f64>,
+    ctrl_source: Option<i64>,
+    robot_mode: Option<&str>,
+) -> String {
+    let progress = progress.map_or_else(|| "未知".to_string(), |value| format!("{value:.1}%"));
+    let mode = robot_mode
+        .map(|mode| format!("，模式={mode}"))
+        .unwrap_or_default();
+    format!(
+        "本体受理了导航任务但一直没驱动底盘（本段 {round_points} 个目标，超时预算 {}s；\
+         lifecycle={lifecycle} stage={stage} progress={progress} {}{mode}）：\
+         这不是「跑得慢」——确认本体不在 remote（手动/遥控）模式、遥控器或平板 APP 没占着\
+         控制权，必要时先点一次「暂停 → 继续」，仍不动再重启本体算法服务（.1 的 dog_task）",
+        budget.as_secs(),
+        describe_ctrl_source(ctrl_source),
+    )
+}
+
+/// `ctrl_source` 的人话（0 未知 / 1 APP / 2 SDK / 3 本体内部任务）。
+fn describe_ctrl_source(source: Option<i64>) -> String {
+    match source {
+        Some(0) => "ctrl_source=0（未知，多半算法节点刚起来 / 刚重连）".to_string(),
+        Some(1) => "ctrl_source=1（APP / 平板占着控制权）".to_string(),
+        Some(2) => "ctrl_source=2（SDK）".to_string(),
+        Some(3) => "ctrl_source=3（本体内部任务，正常）".to_string(),
+        Some(other) => format!("ctrl_source={other}"),
+        None => "ctrl_source=未知".to_string(),
+    }
+}
+
+/// 导航段「这一段到底有没有往前走」的判据。
+///
+/// 只判**起步**（一次都没动），不判中途停一下（让行 / 绕障 / 等路径都可能是正常的）：
+/// 三个信号任一成立就算真的在走——
+/// 1. 5009 `progress` 涨够 [`NAV_MOVED_PROGRESS`] 点；
+/// 2. 1315 累计里程涨够 [`NAV_MOVED_METERS`] 米；
+/// 3. 5009 的到点下标前进到 **1 个以上**目标（`detail.last_arrived_goal.index >= 1`）。
+///
+/// 下标 0 不算：那是「第 1 个目标到达」，单目标段就是收尾那一刻；而且有的固件 /
+/// 假本体把 `last_arrived_goal.index` 一开始就填成 0，拿它当「走过了」会把卡住的段
+/// 直接放行。
+#[derive(Debug, Default)]
+struct MotionWatch {
+    baseline_progress: Option<f64>,
+    baseline_odometer: Option<f64>,
+    moved: bool,
+}
+
+impl MotionWatch {
+    /// 喂一帧信号，返回「现在能确认它真的在走吗」。
+    fn observe(
+        &mut self,
+        progress: Option<f64>,
+        odometer: Option<f64>,
+        arrived_index: Option<i64>,
+    ) -> bool {
+        if self.moved {
+            return true;
+        }
+        if let Some(progress) = progress {
+            match self.baseline_progress {
+                None => self.baseline_progress = Some(progress),
+                Some(base) if progress >= base + NAV_MOVED_PROGRESS => self.moved = true,
+                _ => {}
+            }
+        }
+        if let Some(odometer) = odometer {
+            match self.baseline_odometer {
+                None => self.baseline_odometer = Some(odometer),
+                Some(base) if odometer >= base + NAV_MOVED_METERS => self.moved = true,
+                _ => {}
+            }
+        }
+        if arrived_index.is_some_and(|index| index >= 1) {
+            self.moved = true;
+        }
+        self.moved
+    }
+
+    fn moved(&self) -> bool {
+        self.moved
+    }
 }
 
 /// 5009 跟随循环的「预算时钟」：**暂停期间不计时**。
@@ -1445,6 +1584,13 @@ impl RouteRunner {
             }
             let seg_points = &points[range.clone()];
             let absolute_start = offset + range.start;
+            // 进入本段的那条腿（上一个航点 → 本段第一个目标）：段预算要算它，但
+            // **不能**算它的作业（那个点的停留 / 拍照 / AI 已经在上一段做完了）。
+            // 不传的话「一段一个目标」永远只拿到 180 s 的下界，见
+            // [`patrol_timeout_secs_from`]。
+            let entry = absolute_start
+                .checked_sub(1)
+                .and_then(|index| plan.waypoints.get(index));
             // 派单链路已经 `ensure_localized`（「这张图 + 100」）才走到这里：
             // 再让本体载一次图白花 10~30s、还会重置位姿，所以 `need_locate=false`。
             // `final_segment=false`：路线段的终态只代表「这一段跑完了」，后面还有段尾作业，
@@ -1459,8 +1605,13 @@ impl RouteRunner {
                 range.end + offset,
                 seg_points.len(),
             );
+            // 段与段之间本体会把控制权交回 APP（`ctrl_source` 3 → 1）。下一个 5000 到
+            // 之前如果还没回到「本体内部任务」，底盘就不会执行算法指令，任务会一直停在
+            // `navigating` 上不动（2026-12-03 `TK-1203-30` 第 10 点就是这样）。所以每段
+            // 下发前先把控制权对齐一次（本地标记失效时重发 `1204`）。
+            self.ensure_segment_control().await;
             match self
-                .run_navigation_segment(plan, seg_points, absolute_start, total)
+                .run_navigation_segment(plan, entry, seg_points, absolute_start, total)
                 .await
             {
                 Ok(()) => {
@@ -1559,7 +1710,13 @@ impl RouteRunner {
         self.mark_active_nav(plan, last_index, total as i64, true, true)
             .await;
         match self
-            .run_navigation_segment(plan, std::slice::from_ref(&first), offset, total)
+            .run_navigation_segment(
+                plan,
+                route_points.last(),
+                std::slice::from_ref(&first),
+                offset,
+                total,
+            )
             .await
         {
             Ok(()) => Ok(()),
@@ -1591,11 +1748,13 @@ impl RouteRunner {
 
     /// 下发一段导航任务（`5000 kind=2`）并跟到终态。
     ///
+    /// `entry` 是「本段从哪个航点出发」（只参与预算里程，见 [`patrol_timeout_secs_from`]），
     /// `absolute_start` 是本段第一个目标点对应的**原始路线下标**（进度用），
     /// `total` 是整条路线的点数。
     async fn run_navigation_segment(
         &self,
         plan: &FlightPlan,
+        entry: Option<&Waypoint>,
         points: &[Waypoint],
         absolute_start: usize,
         total: usize,
@@ -1607,7 +1766,17 @@ impl RouteRunner {
             points.len()
         );
         let round_points = points.len().max(1);
-        let budget = Duration::from_secs(patrol_timeout_secs(points, speed_vx(plan), round_points));
+        let budget = Duration::from_secs(patrol_timeout_secs_from(
+            entry,
+            points,
+            speed_vx(plan),
+            round_points,
+        ));
+        debug!(
+            "导航段超时预算 {}s（{} 个目标，含进入本段的那条腿）",
+            budget.as_secs(),
+            round_points
+        );
         let mut busy_waits = 0_u32;
         loop {
             if self.is_cancelled() {
@@ -1701,6 +1870,18 @@ impl RouteRunner {
         let mut clock = PauseClock::new(budget);
         let mut accepted_at = tokio::time::Instant::now();
         let mut started = false;
+        // 「本体到底有没有往前走」：只判**起步**（一次都没动），不判中途停一下。
+        // 基线里程在这里取（不是第一帧）：5001 受理到第一帧 5009 之间狗已经在走的不算卡。
+        let mut motion = MotionWatch {
+            baseline_odometer: self.body_odometer().await,
+            ..Default::default()
+        };
+        let mut nudged = false;
+        // 给「没驱动底盘」的结论留证据（超时那一刻已经拿不到 frame 了）
+        let mut seen_lifecycle = String::new();
+        let mut seen_stage = String::new();
+        let mut seen_progress: Option<f64> = None;
+        let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
         let mut gate = super::status::SeqGate::default();
         loop {
             if self.is_cancelled() {
@@ -1716,6 +1897,20 @@ impl RouteRunner {
                 );
             }
             if clock.expired() {
+                // 一次都没往前走：这不是「跑得慢」（几百米的段也不会一厘米不动），
+                // 而是底盘没被驱动。文案必须说清，否则现场只能看到一句「超时」。
+                if !motion.moved() {
+                    let (ctrl_source, robot_mode) = self.body_control().await;
+                    return Err(nav_stall_message(
+                        round_points,
+                        budget,
+                        &seen_lifecycle,
+                        &seen_stage,
+                        seen_progress,
+                        ctrl_source,
+                        robot_mode.as_deref(),
+                    ));
+                }
                 return Err(nav_timeout_message(round_points, budget));
             }
             let remaining = clock.remaining();
@@ -1763,6 +1958,16 @@ impl RouteRunner {
                     active.holding_point = true;
                 }
             }
+            seen_lifecycle = task.lifecycle.clone();
+            seen_stage = task.stage.clone();
+            if task.progress.is_some() {
+                seen_progress = task.progress;
+            }
+            // 「真的在走」的判据是 progress / 里程 / 到点下标，不是阶段串：
+            // 本体受理后第一帧就是 `lifecycle=running stage=navigation.navigating`，
+            // 拿它当「已起步」就什么都看不出来（见 [`MotionWatch`]）。
+            let moved =
+                motion.observe(task.progress, self.body_odometer().await, task.detail_index);
             // 起步看门狗（精简版）：已受理但一直停在排队 / 载图定位，就当场给结论，
             // 不要对着一条没开始的任务等到 180s/点 的段预算用完（巡检那边会补
             // 5004→5006，导航段干脆直接报，减少与本体状态机的互相干扰）。
@@ -1789,6 +1994,47 @@ impl RouteRunner {
                     task.stage,
                     accepted_at.elapsed().as_millis()
                 );
+            }
+            // 「受理了、5009 也说在跑，但底盘不动」：现场 2026-12-03 `TK-1203-30`
+            // 第 10 点，本体停在 remote 模式、`ctrl_source=1`（APP/平板），nav2 的
+            // cmd_vel 全被丢掉，狗在 P9 上一厘米没动，而客户端只能等满 180s 报「超时」。
+            // 现在 grace 内一点没动 → 先对齐控制权、再补一次「暂停 → 继续」（现场人工
+            // 验证过的解法）；还不动就当场给结论（文案带 ctrl_source / 模式 / progress）。
+            //
+            // 只在 `ctrl_source` **已知且不是 3**（3 = 本体内部任务，正常）时才判：
+            // 那种固件上 `progress` 可能是「到点数」口径，一段一个目标时永远是 0，
+            // 拿它判死会把健康任务错杀。
+            if !starting && !moved && !task.is_terminal() && !clock.is_paused() {
+                let (ctrl_source, robot_mode) = self.body_control().await;
+                if ctrl_source.is_some_and(|source| source != 3) {
+                    let waited = accepted_at.elapsed();
+                    if waited >= stall_timeout {
+                        return Err(nav_stall_message(
+                            round_points,
+                            budget,
+                            &task.lifecycle,
+                            &task.stage,
+                            task.progress,
+                            ctrl_source,
+                            robot_mode.as_deref(),
+                        ));
+                    }
+                    if !nudged && waited >= stall_grace {
+                        nudged = true;
+                        warn!(
+                            "导航段起步卡住：{}s 内底盘一点没动（lifecycle={} stage={} \
+                             progress={:?} {} 模式={:?}）：先对齐控制权，再补一次「暂停 → 继续」",
+                            waited.as_secs(),
+                            task.lifecycle,
+                            task.stage,
+                            task.progress,
+                            describe_ctrl_source(ctrl_source),
+                            robot_mode
+                        );
+                        self.ensure_segment_control().await;
+                        Self::nudge_stalled_start(&self.client, &task_id).await;
+                    }
+                }
             }
             if let Some(index) = task.detail_index.filter(|index| *index >= 0) {
                 let done = absolute_start.saturating_add(index as usize + 1);
@@ -2375,7 +2621,7 @@ impl RouteRunner {
         }
     }
 
-    /// 本体现在是不是空闲（有状态源时用最近一帧 5009 快照判）
+    /// 本体现是不是空闲（有状态源时用最近一帧 5009 快照判）
     ///
     /// 与 `wait_body_idle` 同一判据（`task_state=idle` 且没有 current / pending），
     /// 只差「不等下一帧」。快照超过 [`STATUS_FRESH`] 或没装状态源就返回 `false`，
@@ -2390,6 +2636,63 @@ impl RouteRunner {
         let idle = guard.body_idle;
         drop(guard);
         fresh && idle
+    }
+
+    /// 本体累计里程（1315 `mile_data`）：导航段「到底有没有往前走」的硬指标。
+    ///
+    /// 没装状态源 / 1315 超过 [`crate::task::state::BODY_STATUS_FRESH`] 没更新就返回
+    /// `None`（不判，绝不拿本地的 0 冒充「没动」）。
+    async fn body_odometer(&self) -> Option<f64> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            Some(guard.odometer)
+        } else {
+            None
+        };
+        drop(guard);
+        value
+    }
+
+    /// 本体控制源（1315 `ctrl_source`）与机器模式（`mode`）。
+    ///
+    /// 本体自己在跑任务时报 `3`（见 `business/server/src/device/gateway/tasks.rs`），
+    /// `1` = APP / 平板、`0` = 未知：这两种就“控制权不在本体的任务里”，底盘不会执行
+    /// 算法指令（2026-12-03 `TK-1203-30` 第 10 点就是本体停在 `remote` + `ctrl_source=1`）。
+    async fn body_control(&self) -> (Option<i64>, Option<String>) {
+        let Some(state) = self.state.lock().await.clone() else {
+            return (None, None);
+        };
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            (guard.ctrl_source, guard.robot_mode.clone())
+        } else {
+            (None, None)
+        };
+        drop(guard);
+        value
+    }
+
+    /// 导航段下发前把控制权对齐一次。
+    ///
+    /// 本体在段与段之间会把控制权交回 APP（`ctrl_source` 3 → 1）：下一个 `5000` 会被
+    /// 受理，但如果本体没重新把控制权拿回算法手里，底盘就不执行 `cmd_vel`——任务会
+    /// 停在 `navigation.navigating` 一动不动（2026-12-03 `TK-1203-30`）。本地“持有
+    /// RoamerX”的标记是缓存：它认为还持有就不会重发 `1204`，所以这里只要看到
+    /// `ctrl_source` 不是「本体内部任务」就把标记作废，让 `ensure_control` 真的发一次。
+    async fn ensure_segment_control(&self) {
+        let (ctrl_source, robot_mode) = self.body_control().await;
+        if ctrl_source.is_some_and(|source| source != 3) {
+            warn!(
+                "本段下发前 {}，模式={:?}：控制权不在本体的任务里，作废本地标记并重发 1204",
+                describe_ctrl_source(ctrl_source),
+                robot_mode
+            );
+            self.client.invalidate_control().await;
+        }
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("本段下发前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+        }
     }
 
     /// 等本体的导航能力回到 idle（`5009 robot.task_state`），最多 `max_wait`。
@@ -2681,6 +2984,21 @@ mod tests {
         )
         .expect("测试配置应能解析");
         Arc::new(Mutex::new(crate::task::state::RobotState::new(&config)))
+    }
+
+    /// 测试用本体状态：直接把 1315 那几项写成确定值（不等假本体的 1Hz 推送）
+    async fn robot_state_with(
+        ctrl_source: i64,
+        odometer: f64,
+    ) -> crate::task::state::Shared<crate::task::state::RobotState> {
+        let state = robot_state();
+        {
+            let mut guard = state.lock().await;
+            guard.body_status_at = Some(std::time::Instant::now());
+            guard.ctrl_source = Some(ctrl_source);
+            guard.odometer = odometer;
+        }
+        state
     }
 
     /// 最近一帧 5009 说「本体空闲」时，5000 前不要再为等下一帧空转
@@ -3254,6 +3572,83 @@ mod tests {
         );
     }
 
+    /// 导航模式是**按段**下发的：段预算必须把「进入本段的那条腿」算进去。
+    ///
+    /// 2026-12-03 `TK-1203-30`：P9→P10 直线 80.8 m、一段只有一个目标，预算却只有
+    /// 180 s（`points` 里只有目标点，`route_length` 算出的里程是 0），平台看到的文案是
+    /// 「本段 1 个目标，超时预算 180s」。上一腿 P8→P9 的 114 m 同样是 180 s，实测跑了
+    /// ~145 s，只差 35 s 就误判。
+    #[test]
+    fn navigation_budget_counts_the_leg_into_the_segment() {
+        let p9 = Waypoint {
+            name: "新航点 9".to_string(),
+            x: -97.49,
+            y: -130.335,
+            dwell: 10,
+            heading: 0.0,
+            actions: vec![],
+        };
+        let p10 = Waypoint {
+            name: "新航点 10".to_string(),
+            x: -16.984,
+            y: -136.827,
+            dwell: 10,
+            heading: 0.0,
+            actions: vec![],
+        };
+        let leg = (p10.x - p9.x).hypot(p10.y - p9.y);
+        assert!((leg - 80.77).abs() < 0.1, "两点直线距离应当 ~80.8 m：{leg}");
+
+        // 不带进入腿：单目标段永远只有 180 s 下界（老逻辑）
+        assert_eq!(patrol_timeout_secs(std::slice::from_ref(&p10), 1.0, 1), 180);
+        // 带进入腿：80.8 m / 0.4 m/s ≈ 202 s 行进 + 固定开销 → ~351 s
+        let budget = patrol_timeout_secs_from(Some(&p9), std::slice::from_ref(&p10), 1.0, 1);
+        assert!(
+            (300..=400).contains(&budget),
+            "80.8 m 的一段应当拿到 ~351 s 预算（实际 {budget}s）"
+        );
+
+        // 进入腿只算里程、不算作业：上一个点配 300 s 录像也不能把本段预算抬起来
+        let mut heavy = p9.clone();
+        heavy.actions = vec![WaypointAction {
+            action_type: "录像采集".to_string(),
+            record_seconds: Some(300),
+            ..Default::default()
+        }];
+        assert_eq!(
+            patrol_timeout_secs_from(Some(&heavy), std::slice::from_ref(&p10), 1.0, 1),
+            budget,
+            "上一段的停留 / 录像已经做完了，不许算进本段预算"
+        );
+    }
+
+    /// 「到底动没动」不能看阶段串：本体受理后第一帧就是
+    /// `lifecycle=running stage=navigation.navigating`，那时狗可能一厘米都没走
+    /// （2026-12-03 `TK-1203-30`：`progress` 卡在 3.2%、里程不变）。
+    #[test]
+    fn motion_watch_needs_real_movement_not_the_stage_string() {
+        let mut watch = MotionWatch::default();
+        // 5009 说在跑、`progress` 纹丝不动、里程只漂了 0.1 m：不算走
+        assert!(!watch.observe(Some(3.2), Some(12.4), None));
+        assert!(!watch.observe(Some(3.2), Some(12.5), None));
+        assert!(!watch.moved());
+        // 里程涨够 0.5 m：算真的在走
+        assert!(watch.observe(Some(3.2), Some(12.9), None));
+        assert!(watch.moved());
+
+        // 只有 progress 的固件（没有里程）也能判
+        let mut progress_only = MotionWatch::default();
+        assert!(!progress_only.observe(Some(0.0), None, None));
+        assert!(!progress_only.observe(Some(1.5), None, None));
+        assert!(progress_only.observe(Some(3.0), None, None));
+
+        // 到点下标前进也算（多目标段到达了下一个目标）；0 不算，见 [`MotionWatch`]
+        let mut by_index = MotionWatch::default();
+        assert!(!by_index.observe(Some(0.0), Some(0.0), Some(-1)));
+        assert!(!by_index.observe(Some(0.0), Some(0.0), Some(0)));
+        assert!(by_index.observe(Some(0.0), Some(0.0), Some(1)));
+    }
+
     /// 断链后旧 `client` 永久死掉：runner 必须立刻失败，
     /// 不能等满 `180 s/点` 的预算才误报「巡检任务超时」
     /// （2026-11-27 `TK-1127-22`：17:14:03 遥控器抢权断链，17:18:46 判超时，狗 17:22:23 还在跑）
@@ -3352,6 +3747,143 @@ mod tests {
             log.iter().filter(|event| *event == "5000:4").count(),
             1,
             "踢一下就够，不该重新下发任务：{log:?}"
+        );
+    }
+
+    /// 导航段「受理了但没驱动底盘」：补一次「暂停 → 继续」把狗踢起来，这一段应当正常跑完。
+    ///
+    /// 现场 2026-12-03 `TK-1203-30` 第 10 点：本体给了 task_id、5009 一路
+    /// `lifecycle=running stage=navigation.navigating`，狗在 P9 上一厘米没动（本体停在
+    /// `remote` 模式、`ctrl_source=1`），老逻辑只能干等到 180 s 报一句「导航任务超时」。
+    #[tokio::test]
+    async fn navigation_segment_nudges_when_the_body_never_moves() {
+        let (host, events) = crate::body::mock_body::start_stalled_navigation(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        // 1315 的 1Hz 推送要一会儿才到，先把控制源写成现场那个值（APP 占着控制权）
+        runner.set_state(robot_state_with(1, 12.4).await).await;
+        // 把看门狗窗口缩到用例尺度（现场默认 60s / 150s）
+        runner
+            .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(10))
+            .await;
+
+        let plan = plan("原地待命");
+        let entry = point("A", 0.0);
+        let target = point("B", 80.8);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        )
+        .await
+        .expect("看门狗应该把卡住的段踢起来，而不是干等到段预算");
+        assert!(
+            outcome.is_ok(),
+            "补一次暂停/恢复后本体真的起步，这一段应当成功: {outcome:?}"
+        );
+
+        let log = events.lock().await.clone();
+        let pause = log
+            .iter()
+            .position(|event| event == "5004")
+            .unwrap_or_else(|| panic!("底盘没动必须自动补一次暂停（5004）：{log:?}"));
+        assert!(
+            log.iter().skip(pause + 1).any(|event| event == "5006"),
+            "暂停之后必须补恢复（5006），否则本体一直停在暂停态：{log:?}"
+        );
+        // 只踢一次：跑起来之后不许再反复暂停/恢复（会打断段内作业）
+        assert_eq!(
+            log.iter().filter(|event| *event == "5004").count(),
+            1,
+            "看门狗只该踢一次：{log:?}"
+        );
+    }
+
+    /// 补过「暂停 / 恢复」还是不动：结论必须是「没驱动底盘 + 谁占着控制权」，
+    /// 而不是一句看不出原因的「导航任务超时」。
+    #[tokio::test]
+    async fn navigation_segment_reports_no_drive_instead_of_a_bare_timeout() {
+        let (host, _events) = crate::body::mock_body::start_never_moving_navigation(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        runner.set_state(robot_state_with(1, 12.4).await).await;
+        runner
+            .set_start_watchdog(Duration::from_millis(300), Duration::from_millis(1200))
+            .await;
+
+        let plan = plan("原地待命");
+        let entry = point("A", 0.0);
+        let target = point("B", 80.8);
+        let error = tokio::time::timeout(
+            Duration::from_secs(20),
+            runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        )
+        .await
+        .expect("看门狗必须给结论，而不是干等到段预算")
+        .expect_err("本体一直不动，这一段必须失败");
+        assert!(
+            error.contains("没驱动底盘"),
+            "文案要说清是底盘没被驱动，而不是「超时」: {error}"
+        );
+        assert!(
+            error.contains("ctrl_source=1"),
+            "要写清是谁占着控制权（现场是 APP / 平板）: {error}"
+        );
+        assert!(
+            error.contains("progress="),
+            "要带上本体自己报的进度，便于对日志: {error}"
+        );
+        assert!(
+            !error.contains("导航任务超时"),
+            "已经能判定「没动」了，不许再报成「超时」: {error}"
+        );
+    }
+
+    /// 本体自己在跑任务时（`ctrl_source = 3`）不许乱判：那类固件的 `progress` 可能是
+    /// 「到点数」口径（一段一个目标时永远是 0），拿它判死会把健康任务错杀。
+    #[tokio::test]
+    async fn navigation_segment_owned_by_the_body_is_never_nudged() {
+        let (host, events) =
+            crate::body::mock_body::start_with_log(0, Duration::from_millis(50), vec![], true)
+                .await
+                .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        runner.set_state(robot_state_with(3, 12.4).await).await;
+        runner
+            .set_start_watchdog(Duration::from_millis(10), Duration::from_millis(200))
+            .await;
+
+        let plan = plan("原地待命");
+        let entry = point("A", 0.0);
+        let target = point("B", 80.8);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        )
+        .await
+        .expect("段执行不该挂住");
+        assert!(outcome.is_ok(), "健康的一段必须跑完: {outcome:?}");
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "5004" || event == "5006"),
+            "控制权在本体的任务里时不许插暂停/恢复：{log:?}"
         );
     }
 

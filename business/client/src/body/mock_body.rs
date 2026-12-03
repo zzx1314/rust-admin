@@ -52,6 +52,12 @@ const MAP_ROOT: &str = "/ota/alg_data/map";
 const DEFAULT_MAP_DIR: &str = "2026_11_10_16_15_06";
 /// 5009 快照间隔（真机 500ms）
 const SNAPSHOT_INTERVAL: Duration = Duration::from_millis(500);
+/// 假本体「跑起来」时每个快照节拍涨的里程（米）：1 m/s。
+///
+/// 真机跑任务时 1315 的 `mile_data` 是连续涨的，导航段的「受理了但没驱动底盘」
+/// 看门狗就是拿它 / `progress` 当判据（见 `crate::zhpro::route::MotionWatch`）——
+/// 假本体不涨的话，联调里健康任务也会被判「没动」。
+const MOCK_METERS_PER_TICK: f64 = 0.5;
 /// 1315 状态间隔（真机 1Hz）
 const STATUS_INTERVAL_TICKS: u32 = 2;
 
@@ -127,6 +133,22 @@ pub async fn start_with_log(
     start_with_options(port, step, map_dirs, route_exist, MockOptions::default()).await
 }
 
+/// 导航任务（`5000 kind=2`）受理后的行为：用来回归导航段的「受理了但没驱动底盘」看门狗。
+///
+/// 真机 2026-12-03 `TK-1203-30` 现场：本体给了 `task_id`、5009 一路
+/// `lifecycle=running stage=navigation.navigating`，底盘一厘米没动（控制权在 APP 手里）。
+/// 假本体照着把这个状态复刻出来。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StallNavigation {
+    /// 正常驱动（默认）
+    #[default]
+    Normal,
+    /// 受理后不动，收到 `5006`（恢复）才真正起步 —— 验证自动补「暂停 → 继续」
+    UntilNudge,
+    /// 永远不动（`5006` 也不动）—— 验证给出「没驱动底盘」的结论而不是笼统的「超时」
+    Forever,
+}
+
 /// 假本体的可调行为（默认全部关着 = 真机的正常行为）。
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MockOptions {
@@ -137,6 +159,15 @@ pub struct MockOptions {
     /// 这就是现场 2026-12 的症状：「定位已经收敛、手柄也能看到任务地图，狗就是不动、
     /// 尾巴灯停在普通遥控色（蓝）」，人工点一次「暂停 → 继续」立刻变绿运动。
     pub stall_patrol: bool,
+    /// 导航任务 `5000 kind=2` 受理后**不驱动底盘**（见 [`StallNavigation`]）。
+    ///
+    /// 与巡检不同，这个状态在 5009 里与健康任务**长得一样**
+    /// （`lifecycle=running` + `navigation.navigating`），只能靠 `progress` / 里程
+    /// 判断「到底有没有在走」。
+    pub stall_navigation: StallNavigation,
+    /// 1315 `ctrl_source`：0 未知 / 1 APP / 2 SDK / 3 本体内部任务。
+    /// `None` = 假本体原来的 `2`（SDK）。
+    pub ctrl_source: Option<i64>,
     /// 开头 N 次巡检 `5000 kind=4` 直接回 `13897 capability busy`（不看本体有没有
     /// 任务），用来回归「能力忙重试时不许把刚收敛的定位重置掉」。
     pub busy_patrol_creates: u32,
@@ -159,6 +190,55 @@ pub async fn start_stalled_patrol(
         route_exist,
         MockOptions {
             stall_patrol: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：**导航任务受理后不驱动底盘**，收到 `5006` 恢复才起步，`ctrl_source=1`
+/// （APP / 平板占着控制权，与 2026-12-03 `TK-1203-30` 现场一致）。
+///
+/// 用来回归导航段的「受理了但没驱动底盘」看门狗会自动补一次「暂停 → 继续」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_stalled_navigation(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::UntilNudge,
+            ctrl_source: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：导航任务受理后**永远不动**（`5006` 也不动），`ctrl_source=1`。
+///
+/// 用来回归「补过还是不动 → 给出『没驱动底盘』的结论，而不是笼统的『超时』」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_never_moving_navigation(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::Forever,
+            ctrl_source: Some(1),
             ..Default::default()
         },
     )
@@ -208,6 +288,8 @@ async fn start_with_options(
         map_dirs,
         route_exist,
         options.stall_patrol,
+        options.stall_navigation,
+        options.ctrl_source.unwrap_or(2),
         options.busy_patrol_creates,
     )));
     let client_seq = Arc::new(AtomicU64::new(1));
@@ -319,6 +401,8 @@ struct MockState {
     /// 「巡检受理了但不动底盘」模式（见 [`MockOptions::stall_patrol`]），
     /// 收到 `5006` 后自动关掉（同一条链路上的后续任务按正常行为跑）。
     stall_patrol: bool,
+    /// 导航任务「受理了但不动底盘」模式（见 [`StallNavigation`]）。
+    stall_navigation: StallNavigation,
     /// 还要拒绝几次巡检 `5000 kind=4`（见 [`MockOptions::busy_patrol_creates`]）。
     busy_patrol_left: u32,
 }
@@ -336,6 +420,8 @@ impl MockState {
         map_dirs: Vec<String>,
         route_exist: bool,
         stall_patrol: bool,
+        stall_navigation: StallNavigation,
+        ctrl_source: i64,
         busy_patrol_creates: u32,
     ) -> Self {
         Self {
@@ -346,7 +432,7 @@ impl MockState {
             terminals: VecDeque::new(),
             loc_status: 100,
             mode: "remote".to_string(),
-            ctrl_source: 2,
+            ctrl_source,
             owner: None,
             map_dirs,
             paths: std::collections::HashMap::new(),
@@ -356,6 +442,7 @@ impl MockState {
             odometer: 12.4,
             pose: (0.0, 0.0),
             stall_patrol,
+            stall_navigation,
             busy_patrol_left: busy_patrol_creates,
         }
     }
@@ -391,6 +478,8 @@ impl MockState {
         }
         if now < ends_at {
             task.progress = (task.index as f64 / goals as f64 * 100.0).min(99.0);
+            // 真的在跑：里程（1315 `mile_data`）跟着涨，客户端的「到底动没动」看门狗据此放行
+            self.odometer += MOCK_METERS_PER_TICK;
             return;
         }
         task.lifecycle = "success".to_string();
@@ -874,9 +963,13 @@ async fn run_control<S>(
                     };
                     let goal_step = guard.step;
                     let started_at = tokio::time::Instant::now();
-                    // 「受理了但不动底盘」模式：只针对巡检（kind=4），任务永远不自己结束，
-                    // 等 `5006` 恢复才真正起步。
-                    let stalled = kind == 4 && guard.stall_patrol;
+                    // 「受理了但不动底盘」模式：巡检停在 `lifecycle=pending`，导航段
+                    // 则与健康任务**长得一样**（`lifecycle=running` + `navigating`），
+                    // 只是永远不会推进（`ends_at = None`）。
+                    let stalled_patrol = kind == 4 && guard.stall_patrol;
+                    let stalled_navigation =
+                        kind == 2 && guard.stall_navigation != StallNavigation::Normal;
+                    let stalled = stalled_patrol || stalled_navigation;
                     let ends_at = if kind == 1 || stalled {
                         None
                     } else {
@@ -887,8 +980,8 @@ async fn run_control<S>(
                         name,
                         task_type,
                         kind,
-                        lifecycle: if stalled { "pending" } else { "running" }.to_string(),
-                        stage: if stalled {
+                        lifecycle: if stalled_patrol { "pending" } else { "running" }.to_string(),
+                        stage: if stalled_patrol {
                             "patrol.preparing".to_string()
                         } else {
                             stage.to_string()
@@ -955,28 +1048,36 @@ async fn run_control<S>(
             }
             T_TASK_RESUME => {
                 let step = guard.step;
+                let nav_stall = guard.stall_navigation;
                 let mut unstalled = false;
                 if let Some(task) = guard.current.as_mut() {
-                    // `lifecycle=pending` = 「受理了但一直没驱动底盘」（见
+                    // `lifecycle=pending` = 「巡检受理了但一直没驱动底盘」（见
                     // [`MockOptions::stall_patrol`]）：恢复才真正起步 —— 现场「点暂停 →
                     // 继续」立刻变绿运动就是这个语义。
-                    let stalled = task.lifecycle == "pending";
+                    let was_pending = task.lifecycle == "pending";
+                    // 导航段的「受理了但不动」：`lifecycle` 本来就是 running、阶段也是
+                    // `navigation.navigating`，只是 `ends_at` 为 None、从来不推进。
+                    // 补一次暂停 / 恢复就真的起步（与现场人工操作效果一致）。
+                    let nav_never_moved = task.kind == 2
+                        && task.ends_at.is_none()
+                        && nav_stall == StallNavigation::UntilNudge;
                     task.lifecycle = "running".to_string();
-                    task.stage = if stalled && task.kind == 4 {
+                    task.stage = if was_pending && task.kind == 4 {
                         "patrol.navigating".to_string()
                     } else {
                         "navigation.navigating".to_string()
                     };
-                    if stalled {
+                    if was_pending || nav_never_moved {
                         unstalled = true;
                         task.started_at = tokio::time::Instant::now();
                         task.ends_at = Some(task.started_at + task.goal_step * task.total as u32);
-                    } else {
+                    } else if task.kind != 2 || nav_stall != StallNavigation::Forever {
                         task.ends_at = Some(tokio::time::Instant::now() + step);
                     }
                 }
                 if unstalled {
                     guard.stall_patrol = false;
+                    guard.stall_navigation = StallNavigation::Normal;
                 }
                 let _ = tx.send(ok_ack(T_TASK_RESUME, msg_id)).await;
             }
@@ -1070,6 +1171,8 @@ mod tests {
             vec![DEFAULT_MAP_DIR.to_string()],
             true,
             false,
+            StallNavigation::Normal,
+            2,
             0,
         )
     }
