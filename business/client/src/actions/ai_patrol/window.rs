@@ -353,11 +353,28 @@ impl AiPatrol {
                                 // 这一类的检出（含已挂起的）都用它自己的图。
                                 // 每帧 `detect` 事件也可能带（航段窗口里第二类命中是在窗口
                                 // 中间才落盘的），别只看 `plan_hit`。
-                                let mut learned = false;
+                                let mut fresh: Vec<String> = Vec::new();
                                 for (label, found) in event_label_evidence(&event).await {
-                                    learned |= label_evidence.insert(label, found).is_none();
+                                    if label_evidence.insert(label.clone(), found).is_none() {
+                                        fresh.push(label);
+                                    }
                                 }
-                                if learned {
+                                // 卡片已经发出去、当时没图（8s 兜底发的那条）：图一到就
+                                // **当场**补一条 `ai_evidence`，别等窗口收尾——航段窗口能开
+                                // 几十分钟，等到收尾群里就是「信息…（很久）…图片」。
+                                for label in &fresh {
+                                    if !missing.iter().any(|queued| queued == label) {
+                                        continue;
+                                    }
+                                    if let Some((path, image)) = label_evidence.get(label) {
+                                        debug!(
+                                            "航点 AI 识别：卡片已发、{label} 的图到了，单独补一张证据图（{path}）"
+                                        );
+                                        send_evidence(out_tx, start, Some(label), path, image).await;
+                                    }
+                                    missing.retain(|queued| queued.as_str() != label.as_str());
+                                }
+                                if !fresh.is_empty() {
                                     // 挂起的检出等到自己那张图了：立刻补发（不用等到 8s 兜底）
                                     let ready: Vec<usize> = pending
                                         .iter()

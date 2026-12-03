@@ -368,9 +368,11 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
      三条清理全跳过、目录原样留着（默认关，排查完记得手动清）；
      点目录里的 `<cam>_<时间戳>.jpg` 是**整帧图**（取采样窗口里框最多的那一帧，数量
      结论告警用它）；**按类别各一张**的在 `pt<航点下标>/labels/<类别>_<时间戳>.jpg`
-     （`_plan_write_labels`，只画该类的框；只检出 1 个类别时不写）：一个航点同时检出车和垃圾桶时，两条告警
+     （`_track_label_evidence` / `_plan_write_labels`，只画该类的框；`exist` 任务
+     **第一次命中就落盘**，不等 3 帧采样，`count` 任务不写）：一个航点同时检出车和垃圾桶时，两条告警
      必须各带各的图，不能让「检出 trash_bin」配一张只有车的画面（2026-11-30
-     现场 AL-1673 / AL-1674）。路径随 `plan_hit.evidence_by_label` 下发，客户端
+     现场 AL-1673 / AL-1674）。路径随 `evidence_by_label` 下发（`plan_hit` 与之后每帧
+     `detect` 事件都带，见下面的航段窗口那条），客户端
      `ai_patrol` 按类别取图；**文件名前缀口径在两边各一份**（板端 `_safe_label` /
      客户端 `safe_label`），改一边要同步改另一边；
      ⚠️ **航段窗口里 `plan_hit` 只写一次**（写完 `plan["done"]` 置真），航段却能开

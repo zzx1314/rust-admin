@@ -122,11 +122,18 @@ def main():
               all(os.path.isfile(os.path.join(hit["dir"], n))
                   for n in (os.path.basename(hit["evidence"]), "result.json")),
               hit["dir"])
-        # 只检出 1 个类别时整帧图就是它自己的图：不另外写 labels/（省一次 ffmpeg）
-        check("单个类别：不写 labels/",
-              not (hit.get("evidence_by_label") or {})
-              and not os.path.isdir(os.path.join(hit["dir"], "labels")),
-              str(hit.get("evidence_by_label")))
+        # 单个类别也各写一张：**第一次出现就落盘**，客户端不等 `plan_hit` 就能带图发卡片
+        # （等 3 帧采样的话，航段上只露一两帧的目标要等窗口收尾，群里就成了
+        #  「信息、信息、图片、图片」，2026-12-03 AL-1717 / AL-1718）
+        by_label = hit.get("evidence_by_label") or {}
+        check("单个类别：也写 labels/（第一次出现就落盘）",
+              set(by_label) == {"extinguisher"},
+              str(sorted(by_label)))
+        check("单个类别：图落盘且只画自己那一类",
+              all(os.path.isfile(p) for p in by_label.values())
+              and all(os.path.basename(os.path.dirname(p)) == "labels"
+                      for p in by_label.values()),
+              str(by_label))
 
     # ---- 任务类型 2：数量一致 ----
     manager.set_plan("SELFTEST-PLAN", 1, 3, "count")
@@ -232,16 +239,21 @@ def main():
     # trash_bin——那时 `_plan_frame` 直接返回，整个窗口只剩第一类那张整帧图，
     # 群里两条告警内容不同、图一模一样。
     manager.set_plan("SELFTEST-LEG-LABELS", 0, None, "exist")
-    _sample(manager, "dogcam", 1, events)          # 灭火器：结论帧（整帧图）
+    # 第一帧就落一张：客户端不必等 `plan_hit`（3 帧采样）才拿到图
+    _run_boxes(manager, "dogcam", [_box(0)], {"extinguisher": 1})
+    first = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段窗口：第一次命中就落一张图（不等 3 帧采样）",
+          set(first) == {"extinguisher"}, str(sorted(first)))
+    for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE) - 1):
+        _run_boxes(manager, "dogcam", [_box(0)], {"extinguisher": 1})
     leg = manager.plan or {}
     check("航段窗口：结论写完 done=True", bool(leg.get("done")))
-    check("航段窗口：单个类别先不写 labels/", not leg.get("evidence_paths"),
+    check("航段窗口：整帧图那类不再重复写 labels/", len(leg.get("evidence_paths") or {}) == 1,
           str(leg.get("evidence_paths")))
-    for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE)):
-        _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
+    _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
     paths = dict((manager.plan or {}).get("evidence_paths") or {})
-    check("航段窗口：后出现的类别有自己的证据图", set(paths) == {"trash_bin"},
-          str(sorted(paths)))
+    check("航段窗口：后出现的类别也有自己的证据图",
+          set(paths) == {"extinguisher", "trash_bin"}, str(sorted(paths)))
     check("航段窗口：落在 labels/ 子目录",
           all(os.path.basename(os.path.dirname(p)) == "labels" for p in paths.values()),
           str(paths))
@@ -249,7 +261,7 @@ def main():
     for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE)):
         _run_boxes(manager, "dogcam", [boxes_of("trash_bin")], {"trash_bin": 1})
     check("航段窗口：同一类别只写一次",
-          len(dict((manager.plan or {}).get("evidence_paths") or {})) == 1,
+          len(dict((manager.plan or {}).get("evidence_paths") or {})) == 2,
           str((manager.plan or {}).get("evidence_paths")))
 
     # ---- 任务类型 2：数量不一致 ----

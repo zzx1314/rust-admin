@@ -318,27 +318,36 @@ def _track_label_best(st, cam, record):
         }
 
 
-def _track_label_evidence(plan, cam, record, need):
+def _track_label_evidence(plan, record):
     """按类别各收一份证据图（每个类别一张、只画它自己的框），返回待落盘的 `[(类别, 该帧)]`。
 
-    为什么要独立于数量结论（`plan["done"]`）：`_plan_write` 是「命中后连采几帧就把
-    本窗口的结论写完」，此后 `_plan_frame` 直接返回——而**航段窗口能开几十分钟**
-    （起步开、到达下一个航点才收），第一类命中（灭火器）就把整个窗口的证据图定死，
-    后面命中的另一类（垃圾桶）只能共用那一张：群里两条告警内容不同、图一模一样
-    （2026-12-03 现场 AL-1715 / AL-1716，导航模式航段 1→2）。
+    两条现场教训，缺一个群里就变成「信息、信息、图片、图片」：
+
+    1. **不受数量结论的「只写一次」限制**：`_plan_write` 是「命中后连采几帧就把本窗口
+       的结论写完」（`plan["done"]`），此后 `_plan_frame` 直接返回；而**航段窗口能开几
+       十分钟**（起步开、到下一个航点才收），第一类命中（灭火器）就把整个窗口的证据图
+       定死，后面命中的另一类（垃圾桶）只能共用那一张（2026-12-03 AL-1715 / AL-1716）。
+    2. **第一次出现就落一张，不等「连采 3 帧」**：3 帧采样是给数量结论用的（单帧少画一
+       个框会误报「数量不一致」），证据图不需要 —— 它只要「当时到底拍到了什么」。航段上
+       目标常常只露一两帧，等 3 帧就等不到：`plan_hit` 要到窗口收尾 `_plan_flush` 才有，
+       客户端 8s 兜底只能先发卡片，图几十秒后才补（2026-12-03 AL-1717 / AL-1718，航段
+       2→3：卡片 11:03:25、图 11:03:43）。
 
     与整帧图的关系：`plan_hit` 那一帧里出现的类别已经由整帧图覆盖（`evidence_labels`，
-    客户端按 `plan_hit.counts` 判断「这张图上有没有它」），`labels/` 里已经有文件的
-    类别也不重复写；这里只补「之后新出现的类别」，一个类别一个窗口只写一次。
-    写盘失败 / 画框失败只丢这一类（调用方会在 `_plan_write_label` 里撤销登记），
-    客户端退回整帧图，告警本身照发。
+    客户端按 `plan_hit.counts` 判断「这张图上有没有它」），所以这里写过的类别不再重复写。
+    数量任务（`check_type=count`）的检出**不推群**（只有「数量不一致」那条结论要证据图，
+    用的是整帧图），所以不为它逐类跑 ffmpeg。
+
+    写盘失败 / 画框失败只丢这一类（`_plan_write_label` 会撤销登记），客户端退回整帧图，
+    告警本身照发。
     """
     out = []
+    if plan.get("check_type") == CHECK_COUNT:
+        return out
     covered = plan.setdefault("evidence_labels", set())
-    # 本窗口已经处理过的类别（写入成功与否都算）：一个类别只采样一轮、只写一张，
-    # 写失败就交给下一个窗口（否则每帧都会重试一次画框）
+    # 本窗口已经写过的类别（成功与否都算）：一个类别只写一张，写失败交给下一个窗口
+    # （否则每帧都会重试一次画框）
     tracked = plan.setdefault("labels_tracked", set())
-    state = plan.setdefault("label_sampling", {})
     boxes = record.get("boxes") or []
     for label, count in (record.get("counts") or {}).items():
         try:
@@ -350,29 +359,13 @@ def _track_label_evidence(plan, cam, record, need):
         own = [b for b in boxes if b.get("label") == label]
         if not own:
             continue
-        frame = {
+        tracked.add(label)
+        out.append((label, {
             "count": count,
             "boxes": own,
             "jpg": record.get("jpg") or b"",
             "frame": dict(record.get("frame") or {}),
-        }
-        st = state.get(label)
-        if st is None:
-            st = {"cam": cam, "left": need - 1, "best": frame}
-            state[label] = st
-        elif st["cam"] != cam:
-            # 另一路的命中先进来了：以先命中的那一路为准（同 `_plan_frame` 的采样）
-            continue
-        else:
-            # 同类框数最多的一帧；并列时留先出现的那帧（更接近「刚看到它」的画面）
-            if count > st["best"]["count"]:
-                st["best"] = frame
-            st["left"] -= 1
-        if st["left"] > 0:
-            continue
-        state.pop(label, None)
-        tracked.add(label)
-        out.append((label, st["best"]))
+        }))
     return out
 
 
@@ -993,8 +986,6 @@ class DetectManager:
             # 本窗口已经按类别采样过的（成功与否都算）：一个类别只写一次，见
             # `_track_label_evidence`
             "labels_tracked": set(),
-            # 类别 → 采样态：`{类别: {"cam", "left", "best"}}`，见 `_track_label_evidence`
-            "label_sampling": {},
             # 类别 → `labels/<类别>_<时间戳>.jpg`：随每帧 `detect` 事件的
             # `evidence_by_label` 下发，客户端按类别取图
             "evidence_paths": {},
@@ -1034,7 +1025,7 @@ class DetectManager:
                 "total": total,
                 "frame": dict(frame or {}),
             }
-            label_items = _track_label_evidence(plan, cam, record, need)
+            label_items = _track_label_evidence(plan, record)
             if not plan["done"]:
                 st = plan["sampling"]
                 if st is None:
@@ -1219,7 +1210,12 @@ class DetectManager:
             evidence_error = "画框存证失败: %s" % e
         # 按类别各写一份（只画这一类的框）：群里「检出 X」「检出 Y」两条告警各带各的图。
         # 失败只丢那一类（客户端退回上面那张整帧图），不影响告警。
-        label_evidence = self._plan_write_labels(st, out_dir)
+        # 按类别第一次出现时就写过的那几类（`labels/` 里已有文件）不再重复画，
+        # 但路径要随 `plan_hit` 一起带上：客户端按 `evidence_by_label` 取图。
+        label_evidence = {
+            **dict(plan.get("evidence_paths") or {}),
+            **self._plan_write_labels(st, out_dir, skip=plan.get("evidence_labels") or set()),
+        }
         # 这一帧上画着的类别（`best_counts`）由整帧图覆盖，`labels/` 里已经有文件的
         # 类别也算「有自己的图」：之后新出现的类别才由按类别采样补（`_plan_frame`）。
         with self._lock:
@@ -1308,7 +1304,7 @@ class DetectManager:
             plan.setdefault("evidence_labels", set()).add(label)
         return path
 
-    def _plan_write_labels(self, st, out_dir):
+    def _plan_write_labels(self, st, out_dir, skip=()):
         """按类别写 `pt<n>/labels/<类别>_<时间戳>.jpg`，返回 `{类别: 路径}`。
 
         为什么要放 `labels/` 子目录：设备客户端「拿不到 `plan_hit` 的路径时扫点目录
@@ -1317,13 +1313,14 @@ class DetectManager:
         改文件名格式要同步改它。
 
         写盘 / 画框失败只丢这一类（返回里没有它）：告警本身照发，客户端退回整帧图。
-        只检出**一个类别**时不写：整帧图就是这一类自己的图，能省一次 ffmpeg。
+        `skip` = `_track_label_evidence` 已经写过的那几类（第一次出现就落盘了），不重复画。
         """
         out = {}
-        by_label = st.get("best_by_label") or {}
-        # 只有一个类别时整帧图就是它自己的图（同一个类别、同一帧取最大），
-        # 不用多跑一次 ffmpeg、多存一份：客户端拿不到 `evidence_by_label` 会退整帧图。
-        if len(by_label) <= 1:
+        by_label = {
+            label: item for label, item in (st.get("best_by_label") or {}).items()
+            if label not in skip
+        }
+        if not by_label:
             return out
         label_dir = os.path.join(out_dir, "labels")
         try:

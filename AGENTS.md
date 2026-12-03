@@ -1223,9 +1223,10 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 ⚠️ **证据图按类别各一张**（2026-11-30 现场 AL-1673 / AL-1674：同一航点「检出 car」和
 「检出 trash_bin」两条消息内容不同、图却一模一样）。板端一个航点写两种：
 `pt<n>/<cam>_<时间戳>.jpg` 是**整帧图**（取采样窗口里框最多的那一帧，数量结论告警用它），
-`pt<n>/labels/<类别>_<时间戳>.jpg` 是**每类各一张、只画该类的框**（只检出 1 个类别时
-不写这份，整帧图就是它的图），路径随
-`plan_hit.evidence_by_label` 下发，客户端按类别取（`plan_hit_label_evidence` /
+`pt<n>/labels/<类别>_<时间戳>.jpg` 是**每类各一张、只画该类的框**（`exist` 任务
+**第一次命中就落盘**，不等「连采 3 帧」——3 帧是给数量结论用的；`count` 任务不写，
+它的检出本来就不推群），路径随 `evidence_by_label` 下发（`plan_hit` 与之后每帧
+`detect` 事件都带），客户端按类别取（`event_label_evidence` /
 `AiPatrol::label_evidence`），这一类没有才退整帧图。老板端没这个字段 → 退回整帧图
 （升级客户端不丢图）。文件名前缀口径在板端 `detect.py::_safe_label` 与客户端
 `safe_label` 各一份，**改一边要同步改另一边**；回归
@@ -1233,6 +1234,13 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 `old_board_without_label_evidence_falls_back_to_the_frame` /
 `late_evidence_is_filled_per_label_when_the_window_closes`。
+⚠️ **「信息 + 图片」要贴着发：卡片先发、图几十秒后才补，群里就读成「信息、信息、图片、图片」**
+（2026-12-03 现场 AL-1717 / AL-1718，航段 2→3：卡片 11:03:25、图 11:03:43）。所以两条都
+不能退回去：① 板端按类别**第一次出现就写图**（等 3 帧采样时，航段上只露一两帧的目标
+要等窗口收尾 `_plan_flush` 才有图，客户端 8s 兜底只能先发卡片）；② 客户端拿到某一类自己
+的图、而它的卡片已经发出去（`Leftover.missing`）时，**当场**补一条 `ai_evidence`，不等窗口
+收尾（航段窗口能开几十分钟）。回归
+`client ai_patrol::agent_flow::late_label_frame_is_pushed_as_soon_as_it_lands`。
 ⚠️ **航段窗口里 `plan_hit` 只写一次，后面命中的类别要各自补一张**（2026-12-03 现场
 AL-1715 / AL-1716，导航模式「航段 1→2」：先检出 `fire_extinguisher` 0.81、3s 后检出
 `trash_bin` 0.79，两条企业微信的图一模一样）。根因是 `_plan_write` 打完结论就把

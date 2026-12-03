@@ -468,9 +468,9 @@ notify::evidence_image()（校验）→ Notice.image
 
 - **图按类别分，不能让两类共用一张**：板端一个航点写两种图 —— `pt<n>/<cam>_<时间戳>.jpg`
   是框最多的那一帧（数量结论告警用它），`pt<n>/labels/<类别>_<时间戳>.jpg` 是
-  **每个类别各一张、只画该类的框**（只检出 1 个类别时不写，整帧图就是它的图），
-  路径随 `plan_hit.evidence_by_label` 下发，客户端
-  `plan_hit_label_evidence()` / `label_evidence()` 按类别取。为什么必须分：同一航点
+  **每个类别各一张、只画该类的框**（`exist` 任务第一次命中就落盘，不等 3 帧采样；
+  `count` 任务的检出不推群，不写），路径随 `evidence_by_label` 下发（`plan_hit` 与之后
+  每帧 `detect` 事件都带），客户端 `event_label_evidence()` / `label_evidence()` 按类别取。为什么必须分：同一航点
   同时检出车和垃圾桶时，整帧图往往只有其中一类的框，2026-11-30 现场 AL-1673（car）
   与 AL-1674（trash_bin）两条消息内容不同、图一模一样，看图的人根本分不清哪条是哪条。
   老版本板端没有这个字段 → 空表，客户端退回整帧图（行为与以前一致，升级客户端不丢图）。

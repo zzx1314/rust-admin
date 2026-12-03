@@ -983,6 +983,101 @@ async fn later_label_without_its_own_frame_is_not_given_the_first_one() {
     );
 }
 
+/// 卡片已经发出去（当时没有图），后来才拿到这一类自己的图：**当场**补一条 `ai_evidence`，
+/// 不等窗口收尾。
+///
+/// 为什么：航段窗口能开几十分钟，等到收尾才补图，群里就是「信息 …（几十秒）… 图片」；
+/// 连发两条检出时还会变成「信息、信息、图片、图片」（2026-12-03 现场 AL-1717 / AL-1718，
+/// 航段 2→3：卡片 11:03:25、图 11:03:43）。
+#[tokio::test]
+async fn late_label_frame_is_pushed_as_soon_as_it_lands() {
+    let root = temp_jobs_dir("labels-late-push");
+    let point_dir = root.join("TK-1").join("pt0");
+    let labels_dir = point_dir.join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let own = labels_dir.join("extinguisher_20261203_110325.jpg");
+    let bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x21];
+    std::fs::write(&own, bytes).expect("写按类别证据图失败");
+
+    // 第一段：检出 + `plan_hit`，但整帧图读不到 → 卡片先发（没图），记事为「缺图」
+    let head = format!(
+        "data: {}\n\ndata: {}\n\n",
+        detect_event("extinguisher", 0.92),
+        json!({
+            "type": "plan_hit",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "found": true,
+            "found_count": 1,
+            "counts": {"extinguisher": 1},
+            "count_alert": false,
+            "evidence": "/nonexistent/board/detect_jobs/TK-1/pt0/dogcam_1.jpg",
+        }),
+    );
+    // 第二段：窗口中间板端才把这一类自己的图写下来（挂在 detect 事件上）
+    let tail = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "detect",
+            "cam": "dogcam",
+            "task": "firextinguisher",
+            "boxes": [{"label": "extinguisher", "zh": "灭火器", "conf": 0.92}],
+            "evidence_by_label": {"extinguisher": own.to_string_lossy().to_string()},
+        })
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls, head, Some((Duration::from_millis(300), tail)), None).await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    ai.start(&tx, exist_start_payload_secs(5)).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(15)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 1, "只报一条检出: {messages:?}");
+    assert!(
+        detects[0]["evidenceImage"].as_str().is_none(),
+        "这张卡片发的时候确实没有图: {}",
+        detects[0]
+    );
+    let evidence: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_evidence")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(evidence.len(), 1, "图到了要单独补一条: {messages:?}");
+    assert_eq!(
+        evidence[0]["label"], "extinguisher",
+        "补图要带类别（平台据此挂到对应那条告警）: {}",
+        evidence[0]
+    );
+    let end = messages
+        .iter()
+        .position(|(kind, _)| kind == "ai_end")
+        .expect("缺 ai_end");
+    let pushed = messages
+        .iter()
+        .position(|(kind, _)| kind == "ai_evidence")
+        .expect("缺 ai_evidence");
+    assert!(
+        pushed < end,
+        "补图要在窗口内发出去（不能等收尾）: {messages:?}"
+    );
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(evidence[0]["evidenceImage"].as_str().expect("要带图字节"))
+        .expect("证据图应是合法 base64");
+    assert_eq!(decoded, bytes, "补出去的必须是这一类自己的图");
+}
+
 /// 老板端（没有 `plan_hit.evidence_by_label`）：退回整帧图，不能因为升级客户端就丢图。
 #[tokio::test]
 async fn old_board_without_label_evidence_falls_back_to_the_frame() {
