@@ -13,6 +13,7 @@
 #   sudo systemctl daemon-reload && sudo systemctl enable --now site-console
 #
 # 访问：http://<内网机IP>:8080  （与云端同一个后台，多了实时视频与 AI）
+# 首次要先用浏览器打开 https://39.107.55.13:3443 接受自签证书，否则页面里的 fetch 全部失败
 Description=Site console front door (serves RoboDog console on the site LAN)
 After=network-online.target
 Wants=network-online.target
@@ -21,8 +22,8 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/site-console
 Environment=CONSOLE_DIR=/opt/site-console/web
-# 业务平台（云端）；页面据此拼 REST/SSE 与设备视频 WS 地址
-Environment=CONSOLE_API_BASE=http://39.107.55.13:3008/api
+# 业务平台（云端 https 3443；公网明文 3008 已关闭）；页面据此拼 REST/SSE 与设备视频 WS 地址
+Environment=CONSOLE_API_BASE=https://39.107.55.13:3443/api
 Environment=CONSOLE_PORT=8080
 ExecStart=/usr/bin/python3 /opt/site-console/serve.py
 Restart=always

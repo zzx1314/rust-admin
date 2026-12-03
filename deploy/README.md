@@ -8,6 +8,7 @@
 | 现场设备 | `root@192.168.41.246` · `/opt/robodog/client` | 设备客户端 `robodog-device-client`（aarch64，systemd） | `business/client/deploy/build-aarch64.sh` + `scp` |
 | 现场设备（第二台） | `root@192.168.41.236` · `/opt/robodog/client` | 与上面同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3002` | 同上；`deploy/backpack-236-frpc/` |
 | 现场设备（第三台） | `root@192.168.41.249` · `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3005` | 同上；部署记录 [`backpack-249.md`](backpack-249.md)、[`backpack-249-frpc/`](backpack-249-frpc/) |
+| 现场设备（第四台） | `root@192.168.40.170` · `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3002`（与 `.236` 同端口，见 README） | 同上；部署记录 [`backpack-170.md`](backpack-170.md)、[`backpack-170-frpc/`](backpack-170-frpc/) |
 | 开发机 | 本机（`192.168.41.227`） | 中台 3000 / 业务平台 3100 / 前端 5198 · 5273 | `backend/run.sh`、`cargo run`、`pnpm dev` |
 
 地址细节见 [环境与地址](#环境与地址)，正式环境的历史踩坑见
@@ -51,6 +52,13 @@
 （`ssh -p 3005 root@39.107.55.13`）；它的狗体软件与 `.236` 同批老版本
 （`robots_dog_msgs 0.8.0`），同样要等本体升级到 `0.9.8` 才会在平台上出现。
 细节见 [`backpack-249.md`](backpack-249.md)、[`backpack-249-frpc/README.md`](backpack-249-frpc/README.md)。
+
+**第四台 `192.168.40.170`**（2026-12-03 装，SN `0202222672400239`）同一套服务，板端全部就绪
+（六路视频、AI、中继、现场入口 `:8080`），外网隧道走 **`3002`**（与 `.236` 同端口，两台同时在线只有一台能占住）。
+它的狗体软件与 `.236` / `.249` 同批老版本（`robots_dog_msgs 0.8.0`），同样要等本体升级到 `0.9.8`
+才会在平台上出现。⚠️ 这台装机时还踩到「eth0 默认路由没 metric、抢走全部出网流量」（公网全断，
+Wi-Fi 却是好的），已按 `.246` 口径改成 `metric: 1000`；且**这台 4G 没有 SIM，出网只有 Wi-Fi**。
+细节见 [`backpack-170.md`](backpack-170.md)、[`backpack-170-frpc/README.md`](backpack-170-frpc/README.md)。
 
 > 本体侧（背包 `.246` 之外的 Orin NX `.234` + RK3588 `.1`）的服务树、日志路径和排障顺序见
 > [`robodog-body.md`](robodog-body.md)——`sdk_node=false` / 任务被拒 / 本体状态抖动先查那一份。
