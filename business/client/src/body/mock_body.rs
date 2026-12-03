@@ -1153,7 +1153,11 @@ where
         return;
     }
     info!("假本体: bulkdata 已绑定（{peer}）");
-    // 真机的 1401/1403/1405/1407 是可选推送，这里只保持连接
+    // 真机的 1401/1403/1405/1407 是**可选**推送，这里只保持连接。
+    //
+    // 也就意味着跑模拟器时任务监控地图上没有「本体规划路径」那条线（全局 1407 /
+    // 局部 1405），页面会显示「本体还没上报规划路径」——那是预期行为，不是回归
+    // （见 `business/docs/body-planned-path.md`）。要看那条线得接真机。
     while let Some(frame) = stream.next().await {
         if frame.is_err() {
             break;

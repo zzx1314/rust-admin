@@ -9,6 +9,7 @@ use crate::domain::models::{
 use crate::device::zentai;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{QueryBuilder, SqlitePool};
 use std::time::Duration;
@@ -204,6 +205,38 @@ pub async fn get_device(
     let device = fetch_device(&state, id).await?;
     auth::ensure_device_access(&state, &claims, &device.device_id).await?;
     Ok(ApiResponse::ok(device))
+}
+
+/// 本体规划路径查询参数
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BodyPathQuery {
+    /// 当前任务号：对不上就返回空（防止把上一轮巡检的路径画在新任务的地图上）
+    task_code: Option<String>,
+}
+
+/// 本体**自己**规划的路径（`1405` 局部 / `1407` 全局）+ 执行期位姿。
+///
+/// 任务监控地图上那条「本体打算怎么走」的线：我们下发的航点只是计划，
+/// 真正绕开墙 / 走廊里的障碍之后的路径只有本体的规划器知道。数据来自设备客户端
+/// 1Hz 推上来的 `path` / `body_pose` 消息（见 `device::body_path`），
+/// **进程内缓存、不落库**，任务终态 / 设备离线即清。
+///
+/// 永远返回一个对象：拿不到路径时 `global` / `local` 是空数组，前端不用判 null。
+pub async fn device_body_path(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+    Path(id): Path<i64>,
+    Query(query): Query<BodyPathQuery>,
+) -> Result<Json<ApiResponse<crate::device::body_path::BodyPathView>>, AppError> {
+    let device = fetch_device(&state, id).await?;
+    auth::ensure_device_access(&state, &claims, &device.device_id).await?;
+    Ok(ApiResponse::ok(
+        state
+            .caches
+            .body_path
+            .snapshot(&device.device_id, query.task_code.as_deref()),
+    ))
 }
 
 pub async fn create_device(

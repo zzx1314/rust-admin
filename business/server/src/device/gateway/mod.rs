@@ -223,6 +223,8 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: Option<Strin
             .await
             .ok();
             info!("device {} disconnected, marked offline", did);
+            // 离线就不该再显示「它打算怎么走」：路径 / 位姿缓存一并清掉
+            state.caches.body_path.clear(did);
         } else {
             info!(
                 "device {} stale connection closed, current registration kept",
@@ -343,6 +345,25 @@ async fn route_message(
         "event" => {
             if let Some(device) = registered(device_id.as_deref(), "event") {
                 on_device_event(ctx, device, message.payload).await;
+            }
+        }
+        // 本体自己规划的路径（1405 局部 / 1407 全局）与执行期位姿：只进进程内缓存，
+        // 给任务监控地图画「本体打算怎么走」（客户端见 `task/body_path.rs`）。
+        // 不落库、不影响任何业务判断：拿不到就是少画一条线。
+        "path" => {
+            if let Some(device) = registered(device_id.as_deref(), "path") {
+                ctx.state
+                    .caches
+                    .body_path
+                    .on_path(device, &message.payload);
+            }
+        }
+        "body_pose" => {
+            if let Some(device) = registered(device_id.as_deref(), "body_pose") {
+                ctx.state
+                    .caches
+                    .body_path
+                    .on_pose(device, &message.payload);
             }
         }
         // ── 网页对讲（`phone_audio.rs`）──────────────────────

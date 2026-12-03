@@ -194,6 +194,8 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/devices/{id}/command", post(devices::send_command))
         .route("/devices/{id}/events", get(devices::list_device_events))
+        // 本体自己规划的路径（1405/1407）+ 执行期位姿：任务监控地图上那条「它打算怎么走」
+        .route("/devices/{id}/path", get(devices::device_body_path))
         // 重新定位：载图 + 可选初始位姿（4030），设备不在地图上时的恢复入口
         .route("/devices/{id}/locate", post(devices::locate_device))
         .route(

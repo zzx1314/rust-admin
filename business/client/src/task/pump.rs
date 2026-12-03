@@ -10,6 +10,8 @@ use crate::maps::upload_mapping_to_zentai;
 use crate::maps::mapupload::UploadOutcome;
 use crate::actions::photo::Photographer;
 use crate::actions::record::Recorder;
+use crate::task::body_path::BodyPathReporter;
+use crate::task::body_path::PathKind;
 use crate::task::report::EventDedup;
 use crate::task::report::ProgressReporter;
 use crate::task::report::report_progress;
@@ -41,7 +43,8 @@ use crate::zhpro::teleop::SharedTeleop;
 use crate::*;
 use crate::zhpro::protocol::*;
 
-/// 本体推送处理：5009 状态、1315 本体状态、1401 位姿、4001 建图收尾、4021 故障
+/// 本体推送处理：5009 状态、1315 本体状态、1401 位姿、1405/1407 规划路径、
+/// 4001 建图收尾、4021 故障
 ///
 /// 参数都是运行期共享句柄（含 `teleop`：控制权丢失时要在同一处复位接管态），
 /// 拆成结构体只会多一层搬运，故保留平铺签名。
@@ -80,6 +83,9 @@ pub(crate) fn spawn_zhpro_pump(
         // 5009 驱动的任务进度（本体任务 / 返充出桩）：自己一套去重窗口，
         // 不能真按 500ms 原样上报，也不能傻到一帧不漏地刷日志
         let mut progress_reporter = ProgressReporter::default();
+        // 本体规划路径（1405/1407）+ 执行期位姿（1401，1Hz）：节流 / 去重都在里面，
+        // 见 `task/body_path.rs`（监控地图上那条「本体打算怎么走」的线）
+        let mut body_path = BodyPathReporter::default();
         while let Ok(env) = rx.recv().await {
             match env.head.msg_type {
                 T_TASK_STATUS => {
@@ -332,6 +338,29 @@ pub(crate) fn spawn_zhpro_pump(
                 }
                 T_CURRENT_POSE => {
                     state.lock().await.apply_pose(&env.data);
+                    // 心跳里的位置默认 10s 才更新一次，任务执行期间单独按 1Hz 补一条，
+                    // 监控地图上的狗才不是每 10s 瞬移一次（`body_pose`）
+                    let task = active.lock().await.clone();
+                    if let Some(payload) =
+                        body_path.on_pose(&env.data, now_ms(), task.as_ref())
+                    {
+                        send(&out_tx, "body_pose", payload).await;
+                    }
+                }
+                // 本体自己规划的路径：全局（1407，整段、绕障）/ 局部（1405，未来一两秒）。
+                // 只转给平台，客户端的任何动作都不依赖它——拿不到就是少画一条线。
+                T_GLOBAL_PATH | T_LOCAL_PATH => {
+                    let kind = if env.head.msg_type == T_GLOBAL_PATH {
+                        PathKind::Global
+                    } else {
+                        PathKind::Local
+                    };
+                    let task = active.lock().await.clone();
+                    if let Some(payload) =
+                        body_path.on_path(kind, &env.data, now_ms(), task.as_ref())
+                    {
+                        send(&out_tx, "path", payload).await;
+                    }
                 }
                 T_MAP_SAVED => {
                     let ok = env.is_ok();

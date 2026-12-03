@@ -314,6 +314,18 @@ pub(crate) async fn handle_task_progress(
         crate::core::status::RUNNING
     };
 
+    // 任务真的结束（完成 / 异常 / 取消）就把本体规划路径缓存清掉：地图上不该再挂着
+    // 上一轮那条线。`已暂停` 不清 —— 暂停后还要继续跑，那条路径依然有效。
+    if [
+        crate::core::status::DONE,
+        crate::core::status::ABNORMAL,
+        crate::core::status::CANCELLED,
+    ]
+    .contains(&status)
+    {
+        state.caches.body_path.clear(device_id);
+    }
+
     // 航点到点 AI 识别：走到带「AI 识别」动作的航点时开识别窗口，终态时关窗口。
     // 与任务状态更新解耦——识别失败只打日志，不影响任务本身（见 ai_patrol 模块头）。
     state

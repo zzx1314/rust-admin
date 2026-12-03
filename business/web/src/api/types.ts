@@ -108,6 +108,35 @@ export interface Device {
   updatedAt: string;
 }
 
+/** 本体自己规划的一条路径（`1405` 局部 / `1407` 全局） */
+export interface BodyPathTrack {
+  /** `map` = 能叠在栅格地图上；`odom` = 不能（会整体偏掉）；null = 没有数据 */
+  frame: string | null;
+  /** 路径点，地图米制 `[[x, y], …]` */
+  points: [number, number][];
+  /** 这条路径最后一次更新（本地时间） */
+  at: string | null;
+}
+
+/**
+ * 本体**自己**规划的路径 + 执行期位姿（`GET /devices/{id}/path`）。
+ *
+ * 我们下发的航点只是「计划直连」，本体真正绕障后的路径在这里。数据是设备客户端
+ * 1Hz 推上来的进程内缓存（不落库），任务终态 / 设备离线即清；拿不到时
+ * `points` 是空数组（老客户端 / 不推 `1405`、`1407` 的固件）。
+ */
+export interface BodyPath {
+  deviceId: string;
+  /** 这条路径属于哪个业务任务；任务号对不上时后端返回空 */
+  taskCode: string | null;
+  /** 本体当前那条导航任务号（同一业务任务可能分几段下发） */
+  navTaskId: string | null;
+  global: BodyPathTrack;
+  local: BodyPathTrack;
+  /** 执行期位姿：比心跳（默认 10s）新得多 */
+  pose: { x: number; y: number; yaw: number; at: string | null } | null;
+}
+
 /** 遥控摇杆三轴，取值 -1 ~ 1 */
 export interface TeleopAxes {
   forward: number;

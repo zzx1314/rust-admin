@@ -3,6 +3,7 @@ import type {
   AccountOption,
   Alert,
   BackendMap,
+  BodyPath,
   DashboardSummary,
   Device,
   DeviceCommandResult,
@@ -100,6 +101,14 @@ export const deviceApi = {
       counts: Record<string, number>;
     }>("/devices/stats"),
   get: (id: number) => get<Device>(`/devices/${id}`),
+  /**
+   * 本体自己规划的路径（`1405` 局部 / `1407` 全局）+ 执行期位姿。
+   *
+   * `taskCode` 必须传当前任务：后端按任务号认领，对不上就返回空
+   * （避免把上一轮巡检的路径画在新任务的地图上）。
+   */
+  bodyPath: (id: number, taskCode?: string) =>
+    get<BodyPath>(`/devices/${id}/path`, taskCode ? { taskCode } : undefined),
   create: (data: object) => post<Device>("/devices", data),
   update: (id: number, data: object) => put<Device>(`/devices/${id}`, data),
   remove: (id: number) => del<boolean>(`/devices/${id}`),

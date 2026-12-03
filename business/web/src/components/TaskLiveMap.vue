@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
-import type { Device, MapRaster, MapVersion, Route } from "@/api/types";
+import type { BodyPath, BodyPathTrack, Device, MapRaster, MapVersion, Route } from "@/api/types";
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
@@ -18,10 +18,14 @@ import AppIcon from "./AppIcon.vue";
  * 用「路线地图版本」的米制坐标系把三样东西画在同一张图上：
  * 1. ROS 栅格底图（有地图包时）；
  * 2. 路线航点 / 航段（已走过 = 绿色实线，待执行 = 蓝色虚线）；
- * 3. 机器狗实时位置（`devices.position`，每次轮询刷新，靠相邻两帧算朝向）。
+ * 3. **本体自己规划的路径**（`1405` 局部 / `1407` 全局）：我们下发的航点只是计划，
+ *    狗实际绕开墙 / 走廊障碍怎么走，只有它的规划器知道；全局常显（靛蓝细实线），
+ *    局部只在「显示局部路径（调试）」打开时画（它每帧都在重算，常显是一团毛刺）；
+ * 4. 机器狗实时位置：优先用任务执行期的 `body_pose`（1Hz），没有就退回心跳
+ *    （默认 10s）的 `devices.position`，靠相邻两帧算朝向。
  *
- * 位置是设备心跳（默认 10s）上报的地图米制坐标，与下发到本体的
- * `goals[].position` 同一坐标系，所以只要本体载的就是这张图，点位就不会偏。
+ * 位置 / 路径都是地图米制坐标，与下发到本体的 `goals[].position` 同一坐标系，
+ * 所以只要本体载的就是这张图，点位就不会偏。
  */
 const props = withDefaults(
   defineProps<{
@@ -33,8 +37,21 @@ const props = withDefaults(
     progress?: number;
     /** 角标文字，默认用设备编号 */
     label?: string;
+    /** 本体自己规划的路径 + 执行期位姿（`GET /devices/{id}/path`） */
+    path?: BodyPath | null;
+    /** 是否叠加局部规划路径（排障用，默认关：它每帧都在重画） */
+    showLocalPath?: boolean;
   }>(),
-  { device: null, route: null, map: null, raster: null, progress: 0, label: "" }
+  {
+    device: null,
+    route: null,
+    map: null,
+    raster: null,
+    progress: 0,
+    label: "",
+    path: null,
+    showLocalPath: false
+  }
 );
 
 /** 当前任务的坐标几何（地图版本 → 米/像素 + 原点） */
@@ -89,6 +106,35 @@ const rasterRect = computed(() => {
   };
 });
 
+/**
+ * 一条本体规划路径 → SVG `polyline` 的 `points`；不该画时返回 `""`。
+ *
+ * 只画 `frame === "map"` 的：nav2 的局部代价地图常在 `odom` 系，把它套进地图米制
+ * 会整体偏掉（还随累计里程漂），宁可少画一条线也不能画错的线。
+ */
+function polylineOf(track?: BodyPathTrack | null): string {
+  if (!track || track.frame !== "map" || track.points.length < 2) return "";
+  return track.points
+    .map(([x, y]) => {
+      const point = mapToCanvas(frame.value, x, y);
+      return `${point.x.toFixed(1)},${point.y.toFixed(1)}`;
+    })
+    .join(" ");
+}
+
+/** 全局规划路径（常显） */
+const globalPlan = computed(() => polylineOf(props.path?.global));
+/** 局部规划路径（排障时打开） */
+const localPlan = computed(() => (props.showLocalPath ? polylineOf(props.path?.local) : ""));
+
+/** 本体规划路径给的坐标系不是地图：那一条画不了，得说清楚原因 */
+const foreignFrame = computed(() => {
+  const tracks = [props.path?.global, props.showLocalPath ? props.path?.local : null];
+  return tracks.find(
+    track => track && track.frame && track.frame !== "map" && track.points.length > 1
+  )?.frame;
+});
+
 /** 上一帧位置：用来推朝向（心跳只有 x/y，没有朝向字段） */
 const lastFix = ref<{ x: number; y: number } | null>(null);
 const bearing = ref(0);
@@ -118,13 +164,27 @@ watch(
   { immediate: true }
 );
 
-const dog = computed(() => {
+/**
+ * 当前用来画狗的点位：任务执行期的 `body_pose`（1Hz，还带朝向）优先，
+ * 否则退回心跳里的 `devices.position`（10s 一次，朝向靠相邻两帧推）。
+ */
+const liveFix = computed(() => {
+  const pose = props.path?.pose;
+  if (pose) {
+    return { x: pose.x, y: pose.y, yaw: (pose.yaw * 180) / Math.PI };
+  }
   const fix = parseMapPosition(props.device?.position);
+  return fix ? { x: fix.x, y: fix.y, yaw: null } : null;
+});
+
+const dog = computed(() => {
+  const fix = liveFix.value;
   if (!fix) return null;
   const { x, y } = mapToCanvas(frame.value, fix.x, fix.y);
   return {
     x,
     y,
+    bearing: fix.yaw ?? bearing.value,
     label: props.label || props.device?.deviceId || "",
     // 留 8px 容差：贴在边缘的点位仍然画出来
     offMap:
@@ -165,6 +225,9 @@ const note = computed(() => {
   }
   if (!frame.value.schematic && !rasterRect.value) {
     return "地图栅格底图未加载，仅显示坐标系内的相对位置";
+  }
+  if (foreignFrame.value) {
+    return `本体规划路径在 ${foreignFrame.value} 坐标系，不能叠在这张地图上（只画计划航点）`;
   }
   return "";
 });
@@ -219,6 +282,36 @@ const note = computed(() => {
         <rect width="800" height="460" fill="#f8fafc" />
         <rect width="800" height="460" fill="url(#tlm-grid)" />
       </template>
+
+      <!-- 本体自己规划的路径：我们下发的航点只是计划，这条才是它打算怎么走。
+           画在路线下面，航点 / 航段仍然在最上层，不会被盖住。 -->
+      <g v-if="globalPlan || localPlan" class="tlm-plan">
+        <polyline
+          v-if="localPlan"
+          :points="localPlan"
+          fill="none"
+          stroke="#a855f7"
+          stroke-width="2"
+          stroke-dasharray="5 5"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          opacity=".65"
+        >
+          <title>局部规划路径（本体下一步怎么迈腿，排障用）</title>
+        </polyline>
+        <polyline
+          v-if="globalPlan"
+          :points="globalPlan"
+          fill="none"
+          stroke="#6366f1"
+          stroke-width="2.6"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+          opacity=".8"
+        >
+          <title>全局规划路径（本体绕障后打算走的路线）</title>
+        </polyline>
+      </g>
 
       <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线 -->
       <g v-if="points.length">
@@ -308,7 +401,7 @@ const note = computed(() => {
       >
         <title>{{ dog.label }} · 实时位置</title>
         <circle r="17" fill="#0284c7" opacity=".18" class="tlm-dog-pulse" />
-        <g :transform="`rotate(${bearing})`">
+        <g :transform="`rotate(${dog.bearing})`">
           <path d="M17 0 L2 7.5 L5.5 0 L2 -7.5 Z" fill="#0284c7" opacity=".9" />
         </g>
         <circle r="9.5" fill="#fff" stroke="#0284c7" stroke-width="2.4" />
@@ -337,6 +430,8 @@ const note = computed(() => {
       <span><i style="background: #10b981" />已走过</span>
       <span><i style="background: #0284c7" />待执行</span>
       <span><i style="background: #f59e0b" />下一目标</span>
+      <span v-if="globalPlan"><i style="background: #6366f1; height: 3px" />本体规划</span>
+      <span v-if="localPlan"><i style="background: #a855f7; height: 3px" />局部规划</span>
       <span><i style="background: #0284c7; border-radius: 50%" />机器狗</span>
     </div>
 

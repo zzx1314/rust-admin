@@ -22,6 +22,9 @@ pub struct Caches {
     pub wait_states: crate::device::schedule::WaitStates,
     /// 地图状态从中台拉回的节流（`GET /api/maps` 顺手拉一次）
     pub map_status_sync: MapStatusSync,
+    /// 本体规划路径（1405 局部 / 1407 全局）+ 执行期位姿：**不落库**，
+    /// 丢了只影响「这一次少画一条线」（见 `device::body_path`）
+    pub body_path: crate::device::body_path::BodyPathCache,
 }
 
 /// 让「中台发布后立刻能在业务平台看到已发布」不用等 30s 的调度扫描。

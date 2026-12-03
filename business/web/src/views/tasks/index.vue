@@ -13,6 +13,7 @@ import {
   zoneApi
 } from "@/api/ops";
 import type {
+  BodyPath,
   Device,
   MapVersion,
   Park,
@@ -641,6 +642,8 @@ async function openDetail(task: Task) {
   void stopWebPhone("切换任务");
   revokeAllPhotoUrls();
   detailVisible.value = true;
+  // 地图上的「本体规划路径」立刻拉一次（不等 2s 定时器）
+  void refreshPath();
   await refreshDetail(task.id);
 }
 
@@ -1097,7 +1100,17 @@ const monitorTask = computed(
 function openMonitor(task: Task) {
   monitorTaskId.value = task.id;
   monitorVisible.value = true;
+  void refreshPath();
 }
+
+/**
+ * 本体自己规划的路径 + 执行期位姿（只有任务在跑时才有）。
+ *
+ * 与 `devices.position`（心跳 10s）分开轮询：这份是 1Hz 的，地图上的狗才不是
+ * 每 10s 瞬移一次；任务终态 / 弹窗关掉就清空。
+ */
+const livePath = ref<BodyPath | null>(null);
+let pathTimer = 0;
 
 /** 执行中的任务：能看实时监控（视频走背包前置，地图位置由轮询驱动） */
 function isRunning(task: Task) {
@@ -1161,6 +1174,14 @@ function clickStatusBadge(status: string) {
 
 /** 自动刷新周期（毫秒）：任务进度由设备 5s 上报一次，页面同步即可 */
 const REFRESH_MS = 5000;
+/**
+ * 本体规划路径 / 执行期位姿的刷新周期（毫秒）。
+ *
+ * 比上面快一档：路径由本体 1Hz 推上来、位姿也是 1Hz，5s 一拉的话地图上的狗就是
+ * 5s 跳一次，看不出「实时」（见 `components/TaskLiveMap.vue`）。只在监控 / 详情
+ * 弹窗打开、且任务正在跑时才请求，关掉就停。
+ */
+const PATH_REFRESH_MS = 2000;
 const lastRefreshed = ref("");
 const liveRefreshing = ref(false);
 /**
@@ -1226,14 +1247,42 @@ async function refreshLive() {
   }
 }
 
+/**
+ * 拉一次「本体自己规划的路径 + 执行期位姿」。
+ *
+ * 只在监控 / 详情弹窗打开、且任务正在跑的时候拉：本体只在任务执行期间推
+ * `1405/1407/1401`，空闲时拉也只会拿到空数组。任务号一起传下去 —— 后端按它认领，
+ * 对不上（上一轮巡检的残留）就返回空，不会把旧路径画在新任务的地图上。
+ */
+async function refreshPath() {
+  const task = monitorVisible.value ? monitorTask.value : detailVisible.value ? detailTask.value : null;
+  if (!task || !isRunning(task)) {
+    livePath.value = null;
+    return;
+  }
+  const device = deviceOf(task);
+  if (!device) {
+    livePath.value = null;
+    return;
+  }
+  try {
+    livePath.value = await deviceApi.bodyPath(device.id, task.taskCode);
+  } catch {
+    // 路径是页面上的「锦上添花」：拉不到就当没有，不要弹窗打断监控
+    livePath.value = null;
+  }
+}
+
 onMounted(async () => {
   await load();
   stampNow();
   refreshTimer = window.setInterval(() => void refreshLive(), REFRESH_MS);
+  pathTimer = window.setInterval(() => void refreshPath(), PATH_REFRESH_MS);
 });
 
 onBeforeUnmount(() => {
   window.clearInterval(refreshTimer);
+  window.clearInterval(pathTimer);
   stopRecordingPullPoll();
   revokeRecordingUrl();
 });</script>
@@ -1922,6 +1971,7 @@ onBeforeUnmount(() => {
             :device="deviceOf(detailTask)"
             :route="detailRoute"
             :map="mapOf(detailTask)"
+            :path="livePath"
             :refreshed-at="lastRefreshed"
           />
         </FoldSection>
@@ -2439,6 +2489,7 @@ onBeforeUnmount(() => {
           :device="deviceOf(monitorTask)"
           :route="routeOf(monitorTask)"
           :map="mapOf(monitorTask)"
+          :path="livePath"
           :refreshed-at="lastRefreshed"
         />
       </template>
