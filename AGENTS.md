@@ -1091,8 +1091,24 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 ⚠️ 看门狗发 `4030` 前必须先 `1302 cmd=62` 切导航模式 + `1204` 取 RoamerX 控制权（与派单守卫同序），
 少一条会被网关**静默丢弃**（2026-12-02 首次上线就是这么「4030 无回执、loc 一直 0」的）。
 四条硬约束：① **任务 / 建图 / 派单期间一律旁观**（那段本体会自己 `patrol.localizing`，再发 4030
-会重置它）；② **`120/121` 不算异常**；③ **遥控器在开（`ctrl_source=3`）不动手**（4030 会重置位姿，
-人工操作时狗会顿一下）；④ **与派单守卫共用 `RobotState::locate_lock`**（两边同时发 4030 会互相推翻）。
+会重置它）；② **`120/121` 不算异常**；③ **人在控制 / 人正在开就不动手**（4030 会重置位姿，
+发之前那套 `1204` + `1302 cmd=62` 还会让人当场失去控制权、狗当场停住）；④ **与派单守卫共用
+`RobotState::locate_lock`**（两边同时发 4030 会互相推翻）。
+
+⛔ **③ 只看 `ctrl_source=3` 是不够的**（2026-12 现场「没有任务、遥控着走着走着就停了、
+要重新过去控制权」）：`ctrl_source=1`（APP / 平板）**待命时也是 1**（`deploy/robodog-body.md`
+§4.7 在线待命就报 1），分不出「人正在开」和「App 只是挂着」，于是人开车时（那时定位最容易掉到
+`122`）看门狗照样发 `1204`→抢走 RoamerX 控制权、`1302 cmd=62`→切导航模式、`4030`→重置位姿。
+现在两条一起判：`ctrl_source=3` 一律不动；**本体动过（1315 `mile_data` 单帧涨 ≥ 5cm）之后
+`MOVED_GRACE`=120s 内一律不动**（`RobotState::moved_at` / `moved_for()`，第一帧只当基准）。
+再加一道：**真正发 `1204` 之前重判一次**（`locate_watch::takeover_guard`）——`decide()` 看到的是
+最多 3s 前的快照，动手前还要等锁、甚至重启定位节点（`restart_locate_before_load` 开着时 ~26s），
+这段时间里人完全可能把遥控器拿起来；现场变了就 `GaveWay`（不进退避、不写 `active_map`、
+不登记载图在飞）。回归：`watch_tests::a_body_that_just_moved_is_never_relocalized` /
+`startup_pass_does_not_interrupt_someone_driving` /
+`a_human_who_picks_up_the_remote_before_the_4030_is_left_alone` /
+`the_last_check_before_taking_control_catches_a_human`、
+`state::moved_tests::odometer_growth_marks_the_body_as_moving`。
 
 **⑤ 同一张图同一时刻只允许一次载图在飞**（2026-12-02 起，`RobotState::locate_flight` +
 `begin/finish_locate_flight`）。锁只挡「同时发」，挡不住「一前一后各发一条」：现场那张

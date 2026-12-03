@@ -72,6 +72,15 @@ pub(crate) struct RobotState {
     pub(crate) position: String,
     pub(crate) runtime_minutes: i64,
     pub(crate) odometer: f64,
+    /// 上一次 1315 `mile_data`：判「本体在动」的基准（`None` = 还没有基准，第一帧不算动）
+    mile_last: Option<f64>,
+    /// 最近一次「本体自己在动」的时刻（1315 里程在涨）
+    ///
+    /// 定位看门狗拿它判「有人正在遥控」：`ctrl_source = 1`（APP / 平板）在**待命时也是 1**
+    /// （`deploy/robodog-body.md` §4.7 的在线待命就是 `ctrl_source=1`），光看控制源分不出
+    /// 「人正在开」和「App 只是挂在后台」；里程在涨才是真的有人在开。
+    /// 见 `body::locate_watch`（现场 2026-12「遥控着走着走着就停了、要重新去拿控制权」）。
+    pub(crate) moved_at: Option<Instant>,
     pub(crate) current_task: Option<String>,
     pub(crate) firmware: String,
     /// 本体型号（智航 1201 `type`），未知时为空
@@ -168,6 +177,11 @@ pub(crate) const BODY_STATUS_FRESH: Duration = Duration::from_secs(30);
 /// 5009 快照的新鲜窗口：超过它就当「没有可信的定位 / 空闲快照」，重新等一帧
 pub(crate) const STATUS_FRESH: Duration = Duration::from_secs(3);
 
+/// 1315 `mile_data` 单帧涨这么多才算「本体真的在动」
+///
+/// 1315 是 1Hz，0.05 m 能滤掉里程抖动 / 重发，又足够在小步挪动时抓到（0.05 m/s = 0.18 km/h）。
+pub(crate) const MOVED_STEP_METERS: f64 = 0.05;
+
 /// 电量读数新鲜窗口：超过这么久的最后一条可信读数不再用来做低电守卫
 ///
 /// 与 `BODY_STATUS_FRESH` 分开：本体链路新鲜（1315 照常 1Hz）不代表**电量**可信——
@@ -200,6 +214,8 @@ impl RobotState {
             position: config.position.clone(),
             runtime_minutes: 0,
             odometer: 0.0,
+            mile_last: None,
+            moved_at: None,
             current_task: None,
             firmware: config.firmware.clone(),
             model: None,
@@ -563,6 +579,13 @@ impl RobotState {
             .unwrap_or(false)
     }
 
+    /// 距离上次「本体自己在动」多久（`None` = 没见过它动过）
+    ///
+    /// 定位看门狗用它避开人工遥控：见 `body::locate_watch::MOVED_GRACE`。
+    pub(crate) fn moved_for(&self) -> Option<Duration> {
+        self.moved_at.map(|at| at.elapsed())
+    }
+
     /// 电量读数是否可信：低电守卫只认这个。
     ///
     /// 现场事故（2026-11-27 18:10，`AL-BAT-0202222672400230-20261127181011907`）：
@@ -761,6 +784,15 @@ impl RobotState {
         }
 
         if let Some(mile) = data.get("mile_data").and_then(Value::as_f64) {
+            // 里程在涨 = 本体真的在动（人工遥控 / 上一轮任务还没收尾都算）。定位看门狗
+            // 据此避开「人正开着狗，我们把位姿重置掉」。第一帧没有基准，只记不判
+            // （否则客户端刚起来时里程从 0 跳到 42 m，会白等一整个宽限窗口）。
+            if let Some(last) = self.mile_last
+                && (mile - last).abs() >= MOVED_STEP_METERS
+            {
+                self.moved_at = Some(Instant::now());
+            }
+            self.mile_last = Some(mile);
             self.odometer = mile;
         }
 
@@ -1288,6 +1320,53 @@ mod battery_tests {
         state.body_maps = Some(Vec::new());
         let serialized = serde_json::to_value(state.heartbeat()).expect("心跳应能序列化");
         assert_eq!(serialized["maps"], json!([]));
+    }
+}
+
+/// 「本体自己在动」的记账：定位看门狗拿它避开人工遥控（见 `body::locate_watch`）。
+#[cfg(test)]
+mod moved_tests {
+    use super::*;
+    use robodog_device_client::core::config::{CliArgs, EnvConfig, FileConfig};
+    use serde_json::json;
+
+    fn robot() -> RobotState {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state
+    }
+
+    /// 里程在涨 = 本体真的在动；第一帧只当基准，不白等一整个宽限窗口
+    #[test]
+    fn odometer_growth_marks_the_body_as_moving() {
+        let mut state = robot();
+        // 客户端刚起来时里程从 0 跳到 42 m（本体已经跑过很久了）：那是基准，不是「在动」
+        state.apply_robot_status(&json!({ "mile_data": 42.0 }));
+        assert!(state.moved_for().is_none(), "第一帧没有基准，不该当成在动");
+
+        // 1cm 抖动不算动
+        state.apply_robot_status(&json!({ "mile_data": 42.01 }));
+        assert!(state.moved_for().is_none());
+
+        // 走了半米：真的在动（遥控 / 任务跑着都算）
+        state.apply_robot_status(&json!({ "mile_data": 42.5 }));
+        assert!(state.moved_for().is_some(), "里程涨了 0.5 m 应该算在动");
+        assert_eq!(state.odometer, 42.5);
+
+        // 站住不动：时刻不再刷新（靠 `moved_for` 自然变大来过宽限窗口）
+        let first = state.moved_at;
+        state.apply_robot_status(&json!({ "mile_data": 42.52 }));
+        assert_eq!(state.moved_at, first, "没动就不该刷新时刻");
     }
 }
 

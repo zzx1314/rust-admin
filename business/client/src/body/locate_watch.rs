@@ -19,8 +19,12 @@
 //!    我们在旁边再发一条 `4030` 只会把它的定位上下文重置。所以 `busy` 时一律旁观。
 //! 2. **本体自己在载图 / 重定位（`120`/`121`）不算异常**：给足 [`LOCATING_GRACE`]，
 //!    抢着发 `4030` 等于打断它。
-//! 3. **遥控器在开（`ctrl_source = 3`）不动手**：`4030` 会重置位姿，人工正在操作时
-//!    狗会当场顿一下。宁可下一次派单慢一点，也不能打断现场操作。
+//! 3. **遥控器 / 人正在开（`ctrl_source = 3`，或里程在涨）不动手**：`4030` 会重置位姿，
+//!    而且 `1204` 会把 RoamerX 控制权从 APP / 遥控器手里抢过来、`1302 cmd=62` 又把本体
+//!    切成导航模式 —— 人正遥控时这一套下去狗会**当场停住**，操作员还得重新去拿控制权
+//!    （现场 2026-12 反馈的「没有任务、走着走着就停了」）。⚠️ `ctrl_source = 1`（APP /
+//!    平板）在**待命时也是 1**，光看控制源分不出「人正在开」和「App 只是挂着」，所以
+//!    还要看里程：每次移动后 [`MOVED_GRACE`] 内一律不动手。
 //! 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相
 //!    推翻（现场表现是「重定位两次、还是没收敛」）。
 //! 5. **同一张图只允许一次载图在飞**（`RobotState::locate_flight`）：锁只挡「同时」，
@@ -59,6 +63,14 @@ pub(crate) const BAD_GRACE: Duration = Duration::from_secs(10);
 
 /// 本体自己在载图 / 重定位（`120`/`121`）时给的宽限：这么久还不好才认为它卡住了
 pub(crate) const LOCATING_GRACE: Duration = Duration::from_secs(90);
+
+/// 本体动过（1315 里程在涨）之后多久内不碰定位
+///
+/// `ctrl_source = 1` 是 APP / 平板，**待命时也是 1**，分不出「人正在遥控」和「App 挂着」；
+/// 里程在涨才是真的有人在开。人开车时定位本来就会掉（开出地图 / SLAM 漂），那正是以前
+/// 看门狗最想动手、也最容易把人家的控制权抢掉的时刻。停下来这么久都没再动，才认为
+/// 「这一轮人工操作已经收手」，后台自愈再动手。
+pub(crate) const MOVED_GRACE: Duration = Duration::from_secs(120);
 
 /// 失败后的退避：`20s → 40s → 80s …`，封顶 [`RETRY_BACKOFF_MAX`]
 pub(crate) const RETRY_BACKOFF_START: Duration = Duration::from_secs(20);
@@ -126,6 +138,8 @@ pub(crate) struct WatchInput {
     pub target_on_body: Option<bool>,
     /// 任务 / 建图 / 派单正在进行：一律旁观
     pub busy: bool,
+    /// 距离上次「本体自己在动」（1315 里程在涨）多久（`None` = 没见过它动）
+    pub moved_for: Option<Duration>,
     /// 定位已经连续不健康多久
     pub bad_for: Option<Duration>,
     /// 这次巡检还算「启动自检」阶段
@@ -172,7 +186,7 @@ pub(crate) fn backoff_for(failures: u32) -> Duration {
     scaled.min(RETRY_BACKOFF_MAX)
 }
 
-/// 能不能动定位：任务 / 建图 / 派单期间、本体不空闲、遥控器在开，一律不动
+/// 能不能动定位：任务 / 建图 / 派单期间、本体不空闲、人在控制 / 正在动，一律不动
 fn can_touch(input: &WatchInput) -> Result<(), &'static str> {
     if input.busy {
         return Err("任务 / 建图 / 派单进行中");
@@ -181,7 +195,41 @@ fn can_touch(input: &WatchInput) -> Result<(), &'static str> {
         return Err("本体不空闲（还有任务占着）");
     }
     if input.ctrl_source == Some(3) {
-        return Err("遥控器在控制（不动它的位姿）");
+        return Err(CONTROL_HELD);
+    }
+    if input.moved_for.is_some_and(|ago| ago < MOVED_GRACE) {
+        return Err(MOVING);
+    }
+    Ok(())
+}
+
+/// 控制权在遥控器 / 第三方 App 手里（`ctrl_source = 3`）
+const CONTROL_HELD: &str = "遥控器 / 第三方 App 在控制（不抢权、不重位姿）";
+
+/// 本体刚在动（人工遥控 / 未收尾的运动）
+const MOVING: &str = "本体刚在动（人工遥控还没收手），不重位姿";
+
+/// 拿锁之后 / 发 `1204` + `4030` 之前再确认一次「现场还是刚才那个现场」
+///
+/// [`decide`] 看到的是最多 3s 前的快照，而真正动手之前还要等锁（派单守卫 / 平台指令
+/// 可能正占着）、甚至重启定位节点（`[body] restart_locate_before_load` 开着时 ~26s）。
+/// 这一小会儿里人拿起遥控器 / APP 走了两步，我们再发 `1204`（抢 RoamerX 控制权）和
+/// `1302 cmd=62`（切导航模式），狗就**当场停住**，操作员得重新去拿控制权。
+fn takeover_guard(state: &RobotState) -> Result<(), &'static str> {
+    if state.dispatching_task.is_some() {
+        return Err("有派单进来");
+    }
+    if !state.body_status_fresh() {
+        return Err("本体状态不新鲜（不知道是谁在控制）");
+    }
+    if state.status_fresh() && !state.body_idle {
+        return Err("本体不空闲（还有任务占着）");
+    }
+    if state.ctrl_source == Some(3) {
+        return Err(CONTROL_HELD);
+    }
+    if state.moved_for().is_some_and(|ago| ago < MOVED_GRACE) {
+        return Err(MOVING);
     }
     Ok(())
 }
@@ -314,6 +362,7 @@ async fn run(
                 target,
                 busy,
                 bad_for: None,
+                moved_for: guard.moved_for(),
                 startup_pass: startup_pass && started.elapsed() < STARTUP_PASS_WINDOW,
                 flight_in_progress,
                 backoff_left: next_attempt_at
@@ -491,6 +540,13 @@ async fn relocalize(
             return WatchOutcome::GaveWay;
         }
     }
+    // 等锁的这段时间里人可能已经拿起遥控器 / APP 了：`1204` 会把控制权抢过来，
+    // `1302 cmd=62` 又切成导航模式，狗当场停住（现场「走着走着就停了」）。再判一次。
+    let now = { takeover_guard(&*state.lock().await) };
+    if let Err(reason) = now {
+        info!("定位看门狗：动手前现场变了（{reason}），这次不载图、不抢控制权（map={target}）");
+        return WatchOutcome::GaveWay;
+    }
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一张图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
     // 「目标图」的业务 ID 可能没有（只拿到目录名）：map_matches 三种写法都认
@@ -518,6 +574,16 @@ async fn relocalize(
         LocateSource::Watch,
         LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
     );
+    // 重启定位节点最长 ~26s（算法机起 TensorRT + 模型）：这段时间里人完全可能把遥控器
+    // 拿起来。发 `1204` 之前再判一次，抢了人家的控制权比「这一轮没自愈」贵得多。
+    let now = { takeover_guard(&*state.lock().await) };
+    if let Err(reason) = now {
+        warn!(
+            "定位看门狗：等定位节点的这段时间里现场变了（{reason}），放弃这次载图（map={target}）"
+        );
+        state.lock().await.finish_locate_flight(target);
+        return WatchOutcome::GaveWay;
+    }
     // 与派单守卫同一套前置（少一条就会被网关静默丢弃，现场表现为「4030 没回执、
     // 定位状态一直不动」）：
     //   ① `1302 cmd=62` 切导航模式（本体停在通用模式时载不了图；顺序必须是先切再载图）
@@ -615,6 +681,7 @@ mod watch_tests {
             target_on_body: Some(true),
             busy: false,
             bad_for: None,
+            moved_for: None,
             startup_pass: false,
             flight_in_progress: false,
             backoff_left: None,
@@ -746,6 +813,119 @@ mod watch_tests {
         assert!(matches!(decide(&input), Decision::Wait(_)));
     }
 
+    /// 人正遥控着（里程在涨）就不动位姿
+    ///
+    /// 现场 2026-12：`ctrl_source = 1`（APP / 平板）在**待命时也是 1**，只挡 `3` 挡不住
+    /// 人工遥控。以前看门狗就在这种时刻（人开着车、定位掉到 122）发了
+    /// `1204` + `1302 cmd=62` + `4030`，狗当场停住，操作员得重新去拿控制权。
+    #[test]
+    fn a_body_that_just_moved_is_never_relocalized() {
+        let input = WatchInput {
+            moved_for: Some(Duration::from_secs(3)),
+            ..bad_input(122, 120)
+        };
+        assert_eq!(decide(&input), Decision::Wait(MOVING));
+
+        // 停下来超过宽限 = 这一轮人工操作收手了，后台自愈可以动手
+        let input = WatchInput {
+            moved_for: Some(MOVED_GRACE + Duration::from_secs(1)),
+            ..bad_input(122, 120)
+        };
+        assert!(matches!(decide(&input), Decision::Relocalize { .. }));
+    }
+
+    /// 启动自检同样让路给正在动的人力
+    #[test]
+    fn startup_pass_does_not_interrupt_someone_driving() {
+        let input = WatchInput {
+            active_map: None,
+            startup_pass: true,
+            moved_for: Some(Duration::from_secs(10)),
+            ..ready_input()
+        };
+        assert_eq!(decide(&input), Decision::Wait(MOVING));
+    }
+
+    /// `decide` 与真正发 `1204` 之间可能隔着等锁 / 重启定位节点：动手前再判一次
+    #[test]
+    fn the_last_check_before_taking_control_catches_a_human() {
+        use std::time::Instant;
+
+        assert_eq!(takeover_guard(&bare_state()), Ok(()));
+
+        let mut state = bare_state();
+        state.moved_at = Some(Instant::now());
+        assert_eq!(takeover_guard(&state), Err(MOVING));
+
+        let mut state = bare_state();
+        state.ctrl_source = Some(3);
+        assert_eq!(takeover_guard(&state), Err(CONTROL_HELD));
+
+        let mut state = bare_state();
+        state.body_idle = false;
+        state.status_at = Some(Instant::now());
+        assert_eq!(takeover_guard(&state), Err("本体不空闲（还有任务占着）"));
+
+        let mut state = bare_state();
+        state.dispatching_task = Some("TK-1".to_string());
+        assert_eq!(takeover_guard(&state), Err("有派单进来"));
+
+        // 本体离线（1315 断）：不知道谁在控制，宁可不动
+        let mut state = bare_state();
+        state.body_status_at = None;
+        assert_eq!(
+            takeover_guard(&state),
+            Err("本体状态不新鲜（不知道是谁在控制）")
+        );
+    }
+
+    /// `decide` 之后人拿起遥控器 / APP：`relocalize` 里那道复核必须拦住，
+    /// 一个 `1204` / `1302 cmd=62` / `4030` 都不能发出去
+    #[tokio::test]
+    async fn a_human_who_picks_up_the_remote_before_the_4030_is_left_alone() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        let state = shared_state();
+        // 人正开着狗（1315 里程刚在涨）
+        state.lock().await.moved_at = Some(std::time::Instant::now());
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            relocalize(
+                &client,
+                &state,
+                "2026_11_10_16_15_06",
+                "/ota/alg_data/map",
+                false,
+                122,
+            ),
+        )
+        .await
+        .expect("不该超时");
+        assert_eq!(outcome, WatchOutcome::GaveWay);
+        let log = events.lock().await.clone();
+        for forbidden in ["1204", "1302:62", "4030"] {
+            assert!(
+                !log.iter().any(|event| event == forbidden),
+                "人在遥控时不该发 {forbidden}（会抢控制权 / 切导航模式）：{log:?}"
+            );
+        }
+        // 也没登记「载图在飞」，否则派单守卫会白白等它
+        assert!(
+            state
+                .lock()
+                .await
+                .locate_flight_in_progress("2026_11_10_16_15_06")
+                .is_none()
+        );
+    }
+
     /// 本体离线 / 没有可信快照：一切判断都不作数
     #[test]
     fn offline_or_stale_snapshot_is_not_a_reason_to_relocalize() {
@@ -758,7 +938,7 @@ mod watch_tests {
         assert!(matches!(decide(&input), Decision::Wait(_)));
     }
 
-    fn shared_state() -> Shared<RobotState> {
+    fn bare_state() -> RobotState {
         use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
         let config = Config::resolve(
             &FileConfig::default(),
@@ -774,7 +954,15 @@ mod watch_tests {
         state.mode = "robot";
         state.active_map_file = None; // 单元测试不碰真实留痕文件
         state.locate_target = Some("2026_11_10_16_15_06".to_string());
-        Arc::new(tokio::sync::Mutex::new(state))
+        // `relocalize` 动手前会再判一次「现场还是不是那个现场」（`takeover_guard`）：
+        // 这里给一个「本体在线、空闲、没人在动」的干净现场。
+        state.body_status_at = Some(std::time::Instant::now());
+        state.body_idle = true;
+        state
+    }
+
+    fn shared_state() -> Shared<RobotState> {
+        Arc::new(tokio::sync::Mutex::new(bare_state()))
     }
 
     /// 真的载进去并收敛了，才写 `active_map`（派单之后就会「一致 → 直接放行」）

@@ -1289,8 +1289,18 @@ ROBODOG_STATE_FILE=/opt/robodog/state.json   # 或任何可写路径
    `capture_origin_pose`（5009 上看得见 `patrol.localizing`），旁边再发一条 `4030` 只会把
    它的定位上下文重置；
 2. **`120/121`（本体自己在载图 / 重定位）不算异常**，宽限 90s，不抢它的 `4030`；
-3. **遥控器在开（`ctrl_source=3`）不动手**：`4030` 会重置位姿，人工正在操作时狗会当场顿一下；
+3. **人在控制 / 人正在开就不动手**：`4030` 会重置位姿，而且发之前那一套 `1204`（抢
+   RoamerX 控制权）+ `1302 cmd=62`（切导航模式）会让人**当场失去控制权**、狗当场停住
+   ——所以 `ctrl_source = 3`（遥控器 / 第三方 App）一律不动；`ctrl_source = 1`
+   （APP / 平板）在**待命时也是 1**（`deploy/robodog-body.md` §4.7 的在线待命就是它），
+   光看控制源分不清「人正在开」和「App 只是挂着」，所以再看里程：本体动过之后
+   `MOVED_GRACE`（120s）内一律不动手。**动手前还要再判一次**（等锁 / 重启定位节点
+   最长 ~26s，这段时间里人可能刚把遥控器拿起来）：见 `locate_watch::takeover_guard`；
 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相推翻。
+
+「本体动过」的记账在 `RobotState`：1315 `mile_data` 单帧涨 ≥ `MOVED_STEP_METERS`（5cm）
+就刷新 `moved_at`（`moved_for()` 供看门狗判），**第一帧只当基准**——否则客户端刚起来时
+里程从 0 跳到 42 m 会白等一整个宽限窗口。
 
 于是派单时的定位守卫（`body/locate.rs::ensure_localized`）常见路径就是「**问一眼状态 →
 一致 → 直接放行**」；只有「计划地图 ≠ 本体载的图」才重新载图（那不是浪费时间，是防跑错图）。
@@ -1301,11 +1311,17 @@ ROBODOG_STATE_FILE=/opt/robodog/state.json   # 或任何可写路径
 定位看门狗已启动：8s 后做启动自检，之后每 15s 巡检一次（10s 持续不健康才动手，120/121 不算异常；…）
 定位看门狗：启动自检——定位正常但确认不了本体载的哪张图（本体重启过 / 没有留痕），按目标图主动载一次 map=…
 定位看门狗：定位持续不健康（status=122），自动重新载图定位 map=… → /ota/alg_data/map/history_map/…
+定位看门狗：动手前现场变了（本体刚在动（人工遥控还没收手），不重位姿），这次不载图、不抢控制权（map=…）
 定位看门狗：重新载图定位成功（map=…，status=100）
 定位看门狗：定位正常（status=100，本体载的是 …）
 ```
 
-回归：`body::locate_watch::watch_tests::*`（每条护栏一条用例，纯判定函数，不用起假本体）。
+回归：`body::locate_watch::watch_tests::*`（每条护栏一条用例，纯判定函数，不用起假本体），
+其中「人正在开」三条：`a_body_that_just_moved_is_never_relocalized` /
+`startup_pass_does_not_interrupt_someone_driving` /
+`a_human_who_picks_up_the_remote_before_the_4030_is_left_alone`（断言一个 `1204` /
+`1302:62` / `4030` 都没发）+ `the_last_check_before_taking_control_catches_a_human`；
+里程记账：`task::state::moved_tests::odometer_growth_marks_the_body_as_moving`。
 
 ### 下发是后台任务：重定位期间心跳 / 摇杆 / 取消不再被挡住
 
