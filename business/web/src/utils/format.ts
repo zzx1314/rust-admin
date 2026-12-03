@@ -338,7 +338,9 @@ export function newPoint(index: number, x: number, y: number): RoutePoint {
     name: `新航点 ${index}`,
     x,
     y,
-    dwell: 5,
+    // 默认停留 60 s：现场主用「到点作业」（AI 识别 / 拍照 / 录像 / 播报），
+    // 5 s 常常不够看满一轮，跑完才发现每点都没识别出结果。
+    dwell: 60,
     // 到点机身偏航角（度）：0° = 地图 +X；下发成本体路径点 orientation 的 yaw。
     // 默认「自动」= 到点后转向下一个航点，`heading` 里只是占位值，保存 / 下发时按
     // 几何重算（拖动航点、增删点都会跟着变）；要盯着某一侧设备看的点改成 `manual`。
@@ -372,7 +374,7 @@ export function newLeg(speed: number): RouteLeg {
  *   复制到两半会变成两段 AI 窗口 / 两份录像 / 播报重头再念一遍、数量核对各判一次
  *   （段级语义见 `business/docs/official-app-parity.md` §5.7）。
  * - **新段继承原段的速度**，不是路线默认速度 —— 否则 S3 配的 0.6 m/s 会被悄悄改回 1.2。
- * - 新点是**途经点**：`dwell = 0`（默认 5 s 会让本体在这里白停 + 转头）。
+ * - 新点是**途经点**：`dwell = 0`（默认 60 s 会让本体在这里白停 + 转头）。
  *
  * 返回新航点下标；这条航段在 `points` 里不存在时返回 `null`（调用方负责回滚撤销快照）。
  */
