@@ -135,6 +135,20 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 抓帧 / 画框 OSD 与转身重叠，不占额外时间，**不带 `plan_id`**），收到 `mark_settled`
 （`waiting`，兜底是「阶段越过到点」与 `WAITING_GRACE`=5s）后再 `/api/detect/config`
 带计划、才开始读 SSE 计数。别把计划挪回预热那一步，也别把预热带去掉（去掉就慢 3s）。
+**板端 `/api/detect/start|stop|config` 三个接口现在互斥（2026-12-03 起，`detect.py` 的
+`_lifecycle`）**：上一次 `stop` 的收尾（flush 计划 / join 抓帧线程 / 等推理进程退出）
+和下一次 `start` 交叠时，旧 stop 的 `_cleanup_proc()` 会把新起的推理进程杀掉，留下
+`state=="running"`、`_proc==None` 的死结 —— `GET /api/detect/status` 说 `running=false`
+（客户端据此按 `start` 开窗），`POST /api/detect/start` 却回「识别已在运行，请先停止」
+（只看 `state`），那个航点后面所有航点的 AI 都起不来。现场触发点是**离开航点时
+`ai_stop` 与航段 `ai_start` 只差 ~300ms**（2026-12-03 09:49 `TK-1202-28` 航点「新航点 2」，
+任务事件「启动失败: 识别已在运行，请先停止」）。现在板端 `start()` 开之前先把残留
+（死进程 / error 态）用 `stop()` 收干净、推理进程自己退出时状态会降下来，客户端
+`AiPatrol::post_detect` 也兜一层：`start` 被拒「已在运行」→ 先 `/api/detect/stop` 再
+`start`，`config` 被拒「未运行」→ 改走 `start`（所以没升级的板子也不丢这个航点）。
+回归：`python3 business/backpack_dashboard/backend/tools/detect_lifecycle_selftest.py`、
+`client ai_patrol::agent_flow::board_state_says_running_while_the_process_is_gone_is_recovered` /
+`config_on_a_stopped_board_falls_back_to_start`。
 航点动作的 `checkType`
 分两类任务：`exist` 检测是否存在 / `count` 检测数量是否正确（后者带 `expectCount`，
 不一致含「一个都没找到」都告警，且要「看满了」——客户端 `ai_end.expired`，或狗在这个点

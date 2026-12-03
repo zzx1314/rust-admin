@@ -685,3 +685,170 @@ async fn interval_summary_does_not_kill_the_window() {
     );
     drop(temp);
 }
+
+/// 假 Agent 的启停状态机（与板端 `detect.py` 的两个判据一致）：
+/// `status.running = state == "running" && proc_alive`，而 `/api/detect/start` 只看
+/// `state`。两边打架时平台必须自己补救，见 `ai_patrol::agent::start_detect`。
+type BoardState = Arc<Mutex<(&'static str, bool)>>;
+
+async fn spawn_stateful_fake_agent(
+    calls: Arc<AgentCalls>,
+    state: &'static str,
+    proc_alive: bool,
+) -> String {
+    use axum::http::StatusCode;
+
+    let board: BoardState = Arc::new(Mutex::new((state, proc_alive)));
+    let app = Router::new()
+        .route("/api/detect/tasks", get(|| async { TASKS }))
+        .route(
+            "/api/detect/status",
+            get({
+                let board = board.clone();
+                move || {
+                    let board = board.clone();
+                    async move {
+                        let (state, alive) = *board.lock().unwrap();
+                        Json(json!({
+                            "running": state == "running" && alive,
+                            "state": state,
+                            "proc_alive": alive,
+                            "task": "",
+                            "labels": null,
+                            "conf": 0.4,
+                            "cams": ["dogcam"],
+                            "fps": 3,
+                            "warnings": [],
+                            "stats": {},
+                            "grabbers": {},
+                            "error": "",
+                            "single_cam": true,
+                            "allowed_cams": ["dogcam", "cam0", "cam1", "cam2", "cam3"],
+                            "default_cam": "dogcam",
+                            "preview_stream": "preview",
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/detect/start",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Arc<AgentCalls>,
+                    BoardState,
+                )>| async move {
+                    calls.log.lock().unwrap().push("start".to_string());
+                    let mut board = board.lock().unwrap();
+                    if board.0 == "running" || board.0 == "starting" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"ok": false, "error": "识别已在运行，请先停止"})),
+                        );
+                    }
+                    *board = ("running", true);
+                    (StatusCode::OK, Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/config",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Arc<AgentCalls>,
+                    BoardState,
+                )>| async move {
+                    calls.log.lock().unwrap().push("config".to_string());
+                    let (state, alive) = *board.lock().unwrap();
+                    if state != "running" || !alive {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"ok": false, "error": "识别未运行，请先点「开始识别」"})),
+                        );
+                    }
+                    (StatusCode::OK, Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/stop",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Arc<AgentCalls>,
+                    BoardState,
+                )>| async move {
+                    calls.log.lock().unwrap().push("stop".to_string());
+                    *board.lock().unwrap() = ("stopped", false);
+                    Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/api/events",
+            get(|| async {
+                let stream = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(EVENTS.as_bytes().to_vec())
+                })
+                .chain(futures_util::stream::pending());
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        )
+        .with_state((calls, board));
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假 Agent 端口失败");
+    let port = listener.local_addr().expect("取端口失败").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
+/// 现场事故回归（2026-12-03 09:49）：板端 `state` 说在跑、推理进程却已经没了
+/// （上一次 `stop` 的收尾被下一次 `start` 插队 / 进程自己崩了）——
+/// `/api/detect/status` 报 `running=false`，平台因此按 `start` 开窗，
+/// 而 `start` 又回「识别已在运行，请先停止」。服务端直连模式必须自己停一次再重开，
+/// 否则这个航点的 AI 整个起不来（客户端代调模式见 `client` 的 `post_detect`）。
+#[tokio::test]
+async fn detect_start_refused_as_already_running_is_recovered() {
+    let calls = Arc::new(AgentCalls::default());
+    // 板端会话：state=running，但推理进程已经不在
+    let agent = spawn_stateful_fake_agent(calls.clone(), "running", false).await;
+    let dir = temp_dir();
+    let temp = TempDb { dir: dir.clone() };
+    let state = state_with(Some(agent), dir).await;
+    let task_code = seed_ai_route(&state, true).await;
+
+    state
+        .ai_patrol
+        .on_progress(
+            &state,
+            "RD-TEST",
+            &arrival(&task_code, "patrol.point_arrived"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(800)).await;
+
+    let log = calls.log.lock().unwrap().clone();
+    assert_eq!(
+        log,
+        ["start", "stop", "start"],
+        "start 被拒 → 停掉残留 → 重开（窗口要真的开起来）: {log:?}"
+    );
+    let alerts: Vec<(String,)> =
+        sqlx::query_as("SELECT content FROM alerts WHERE content LIKE 'AI 识别：%'")
+            .fetch_all(&state.db)
+            .await
+            .expect("查告警失败");
+    assert_eq!(alerts.len(), 1, "补救回来的窗口要能正常告警: {alerts:?}");
+    assert_eq!(
+        state.ai_patrol.status().await["active"],
+        json!(true),
+        "窗口应当是开着的"
+    );
+    drop(temp);
+}

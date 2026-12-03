@@ -78,6 +78,10 @@ python3 -m py_compile business/backpack_dashboard/backend/tools/*.py
 # 航点计划状态机自检（不需要 NPU / 相机，改 detect.py 的计划逻辑后必跑）
 python3 business/backpack_dashboard/backend/tools/plan_count_selftest.py
 
+# 识别启停自检（start/stop/config 互斥、残留清理、推理进程自己退出，改 detect.py 的
+# 生命周期（start/stop/configure/_reader_loop）后必跑；真启停一个假推理进程，不需要 NPU）
+python3 business/backpack_dashboard/backend/tools/detect_lifecycle_selftest.py
+
 # 计划灯光自检（夜间时间窗 / 白天跳过 / GPIO+LED / 看门狗，改 control.py 后必跑）
 python3 business/backpack_dashboard/backend/tools/lights_selftest.py
 
@@ -133,6 +137,35 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 ```
 
 重启顺序：`camera-init` → `backpack-agent` → `backpack-relay`（见 `deploy/backpack-246.md` §7）。
+
+## 识别启停（`detect.py` 的 start / stop / configure）
+
+`POST /api/detect/start`、`/api/detect/stop`、`/api/detect/config` 改的是同一个
+`DetectManager` 会话（推理进程 + 抓帧线程 + 调度线程 + 画框）。三条不能松：
+
+1. **三者必须互斥**（`self._lifecycle`，RLock）。`stop()` 把 `state` 置成 stopped 之后
+   还要收好几步（flush 计划 / join 抓帧线程 / 等推理进程退出）。以前 `start()` 能在中间
+   插进来：它 Popen 了新进程、把 `self._proc` 换掉，旧 `stop()` 的 `_cleanup_proc()` 再
+   QUIT「当时的 self._proc」——把**新进程**杀了。结果是 `state == "running"`、
+   `_proc == None`：`GET /api/detect/status` 报 `running=false`（进程没了）、
+   `POST /api/detect/start` 又按 `state` 回「识别已在运行，请先停止」，那个航点
+   （以及后面每个航点）的 AI 都起不来，直到重启 Agent。现场触发点是**离开航点时
+   `ai_stop` 与航段 `ai_start` 只差 ~300ms**（2026-12-03 09:49 `TK-1202-28` 航点
+   「新航点 2」，任务事件「启动失败: 识别已在运行，请先停止」）。
+2. **`start()` 先收残留**：`state` 说在跑 / error、但推理进程已经没了（老代码留下的死结 /
+   进程自己崩了），先把上一轮 `stop()` 掉再起；真的在跑（状态 + 进程都活着）才回
+   「识别已在运行」（客户端据此热更新，别改成 `config`——`config` 对死进程会回 ok）。
+3. **推理进程自己退出**（`_reader_loop` EOF）：状态降成 `error`，后台线程
+   `_cleanup_serve_gone` 把抓帧 / 画框 / 死进程收干净，并且**认准还是那个进程**才动手
+   （下一次 `start()` 可能已经先收过、起了新会话）。
+
+`status()` 额外回一个 `proc_alive`（进程真实存活）：排查「running=false 但 start 说
+已在运行」先看它和 `state`。客户端侧还有一层兜底（`AiPatrol::post_detect`）：
+`start` 被拒「已在运行」→ 先 `/api/detect/stop` 再 `start`；`config` 被拒「未运行」→
+改走 `start`——所以**没升级的板子也不会丢掉这个航点**。
+
+回归：`python3 backend/tools/detect_lifecycle_selftest.py`（第 1 项就是上面那个交错；
+拿旧代码跑会直接复刻现场：`state=running` + `running=false` + `start` 回「已在运行」）。
 
 ## 录像（航点 / 航段「录像采集」）
 

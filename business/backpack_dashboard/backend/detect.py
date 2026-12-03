@@ -366,6 +366,13 @@ class DetectManager:
 
     def __init__(self):
         self._lock = threading.RLock()
+        # 启停互斥：`stop()` 的收尾要跨好几步（flush 计划 / join 抓帧线程 / 等推理
+        # 进程退出）。`start()` 一旦插到中间，旧 stop 的 `_cleanup_proc()` 就会把
+        # **新起的** 推理进程当上一轮杀掉，留下 `state=running`、`_proc=None` 的死结：
+        # `/api/detect/status` 报 running=false，`/api/detect/start` 却回
+        # 「识别已在运行，请先停止」（2026-12-03 09:49 现场，航点 AI 整窗起不来）。
+        # 所以 start / stop 必须互斥，谁也别插到对方的清理中间。
+        self._lifecycle = threading.RLock()
         self._io_lock = threading.Lock()
         self._proc = None
         self._log_fh = None
@@ -416,9 +423,12 @@ class DetectManager:
             try:
                 line = proc.stdout.readline()
             except Exception:
-                break
+                self._resp_q.put({"ok": False, "error": "推理服务已退出"})
+                self._mark_serve_gone(proc)
+                return
             if not line:
                 self._resp_q.put({"ok": False, "error": "推理服务已退出"})
+                self._mark_serve_gone(proc)
                 return
             line = line.strip()
             if not line:
@@ -427,6 +437,36 @@ class DetectManager:
                 self._resp_q.put(json.loads(line))
             except Exception:
                 self._resp_q.put({"ok": False, "error": "非法响应: %s" % line[:120]})
+
+    def _mark_serve_gone(self, proc):
+        """推理进程自己退了（不是 `stop()` 主动 QUIT）：先把状态降下来。
+
+        不降的话 `/api/detect/status` 的 running 一直是 false（进程没了），
+        而 `/api/detect/start` 又按 `state == "running"` 回「识别已在运行，请先停止」
+        —— 两个接口互相矛盾，碰上就得重启 Agent 才能再开识别。
+
+        这里只记账 + 让调度线程退出，真正的清理（抓帧 / 画框 / 等进程回收）交给
+        后台线程，并且要**认准还是这个死进程**才收：下一次 `start()` 可能已经
+        先一步把残留清掉、起了新会话，那就不许再动它。
+        """
+        with self._lock:
+            if self._proc is not proc or self.state not in ("starting", "running"):
+                return
+            self.state = "error"
+            self.error = self.error or "推理服务已退出"
+            msg = self.error
+        self._stop_evt.set()
+        self._emit_sse({"type": "detect_error", "msg": msg})
+        threading.Thread(target=self._cleanup_serve_gone, args=(proc,),
+                         name="detect-cleanup-gone", daemon=True).start()
+
+    def _cleanup_serve_gone(self, proc):
+        """把「推理进程自己退出」的残留（抓帧线程 / 画框 / 死进程）收干净。"""
+        with self._lifecycle:
+            with self._lock:
+                if self._proc is not proc:
+                    return      # 已经被下一次 start()/stop() 收拾过了
+            self.stop()
 
     def _request(self, line, timeout=15):
         """串行访问 serve：写一行命令 -> 从读取线程队列取一行 JSON（带超时）。"""
@@ -1286,6 +1326,37 @@ class DetectManager:
     def start(self, task=None, labels=None, conf=None, cams=None, fps=None,
               plan_id=None, point_index=None, expect_count=None, check_type=None,
               media_dir=None, save_frames=None, capture_enabled=None):
+        """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。"""
+        with self._lifecycle:
+            return self._start(task, labels, conf, cams, fps, plan_id, point_index,
+                               expect_count, check_type, media_dir, save_frames,
+                               capture_enabled)
+
+    def _needs_cleanup(self):
+        """开识别前先收一遍上一轮的残留（死进程）？
+
+        `stop()` 收尾被插队 / 推理进程自己崩了，都会留下「状态说在跑、进程已经没了」
+        的会话：这时 `status.running` 是 false，但 `/api/detect/start` 还按
+        `state == "running"/"error"` 拒绝或只换不掉旧会话。开之前先 `stop()` 一次
+        就能把它们收干净（`stop()` 本身幂等）。
+        """
+        with self._lock:
+            if self._proc is not None:
+                return True     # 活着的会话已在外面拦下，这里都是死人/坏会话
+            return self.state in ("starting", "running", "error")
+
+    def _start(self, task=None, labels=None, conf=None, cams=None, fps=None,
+               plan_id=None, point_index=None, expect_count=None, check_type=None,
+               media_dir=None, save_frames=None, capture_enabled=None):
+        with self._lock:
+            # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
+            # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
+            if self.state in ("starting", "running") and self._proc_alive():
+                return {"ok": False, "error": "识别已在运行，请先停止"}
+        if self._needs_cleanup():
+            print("[detect] 上一轮识别有残留（state=%s，进程%s），先收干净再启动"
+                  % (self.state, "在" if self._proc_alive() else "已退出"), flush=True)
+            self.stop()
         with self._lock:
             if self.state in ("starting", "running"):
                 return {"ok": False, "error": "识别已在运行，请先停止"}
@@ -1501,6 +1572,12 @@ class DetectManager:
         out.sort(key=lambda x: x.get("_mtime", 0), reverse=True)
         return {"count": len(out), "jobs": out}
 
+    def _proc_alive(self):
+        """推理进程还活着吗（`status.running` 与 `start()` 的判据必须一致）。"""
+        with self._lock:
+            proc = self._proc
+            return proc is not None and proc.poll() is None
+
     def _cleanup_proc(self):
         proc = self._proc
         if proc:
@@ -1526,6 +1603,11 @@ class DetectManager:
             self._proc = None
 
     def stop(self):
+        """停识别（对外入口）：与 [`start`] 互斥，见 `_lifecycle`。"""
+        with self._lifecycle:
+            return self._stop()
+
+    def _stop(self):
         # 航点计划：先把还在采样的命中收尾（存证 + 数量核对 + plan_hit），再关流。
         # 必须放在 stop_grabbers 之前：此时推理配置（场景/类别/相机）还没被清。
         self._plan_flush("识别结束")
@@ -1558,12 +1640,24 @@ class DetectManager:
     def configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
                   media_dir=None, save_frames=None, capture_enabled=None):
+        """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
+        with self._lifecycle:
+            return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
+                                   expect_count, check_type, media_dir, save_frames,
+                                   capture_enabled)
+
+    def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
+                   plan_id=None, point_index=None, expect_count=None, check_type=None,
+                   media_dir=None, save_frames=None, capture_enabled=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
 
         `plan_id` 不为 None 时顺便登记/清掉航点计划（空串 = 清），这样「操作员
         已经开着识别」时也能用 `/api/detect/config` 带上计划，不必重启识别。
         """
-        if self.state != "running":
+        # 「运行中」要跟 `/api/detect/status`、`/api/detect/start` 同一个判据：
+        # 进程没了就不是运行中（否则热更新回 ok、实际上什么都不会跑，
+        # 客户端也就不会改走 `/api/detect/start` 重起）。
+        if self.state != "running" or not self._proc_alive():
             return {"ok": False, "error": "识别未运行，请先点「开始识别」"}
         if plan_id is not None:
             self._plan_set(plan_id, point_index, expect_count, check_type,
@@ -1699,6 +1793,8 @@ class DetectManager:
             return {
                 "running": self.state == "running" and proc_alive,
                 "state": self.state,
+                # 进程真实存活：排查「running=false 但 /start 说已在运行」时看它
+                "proc_alive": proc_alive,
                 "task": self.cfg["task"],
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],

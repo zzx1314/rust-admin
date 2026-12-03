@@ -46,6 +46,64 @@ impl AiPatrol {
             reason
         })
     }
+
+    /// 这个窗口是不是已经被下一个窗口顶替了（收尾 / 重试前先看一眼，别动别人）。
+    async fn superseded(&self, start: &AiStart) -> bool {
+        let guard = self.window.lock().await;
+        guard
+            .as_ref()
+            .map(|window| window.id != start.window_id)
+            .unwrap_or(true)
+    }
+
+    /// 开识别 / 热更新：按平台算好的 `action` 打，被板端**状态机**拒绝时换一条路补救。
+    ///
+    /// 平台的 `action` 来自 `ai_point` 里那一眼 `/api/detect/status.running`，而板端两个
+    /// 判据并不一致：`status.running` 还要求推理进程活着，`start()` 只看 `state` ——
+    /// 只要 `state` 是 `starting/running` 就回「识别已在运行，请先停止」。上一次 `stop`
+    /// 还没收完尾（或推理进程自己崩了）时两者会打架：平台算出来的是 `start`，板端却
+    /// 拒绝，那个航点的 AI 整窗起不来（2026-12-03 09:49 现场：航点 2
+    /// 「启动失败: 识别已在运行，请先停止」，上报 0 类目标）。
+    ///
+    /// 板端 Agent 已经修好（`start` 会先收残留，见 `detect.py` 的 `_lifecycle`），
+    /// 这里再兜一层是为了**还没升级的板子**：被拒时按另一条补救，别把这个航点丢掉。
+    ///
+    /// - `start` 被拒「已在运行」→ 先 `stop` 收掉那半个会话再 `start`；
+    /// - `config` 被拒「未运行」→ 改走 `start`。
+    pub(crate) async fn post_detect(
+        &self,
+        start: &AiStart,
+        action: &str,
+        body: &Value,
+    ) -> Result<Value, String> {
+        let path = if action == "config" {
+            "/api/detect/config"
+        } else {
+            "/api/detect/start"
+        };
+        let error = match self.post_json(path, body).await {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        // 窗口已经被下一个窗口顶替：板端那个会话归它，不要在这儿停 / 重开。
+        if self.superseded(start).await {
+            return Err(error);
+        }
+        if path == "/api/detect/start" && error.contains("已在运行") {
+            warn!(
+                "航点 AI 识别：板端状态说识别已在运行（status.running 却是 false？），先停掉残留再重开: {error}"
+            );
+            if let Err(stop_error) = self.post_json("/api/detect/stop", &json!({})).await {
+                debug!("航点 AI 识别：清理残留识别失败（仍按重试处理）: {stop_error}");
+            }
+            return self.post_json("/api/detect/start", body).await;
+        }
+        if path == "/api/detect/config" && error.contains("未运行") {
+            warn!("航点 AI 识别：板端识别已不在运行，改走 /api/detect/start: {error}");
+            return self.post_json("/api/detect/start", body).await;
+        }
+        Err(error)
+    }
 }
 
 /// 上报一条检出（`ai_detect`）。

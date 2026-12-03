@@ -72,7 +72,7 @@ impl AiPatrol {
         // 航段窗口与航点相反：**起步即开始算**（狗已经在走这一段，没有「转身」阶段），
         // 不需要预热 / 等停稳，直接带计划开起来。
         if start.scope == AiScope::Leg {
-            match self.post_json(path, &plan).await {
+            match self.post_detect(&start, &start.action, &plan).await {
                 Ok(_) => info!(
                     "航段 AI 识别开始：场景={} 类别={} 阈值={:.2} 相机={} 窗口上限={}s（到达下一个航点停）",
                     start.task,
@@ -124,7 +124,7 @@ impl AiPatrol {
             .await;
             return;
         }
-        match self.post_json(path, &preheat).await {
+        match self.post_detect(&start, &start.action, &preheat).await {
             Ok(_) => info!(
                 "航点 AI 识别预热：场景={} 类别={} 阈值={:.2} 相机={} 窗口={}s（等本体停稳再计数）",
                 start.task,
@@ -167,8 +167,11 @@ impl AiPatrol {
                 self.settle_grace.as_secs()
             );
         }
-        // 计划登记（存证 / 数量核对）从**停稳这一刻**开始算：转身期的命中不进结论
-        if let Err(error) = self.post_json("/api/detect/config", &plan).await {
+        // 计划登记（存证 / 数量核对）从**停稳这一刻**开始算：转身期的命中不进结论。
+        // 这里也走 `post_detect`：预热那几秒里板端会话要是断了（进程退出 / 被别的
+        // 窗口停掉），热更新会回「识别未运行」，那就得重新起一个带计划的识别，
+        // 否则这个航点的识别窗口整个是空的。
+        if let Err(error) = self.post_detect(&start, "config", &plan).await {
             warn!("航点 AI 识别：停稳后登记航点计划失败（存证 / 数量核对可能缺失）: {error}");
         }
         // 证据图的「新鲜度」基准同是整个窗口开始（板端写完图再发 SSE，留余量）；

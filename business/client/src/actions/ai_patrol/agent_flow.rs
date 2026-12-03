@@ -144,6 +144,127 @@ async fn spawn_agent_with(
     format!("http://127.0.0.1:{port}")
 }
 
+/// 带启停状态机的假 Agent，复刻板端 `detect.py` 的两个**不同判据**：
+/// `status.running` 要求 `state == "running"` **且推理进程活着**，而
+/// `/api/detect/start` 只看 `state`。两边打架就是 2026-12-03 09:49 现场的死结
+/// （status 说没在跑、`start` 却回「识别已在运行」）。
+///
+/// - `state`：`"running"` / `"stopped"`（`start` / `config` 的判据）；
+/// - `alive`：推理进程活着吗（`status.running` 的额外条件）。
+type BoardState = Arc<Mutex<(&'static str, bool)>>;
+
+async fn spawn_stateful_agent(calls: Calls, state: &'static str, alive: bool) -> String {
+    use axum::http::StatusCode;
+
+    let board: BoardState = Arc::new(Mutex::new((state, alive)));
+    let app = Router::new()
+        .route("/api/detect/tasks", get(|| async { TASKS }))
+        .route(
+            "/api/detect/status",
+            get({
+                let board = board.clone();
+                move || {
+                    let board = board.clone();
+                    async move {
+                        let (state, alive) = *board.lock().await;
+                        axum::Json(json!({
+                            "running": state == "running" && alive,
+                            "state": state,
+                            "proc_alive": alive,
+                            "cams": ["dogcam"],
+                            "default_cam": "dogcam",
+                        }))
+                    }
+                }
+            }),
+        )
+        .route(
+            "/api/detect/start",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Calls,
+                    BoardState,
+                )>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("start".to_string(), body));
+                    let mut board = board.lock().await;
+                    if board.0 == "running" || board.0 == "starting" {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(json!({"ok": false, "error": "识别已在运行，请先停止"})),
+                        );
+                    }
+                    *board = ("running", true);
+                    (StatusCode::OK, axum::Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/config",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Calls,
+                    BoardState,
+                )>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("config".to_string(), body));
+                    let (state, alive) = *board.lock().await;
+                    if state != "running" || !alive {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            axum::Json(
+                                json!({"ok": false, "error": "识别未运行，请先点「开始识别」"}),
+                            ),
+                        );
+                    }
+                    (StatusCode::OK, axum::Json(json!({"ok": true})))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/stop",
+            post(
+                |axum::extract::State((calls, board)): axum::extract::State<(
+                    Calls,
+                    BoardState,
+                )>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("stop".to_string(), body));
+                    *board.lock().await = ("stopped", false);
+                    axum::Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/plan/clear",
+            post(|axum::Json(body): axum::Json<Value>| async move {
+                axum::Json(json!({"ok": true, "cleared": body}))
+            }),
+        )
+        .route(
+            "/api/events",
+            get(|| async {
+                let head = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(EVENTS.to_string().into_bytes())
+                });
+                let stream = head.chain(futures_util::stream::pending());
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        )
+        .with_state((calls, board));
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假 Agent 失败");
+    let port = listener.local_addr().expect("取端口失败").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
 fn point() -> AiPoint {
     AiPoint {
         index: 0,
@@ -1443,4 +1564,84 @@ async fn leg_window_starts_with_the_plan_without_the_settle_round_trip() {
     assert_eq!(body["plan_id"], "TK-1", "计划必须随第一次调用就下发");
     assert_eq!(body["point_index"], 0);
     assert_eq!(body["check_type"], "count");
+}
+
+/// 现场事故回归（2026-12-03 09:49，`TK-1202-28` 航点「新航点 2」）：
+///
+///     AI 识别窗口结束：启动失败: 识别已在运行，请先停止（上报 0 类目标，客户端回报 0）
+///
+/// 板端的上一次 `stop` 还没收完尾（或推理进程自己崩了），状态停在
+/// `state == "running"` 而进程已经没了：`/api/detect/status` 报 `running=false`
+/// （平台据此算出 `action = start`），`/api/detect/start` 却回「识别已在运行」。
+/// 客户端必须自己把板端那半个会话停掉重开，而不是把这个航点的 AI 整个丢掉。
+#[tokio::test]
+async fn board_state_says_running_while_the_process_is_gone_is_recovered() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    // 现场现场：state=running（start 会拒绝），但推理进程已经没了（status.running=false）
+    let agent = spawn_stateful_agent(calls.clone(), "running", false).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+
+    ai.start(&tx, start_payload(1, false)).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+
+    let kinds: Vec<String> = calls
+        .lock()
+        .await
+        .iter()
+        .map(|(kind, _)| kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["start", "stop", "start", "config", "stop"],
+        "start 被拒 → 停掉残留 → 重开 → 停稳后登记计划 → 收尾停识别"
+    );
+    assert!(
+        messages
+            .iter()
+            .any(|(kind, payload)| kind == "ai_detect" && payload["label"] == "extinguisher"),
+        "补救回来的窗口要能正常上报检出: {messages:?}"
+    );
+    let end = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_end")
+        .map(|(_, payload)| payload.clone())
+        .expect("要收尾");
+    assert!(
+        !end["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("启动失败"),
+        "窗口不能因为板端状态不一致就判启动失败: {end}"
+    );
+}
+
+/// 反向：平台按 `ai_point.agentRunning=true` 下发了 `config`（复用已开的识别），
+/// 但那一眼之后操作员把识别停了 —— 热更新回「识别未运行」，要改走 `start` 重开，
+/// 而不是让这个航点的识别窗口空着。
+#[tokio::test]
+async fn config_on_a_stopped_board_falls_back_to_start() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_stateful_agent(calls.clone(), "stopped", false).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+
+    ai.start(&tx, start_payload(1, true)).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+
+    let kinds: Vec<String> = calls
+        .lock()
+        .await
+        .iter()
+        .map(|(kind, _)| kind.clone())
+        .collect();
+    assert_eq!(
+        kinds,
+        ["config", "start", "config"],
+        "热更新被拒 → 改走 start → 停稳后登记计划；`wasRunning=true` 时收尾不停识别"
+    );
+    assert!(
+        messages.iter().any(|(kind, _)| kind == "ai_detect"),
+        "补救回来的窗口要能正常上报检出: {messages:?}"
+    );
 }
