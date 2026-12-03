@@ -251,6 +251,10 @@ impl BodyLink {
 
     /// 挂上推送任务与链路监视（首次连接与每次重连各调一次）
     pub(crate) fn attach(&mut self, ctx: &BodyContext, client: Arc<ZhProClient>) {
+        // 同一时刻只允许一套后台任务：任何路径漏了一次 `detach`（例如 `run_client`
+        // 在业务连接断开后直接重建 `BodyLink`）都不能多活一个循环 —— 见下面的
+        // `impl Drop`。这里先幂等地把旧的杀掉。
+        self.abort_background();
         self.down = Some(client.body_link());
         self.pump = Some(spawn_zhpro_pump(
             client.clone(),
@@ -293,6 +297,7 @@ impl BodyLink {
     /// 两个后台任务必须显式 `abort`：它们各自持有旧 `Arc<ZhProClient>`，只换字段
     /// 不杀任务会留下继续往 `out_tx` 塞过期帧的僵尸读循环。
     pub(crate) fn detach(&mut self) -> Option<Arc<ZhProClient>> {
+        self.abort_background();
         if let Some(handle) = self.pump.take() {
             handle.abort();
         }
@@ -305,6 +310,33 @@ impl BodyLink {
         self.down = None;
         self.attached_at = None;
         self.client.take()
+    }
+
+    /// 掐掉挂在这条链路上的三条后台循环（幂等）
+    fn abort_background(&mut self) {
+        if let Some(handle) = self.pump.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.republisher.take() {
+            handle.abort();
+        }
+        if let Some(handle) = self.locate_watch.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// 链路被丢掉（**不是**经 `detach`）时也要掐掉后台循环
+///
+/// `main` 在业务连接断开后会重新 `run_client`，旧的那份 `body` 直接被 drop：`JoinHandle`
+/// 被 drop 并**不会**取消任务，于是每次平台重连就多一个僵尸循环。现场（2026-12-03 `.246`，
+/// PID 36266）3 次 `业务连接断开` → 3 个多余的「定位看门狗已启动」→ **4 个看门狗同时活着**
+/// （日志里「本轮不动作」的 15s 节拍分成 4 条互不重合的时间线）。它们各自维护自己的
+/// `bad_since` / 退避，于是「谁到点谁发 `1204` + `1302 cmd=62` + `4030`」—— 现场表现就是
+/// **人正遥控着走，狗每隔十几秒被抢一次控制权、停住，要重新去拿控制权**。
+impl Drop for BodyLink {
+    fn drop(&mut self) {
+        self.abort_background();
     }
 }
 
@@ -591,5 +623,50 @@ mod body_reconnect_tests {
             backoff = next_body_backoff(backoff);
         }
         assert!(attempts >= 3, "窗口内只够 {attempts} 次尝试");
+    }
+
+    /// 链路被 drop（业务连接断开后 `main` 重建 `run_client`）必须掐掉后台循环
+    ///
+    /// `JoinHandle` 被 drop **不会**取消任务。现场漏了这一步：3 次 `业务连接断开` 之后
+    /// 同一个进程里活着 4 个定位看门狗，各自到点就发 `1204` + `1302 cmd=62` + `4030`，
+    /// 人正遥控着走，狗每隔十几秒被抢一次控制权。这里用一个「被取消时留下记号」的小任务
+    /// 复刻那条路径：只 drop 不 abort 时记号永远不出现。
+    #[tokio::test]
+    async fn dropping_the_link_aborts_its_background_tasks() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+
+        /// 任务被 drop（取消）时才执行的记号
+        struct Cancelled(Arc<AtomicUsize>);
+        impl Drop for Cancelled {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        async fn background(mark: Arc<AtomicUsize>) {
+            let _cancelled = Cancelled(mark);
+            std::future::pending::<()>().await;
+        }
+
+        let cancelled = Arc::new(AtomicUsize::new(0));
+        let mut link = BodyLink::new(None);
+        link.pump = Some(tokio::spawn(background(cancelled.clone())));
+        link.republisher = Some(tokio::spawn(background(cancelled.clone())));
+        link.locate_watch = Some(tokio::spawn(background(cancelled.clone())));
+        // 先让任务真的被轮询过一次（否则 `abort` 发生在首次 poll 之前，future 根本没建出来，
+        // 记号也就不会执行——那是「来不及跑」而不是「跑着被丢下」）
+        tokio::task::yield_now().await;
+
+        drop(link);
+        // abort 是在任务下一次被调度时生效：让出几轮调度再把结论坐实
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            cancelled.load(Ordering::SeqCst),
+            3,
+            "三条后台循环都应被取消，否则就是僵尸任务（看门狗会重复抢控制权）"
+        );
     }
 }
