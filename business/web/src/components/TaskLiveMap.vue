@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, reactive, ref, watch } from "vue";
 import type { BodyPath, BodyPathTrack, Device, MapRaster, MapVersion, Route } from "@/api/types";
 import {
   CANVAS_HEIGHT,
@@ -26,6 +26,11 @@ import AppIcon from "./AppIcon.vue";
  *
  * 位置 / 路径都是地图米制坐标，与下发到本体的 `goals[].position` 同一坐标系，
  * 所以只要本体载的就是这张图，点位就不会偏。
+ *
+ * **缩放 / 拖动**：滚轮以光标为中心放大（1x~8x），左键拖动平移，右下角有
+ * ＋ / － / 全图 / 定位到狗；放大后可以勾「跟随狗」，狗走到哪地图跟到哪。
+ * 与路线编辑器（`views/routes/index.vue`）同一个交互习惯，但它那边还要点选航点，
+ * 这里的图层全是只读的，所以左键拖动是安全的（没有可点元素会被吞掉）。
  */
 const props = withDefaults(
   defineProps<{
@@ -192,6 +197,143 @@ const dog = computed(() => {
   };
 });
 
+// ─── 缩放 / 平移 ────────────────────────────────────────────
+//
+// 整张图（底图 + 航点 + 路径 + 狗）都画在一个 `<g transform>` 里，这里只维护
+// 三个数：`scale` / `tx` / `ty`（viewBox 单位，默认 800×460 的坐标系）。
+// 不引入第三方手势库：滚轮 + 指针拖动一共三十行，反而不用处理「库里自己也会平移」
+// 那种双重变换。
+
+/** 最小 1x（整图铺满）、最大 8x（看清单个航点与门洞） */
+const MIN_SCALE = 1;
+const MAX_SCALE = 8;
+/** 平移后地图至少留这么多在视口里，避免「一把拖飞了找不回来」 */
+const PAN_KEEP = 90;
+
+const svgRef = ref<SVGSVGElement | null>(null);
+const view = reactive({ scale: 1, tx: 0, ty: 0 });
+const dragging = ref(false);
+/** 放大后是否自动把狗放在画面中心（盯一只在远处跑的狗时很有用） */
+const followDog = ref(false);
+let dragOrigin: { x: number; y: number; tx: number; ty: number } | null = null;
+
+const contentTransform = computed(
+  () => `translate(${view.tx.toFixed(2)} ${view.ty.toFixed(2)}) scale(${view.scale.toFixed(3)})`
+);
+
+const zoomLabel = computed(() => `${Math.round(view.scale * 100)}%`);
+
+/**
+ * 把视图拉回可视范围。
+ *
+ * - 没放大（内容不大于视口）：钉在全图（偏移归零），否则会露出一条空白边；
+ * - 放大后：允许拖到任意位置，但两侧各至少留 `PAN_KEEP` 的内容在画面里，
+ *   避免「一把拖飞了，怎么拖都找不到地图」。
+ */
+function clampView() {
+  view.tx = axisClamp(view.tx, CANVAS_WIDTH * view.scale, CANVAS_WIDTH);
+  view.ty = axisClamp(view.ty, CANVAS_HEIGHT * view.scale, CANVAS_HEIGHT);
+}
+
+function axisClamp(offset: number, size: number, viewport: number) {
+  if (size <= viewport + 0.5) return 0;
+  return Math.min(viewport - PAN_KEEP, Math.max(PAN_KEEP - size, offset));
+}
+
+/** 以 viewBox 坐标 `(cx, cy)` 为中心缩放到 `scale`（滚轮 / 按钮共用） */
+function zoomAt(scale: number, cx = CANVAS_WIDTH / 2, cy = CANVAS_HEIGHT / 2) {
+  const next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, scale));
+  if (Math.abs(next - view.scale) < 0.001) return;
+  const ratio = next / view.scale;
+  view.tx = cx - (cx - view.tx) * ratio;
+  view.ty = cy - (cy - view.ty) * ratio;
+  view.scale = next;
+  clampView();
+}
+
+/** 屏幕坐标 → viewBox 坐标（SVG 用的是 `preserveAspectRatio` 默认的等比缩放） */
+function toViewBox(event: { clientX: number; clientY: number }) {
+  const rect = svgRef.value?.getBoundingClientRect();
+  if (!rect || !rect.width) return { x: CANVAS_WIDTH / 2, y: CANVAS_HEIGHT / 2 };
+  return {
+    x: ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH,
+    y: ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT
+  };
+}
+
+function onWheel(event: WheelEvent) {
+  const point = toViewBox(event);
+  // deltaY 正 = 向下滚 = 缩小；每一格按 15% 递进，触控板的细碎 delta 也能用
+  zoomAt(view.scale * (event.deltaY < 0 ? 1.15 : 1 / 1.15), point.x, point.y);
+}
+
+/** 双击放大（同样以光标为中心），再双击继续放大到上限 */
+function onDoubleClick(event: MouseEvent) {
+  const point = toViewBox(event);
+  zoomAt(view.scale * 1.6, point.x, point.y);
+}
+
+function onPointerDown(event: PointerEvent) {
+  // 只接左键：右键留给浏览器菜单，中键滚动条在弹窗里也用不到
+  if (event.button !== 0) return;
+  // 1x 时整图已铺满，拖也没得拖（clampView 会把它拉回原位），直接不进入拖动
+  if (view.scale <= MIN_SCALE + 0.001) return;
+  dragOrigin = { x: event.clientX, y: event.clientY, tx: view.tx, ty: view.ty };
+  dragging.value = true;
+  // 手动挪地图 = 不跟了；否则下一次位姿上报会把画面又拽回狗身上（看着像拖不动）
+  followDog.value = false;
+  // 指针捕获挂在 svg 自身：图层全是只读的（没有可点元素），不会被吃掉点击
+  svgRef.value?.setPointerCapture(event.pointerId);
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!dragOrigin) return;
+  const rect = svgRef.value?.getBoundingClientRect();
+  if (!rect || !rect.width) return;
+  // 屏幕像素 → viewBox 单位（地图容器是自适应的，不能直接加减像素）
+  const ratio = CANVAS_WIDTH / rect.width;
+  view.tx = dragOrigin.tx + (event.clientX - dragOrigin.x) * ratio;
+  view.ty = dragOrigin.ty + (event.clientY - dragOrigin.y) * ratio;
+  clampView();
+}
+
+function onPointerUp() {
+  dragOrigin = null;
+  dragging.value = false;
+}
+
+/** 回到全图（1x、居中、关跟随） */
+function resetView() {
+  view.scale = 1;
+  view.tx = 0;
+  view.ty = 0;
+  followDog.value = false;
+}
+
+/** 把某个 viewBox 坐标点放到画面中心（跟随 / 「定位到狗」用） */
+function centerOn(x: number, y: number) {
+  view.tx = CANVAS_WIDTH / 2 - x * view.scale;
+  view.ty = CANVAS_HEIGHT / 2 - y * view.scale;
+  clampView();
+}
+
+/** 「定位到狗」：没放大就顺带放大到 2.5x，否则点了看不出变化 */
+function focusDog() {
+  const target = dog.value;
+  if (!target) return;
+  if (view.scale < 2) zoomAt(2.5);
+  centerOn(target.x, target.y);
+  followDog.value = true;
+}
+
+watch(
+  () => [followDog.value, dog.value?.x, dog.value?.y] as const,
+  () => {
+    if (!followDog.value || !dog.value) return;
+    centerOn(dog.value.x, dog.value.y);
+  }
+);
+
 /**
  * 地图与本体当前载图是否一致：不一致时坐标再准也画不到同一张图上。
  *
@@ -234,12 +376,24 @@ const note = computed(() => {
 </script>
 
 <template>
-  <div class="tlm">
-    <svg viewBox="0 0 800 460" role="img" aria-label="任务执行实时地图">
+  <div class="tlm" title="滚轮缩放；放大后按住左键拖动（右下角可回到全图 / 定位到狗）">
+    <svg
+      ref="svgRef"
+      viewBox="0 0 800 460"
+      role="img"
+      aria-label="任务执行实时地图（滚轮缩放，按住左键拖动）"
+      :class="{ 'tlm-panning': dragging, 'tlm-zoomable': view.scale > 1.05 }"
+      @wheel.prevent="onWheel"
+      @pointerdown="onPointerDown"
+      @pointermove="onPointerMove"
+      @pointerup="onPointerUp"
+      @pointercancel="onPointerUp"
+      @dblclick="onDoubleClick"
+    >
       <defs>
         <!-- 航段箭头：markerUnits 用 userSpaceOnUse，尺寸不再跟着线的 stroke-width 放大
              （默认（strokeWidth）下箭头 = 路径尺寸 × 线宽，线宽 3 时会被放大 3 倍）。
-             实时地图不能缩放，所以用 marker 就够；路线编辑器会缩放，那边改成按屏幕尺寸自己画。 -->
+             这里和整张图一起缩放，所以用 marker 就够（不需要按屏幕尺寸自己画）。 -->
         <marker
           id="tlm-arrow"
           markerUnits="userSpaceOnUse"
@@ -263,168 +417,192 @@ const note = computed(() => {
         </pattern>
       </defs>
 
-      <!-- 底图：真实栅格 > 示意底图（无地图包时的相对位置参考） -->
-      <template v-if="rasterRect">
-        <rect width="800" height="460" fill="#0b1220" />
-        <image
-          :href="rasterRect.href"
-          :x="rasterRect.x"
-          :y="rasterRect.y"
-          :width="rasterRect.width"
-          :height="rasterRect.height"
-          preserveAspectRatio="none"
-        />
-      </template>
-      <template v-else-if="frame.schematic">
-        <RouteBaseMap />
-      </template>
-      <template v-else>
-        <rect width="800" height="460" fill="#f8fafc" />
-        <rect width="800" height="460" fill="url(#tlm-grid)" />
-      </template>
-
-      <!-- 本体自己规划的路径：我们下发的航点只是计划，这条才是它打算怎么走。
-           画在路线下面，航点 / 航段仍然在最上层，不会被盖住。 -->
-      <g v-if="globalPlan || localPlan" class="tlm-plan">
-        <polyline
-          v-if="localPlan"
-          :points="localPlan"
-          fill="none"
-          stroke="#a855f7"
-          stroke-width="2"
-          stroke-dasharray="5 5"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          opacity=".65"
-        >
-          <title>局部规划路径（本体下一步怎么迈腿，排障用）</title>
-        </polyline>
-        <polyline
-          v-if="globalPlan"
-          :points="globalPlan"
-          fill="none"
-          stroke="#6366f1"
-          stroke-width="2.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-          opacity=".8"
-        >
-          <title>全局规划路径（本体绕障后打算走的路线）</title>
-        </polyline>
-      </g>
-
-      <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线 -->
-      <g v-if="points.length">
-        <template v-for="(point, index) in points" :key="`leg-${index}`">
-          <line
-            v-if="points[index + 1]"
-            :x1="point.cx"
-            :y1="point.cy"
-            :x2="points[index + 1].cx"
-            :y2="points[index + 1].cy"
-            :stroke="legDone(index) ? '#10b981' : '#0284c7'"
-            :stroke-width="legDone(index) ? 3.4 : 3"
-            :stroke-dasharray="legDone(index) ? '' : '9 7'"
-            :marker-end="legDone(index) ? undefined : 'url(#tlm-arrow)'"
-            :opacity="legDone(index) ? 0.95 : 0.85"
+      <!-- 整张图共用一个变换：缩放 / 拖动只改这一个 `transform`，
+           底图、航点、规划路径、狗都跟着走（图例 / 提示是 HTML 覆盖层，不跟着缩放） -->
+      <g :transform="contentTransform">
+        <!-- 底图：真实栅格 > 示意底图（无地图包时的相对位置参考） -->
+        <template v-if="rasterRect">
+          <rect width="800" height="460" fill="#0b1220" />
+          <image
+            :href="rasterRect.href"
+            :x="rasterRect.x"
+            :y="rasterRect.y"
+            :width="rasterRect.width"
+            :height="rasterRect.height"
+            preserveAspectRatio="none"
           />
         </template>
-        <line
-          v-if="loopClosed"
-          :x1="points[points.length - 1].cx"
-          :y1="points[points.length - 1].cy"
-          :x2="points[0].cx"
-          :y2="points[0].cy"
-          :stroke="doneCount >= points.length ? '#10b981' : '#94a3b8'"
-          stroke-width="2.4"
-          stroke-dasharray="4 7"
-          opacity=".85"
-        />
+        <template v-else-if="frame.schematic">
+          <RouteBaseMap />
+        </template>
+        <template v-else>
+          <rect width="800" height="460" fill="#f8fafc" />
+          <rect width="800" height="460" fill="url(#tlm-grid)" />
+        </template>
 
-        <g v-for="point in points" :key="`wp-${point.index}`">
-          <title>P{{ point.index + 1 }} {{ point.name }}</title>
-          <circle
-            v-if="point.index === nextIndex"
-            :cx="point.cx"
-            :cy="point.cy"
-            r="20"
+        <!-- 本体自己规划的路径：我们下发的航点只是计划，这条才是它打算怎么走。
+             画在路线下面，航点 / 航段仍然在最上层，不会被盖住。 -->
+        <g v-if="globalPlan || localPlan" class="tlm-plan">
+          <polyline
+            v-if="localPlan"
+            :points="localPlan"
             fill="none"
-            stroke="#f59e0b"
+            stroke="#a855f7"
             stroke-width="2"
-            stroke-dasharray="4 3"
-            class="tlm-next"
-          />
-          <circle
-            :cx="point.cx"
-            :cy="point.cy"
-            r="12"
-            fill="#fff"
-            :stroke="
-              point.index === nextIndex
-                ? '#f59e0b'
-                : point.index < doneCount
-                  ? '#10b981'
-                  : '#0284c7'
-            "
-            stroke-width="2.4"
-          />
-          <circle
-            :cx="point.cx"
-            :cy="point.cy"
-            r="5.6"
-            :fill="
-              point.index === nextIndex
-                ? '#f59e0b'
-                : point.index < doneCount
-                  ? '#10b981'
-                  : '#0284c7'
-            "
-          />
-          <text
-            :x="point.cx"
-            :y="point.cy + 3.2"
-            font-size="8.5"
-            fill="#fff"
-            text-anchor="middle"
-            font-weight="700"
+            stroke-dasharray="5 5"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            opacity=".65"
           >
-            {{ point.index + 1 }}
-          </text>
+            <title>局部规划路径（本体下一步怎么迈腿，排障用）</title>
+          </polyline>
+          <polyline
+            v-if="globalPlan"
+            :points="globalPlan"
+            fill="none"
+            stroke="#6366f1"
+            stroke-width="2.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            opacity=".8"
+          >
+            <title>全局规划路径（本体绕障后打算走的路线）</title>
+          </polyline>
         </g>
-      </g>
 
-      <!-- 机器狗实时位置 -->
-      <g
-        v-if="dog && !dog.offMap"
-        :transform="`translate(${dog.x},${dog.y})`"
-        class="tlm-dog"
-      >
-        <title>{{ dog.label }} · 实时位置</title>
-        <circle r="17" fill="#0284c7" opacity=".18" class="tlm-dog-pulse" />
-        <g :transform="`rotate(${dog.bearing})`">
-          <path d="M17 0 L2 7.5 L5.5 0 L2 -7.5 Z" fill="#0284c7" opacity=".9" />
-        </g>
-        <circle r="9.5" fill="#fff" stroke="#0284c7" stroke-width="2.4" />
-        <circle r="3.6" fill="#0284c7" />
-        <g transform="translate(-30,-36)">
-          <rect width="60" height="17" rx="5" fill="#0f172a" opacity=".88" />
-          <text x="30" y="12" font-size="9.5" fill="#fff" text-anchor="middle" font-weight="600">
-            {{ dog.label }}
-          </text>
-        </g>
-      </g>
+        <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线 -->
+        <g v-if="points.length">
+          <template v-for="(point, index) in points" :key="`leg-${index}`">
+            <line
+              v-if="points[index + 1]"
+              :x1="point.cx"
+              :y1="point.cy"
+              :x2="points[index + 1].cx"
+              :y2="points[index + 1].cy"
+              :stroke="legDone(index) ? '#10b981' : '#0284c7'"
+              :stroke-width="legDone(index) ? 3.4 : 3"
+              :stroke-dasharray="legDone(index) ? '' : '9 7'"
+              :marker-end="legDone(index) ? undefined : 'url(#tlm-arrow)'"
+              :opacity="legDone(index) ? 0.95 : 0.85"
+            />
+          </template>
+          <line
+            v-if="loopClosed"
+            :x1="points[points.length - 1].cx"
+            :y1="points[points.length - 1].cy"
+            :x2="points[0].cx"
+            :y2="points[0].cy"
+            :stroke="doneCount >= points.length ? '#10b981' : '#94a3b8'"
+            stroke-width="2.4"
+            stroke-dasharray="4 7"
+            opacity=".85"
+          />
 
-      <text
-        v-if="!points.length && !dog"
-        x="400"
-        y="230"
-        font-size="12"
-        fill="#94a3b8"
-        text-anchor="middle"
-      >
-        暂无可展示的航点与设备位置
-      </text>
+          <g v-for="point in points" :key="`wp-${point.index}`">
+            <title>P{{ point.index + 1 }} {{ point.name }}</title>
+            <circle
+              v-if="point.index === nextIndex"
+              :cx="point.cx"
+              :cy="point.cy"
+              r="20"
+              fill="none"
+              stroke="#f59e0b"
+              stroke-width="2"
+              stroke-dasharray="4 3"
+              class="tlm-next"
+            />
+            <circle
+              :cx="point.cx"
+              :cy="point.cy"
+              r="12"
+              fill="#fff"
+              :stroke="
+                point.index === nextIndex
+                  ? '#f59e0b'
+                  : point.index < doneCount
+                    ? '#10b981'
+                    : '#0284c7'
+              "
+              stroke-width="2.4"
+            />
+            <circle
+              :cx="point.cx"
+              :cy="point.cy"
+              r="5.6"
+              :fill="
+                point.index === nextIndex
+                  ? '#f59e0b'
+                  : point.index < doneCount
+                    ? '#10b981'
+                    : '#0284c7'
+              "
+            />
+            <text
+              :x="point.cx"
+              :y="point.cy + 3.2"
+              font-size="8.5"
+              fill="#fff"
+              text-anchor="middle"
+              font-weight="700"
+            >
+              {{ point.index + 1 }}
+            </text>
+          </g>
+        </g>
+
+        <!-- 机器狗实时位置 -->
+        <g
+          v-if="dog && !dog.offMap"
+          :transform="`translate(${dog.x},${dog.y})`"
+          class="tlm-dog"
+        >
+          <title>{{ dog.label }} · 实时位置</title>
+          <circle r="17" fill="#0284c7" opacity=".18" class="tlm-dog-pulse" />
+          <g :transform="`rotate(${dog.bearing})`">
+            <path d="M17 0 L2 7.5 L5.5 0 L2 -7.5 Z" fill="#0284c7" opacity=".9" />
+          </g>
+          <circle r="9.5" fill="#fff" stroke="#0284c7" stroke-width="2.4" />
+          <circle r="3.6" fill="#0284c7" />
+          <g transform="translate(-30,-36)">
+            <rect width="60" height="17" rx="5" fill="#0f172a" opacity=".88" />
+            <text x="30" y="12" font-size="9.5" fill="#fff" text-anchor="middle" font-weight="600">
+              {{ dog.label }}
+            </text>
+          </g>
+        </g>
+
+        <text
+          v-if="!points.length && !dog"
+          x="400"
+          y="230"
+          font-size="12"
+          fill="#94a3b8"
+          text-anchor="middle"
+        >
+          暂无可展示的航点与设备位置
+        </text>
+      </g>
     </svg>
+
+    <!-- 缩放 / 平移工具条（HTML 覆盖层：不跟着地图缩放，永远在同一位置） -->
+    <div class="tlm-zoom">
+      <button type="button" title="缩小" @click="zoomAt(view.scale / 1.4)">－</button>
+      <span class="tlm-zoom-label">{{ zoomLabel }}</span>
+      <button type="button" title="放大" @click="zoomAt(view.scale * 1.4)">＋</button>
+      <button type="button" title="回到全图" @click="resetView">全图</button>
+      <button
+        type="button"
+        :disabled="!dog"
+        :class="{ on: followDog }"
+        title="放大并跟住机器狗（狗走到哪地图跟到哪）"
+        @click="focusDog"
+      >
+        定位
+      </button>
+      <label v-if="view.scale > 1.05" class="tlm-zoom-follow" title="狗移动时自动把画面中心跟过去">
+        <input v-model="followDog" type="checkbox" />跟随
+      </label>
+    </div>
 
     <div class="tlm-legend">
       <span><i style="background: #10b981" />已走过</span>
@@ -457,14 +635,98 @@ const note = computed(() => {
   width: 100%;
   height: auto;
   aspect-ratio: 800 / 460;
+  /* 拖动时不要选中文字 / 触发浏览器的手势滚动（触屏） */
+  user-select: none;
+  touch-action: none;
+}
+
+/* 放大之后才提示「可以拖」：1x 时整图已铺满，拖也拖不动 */
+.tlm-zoomable {
+  cursor: grab;
+}
+
+.tlm-panning {
+  cursor: grabbing;
+}
+
+/* 缩放 / 平移工具条：右下角，压在图上但不吃拖动（按钮自己吃点击） */
+.tlm-zoom {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 5px;
+  border-radius: 6px;
+  background: rgb(255 255 255 / 92%);
+  border: 1px solid var(--line-2, #e2e8f0);
+  box-shadow: 0 1px 3px rgb(15 23 42 / 8%);
+  font-size: 10px;
+  line-height: 1.4;
+}
+
+.tlm-zoom button {
+  min-width: 20px;
+  height: 19px;
+  padding: 0 5px;
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 4px;
+  background: #fff;
+  color: var(--text, #0f172a);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.tlm-zoom button:hover:not(:disabled) {
+  background: #f1f5f9;
+}
+
+.tlm-zoom button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* 「定位」在跟随时高亮，一眼看出地图现在跟着狗跑 */
+.tlm-zoom button.on {
+  border-color: #6366f1;
+  color: #4338ca;
+  background: #eef2ff;
+}
+
+.tlm-zoom-label {
+  min-width: 34px;
+  text-align: center;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.tlm-zoom-follow {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  cursor: pointer;
+  user-select: none;
+  color: var(--muted);
+}
+
+.tlm-zoom-follow input {
+  width: 11px;
+  height: 11px;
+  margin: 0;
+  accent-color: #6366f1;
 }
 
 .tlm-legend {
   position: absolute;
   left: 8px;
   bottom: 8px;
+  /* 右下角是缩放工具条：图例让出那条宽度，条目多了换行而不是压到按钮上 */
+  max-width: calc(100% - 232px);
   display: flex;
-  gap: 10px;
+  flex-wrap: wrap;
+  gap: 4px 10px;
   padding: 4px 8px;
   border-radius: 6px;
   background: rgb(255 255 255 / 88%);
