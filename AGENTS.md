@@ -372,6 +372,16 @@ WS `path`（还有 `body_pose`：`1401` 执行期位姿 1Hz，心跳 10s 太粗�
 图例 / 提示 / 工具条是 **HTML 覆盖层**（不跟着缩放，也别塞进 SVG）；1x 时偏移强制归零
 （否则会露白边），放大后两端各留 `PAN_KEEP` 内容（不会拖飞找不回来）。改动别引入
 「第二个变换」（比如再给某个图层单独 translate），两套叠加必然错位。
+
+**标记尺寸必须按「屏幕像素」算，且随缩放反向缩**（2026-12-03 现场反馈「航点太大、
+放大后更大」）：航点 / 机器狗 / 方向箭头都套 `scale(markerScale)`，`markerScale =
+min(1, 1/view.scale)`（与路线编辑器 `views/routes/index.vue` 同一套口径）——放大只拉开
+间距，圆点恒定屏幕大小，缩到 100% 以下仍随图一起缩。**尺寸来源是 `mark.viewBox` 那套
+`unit(px) = px / pxPerUnit`**（`ResizeObserver` 量 `svg.clientWidth` 反推），因为 viewBox
+固定 800×460 而面板可能只有 500px 宽：写死 `r=12` 在宽窗口上是 33px 的大球、窄弹窗里只剩
+6px。线段一律 `vector-effect="non-scaling-stroke"`；**航段箭头不能用 SVG `<marker>`**
+（marker 挂在缩放组里会跟着放大 8 倍，路线编辑器 2026-11 就为此改手绘 chevron），这里
+同样按屏幕尺寸自己画。空态提示文字放在缩放组**外面**（否则放大后偏出画面）。
 回归 `client cargo test body_path`、`server cargo test --test body_path`；设计 / 现场抓帧
 验证（`ROBODOG_FRAME_DUMP` + `grep '"type":1407'`）见 `business/docs/body-planned-path.md`。
 

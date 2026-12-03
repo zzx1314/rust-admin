@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type { BodyPath, BodyPathTrack, Device, MapRaster, MapVersion, Route } from "@/api/types";
 import {
   CANVAS_HEIGHT,
@@ -94,6 +94,33 @@ function legDone(index: number) {
   // 第 index 段 = 第 index → index+1 个航点：下一个目标点之前的那一段才是走完的
   return index + 1 < doneCount.value;
 }
+
+/**
+ * 航段方向箭头：待执行航段的中点各放一个（按屏幕尺寸反向缩放）。
+ *
+ * 只画「还没走过」的段：已走过的段已经有绿色实线 + 绿色航点，再叠箭头纯属噪声；
+ * 屏幕距离太短的段也不画（箭头会盖住两端的圆点）。
+ */
+const legArrows = computed(() => {
+  const list = points.value;
+  const arrows: { x: number; y: number; angle: number }[] = [];
+  for (let index = 0; index < list.length - 1; index += 1) {
+    if (legDone(index)) continue;
+    const from = list[index];
+    const to = list[index + 1];
+    const dx = to.cx - from.cx;
+    const dy = to.cy - from.cy;
+    // 屏幕上短于 ~14px 的段不要箭头（会盖住两端的圆点）
+    if (Math.hypot(dx, dy) * pxPerUnit.value < 14) continue;
+    arrows.push({
+      x: from.cx + dx / 2,
+      y: from.cy + dy / 2,
+      // 画布 y 轴向下，SVG rotate 也是顺时针，直接用 atan2(dy, dx)
+      angle: (Math.atan2(dy, dx) * 180) / Math.PI
+    });
+  }
+  return arrows;
+});
 
 /** 栅格底图（只对真实地图包生效；示意坐标系没有图） */
 const rasterRect = computed(() => {
@@ -222,6 +249,73 @@ const contentTransform = computed(
 );
 
 const zoomLabel = computed(() => `${Math.round(view.scale * 100)}%`);
+
+/**
+ * 航点 / 狗标记的反向缩放：**放大只拉开间距，不把圆点一起吹大**。
+ *
+ * 与路线编辑器（`views/routes/index.vue::markerScale`）同一套口径：
+ * 标记按屏幕像素取值，缩到 100% 以下时仍随图一起缩小（不至于糊成一团）。
+ * 以前半径写在内容坐标里，放大到 800% 屏幕上就是 88px 的实心大圆，窄路线上
+ * 相邻两个航点互相盖住，既看不清也认不出序号。
+ */
+const markerScale = computed(() => Math.min(1, 1 / view.scale));
+
+/**
+ * 标记的「屏幕尺寸基准」：viewBox 是固定的 800×460，但面板可能只有 500px 宽，
+ * 同一个 `r=10` 在一屏能放下的大地图上是 14px 的圆、在监控弹窗里只有 6px。
+ * 所以按当前渲染宽度反推「1 个屏幕像素等于多少 viewBox 单位」，标记尺寸全部乘它 ——
+ * 换窗口大小 / 换设备看起来都一样大。
+ */
+const svgWidth = ref(0);
+let svgObserver: ResizeObserver | null = null;
+
+onMounted(() => {
+  const measure = () => {
+    svgWidth.value = svgRef.value?.clientWidth ?? 0;
+  };
+  measure();
+  if (typeof ResizeObserver !== "undefined" && svgRef.value) {
+    svgObserver = new ResizeObserver(measure);
+    svgObserver.observe(svgRef.value);
+  }
+});
+
+onBeforeUnmount(() => {
+  svgObserver?.disconnect();
+  svgObserver = null;
+});
+
+/** 1 个 viewBox 单位 = 多少屏幕像素（测不到宽度时按 800px 算，即 1:1） */
+const pxPerUnit = computed(() => (svgWidth.value > 0 ? svgWidth.value / CANVAS_WIDTH : 1));
+
+/**
+ * 标记各部位的尺寸（viewBox 单位），统一由「屏幕像素」换算：
+ * 圆点半径 8px、序号 6px 左右 —— 与路线编辑器在宽画布上的观感一致，
+ * 缩小到手机/窄弹窗也不会变成看不清的小点。
+ */
+const mark = computed(() => {
+  const unit = (px: number) => px / pxPerUnit.value;
+  const radius = unit(8);
+  return {
+    wp: radius,
+    wpInner: radius * 0.5,
+    wpRing: radius * 1.7,
+    wpFont: radius * 0.9,
+    wpStroke: Math.max(1.2, radius * 0.22),
+    dog: radius * 1.15,
+    dogInner: radius * 0.47,
+    dogPulse: radius * 1.6,
+    dogArrow: (radius * 1.55) / 16,
+    dogStroke: Math.max(1.2, radius * 0.24),
+    labelWidth: radius * 6.2,
+    labelHeight: radius * 1.85,
+    labelFont: radius * 0.95,
+    labelOffset: -radius * 3.9,
+    /** 航段方向箭头：屏幕上约 9px 长 */
+    legArrowScale: unit(4.5) / 4.2,
+    legArrowStroke: Math.max(1.1, unit(1.3))
+  };
+});
 
 /**
  * 把视图拉回可视范围。
@@ -391,27 +485,8 @@ const note = computed(() => {
       @dblclick="onDoubleClick"
     >
       <defs>
-        <!-- 航段箭头：markerUnits 用 userSpaceOnUse，尺寸不再跟着线的 stroke-width 放大
-             （默认（strokeWidth）下箭头 = 路径尺寸 × 线宽，线宽 3 时会被放大 3 倍）。
-             这里和整张图一起缩放，所以用 marker 就够（不需要按屏幕尺寸自己画）。 -->
-        <marker
-          id="tlm-arrow"
-          markerUnits="userSpaceOnUse"
-          markerWidth="9"
-          markerHeight="8"
-          refX="6.4"
-          refY="4"
-          orient="auto"
-        >
-          <path
-            d="M1.2 1.2 6.4 4 1.2 6.8"
-            fill="none"
-            stroke="#0284c7"
-            stroke-width="1.3"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-          />
-        </marker>
+        <!-- 注意：航段箭头**不用** SVG `<marker>`。marker 挂在缩放组里，放大 8 倍就是
+             8 倍大的箭头（路线编辑器 2026-11 就为此改成自己画）；这里按屏幕尺寸画 chevron。 -->
         <pattern id="tlm-grid" width="32" height="32" patternUnits="userSpaceOnUse">
           <path d="M32 0H0V32" fill="none" stroke="#e9eff6" stroke-width="1" />
         </pattern>
@@ -452,6 +527,7 @@ const note = computed(() => {
             stroke-dasharray="5 5"
             stroke-linecap="round"
             stroke-linejoin="round"
+            vector-effect="non-scaling-stroke"
             opacity=".65"
           >
             <title>局部规划路径（本体下一步怎么迈腿，排障用）</title>
@@ -464,6 +540,7 @@ const note = computed(() => {
             stroke-width="2.6"
             stroke-linecap="round"
             stroke-linejoin="round"
+            vector-effect="non-scaling-stroke"
             opacity=".8"
           >
             <title>全局规划路径（本体绕障后打算走的路线）</title>
@@ -482,10 +559,25 @@ const note = computed(() => {
               :stroke="legDone(index) ? '#10b981' : '#0284c7'"
               :stroke-width="legDone(index) ? 3.4 : 3"
               :stroke-dasharray="legDone(index) ? '' : '9 7'"
-              :marker-end="legDone(index) ? undefined : 'url(#tlm-arrow)'"
               :opacity="legDone(index) ? 0.95 : 0.85"
+              vector-effect="non-scaling-stroke"
             />
           </template>
+
+          <!-- 航段方向箭头：按**屏幕尺寸**画（缩放组里的 `<marker>` 会跟着放大 8 倍），
+               位置固定在该段中点，已走过 / 太短的段不画（否则箭头盖住航点） -->
+          <path
+            v-for="(arrow, index) in legArrows"
+            :key="`arrow-${index}`"
+            d="M-4.2 -4 L1.8 0 L-4.2 4"
+            fill="none"
+            stroke="#0284c7"
+            :stroke-width="mark.legArrowStroke"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            opacity=".8"
+            :transform="`translate(${arrow.x},${arrow.y}) rotate(${arrow.angle}) scale(${markerScale * mark.legArrowScale})`"
+          />
           <line
             v-if="loopClosed"
             :x1="points[points.length - 1].cx"
@@ -495,26 +587,30 @@ const note = computed(() => {
             :stroke="doneCount >= points.length ? '#10b981' : '#94a3b8'"
             stroke-width="2.4"
             stroke-dasharray="4 7"
+            vector-effect="non-scaling-stroke"
             opacity=".85"
           />
 
-          <g v-for="point in points" :key="`wp-${point.index}`">
+          <!-- 航点标记：与路线编辑器（`views/routes/index.vue`）同一套口径 ——
+               半径按**屏幕像素**取值（外层 `scale(markerScale)` 反向缩放），
+               放大只拉开航点间距，圆点不跟着变成一颗盖住邻点的大球。 -->
+          <g
+            v-for="point in points"
+            :key="`wp-${point.index}`"
+            :transform="`translate(${point.cx},${point.cy}) scale(${markerScale})`"
+          >
             <title>P{{ point.index + 1 }} {{ point.name }}</title>
             <circle
               v-if="point.index === nextIndex"
-              :cx="point.cx"
-              :cy="point.cy"
-              r="20"
+              :r="mark.wpRing"
               fill="none"
               stroke="#f59e0b"
-              stroke-width="2"
-              stroke-dasharray="4 3"
+              stroke-width="1.6"
+              :stroke-dasharray="`${mark.wp * 0.36} ${mark.wp * 0.26}`"
               class="tlm-next"
             />
             <circle
-              :cx="point.cx"
-              :cy="point.cy"
-              r="12"
+              :r="mark.wp"
               fill="#fff"
               :stroke="
                 point.index === nextIndex
@@ -523,12 +619,10 @@ const note = computed(() => {
                     ? '#10b981'
                     : '#0284c7'
               "
-              stroke-width="2.4"
+              :stroke-width="mark.wpStroke"
             />
             <circle
-              :cx="point.cx"
-              :cy="point.cy"
-              r="5.6"
+              :r="mark.wpInner"
               :fill="
                 point.index === nextIndex
                   ? '#f59e0b'
@@ -538,9 +632,8 @@ const note = computed(() => {
               "
             />
             <text
-              :x="point.cx"
-              :y="point.cy + 3.2"
-              font-size="8.5"
+              :y="mark.wpFont * 0.36"
+              :font-size="mark.wpFont"
               fill="#fff"
               text-anchor="middle"
               font-weight="700"
@@ -553,35 +646,49 @@ const note = computed(() => {
         <!-- 机器狗实时位置 -->
         <g
           v-if="dog && !dog.offMap"
-          :transform="`translate(${dog.x},${dog.y})`"
+          :transform="`translate(${dog.x},${dog.y}) scale(${markerScale})`"
           class="tlm-dog"
         >
           <title>{{ dog.label }} · 实时位置</title>
-          <circle r="17" fill="#0284c7" opacity=".18" class="tlm-dog-pulse" />
-          <g :transform="`rotate(${dog.bearing})`">
-            <path d="M17 0 L2 7.5 L5.5 0 L2 -7.5 Z" fill="#0284c7" opacity=".9" />
+          <circle :r="mark.dogPulse" fill="#0284c7" opacity=".18" class="tlm-dog-pulse" />
+          <g :transform="`rotate(${dog.bearing}) scale(${mark.dogArrow})`">
+            <path d="M16 0 L2 6.8 L5 0 L2 -6.8 Z" fill="#0284c7" opacity=".9" />
           </g>
-          <circle r="9.5" fill="#fff" stroke="#0284c7" stroke-width="2.4" />
-          <circle r="3.6" fill="#0284c7" />
-          <g transform="translate(-30,-36)">
-            <rect width="60" height="17" rx="5" fill="#0f172a" opacity=".88" />
-            <text x="30" y="12" font-size="9.5" fill="#fff" text-anchor="middle" font-weight="600">
+          <circle :r="mark.dog" fill="#fff" stroke="#0284c7" :stroke-width="mark.dogStroke" />
+          <circle :r="mark.dogInner" fill="#0284c7" />
+          <g :transform="`translate(${-mark.labelWidth / 2},${mark.labelOffset})`">
+            <rect
+              :width="mark.labelWidth"
+              :height="mark.labelHeight"
+              rx="4"
+              fill="#0f172a"
+              opacity=".88"
+            />
+            <text
+              :x="mark.labelWidth / 2"
+              :y="mark.labelHeight * 0.7"
+              :font-size="mark.labelFont"
+              fill="#fff"
+              text-anchor="middle"
+              font-weight="600"
+            >
               {{ dog.label }}
             </text>
           </g>
         </g>
 
-        <text
-          v-if="!points.length && !dog"
-          x="400"
-          y="230"
-          font-size="12"
-          fill="#94a3b8"
-          text-anchor="middle"
-        >
-          暂无可展示的航点与设备位置
-        </text>
       </g>
+
+      <text
+        v-if="!points.length && !dog"
+        x="400"
+        y="230"
+        font-size="12"
+        fill="#94a3b8"
+        text-anchor="middle"
+      >
+        暂无可展示的航点与设备位置
+      </text>
     </svg>
 
     <!-- 缩放 / 平移工具条（HTML 覆盖层：不跟着地图缩放，永远在同一位置） -->
