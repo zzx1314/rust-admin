@@ -182,6 +182,16 @@ pub(crate) const STATUS_FRESH: Duration = Duration::from_secs(3);
 /// 1315 是 1Hz，0.05 m 能滤掉里程抖动 / 重发，又足够在小步挪动时抓到（0.05 m/s = 0.18 km/h）。
 pub(crate) const MOVED_STEP_METERS: f64 = 0.05;
 
+/// 1315 `speed` 超过这个线速度（m/s）就算「本体真的在动」
+///
+/// ⚠️ 现场 `.246` 那台的 `mile_data` **恒为 0**（里程不上报），所以不能只靠里程：
+/// 1315 还带 `speed{x,y,yaw}`（m/s，1Hz 瞬时值）。协议样例里静止时是 0.005 这种噪声，
+/// 0.05 m/s 的阈值能把噪声滤掉、又能抓住“慢慢挪”。
+pub(crate) const MOVED_SPEED_MPS: f64 = 0.05;
+
+/// 1315 `speed.yaw`（rad/s）超过这条也算在动：原地转向时 `x/y` 都接近 0
+pub(crate) const MOVED_TURN_RPS: f64 = 0.15;
+
 /// 电量读数新鲜窗口：超过这么久的最后一条可信读数不再用来做低电守卫
 ///
 /// 与 `BODY_STATUS_FRESH` 分开：本体链路新鲜（1315 照常 1Hz）不代表**电量**可信——
@@ -795,6 +805,23 @@ impl RobotState {
             self.mile_last = Some(mile);
             self.odometer = mile;
         }
+        // 瞬时速度：现场有些固件的 `mile_data` 恒为 0（`.246` 实测就是），只靠里程
+        // 永远判不出「人在开」。1315 `speed{x,y,yaw}` 是 1Hz 瞬时值，m/s / rad/s。
+        if let Some(speed) = data.get("speed") {
+            let linear = ["x", "y"].iter().any(|key| {
+                speed
+                    .get(*key)
+                    .and_then(Value::as_f64)
+                    .is_some_and(|value| value.abs() >= MOVED_SPEED_MPS)
+            });
+            let turning = speed
+                .get("yaw")
+                .and_then(Value::as_f64)
+                .is_some_and(|value| value.abs() >= MOVED_TURN_RPS);
+            if linear || turning {
+                self.moved_at = Some(Instant::now());
+            }
+        }
 
         // 运动状态 / 急停 / 补光灯：
         //
@@ -1367,6 +1394,37 @@ mod moved_tests {
         let first = state.moved_at;
         state.apply_robot_status(&json!({ "mile_data": 42.52 }));
         assert_eq!(state.moved_at, first, "没动就不该刷新时刻");
+    }
+
+    /// 里程恒为 0 的固件（现场 `.246`）：靠 1315 `speed` 判「人在开」
+    #[test]
+    fn speed_marks_the_body_as_moving_when_the_odometer_is_dead() {
+        let mut state = robot();
+        // 协议样例里静止时的噪声：0.005 m/s / -0.001 rad/s
+        state.apply_robot_status(&json!({
+            "mile_data": 0,
+            "speed": { "x": 0.005, "y": -0.002, "yaw": -0.001 },
+        }));
+        assert!(state.moved_for().is_none(), "噪声不算动");
+
+        // 往前开 0.4 m/s
+        state.apply_robot_status(&json!({
+            "mile_data": 0,
+            "speed": { "x": 0.4, "y": 0.0, "yaw": 0.0 },
+        }));
+        assert!(state.moved_for().is_some(), "0.4 m/s 应该算在动");
+
+        // 原地转身（x/y 都≈0，只有 yaw）也算：那时人也在操作
+        let mut state = robot();
+        state.apply_robot_status(&json!({
+            "speed": { "x": 0.0, "y": 0.0, "yaw": 0.6 },
+        }));
+        assert!(state.moved_for().is_some(), "原地转向也算在动");
+
+        // 侧移（只有 y）也算
+        let mut state = robot();
+        state.apply_robot_status(&json!({ "speed": { "x": 0.0, "y": -0.3 } }));
+        assert!(state.moved_for().is_some(), "侧移也算在动");
     }
 }
 
