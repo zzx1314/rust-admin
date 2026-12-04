@@ -10,15 +10,17 @@
 //! | 时机 | 动作 |
 //! | --- | --- |
 //! | 客户端启动（[`STARTUP_DELAY`] 后） | 定位正常但**确认不了载的哪张图**（本体重启过 / 没有留痕）→ 按目标图主动载一次 |
-//! | 运行期每 [`WATCH_INTERVAL`] | 定位**持续**不健康（[`BAD_GRACE`]，`120/121` 给 [`LOCATING_GRACE`]）→ 按目标图重新载图定位，失败指数退避 |
+//! | 运行期每 [`WATCH_INTERVAL`] | 定位**持续**不健康（[`BAD_GRACE`]）→ 按目标图重新载图定位，失败指数退避；**本体自己在载图 / 重定位（`120/121`）一律不动** |
 //!
 //! 四条硬约束（改之前先读完）：
 //!
 //! 1. **绝不打断正在跑的任务 / 建图 / 派单**：那几段时间本体会自己
 //!    `load_localization_map` + `capture_origin_pose`（5009 上看得见 `patrol.localizing`），
 //!    我们在旁边再发一条 `4030` 只会把它的定位上下文重置。所以 `busy` 时一律旁观。
-//! 2. **本体自己在载图 / 重定位（`120`/`121`）不算异常**：给足 [`LOCATING_GRACE`]，
-//!    抢着发 `4030` 等于打断它。
+//! 2. **本体自己在载图 / 重定位（`120`/`121`）一律不动**：那是「已经有一份地图在进内存」的
+//!    权威信号（`robot-launch` 重启定位节点后，节点自己会按 `prior_pose` 再载一遍，那一次
+//!    我们根本没发过 `4030`）。这时候再发一条 = 本体同时载两份，现场 5.9 GB 的图两下就把
+//!    16 GB 的算法机打进 OOM，而 OOM 风暴里 GPS / 相机 USB 一起掉，看起来像「传感器坏了」。
 //! 3. **遥控器 / 人正在开（`ctrl_source = 3`，或里程在涨）不动手**：`4030` 会重置位姿，
 //!    而且 `1204` 会把 RoamerX 控制权从 APP / 遥控器手里抢过来、`1302 cmd=62` 又把本体
 //!    切成导航模式 —— 人正遥控时这一套下去狗会**当场停住**，操作员还得重新去拿控制权
@@ -27,11 +29,10 @@
 //!    还要看里程：每次移动后 [`MOVED_GRACE`] 内一律不动手。
 //! 4. **和派单守卫共用一把锁**（`RobotState::locate_lock`）：两边同时发 `4030` 会互相
 //!    推翻（现场表现是「重定位两次、还是没收敛」）。
-//! 5. **同一张图只允许一次载图在飞**（`RobotState::locate_flight`）：锁只挡「同时」，
-//!    挡不住「一前一后各发一条」。现场 2026-12-02 就是这么把同一张 5.9 GB / 409 万点的图
-//!    连载了 19 遍，`robot_localization` 吃到 8.8 GB 后被 OOM 杀掉，OOM 风暴里 GPS 驱动 /
-//!    RealSense 的 USB 链路一起掉（`12672 传感器无数据` + 没有相机画面）。所以发之前
-//!    **登记**，看到同图在飞就等它收敛，不再发第二条。
+//! 5. **同一时刻只允许一次载图在飞**（`RobotState::locate_flight`，全局唯一、不按图分）：
+//!    锁只挡「同时」，挡不住「一前一后各发一条」。现场 2026-12-02 就是这么把同一张
+//!    5.9 GB / 409 万点的图连载了 19 遍，`robot_localization` 吃到 8.8 GB 后被 OOM 杀掉。
+//!    所以发之前**登记**（登记先占位置、再重启节点），看到已有在飞的就等它收敛。
 //!
 //! 目标图从哪来：`RobotState::locate_target`（派单时的计划地图 / 上次确认载入的图），
 //! 随留痕落盘（见 `task::body_map_state`）。没有目标图就不动手——我们不知道要载哪张。
@@ -61,8 +62,8 @@ pub(crate) const WATCH_INTERVAL: Duration = Duration::from_secs(15);
 /// 定位持续不健康多久才动手（躲开瞬时抖动）
 pub(crate) const BAD_GRACE: Duration = Duration::from_secs(10);
 
-/// 本体自己在载图 / 重定位（`120`/`121`）时给的宽限：这么久还不好才认为它卡住了
-pub(crate) const LOCATING_GRACE: Duration = Duration::from_secs(90);
+/// 本体自己在载图 / 重定位（`120/121`）时**永远不动手**，这句就是原因（只进日志）
+pub(crate) const BODY_LOADING: &str = "本体自己在载图 / 重定位（120/121），不抢它";
 
 /// 本体动过（1315 里程在涨）之后多久内不碰定位
 ///
@@ -157,23 +158,8 @@ pub(crate) enum Decision {
     Relocalize { target: String, startup: bool },
 }
 
-/// 定位持续不健康的宽限：本体自己在载图 / 重定位时给足时间，别抢它的 `4030`
-pub(crate) fn bad_grace(loc_status: i64) -> Duration {
-    if matches!(loc_status, 120 | 121) {
-        LOCATING_GRACE
-    } else {
-        BAD_GRACE
-    }
-}
-
-/// 「还在宽限期内」时给现场的具体原因：`120/121` 是本体自己在忙，其余是「观察窗口没到」
-pub(crate) fn grace_reason(loc_status: i64) -> &'static str {
-    if matches!(loc_status, 120 | 121) {
-        "本体自己在载图 / 重定位，先等它"
-    } else {
-        "短暂抖动不算，先观察满宽限窗口"
-    }
-}
+/// 「还在宽限期内」时给现场的具体原因
+pub(crate) const GRACE_REASON: &str = "短暂抖动不算，先观察满宽限窗口";
 
 /// 连续失败 `failures` 次后的退避时长
 pub(crate) fn backoff_for(failures: u32) -> Duration {
@@ -282,12 +268,18 @@ pub(crate) fn decide(input: &WatchInput) -> Decision {
     if let Err(reason) = can_touch(input) {
         return Decision::Wait(reason);
     }
-    // 已经有同一张图的载图在飞：等它（无论是谁发的）
+    // 已经有载图在飞：等它（无论是谁发的、哪张图——换图也要再吃一份内存）
     if let Err(reason) = flight_busy(input) {
         return Decision::Wait(reason);
     }
-    if input.bad_for.unwrap_or_default() < bad_grace(input.loc_status) {
-        return Decision::Wait(grace_reason(input.loc_status));
+    // 本体自己在载图 / 重定位（`120/121`）：**这是「已经有一份地图在进内存」的权威信号**，
+    // 再发一条 `4030` 就是本体同时载两份（现场 5.9 GB 的图两下就把算法机打进 OOM）。
+    // 不等宽限、也不升级——一直等到它出结论（`100` 或失败）为止。
+    if mapping::loc_status_loading(input.loc_status) {
+        return Decision::Wait(BODY_LOADING);
+    }
+    if input.bad_for.unwrap_or_default() < BAD_GRACE {
+        return Decision::Wait(GRACE_REASON);
     }
     if backoff.is_some() {
         return Decision::Wait("上次失败还在退避");
@@ -343,10 +335,9 @@ async fn run(
             let body_online = guard.body_status_fresh();
             let loc_status = guard.loc_status;
             let target = guard.locate_target.clone();
-            // 同一张图已经有载图在飞（可能是派单守卫或平台指令刚发起的）：这轮就等它
-            let flight_in_progress = target
-                .as_deref()
-                .is_some_and(|map| guard.locate_flight_in_progress(map).is_some());
+            // 已经有载图在飞（可能是派单守卫或平台指令刚发起的）：这轮就等它。
+            // 不按图分：「载的是另一张图」同样要再吃一份内存（换图还不释放旧图）。
+            let flight_in_progress = guard.locate_flight_active().is_some();
             WatchInput {
                 loc_status,
                 snapshot_fresh,
@@ -523,15 +514,17 @@ async fn relocalize(
             return WatchOutcome::Settled;
         }
     }
-    // 同一张图的载图已经在飞（派单守卫 / 平台指令刚发起）：**等它收敛**，不再发第二条。
+    // 已经有载图在飞（派单守卫 / 平台指令 / 另一次自愈）：**等它收敛**，不再发第二条。
     // 锁只挡「同时发」，挡不住「一前一后各发一条」——每多发一条就是一份完整的地图
     // 进内存（现场那张 5.9 GB 的图被连载几次就把 16 GB 的算法机打爆）。
+    // 不按图分：「载的是另一张图」同样要再吃一份内存，换图还不释放旧图。
     {
         let mut guard = state.lock().await;
-        if let Some(flight) = guard.locate_flight_in_progress(target) {
+        if let Some(flight) = guard.locate_flight_active() {
             info!(
-                "定位看门狗：{} 已经在给这张图载图定位（map={target}），等它收敛，不再重复发 4030",
-                flight.source.label()
+                "定位看门狗：{} 已经在载图定位（map={}），等它收敛，不再重复发 4030",
+                flight.source.label(),
+                flight.map
             );
             return WatchOutcome::GaveWay;
         }
@@ -543,6 +536,18 @@ async fn relocalize(
         info!("定位看门狗：动手前现场变了（{reason}），这次不载图、不抢控制权（map={target}）");
         return WatchOutcome::GaveWay;
     }
+    // ⚠️ 登记必须排在「重启定位节点」**之前**：那一步最长 26s + 5s 沉降，这段时间里
+    // 派单守卫 / 平台指令若也来一次，它们看不到登记就会各自再发一条 `4030`。
+    let Some(flight_id) = state.lock().await.begin_locate_flight(
+        target,
+        LocateSource::Watch,
+        LOCATE_TIMEOUT
+            + crate::body::locate::LOCATE_READY_TIMEOUT
+            + crate::body::locate::LOCATE_READY_SETTLE,
+    ) else {
+        info!("定位看门狗：刚拿到锁就有人先登记了载图（map={target}），这次不载");
+        return WatchOutcome::GaveWay;
+    };
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一张图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
     // 「目标图」的业务 ID 可能没有（只拿到目录名）：map_matches 三种写法都认
@@ -562,14 +567,9 @@ async fn relocalize(
     .await
     {
         warn!("定位看门狗：{error}");
+        state.lock().await.finish_locate_flight(flight_id);
         return WatchOutcome::Failed;
     }
-    // 登记：这之后派单守卫 / 平台指令看到它就不会再插一条（失败路径都要清掉）
-    state.lock().await.begin_locate_flight(
-        target,
-        LocateSource::Watch,
-        LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
-    );
     // 重启定位节点最长 ~26s（算法机起 TensorRT + 模型）：这段时间里人完全可能把遥控器
     // 拿起来。发 `1204` 之前再判一次，抢了人家的控制权比「这一轮没自愈」贵得多。
     let now = { takeover_guard(&*state.lock().await) };
@@ -577,7 +577,7 @@ async fn relocalize(
         warn!(
             "定位看门狗：等定位节点的这段时间里现场变了（{reason}），放弃这次载图（map={target}）"
         );
-        state.lock().await.finish_locate_flight(target);
+        state.lock().await.finish_locate_flight(flight_id);
         return WatchOutcome::GaveWay;
     }
     // 与派单守卫同一套前置（少一条就会被网关静默丢弃，现场表现为「4030 没回执、
@@ -597,7 +597,7 @@ async fn relocalize(
         Ok(None) => debug!("定位看门狗：4030 未在回执窗口内应答，继续等 5009 定位状态"),
         Err(error) => {
             warn!("定位看门狗：载图被本体拒绝（map={target}）：{error}");
-            state.lock().await.finish_locate_flight(target);
+            state.lock().await.finish_locate_flight(flight_id);
             return WatchOutcome::Failed;
         }
     }
@@ -617,13 +617,13 @@ async fn relocalize(
                 LOCATE_TIMEOUT.as_secs(),
                 mapping::describe_loc_status(last)
             );
-            state.lock().await.finish_locate_flight(target);
+            state.lock().await.finish_locate_flight(flight_id);
             return WatchOutcome::Failed;
         }
         let env = match tokio::time::timeout(remaining, rx.recv()).await {
             Ok(Ok(env)) => env,
             Ok(Err(_)) => {
-                state.lock().await.finish_locate_flight(target);
+                state.lock().await.finish_locate_flight(flight_id);
                 return WatchOutcome::Failed;
             }
             Err(_) => continue,
@@ -646,7 +646,7 @@ async fn relocalize(
             // 真载进去了才算数：目标图是目录名，但**上报给平台的图名**优先用业务 ID
             // （否则任务实时地图会一直提示「本体载图 ≠ 路线地图」）
             state.lock().await.mark_loaded_by_dir(target);
-            state.lock().await.finish_locate_flight(target);
+            state.lock().await.finish_locate_flight(flight_id);
             info!("定位看门狗：重新载图定位成功（map={target}，status={last}）");
             return WatchOutcome::Settled;
         }
@@ -657,7 +657,7 @@ async fn relocalize(
                  看门狗会按退避继续重试；现场也可以用遥控器摆好位姿后手动点「重新定位」",
                 mapping::describe_loc_status(last)
             );
-            state.lock().await.finish_locate_flight(target);
+            state.lock().await.finish_locate_flight(flight_id);
             return WatchOutcome::Failed;
         }
     }
@@ -763,27 +763,19 @@ mod watch_tests {
         );
     }
 
-    /// `120/121`（本体自己在载图 / 重定位）不算异常：宽限期是 90s 而不是 10s
+    /// `120/121`（本体自己在载图 / 重定位）**永远不动手**：再发一条就是同时载两份地图
+    ///
+    /// 以前这里给 90s 宽限，超了就抢着发 `4030`。现场那张 5.9 GB 的图每载一次就要
+    /// 8~13 GB，本体自己载着的时候我们再发一条 → `robot_localization` 直接被 OOM 杀掉，
+    /// 杀掉后 `robot-launch` 重启节点又自己载一遍 → 又 120/121 → 又抢 → 死循环。
     #[test]
-    fn body_own_relocalization_gets_a_long_grace() {
-        assert_eq!(bad_grace(121), LOCATING_GRACE);
-        assert_eq!(bad_grace(120), LOCATING_GRACE);
-        assert_eq!(bad_grace(122), BAD_GRACE);
-        assert_eq!(bad_grace(0), BAD_GRACE);
-
-        assert_eq!(
-            decide(&bad_input(121, 20)),
-            Decision::Wait(grace_reason(121))
-        );
-        assert_eq!(
-            decide(&bad_input(122, 5)),
-            Decision::Wait(grace_reason(122))
-        );
-        assert!(matches!(
-            decide(&bad_input(121, 120)),
-            Decision::Relocalize { .. }
-        ));
-        // 122 定位丢失：10s 就动手
+    fn a_body_that_is_loading_is_never_nudged() {
+        // 刚进入 120/121：等
+        assert_eq!(decide(&bad_input(121, 20)), Decision::Wait(BODY_LOADING));
+        // 载了很久也不抢（不管多久都不升级成 Relocalize）
+        assert_eq!(decide(&bad_input(120, 3600)), Decision::Wait(BODY_LOADING));
+        // 105 定位丢失：10s 就动手
+        assert_eq!(decide(&bad_input(122, 5)), Decision::Wait(GRACE_REASON));
         assert!(matches!(
             decide(&bad_input(122, 12)),
             Decision::Relocalize { .. }
@@ -1060,11 +1052,17 @@ mod watch_tests {
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
         let state = shared_state();
         // 派单守卫刚发过一条 4030，还在等收敛
-        assert!(state.lock().await.begin_locate_flight(
-            "2026_11_10_16_15_06",
-            LocateSource::Guard,
-            Duration::from_secs(30),
-        ));
+        assert!(
+            state
+                .lock()
+                .await
+                .begin_locate_flight(
+                    "2026_11_10_16_15_06",
+                    LocateSource::Guard,
+                    Duration::from_secs(30),
+                )
+                .is_some()
+        );
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
             relocalize(

@@ -217,6 +217,13 @@ pub(crate) async fn push_map_to_body(
     if let Some(block) = map_push_block(local_runner, local_mapping).await {
         return Err(block);
     }
+    // 已经有一次载图在飞（看门狗 / 派单 / 「重新定位」）或者本体自己正在载图（120/121）
+    // → **直接放弃**：写文件本身会改本体上那张图，而这次载图还在读它；而且载完还得再
+    // 发一条 4030，等于第二份完整地图进内存（现场 5.9 GB 的图两下就把算法机打进 OOM）。
+    {
+        let mut guard = state.lock().await;
+        crate::body::locate::refuse_new_locate(&mut guard, "下发地图")?;
+    }
 
     let outer = msg.payload.get("params");
     let params = outer.and_then(|p| p.get("params")).or(outer);
@@ -291,11 +298,32 @@ pub(crate) async fn push_map_to_body(
     if let Err(error) = crate::zhpro::teleop::enter_navigation_mode(client).await {
         warn!("下发地图后切导航模式失败: {error}");
     }
-    // 登记「这次要载图」：看门狗 / 派单守卫看到它就不会再插一条（见 `LocateFlight`）
+    // 登记「这次要载图」：看门狗 / 派单守卫 / 「重新定位」看到它就不会再插一条。
+    // ⚠️ 登记排在「重启定位节点」**之前**：那一步最长 ~31s，这段窗口里别人看不到
+    // 登记就会各自再发一条 `4030`（现场 5.9 GB 的图连发两条就是 OOM）。
     let map_dir = crate::zhpro::mapping::candidate_dir_name(&robot_map.path);
+    let flight_id = match map_dir.as_deref() {
+        Some(dir) => match state.lock().await.begin_locate_flight(
+            dir,
+            crate::task::state::LocateSource::Command,
+            LOCATE_TIMEOUT
+                + crate::body::locate::LOCATE_READY_TIMEOUT
+                + crate::body::locate::LOCATE_READY_SETTLE,
+        ) {
+            Some(id) => Some(id),
+            None => {
+                return Err(format!(
+                    "{summary}；但另一路载图定位刚刚开始，本体同一时刻只允许载一份地图，\
+                     本次不再重复载图；请等它出结论后再试"
+                ));
+            }
+        },
+        None => None,
+    };
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一张图常驻 6.5~8.8 GB，不重启再载一张会把 16 GB 的算法机顶到 OOM。
-    crate::body::locate::restart_locate_node(
+    // 失败时把我们自己的登记收掉，后面的重试才能再发。
+    if let Err(error) = crate::body::locate::restart_locate_node(
         client,
         state,
         &map_id,
@@ -303,19 +331,18 @@ pub(crate) async fn push_map_to_body(
         &format!("下发地图 {map_id}"),
     )
     .await
-    .map_err(|error| format!("{summary}；但{error}"))?;
-    if let Some(dir) = map_dir.as_deref() {
-        state.lock().await.begin_locate_flight(
-            dir,
-            crate::task::state::LocateSource::Command,
-            LOCATE_TIMEOUT + crate::body::locate::LOCATE_READY_TIMEOUT,
-        );
+    {
+        if let Some(id) = flight_id {
+            state.lock().await.finish_locate_flight(id);
+        }
+        return Err(format!("{summary}；但{error}"));
     }
     // 重新载图，让本体导航立刻使用新栅格
     let located =
         crate::zhpro::mapping::relocalize(client, &robot_map.path, None, LOCATE_TIMEOUT).await;
-    if let Some(dir) = map_dir.as_deref() {
-        state.lock().await.finish_locate_flight(dir);
+    // 只收自己那次登记（别人的载图不许替它收尾）
+    if let Some(id) = flight_id {
+        state.lock().await.finish_locate_flight(id);
     }
     let status = located.map_err(|error| format!("{summary}；但重新载图失败：{error}"))?;
     state

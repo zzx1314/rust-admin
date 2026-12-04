@@ -44,14 +44,22 @@ impl LocateSource {
 /// 现场 2026-12-02 那张 5.9 GB / 409 万点的图被两个自动重定位源（看门狗 8 次 +
 /// 派单守卫 5 次，19 次完整载图）来回载，内存叠到 8.8 GB 后被 OOM 杀掉，OOM 风暴里
 /// GPS 驱动、RealSense 的 USB 链路一起掉——平台看到的就是「12672 传感器无数据」+
-/// 没有相机画面。所以每次 `4030` 都要在这里登记，别人看到「同一张图还在飞」就**等**它，
+/// 没有相机画面。所以每次 `4030` 都要在这里登记，别人看到还有一次在飞就**等**它，
 /// 而不是再发一条。
+///
+/// ⚠️ 登记是**全局唯一**的（不按图分）：换一张图载同样要再吃一份内存（换图不释放旧图），
+/// 所以同一时刻允许「载图在飞」的次数是 **1**，不是「每张图各 1 次」。
 #[derive(Debug, Clone)]
 pub(crate) struct LocateFlight {
+    /// 本次载图的唯一编号（[`RobotState::begin_locate_flight`] 返回）
+    ///
+    /// 只有**发起人**能凭它收尾：等别人的那次载图时超时，不许把别人的登记清掉——
+    /// 清了之后下一个触发方就会再发一条 `4030`，本体上那份地图还在载，等于又来一份。
+    pub(crate) id: u64,
     /// 本体目录名（`<map_root>/history_map/<map>`）
     pub(crate) map: String,
     pub(crate) source: LocateSource,
-    /// 超过这个时刻还没收敛就当它失败了，允许别人接盘
+    /// 超过这个时刻还没收敛就当它作废：允许别人接盘（本体真卡住时不能永远堵着）
     pub(crate) deadline: Instant,
 }
 
@@ -153,6 +161,8 @@ pub(crate) struct RobotState {
     /// 一份完整的地图进内存。拿锁之后先问 [`Self::locate_flight_in_progress`]：
     /// 同一张图还在飞就等它收敛。
     pub(crate) locate_flight: Option<LocateFlight>,
+    /// 下一个载图登记的编号（只增不减，见 [`LocateFlight::id`]）
+    pub(crate) locate_flight_seq: u64,
     /// 「载图前先重启定位节点」（`[body] restart_locate_before_load`，默认关）
     ///
     /// 一张图载进 `robot_localization` 就常驻 6.5~8.8 GB，16 GB 的算法机上不重启就直接
@@ -282,6 +292,7 @@ impl RobotState {
             locate_target_id: None,
             locate_lock: Arc::new(tokio::sync::Mutex::new(())),
             locate_flight: None,
+            locate_flight_seq: 0,
             locate_restart: crate::body::body_restart::RestartJob::locate_from_config(config),
             active_map_record,
             dispatching_task: None,
@@ -494,53 +505,66 @@ impl RobotState {
         self.persist_body_map();
     }
 
-    /// 现在有没有**同一张图**的载图定位在飞（顺手清掉已经超时的那次）
+    /// 现在有没有载图定位在飞（任意一张图）。顺手清掉已经超时的那次
     ///
-    /// 拿 `locate_lock` 之后问它：`Some` = 别人已经在载这张图了，去等收敛就行，
-    /// **不要再发一条 `4030`**。
-    pub(crate) fn locate_flight_in_progress(&mut self, map: &str) -> Option<LocateFlight> {
-        let now = Instant::now();
+    /// 「一次载图都不许重发」的通用闸门：平台指令（「重新定位」/「下发地图」）拿它
+    /// 直接**放弃**，派单守卫 / 看门狗拿它决定「等」还是「不载」。
+    pub(crate) fn locate_flight_active(&mut self) -> Option<LocateFlight> {
         if let Some(flight) = self.locate_flight.as_ref()
-            && now >= flight.deadline
+            && Instant::now() >= flight.deadline
         {
             self.locate_flight = None;
         }
+        self.locate_flight.clone()
+    }
+
+    /// 现在有没有**同一张图**的载图定位在飞（顺手清掉已经超时的那次）
+    ///
+    /// 业务代码一律用 [`Self::locate_flight_active`]（同一时刻只允许一份地图在载，
+    /// 换图也要再吃一份内存）；这个只看某张图的版本留给回归断言用。
+    #[cfg(test)]
+    pub(crate) fn locate_flight_in_progress(&mut self, map: &str) -> Option<LocateFlight> {
         let map = map.trim();
-        self.locate_flight
-            .as_ref()
+        self.locate_flight_active()
             .filter(|flight| flight.map.trim() == map)
-            .cloned()
     }
 
     /// 登记「我这就发一条 `4030`」
     ///
-    /// 同一张图已经有一次没超时的在飞 → 返回 `false`（调用方**不许再发**，去等那一次）。
+    /// 已经有一次载图在飞（**不管是不是同一张图**：换图同样要再吃一份完整地图，
+    /// 换图还不释放旧图）→ 返回 `None`，调用方**不许再发**。
+    ///
+    /// 返回编号后，只有发起人能凭它 [`Self::finish_locate_flight`]：等别人那次的人
+    /// 超时了也不许清别人的登记。
     pub(crate) fn begin_locate_flight(
         &mut self,
         map: &str,
         source: LocateSource,
         timeout: Duration,
-    ) -> bool {
-        if self.locate_flight_in_progress(map).is_some() {
-            return false;
+    ) -> Option<u64> {
+        if self.locate_flight_active().is_some() {
+            return None;
         }
+        self.locate_flight_seq = self.locate_flight_seq.wrapping_add(1);
+        let id = self.locate_flight_seq;
         self.locate_flight = Some(LocateFlight {
+            id,
             map: map.trim().to_string(),
             source,
             deadline: Instant::now() + timeout,
         });
-        true
+        Some(id)
     }
 
     /// 这次载图收尾（收敛 / 失败都算）：清掉登记，后面的重试才能再发
     ///
-    /// 按**图**清：一张图同一时刻只该有一次载图在飞。别在「本来就不是我发起的」
-    /// 那条路径上调它（会把别人正在等的那次抹掉）。
-    pub(crate) fn finish_locate_flight(&mut self, map: &str) {
+    /// 按**编号**清：只有发起人能收尾。别在「本来就不是我发起的」那条路径上调它
+    /// （会把别人正在等的那次抹掉，下一个触发方就会再载一份地图）。
+    pub(crate) fn finish_locate_flight(&mut self, id: u64) {
         if self
             .locate_flight
             .as_ref()
-            .is_some_and(|flight| flight.map.trim() == map.trim())
+            .is_some_and(|flight| flight.id == id)
         {
             self.locate_flight = None;
         }
@@ -2089,14 +2113,20 @@ mod locate_flight_tests {
     #[test]
     fn the_second_caller_of_the_same_map_is_refused() {
         let mut state = robot();
-        assert!(state.begin_locate_flight(MAP, LocateSource::Watch, Duration::from_secs(60)));
+        assert!(
+            state
+                .begin_locate_flight(MAP, LocateSource::Watch, Duration::from_secs(60))
+                .is_some()
+        );
         let flight = state
             .locate_flight_in_progress(MAP)
             .expect("应该看得到在飞");
         assert_eq!(flight.source, LocateSource::Watch);
         assert_eq!(flight.map, MAP);
         assert!(
-            !state.begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60)),
+            state
+                .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
+                .is_none(),
             "同一张图第二次直接拒（否则本体要多载一份地图）"
         );
         // 别把第一个人的登记顶掉
@@ -2106,16 +2136,26 @@ mod locate_flight_tests {
         );
     }
 
-    /// 不同图互不影响：要载的图不一样时不该被对方的登记挡住
+    /// 换一张图**也一样被挡**：换图要再吃一份完整地图，而且换图不释放旧图（OOM 的推手）
     #[test]
-    fn a_different_map_is_not_blocked() {
+    fn a_load_of_another_map_also_blocks() {
         let mut state = robot();
-        assert!(state.begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60)));
-        assert!(state.locate_flight_in_progress(OTHER).is_none());
-        assert!(state.begin_locate_flight(OTHER, LocateSource::Watch, Duration::from_secs(60)));
+        assert!(
+            state
+                .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
+                .is_some()
+        );
+        assert!(state.locate_flight_in_progress(OTHER).is_none(), "不是这张图");
+        assert!(
+            state
+                .begin_locate_flight(OTHER, LocateSource::Watch, Duration::from_secs(60))
+                .is_none(),
+            "同一时刻只允许一份地图在载（换图同样要再吃一份内存）"
+        );
         assert_eq!(
-            state.locate_flight_in_progress(OTHER).map(|f| f.source),
-            Some(LocateSource::Watch)
+            state.locate_flight_active().map(|f| f.map),
+            Some(MAP.to_string()),
+            "在飞的还是第一次那次"
         );
     }
 
@@ -2124,26 +2164,43 @@ mod locate_flight_tests {
     fn an_expired_flight_is_dropped() {
         let mut state = robot();
         state.locate_flight = Some(LocateFlight {
+            id: 7,
             map: MAP.to_string(),
             source: LocateSource::Watch,
             deadline: Instant::now() - Duration::from_secs(1),
         });
+        assert!(state.locate_flight_active().is_none());
         assert!(state.locate_flight_in_progress(MAP).is_none());
-        assert!(state.begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60)));
+        assert!(
+            state
+                .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
+                .is_some()
+        );
     }
 
-    /// 收尾要能清掉（否则下一次重试永远发不出去）；只清指定的那张图
+    /// 收尾只能清自己那一次：等别人载图的人超时了也不许把别人的登记抹掉
+    ///
+    /// 以前按图清：派单守卫 join 看门狗那次、等超时了就把登记清掉，下一个触发方
+    /// 立刻又发一条 `4030`——本体上那份地图还在载，等于又来一份（OOM 的直接推手）。
     #[test]
-    fn finishing_clears_only_its_own_map() {
+    fn finishing_clears_only_my_own_flight() {
         let mut state = robot();
-        state.begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60));
-        state.finish_locate_flight(OTHER);
+        let mine = state
+            .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
+            .expect("应该能登记");
+        // 别人的编号（等别人那次的人手上只有在飞信息，不该拿它收尾）
+        state.finish_locate_flight(mine + 1);
         assert!(
             state.locate_flight_in_progress(MAP).is_some(),
-            "清别的图不能把这张图的登记一起清掉"
+            "不是自己的登记不许清"
         );
-        state.finish_locate_flight(MAP);
+        state.finish_locate_flight(mine);
         assert!(state.locate_flight_in_progress(MAP).is_none());
-        assert!(state.begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60)));
+        assert!(
+            state
+                .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
+                .is_some(),
+            "清掉之后下一次重试才能再发"
+        );
     }
 }
