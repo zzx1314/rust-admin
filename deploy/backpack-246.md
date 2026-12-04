@@ -1203,6 +1203,24 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261204-1858 \
 - 存量任务**没有回填**（`skipped_waypoints = 0`）：`航点异常·已跳过` 事件还在时间线里，
   下次跑这一轮才从 0 开始按新口径计数。
 
+## 4.24 2026-12-04 19:37：地图上标出「被跳过的航点」（业务平台 + 控制台）
+
+接 4.23 的下一问：「在地图上可以看到没有执行的航点吗」。4.23 只记了**数量**，说不出是哪几个点；
+而任务详情的地图按 `progress` 比例算「走过没有」，跳过的点会和正常完成的点一样是绿的。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| 业务平台 `migrations/046_task_skipped_waypoint_indexes.sql` | `tasks.skipped_waypoint_indexes`（0 基下标，CSV；对外 `Vec<i64>`） | 启动时自动迁移（19:36:58 `applied database migration ... 046`） |
+| `device/gateway/tasks.rs` | 跳过分支同一条 CAS 追加下标；完成事件文案带「（第 2、5 个航点）」 | — |
+| `handlers/tasks.rs` | `TASK_SELECT` 带新列；清零口径与 `skipped_waypoints` 一致 | — |
+| 控制台 `components/TaskLiveMap.vue` | `skippedIndexes` prop：跳过的点 = 红圈 + 虚线圈 + 斜杠，图例「已跳过（作业未执行）」；起点被跳过的航段不画「待执行」箭头 | — |
+| `components/TaskLiveMonitor.vue` / `views/tasks/index.vue` | 透传 `task.skippedWaypointIndexes`；详情横幅列出 `P2 新航点2、P5` | — |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 fa93cf943c52f0cf1eff31dca530df90`（rev `78333703`） | 二进制无备份；回滚 = revert `78333703` 后 `push.sh --skip-web`（两列留着无害） |
+| `/opt/hz/rust-admin/robodog/web/` | 新产物 `tasks-PMAuZLRo.js`（含 `已跳过（作业未执行）`） | — |
+
+验证点：跑一轮带「跳过继续」的计划 → 任务详情 / 实时监控地图上被跳过的航点是**红圈 + 斜杠**，
+图例多一条「已跳过（作业未执行）」，横幅里列出具体是哪几个点；存量任务没有下标（NULL）→ 不画红圈。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
