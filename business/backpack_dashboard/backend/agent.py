@@ -978,4 +978,20 @@ async def events():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=config.AGENT_PORT, log_level="info")
+
+    # ⛔ `timeout_graceful_shutdown` 不能省：`/api/events` 是 SSE 长连接，设备客户端
+    # 常驻订阅（它靠这条流把 `detect` / `detect_clear` 事件转给平台）。uvicorn 的默认值
+    # 是 `None` = 一直等连接自己结束，于是 stop/restart 时日志停在
+    # 「Waiting for connections to close. (CTRL+C to force quit)」再也不往下走，
+    # systemd 只能在 TimeoutStopSec 后 SIGKILL，并把 unit 判成 `failed`
+    # （`restart` 的 start 作业还会被取消，服务就此停在失败态、`:8000` 全空 ——
+    # 平台侧表现为「没配 Agent 地址 + 隧道 127.0.0.1:8000 请求失败」，
+    # 2026-12-04 17:05 现场即此）。3~5s 足够跑完 lifespan 里的
+    # `record.stop_all` / `stream.stop_all`（它们只 terminate 子进程、不做阻塞等待）。
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=config.AGENT_PORT,
+        log_level="info",
+        timeout_graceful_shutdown=5,
+    )

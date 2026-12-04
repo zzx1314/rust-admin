@@ -114,6 +114,17 @@ curl -s 127.0.0.1:8000/api/detect/status
 
 `deploy/backpack-agent.service` 是 systemd unit（`WorkingDirectory=/opt/xjpt/backpack_dashboard/backend`）。
 
+⚠️ **`systemctl restart` 会不会把 Agent 停在失败态，取决于 `uvicorn.run(timeout_graceful_shutdown=)`**
+（2026-12-04 定位）：`/api/events` 是 SSE 长连接，设备客户端常驻订阅；uvicorn 默认
+`None` = 一直等连接自己结束，stop 时日志停在 `Waiting for connections to close.`
+再也不动 → systemd 到 `TimeoutStopSec` 杀进程并把 unit 判成 `failed`，**`restart` 的
+start 作业还会被取消**（服务不会自己起来，`:8000` 全空）。平台上就表现为
+「设备 xxx 没有配 Agent 地址 … 请求失败: error sending request for url
+(http://127.0.0.1:8000/api/cameras)」——看着像配置问题，其实是 Agent 没在跑。
+两层都要有：`agent.py` 的 `timeout_graceful_shutdown=5` + unit 里的 `TimeoutStopSec=15`。
+重启后必须 `systemctl is-active` + `curl 127.0.0.1:8000/api/cameras` 确认，别只看
+`systemctl restart` 的退出码；万一已停在 `failed`：`systemctl reset-failed backpack-agent && systemctl start backpack-agent`。
+
 板端依赖的厂商硬件程序不在本仓库，2026-11-20 起统一在 `/opt/xjpt/` 下
 （`led/test_rgbrun`、`wenshidu/sht4x_app`、`lingsi/asr_usb_record`、`LED/`），
 `config.py` 里 `LED_TEST_BIN` / `SHT4X_APP` / `LINGS_PLAY_WAV` 的默认值就指那里；

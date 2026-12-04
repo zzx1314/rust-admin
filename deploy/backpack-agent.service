@@ -47,8 +47,9 @@ ExecStart=/usr/bin/python3 agent.py
 Restart=always
 RestartSec=5
 MemoryMax=1G
-# agent.py 不处理 SIGTERM：不加这条 `systemctl stop/restart` 要等满默认 90s 才 SIGKILL
-# （重启一次视频断约 1.5 分钟）
+# agent.py 把 uvicorn 的 `timeout_graceful_shutdown` 设成 5s（`/api/events` 是 SSE
+# 长连接，默认 None 会一直等客户端断开 → stop 卡满 90s）；这条是兜底：真卡住了
+# 15s 就 SIGKILL，不给 systemd 把 stop 拖满 90s，也不会让重启断流 1.5 分钟。
 TimeoutStopSec=15
 
 [Install]
