@@ -547,6 +547,43 @@ pub(crate) async fn handle_task_progress(
             }
         }
 
+        // 跑完了、但这一轮按「跳过继续」跳过了航点：**必须再写一行**，否则时间线最后
+        // 只剩一句「已完成」，而那几个点的作业（AI / 播报 / 测温 / 拍照 / 录像）根本没做
+        // ——现场 2026-12-04 的疑惑就是这么来的（迁移 045）。
+        if status == crate::core::status::DONE
+            && previous_status.as_deref() != Some(crate::core::status::DONE)
+        {
+            let skipped: i64 =
+                sqlx::query_scalar("SELECT skipped_waypoints FROM tasks WHERE task_code = ?1")
+                    .bind(&payload.task_code)
+                    .fetch_optional(db)
+                    .await
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+            if skipped > 0 {
+                sqlx::query(
+                    "INSERT INTO task_events (event_type, title, description, device_id, task_id,
+                        actor, created_at)
+                     VALUES ('status', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3),
+                             (SELECT id FROM tasks WHERE task_code = ?4), '系统', ?5)",
+                )
+                .bind(format!(
+                    "任务 {} 已完成（跳过 {skipped} 个航点）",
+                    payload.task_code
+                ))
+                .bind(format!(
+                    "这一轮按航点异常策略「跳过继续」跳过了 {skipped} 个航点：这些点的作业（AI 识别 / 播报 / 测温 / 拍照 / 录像）没有执行，其余航点正常跑完。要补跑就重新下发（或「从断点继续」）；如果那个点本身没问题（当时只是被临时挡住），建议把它的异常策略改成「重试 N 次」"
+                ))
+                .bind(device_id)
+                .bind(&payload.task_code)
+                .bind(&timestamp)
+                .execute(db)
+                .await
+                .ok();
+            }
+        }
+
         // 任务完成时，更新设备当前任务
         if status == "已完成" || status == "异常" || status == "已暂停" {
             sqlx::query(
@@ -1026,9 +1063,13 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
             }
             // CAS 的锚点是「本轮的起点」：同一轮的第二条异常上报（round_start 未变、
             // 但 retry 计数与 round_start 都已被这次跳过改写）不会重复跳一次
+            // `skipped_waypoints` 与断点前移写在同一条 CAS 里：它记的是「这一轮有几个点
+            // 的作业没做」，任务「已完成」时不清零（迁移 045），卡片 / 列表靠它显示
+            // `跳过 N 个航点`，否则跑完只剩一个绿色的「已完成」，现场看不出少了作业。
             let claimed = sqlx::query(
                 "UPDATE tasks SET resume_index = ?1, waypoint_round_start = ?1,
-                    waypoint_retry_point = NULL, waypoint_retry_count = 0, updated_at = ?2
+                    waypoint_retry_point = NULL, waypoint_retry_count = 0,
+                    skipped_waypoints = skipped_waypoints + 1, updated_at = ?2
                   WHERE id = ?3 AND task_status = '异常' AND waypoint_round_start = ?4",
             )
             .bind(next)

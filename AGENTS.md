@@ -737,6 +737,18 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 （`waypoint::is_untouchable_failure`）；③ 最后一个航点配了「跳过继续」也不能跳（后面没有点），
 只写一行说明。重试预算在同一个点上累加、换点归零，人工下发 / 拖回待执行 / 已完成清零；用完只留
 「重试已用完」不再重派。回归 `cargo test --test task_waypoint_strategy`、`cargo test --lib waypoint`。
+
+⚠️ **「跳过」跳掉的是作业，页面必须说出来**（迁移 045 `tasks.skipped_waypoints`，2026-12-04）：
+狗从下一个点接着跑，跑完平台照样写「已完成」——卡片 / 列表 / 看板全是绿的，而那个航点的
+AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能点进「执行记录」一行行翻才发现，
+于是反复问「明明显示完成，那个点怎么没做」。所以跳过时**记账**（与断点前移同一条 CAS，
+`skipped_waypoints + 1`），并且：① **任务「已完成」不清零**（清零就又把这件事藏起来了），
+时间线补一行「任务 X 已完成（跳过 N 个航点）：这些点的作业没有执行…要补跑就重新下发 / 如果那个点
+本身没问题就把策略改成「重试」」；② 卡片 `跳过 N 个航点` 角标、列表状态列副行、任务详情顶部
+黄色提示条（`.skip-banner`）都读它；③ 只有**新一轮**（`push_task_dispatch` 里 `startIndex = 0`、
+人工下发、拖回待执行）清零——自动重派带着 `resume_index`，不能顺手抹掉。不做成新状态
+（「部分完成」）：执行状态是前端契约 + 调度判据，而「跳过了几个」是这一轮的结果明细。
+回归 `task_waypoint_strategy::skipped_waypoints_stay_visible_after_completion_and_reset_next_round`。
 ⚠️ **「没有断点」不等于「在返程」**（2026-11-29 `TK-1129-23` 现场：P1 配了「跳过继续」，
 狗在**去 P1 的路上**报 `[step AwaitArrival] navigation aborted`，任务停在异常、后面的点全不跑）：
 5009 的失败帧常常是 `point=None`（`detail_index` 缺失）→ 客户端不上报 `waypointIndex`，

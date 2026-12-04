@@ -241,6 +241,14 @@ export interface Task {
   autoRetryCount: number;
   /** 最近一次自动重派的时间 */
   autoRetryAt: string | null;
+  /**
+   * **本轮**按航点异常策略「跳过继续」跳过了几个航点（迁移 045）。
+   *
+   * 与 `autoRetryCount` 是两个问题：那个是「平台又跑了一遍」，这个是「这一轮有几个
+   * 航点的作业没做」。任务「已完成」**不清零**——「跑完了但有 2 个点没做」正是最容易被
+   * 读成「全都做了」的那句话；人工下发 / 拖回待执行才清零。
+   */
+  skippedWaypoints: number;
   level: string | null;
   deviceId: number | null;
   deviceCode: string | null;

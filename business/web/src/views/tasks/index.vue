@@ -1455,6 +1455,13 @@ onBeforeUnmount(() => {
               <AppIcon name="refresh" />自动重试 {{ task.autoRetryCount }} 次
             </span>
             <span
+              v-if="task.skippedWaypoints > 0"
+              class="tag skip-waypoint"
+              :title="`本轮按航点异常策略「跳过继续」跳过了 ${task.skippedWaypoints} 个航点：这些点的作业（AI 识别 / 播报 / 测温 / 拍照 / 录像）没有执行——「已完成」不等于全都做了，详情「执行记录」里有是哪几个点`"
+            >
+              <AppIcon name="warn" />跳过 {{ task.skippedWaypoints }} 个航点
+            </span>
+            <span
               v-if="task.failStreak >= 3"
               class="tag fail-streak"
               :title="`连续失败 ${task.failStreak} 次（自 ${task.failStreakStartedAt ?? '—'}）：到熔断阈值（默认 5 次 / 30 分钟）后平台不再自动重派，人工「开始执行 / 从断点继续」不受限制`"
@@ -1607,6 +1614,9 @@ onBeforeUnmount(() => {
                 </div>
                 <div v-if="task.autoRetryCount > 0" class="cell-sub" style="color: #b45309">
                   自动重试 {{ task.autoRetryCount }} 次
+                </div>
+                <div v-if="task.skippedWaypoints > 0" class="cell-sub" style="color: #b45309">
+                  跳过 {{ task.skippedWaypoints }} 个航点（作业未执行）
                 </div>
               </td>
               <td>
@@ -1951,6 +1961,26 @@ onBeforeUnmount(() => {
       @closed="onDetailClosed"
     >
       <template v-if="detailTask">
+        <!--
+          「已完成」不等于「全都做了」：按异常策略「跳过继续」跳掉的航点，作业
+          （AI / 播报 / 测温 / 拍照 / 录像）没有执行。以前只落一行事件，卡片和详情
+          都是绿的，现场看到的只有「已完成」——2026-12-04 的疑惑就是这么来的。
+        -->
+        <div v-if="detailTask.skippedWaypoints > 0" class="skip-banner">
+          <AppIcon name="warn" />
+          <div>
+            <b v-if="detailTask.taskStatus === '已完成'">
+              本次执行已结束，但有 {{ detailTask.skippedWaypoints }} 个航点按异常策略被跳过
+            </b>
+            <b v-else>本轮已跳过 {{ detailTask.skippedWaypoints }} 个航点</b>
+            <div class="muted" style="line-height: 1.7; margin-top: 2px">
+              跳过的航点里，AI 识别 / 播报 / 测温 / 拍照 / 录像这些作业<b>没有执行</b>，
+              其余航点正常跑完。是哪几个点看下方「执行记录」里的「航点异常·已跳过」。
+              要补跑就重新下发（或「从断点继续」）；如果那个点本身没问题（当时只是被临时
+              挡住 / 有人经过），建议把它在路线里的异常策略从「跳过继续」改成「重试 N 次」。
+            </div>
+          </div>
+        </div>
         <div class="detail-bar">
           <div class="live-hint">
             <i class="live-dot" />详情实时更新（每 {{ REFRESH_MS / 1000 }}s）

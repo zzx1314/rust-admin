@@ -855,6 +855,7 @@ mod tests {
             fail_streak: 0,
             fail_streak_started_at: None,
             auto_retry_count: 0,
+            skipped_waypoints: 0,
             auto_retry_at: None,
             level: Some("常规".to_string()),
             device_id: Some(1),

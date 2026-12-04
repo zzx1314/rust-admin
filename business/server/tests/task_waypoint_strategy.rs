@@ -306,11 +306,12 @@ async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
     .unwrap()
 }
 
-/// (task_status, resume_index, waypoint_round_start, waypoint_retry_point, waypoint_retry_count)
-async fn task_row(state: &AppState) -> (String, Option<i64>, i64, Option<i64>, i64) {
+/// (task_status, resume_index, waypoint_round_start, waypoint_retry_point,
+///  waypoint_retry_count, skipped_waypoints)
+async fn task_row(state: &AppState) -> (String, Option<i64>, i64, Option<i64>, i64, i64) {
     sqlx::query_as(
         "SELECT task_status, resume_index, waypoint_round_start, waypoint_retry_point,
-                waypoint_retry_count
+                waypoint_retry_count, skipped_waypoints
            FROM tasks WHERE task_code = ?1",
     )
     .bind(TASK_CODE)
@@ -372,11 +373,15 @@ async fn skip_moves_on_and_retry_stops_after_its_budget() {
         }),
     )
     .await;
-    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, skipped) = task_row(&state).await;
     assert_eq!(status, "异常");
     assert_eq!(resume, Some(2), "跳过 P2 后断点落在 P3（0 基下标 2）");
     assert_eq!(round_start, 2, "本轮起点跟着前进，否则跳过会原地打转");
     assert_eq!(retry_count, 0, "「跳过」不消耗重试次数");
+    assert_eq!(
+        skipped, 1,
+        "跳过要记账：卡片 / 列表靠它显示「跳过 N 个航点」"
+    );
 
     let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
         .await
@@ -422,7 +427,7 @@ async fn skip_moves_on_and_retry_stops_after_its_budget() {
             json!(2),
             "第 {attempt} 次重试要从同一个点（P3）重跑：{frame}"
         );
-        let (status, resume, _, retry_point, retry_count) = task_row(&state).await;
+        let (status, resume, _, retry_point, retry_count, _) = task_row(&state).await;
         assert_eq!(status, "执行中");
         assert_eq!(resume, Some(2));
         assert_eq!(retry_point, Some(2));
@@ -657,7 +662,7 @@ async fn failure_while_heading_to_the_first_waypoint_still_honours_the_policy() 
         json!(1),
         "跳过 P1，从 P2（下标 1）继续：{frame}"
     );
-    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, _) = task_row(&state).await;
     assert_eq!(status, "执行中");
     assert_eq!(resume, Some(1));
     assert_eq!(round_start, 1, "本轮起点跟着前进，否则跳过会原地打转");
@@ -714,7 +719,7 @@ async fn capability_busy_before_moving_never_skips_the_first_waypoint() {
             .is_none(),
         "能力忙不是这个航点的错：不许按「跳过继续」重派（那会把 P1 整点作业跳掉）"
     );
-    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, _) = task_row(&state).await;
     assert_eq!(status, "异常", "留给现场/下一轮处理，不能被平台自己跑起来");
     assert_eq!(resume, None, "断点不能被改写成「从 P2 继续」");
     assert_eq!(round_start, 0, "本轮起点还是 P1");
@@ -848,5 +853,90 @@ async fn manual_pause_is_never_auto_redispatched() {
         note.as_deref()
             .is_some_and(|text| text.contains("不自动重派")),
         "时间线要写清「暂停期间的异常不自动重派」：{note:?}"
+    );
+}
+
+/// 「跳过继续」要能看见：跳过的点数**活到任务完成**，并写一行「已完成（跳过 N 个航点）」。
+///
+/// 现场 2026-12-04：按「跳过继续」跳掉一个航点后狗从下一个点接着跑，跑完平台写
+/// 「已完成」——卡片 / 列表全是绿的，那个点的 AI / 播报 / 测温 / 拍照根本没做，
+/// 现场只能点进执行记录一行行翻才发现。所以：
+/// ① 跳过时记账（`skipped_waypoints`）；
+/// ② 已完成**不清零**（清掉就又把这件事藏起来了），并在时间线补一行说明；
+/// ③ 人工重新下发 = 新一轮，清零。
+#[tokio::test]
+async fn skipped_waypoints_stay_visible_after_completion_and_reset_next_round() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 到 P2（下标 1）后异常：策略是「跳过继续」→ 记 1 个、从 P3 重派
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 30,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 30,
+            "pointIndex": 2, "waypointIndex": 1, "stage": "patrol.point_completed",
+            "message": "航点 P2 进不去：本体已经停在原地 180s 没动，期间连续 12 次报规划失败",
+        }),
+    )
+    .await;
+    next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("跳过之后应自动重新下发");
+    assert_eq!(task_row(&state).await.5, 1, "跳过要记账");
+
+    // 跑完：状态是「已完成」，但「跳过了 1 个点」必须还看得见
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "已完成", "progress": 100,
+            "pointIndex": 5, "waypointIndex": 4, "stage": "patrol.finished",
+            "message": "巡检完成",
+        }),
+    )
+    .await;
+    let (status, _, _, _, _, skipped) = task_row(&state).await;
+    assert_eq!(status, "已完成");
+    assert_eq!(skipped, 1, "「已完成」不许清零：这一轮确实有 1 个点没做");
+    let note = latest_event_title(&state, id, "%已完成（跳过%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("AI 识别") && text.contains("补跑")),
+        "时间线要写清「跑完了但有作业没做」以及怎么补：{note:?}"
+    );
+
+    // 控制台把卡片拖回「待执行」= 重跑整轮：计数归零，别把上一轮的跳过带到下一次
+    // （「已完成」的任务不允许 `POST /dispatch`，页面上的重跑入口就是这一条）。
+    let response = reqwest::Client::new()
+        .put(format!("http://127.0.0.1:{port}/api/tasks/{id}/status"))
+        .bearer_auth(&token)
+        .json(&json!({ "taskStatus": "待执行" }))
+        .send()
+        .await
+        .expect("状态请求失败");
+    let code = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    assert_eq!(code, 200, "拖回待执行失败: {body}");
+    assert_eq!(
+        task_row(&state).await.5,
+        0,
+        "新一轮不该带着上一轮的跳过计数"
     );
 }

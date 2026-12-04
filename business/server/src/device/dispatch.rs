@@ -597,6 +597,7 @@ mod tests {
             fail_streak: 0,
             fail_streak_started_at: None,
             auto_retry_count: 0,
+            skipped_waypoints: 0,
             auto_retry_at: None,
             level: None,
             device_id: None,

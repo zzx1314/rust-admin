@@ -254,6 +254,12 @@ pub struct Task {
     pub auto_retry_count: i64,
     /// 最近一次自动重派的时间。
     pub auto_retry_at: Option<String>,
+    /// **本轮**按航点异常策略「跳过继续」跳过了几个航点（迁移 045）。
+    ///
+    /// 与 `auto_retry_count` 的区别：那个是「平台又跑了一遍」，这个是「这一轮有几个点
+    /// 的作业没做」。任务「已完成」**不清零**——「跑完了但有 2 个点没做」正是现场最
+    /// 容易误解的那句话，卡片 / 列表 / 详情都靠它说话；人工下发或拖回待执行才清零。
+    pub skipped_waypoints: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -330,6 +336,7 @@ pub struct TaskRow {
     pub fail_streak_started_at: Option<String>,
     pub auto_retry_count: i64,
     pub auto_retry_at: Option<String>,
+    pub skipped_waypoints: i64,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -384,6 +391,7 @@ impl From<TaskRow> for Task {
             fail_streak_started_at: row.fail_streak_started_at,
             auto_retry_count: row.auto_retry_count,
             auto_retry_at: row.auto_retry_at,
+            skipped_waypoints: row.skipped_waypoints,
             level: row.level,
             device_id: row.device_id,
             device_code: row.device_code,

@@ -353,6 +353,16 @@ button{cursor:pointer}
  */
 .tag.auto-retry{background:#eef6ff;color:#0369a1;display:inline-flex;align-items:center;gap:4px;font-weight:600}
 .tag.fail-streak{background:#fef3f2;color:#b42318;display:inline-flex;align-items:center;gap:4px;font-weight:600}
+/*
+ * 「跳过 N 个航点」= 这一轮有航点按异常策略「跳过继续」跳掉了（作业没做）。
+ * 与上面两个角标一样，是给「绿色已完成」打补丁的：已完成 ≠ 全都做了。
+ */
+.tag.skip-waypoint{background:#fff7e6;color:#b45309;display:inline-flex;align-items:center;gap:4px;font-weight:600;border:1px solid #fde3b8}
+/* 任务详情顶部的「跳过了航点」提示条 */
+.skip-banner{display:flex;align-items:flex-start;gap:9px;background:#fffbeb;border:1px solid #fde3b8;border-radius:10px;padding:11px 13px;margin-bottom:12px;font-size:12px;color:#92400e}
+.skip-banner .ic{width:15px;height:15px;flex:none;margin-top:1px;color:#b45309}
+.skip-banner b{font-size:12.5px;color:#92400e;display:block}
+.skip-banner .muted{color:#a16207}
 /* 事件流里的操作人：系统 = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的 */
 .tag.actor-system{background:#f1f5f9;color:#475569}
 .tag.actor-human{background:#ecfdf5;color:#047857}
