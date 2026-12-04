@@ -1176,6 +1176,33 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261204-1858 \
 重载地图，需要人工把狗摆回地图范围 / 遥控器摆好位姿后点「重新定位」，否则任务会栽在
 定位守卫。
 
+## 4.23 2026-12-04 19:25：「跳过继续」跳掉的航点跑完也看得见（业务平台 + 控制台）
+
+现场反馈：「异常跳过之后，页面显示的是已完成，看着很疑惑」。原因是按 `onFail = 跳过继续`
+跳掉一个航点后，狗从下一个点接着跑，跑完平台照旧写「已完成」——卡片 / 列表 / 看板全是绿的，
+而那个航点的 AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，只能点进「执行记录」一行行
+翻才发现。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| 业务平台 `migrations/045_task_skipped_waypoints.sql` | `tasks.skipped_waypoints`（本轮跳过了几个航点） | 启动时自动迁移（19:25:07 日志 `applied database migration ... 045`） |
+| `device/gateway/tasks.rs` | 跳过分支与断点前移同一条 CAS：`skipped_waypoints + 1`；**任务「已完成」不清零**，并在时间线补一行「任务 X 已完成（跳过 N 个航点）」+ 怎么补跑 | — |
+| `handlers/tasks.rs` | `TASK_SELECT` 带新列；新一轮（`startIndex = 0` 的下发 / 人工下发 / 拖回待执行）清零——自动重派带 `resume_index`，不清 | — |
+| 控制台（`views/tasks/index.vue` + `styles/prototype.css`） | 卡片角标「跳过 N 个航点」、列表状态列副行、任务详情顶部黄色提示条 `.skip-banner`（说明作业没做 + 去哪看 + 怎么补 / 建议改成「重试 N 次」） | — |
+| `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 ff6fdf8ad5ad696756727f3490ce57b4`（rev `e22faecd`） | 二进制无备份；回滚 = revert `e22faecd` 后 `push.sh --skip-web`（多出来的那一列留着无害） |
+| `/opt/hz/rust-admin/robodog/web/` | 新产物（`tasks-By3pcvxN.js` 带 `skip-banner`，`index-CE87Wtv5.css` 带 `.skip-waypoint`） | — |
+
+发版：`./deploy/external-hz/push.sh`（按需 → 只重建 `robodog-server` / `robodog-web`，
+19:25 完成，`rev e22faecd` 记进 `/opt/hz/rust-admin/DEPLOY_REV`）。
+
+验证点：
+
+- 任务列表 / 卡片：本轮跳过过航点的计划多一个琥珀色「跳过 N 个航点」角标（已完成也显示）；
+- 任务详情顶部有黄色提示条「本次执行已结束，但有 N 个航点按异常策略被跳过」；
+- 「执行记录」里能看到「航点异常·已跳过」和新的「已完成（跳过 N 个航点）」；
+- 存量任务**没有回填**（`skipped_waypoints = 0`）：`航点异常·已跳过` 事件还在时间线里，
+  下次跑这一轮才从 0 开始按新口径计数。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
