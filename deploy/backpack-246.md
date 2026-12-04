@@ -1097,7 +1097,7 @@ a_human_who_picks_up_the_remote_before_the_4030_is_left_alone}`、
 | `business/server/src/device/gateway/tasks.rs` | 「本体正在执行上一轮任务」这类被拒下发**不再计入 `fail_streak`**（它本来就不触发自动重派，计进去只会让别人的问题把计划熔断掉） | — |
 | `business/client/src/body/orphan.rs` / `link.rs` | 登记簿带时刻 + **60s 定时补发 `5002`**（`spawn_retry`，随链路 abort）；链路没断也会补，不再只等重连 | — |
 | `business/client/src/handlers/task.rs` | 派单门禁：本体忙但**本地没有任何执行上下文** → 先补发登记过的 `5002` 再判；拒单文案带上本体任务名 + 任务号（`describe_busy_task`） | — |
-| `business/client/src/zhpro/route.rs` | 「起步不动」强制恢复阶梯：60s → `1204` + **`1302 cmd=62`** + `5004/5006`；150s → **重启 `.1` 的 `dog_task`** → 等定位节点就绪 → **重新载图** → **重发本段**（一条任务只重启一次） | — |
+| `business/client/src/zhpro/route.rs` | 「起步不动」强制恢复阶梯：60s → `1204` + **`1302 cmd=62`** + `5004/5006`；150s → **重启 `.1` 的 `dog_task`** → 等本体回到可发任务的状态（`0/1` 或连续满宽限的 `100`）→ `ensure_localized`（**定位没丢就不载图**）→ **重发本段**（一条任务只重启一次） | — |
 | `business/client/src/core/config.rs` | 新增 `[body] force_control` / `auto_restart`（`ROBODOG_BODY_FORCE_CONTROL` / `ROBODOG_BODY_AUTO_RESTART`），**默认都开** | — |
 | `/opt/hz/rust-admin/robodog/robodog-ops-server` | 新二进制 `md5 3f26308520bc513663c8b3deffdc7e20`（rev `cf7e6fcf`，上一版 `450987e5`） | 发布脚本自动备份 |
 | `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 eb17830237711ffa380aadba26b6cfcb`（上一版 `eeebe09391803d593424a3b254a1b12b`）；**先传 `/tmp` 再 `install`** | `robodog-device-client.bak-20261203-1849` |

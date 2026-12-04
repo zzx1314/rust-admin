@@ -3023,14 +3023,22 @@ impl RouteRunner {
         }
     }
 
-    /// 强制手段都用完还不走：重启算法服务（`.1` 的 `dog_task`），再重新载图。
+    /// 强制手段都用完还不走：重启算法服务（`.1` 的 `dog_task`），再对齐定位。
     ///
     /// `robot-launch restart dog_task` 是「拿不到完整控制权」时的最后一步（不动
     /// `motion_control`、腿不掉力、会一并清掉卡死的急停 / 残留任务）。
-    /// ⚠️ 重启完**必须重新载图**再发 `5000`：新起的 `dog_task` 手里没有图
-    /// （`loc=0`），直接发导航任务只会拿到 `localization not ready: not converged`
-    /// （2026-12-03 18:17:43 就是这样失败的）。
+    /// 重启完得看新节点的实际情况再发 `5000`：
+    /// - `loc=0/1`（新 `dog_task` 手里没图）→ **必须重新载图**，直接发导航任务只会拿到
+    ///   `localization not ready: not converged`（2026-12-03 18:17:43 就是这么挂的）；
+    /// - `loc=100`（重启的是 `.1` 的 `dog_task`，`.234` 的定位节点根本没被动过，图还在
+    ///   内存里、位姿还是收敛的）→ **不用再载图**，载一次就是一份 6.5~8.8 GB 的白花钱。
+    ///
+    /// 两种都交给 `ensure_localized` 判（它就是干这个的）。以前死等 `0/1`，于是「定位
+    /// 一直没丢」这种更常见的情况必然白等 90 s 超时，还把一次成功的恢复写成
+    /// 「自动重启算法服务也失败」，紧接着平台自动重发又多载一份图，把 `.234` 顶到 OOM
+    /// （2026-12-04 17:42 `TK-1204-31`）。
     async fn restart_body_and_wait(&self, plan: &FlightPlan) -> Result<String, String> {
+        use crate::body::locate::{LOCATE_READY_SETTLE, LOCATE_READY_TIMEOUT};
         let (job, map_root, locate_timeout) = {
             let guard = self.recovery.lock().await;
             (
@@ -3049,17 +3057,28 @@ impl RouteRunner {
         );
         let note = job.restart().await?;
         info!("强制恢复：{note}");
-        // 等新节点起来：`loc` 回到 0 Idle / 1 Standby（活着、还没载图）
-        match super::mapping::wait_locate_ready(&self.client, Duration::from_secs(90)).await {
-            Ok(status) => info!("强制恢复：定位节点已就绪（status={status}），重新载图"),
-            Err(e) => return Err(format!("重启后等定位节点就绪失败: {e}")),
+        // 等新节点起来：`0 Idle` / `1 Standby`（没载图，下面会载），或者 `100`（定位一直没丢）
+        let loc = super::mapping::wait_body_ready_after_restart(
+            &self.client,
+            LOCATE_READY_TIMEOUT,
+            LOCATE_READY_SETTLE,
+        )
+        .await
+        .map_err(|e| format!("重启后等本体就绪失败: {e}"))?;
+        if super::mapping::loc_status_ready(loc) {
+            info!(
+                "强制恢复：重启后定位仍然就绪（status={loc}，`.234` 的定位节点没被动过），\
+                 不重新载图（省一份 6.5~8.8 GB）"
+            );
+        } else {
+            info!("强制恢复：定位节点已就绪（status={loc}），重新载图");
         }
         let state = self.state.lock().await.clone();
         let Some(state) = state else {
             return Err("重启后无法重新载图（客户端没有接上本体状态）".to_string());
         };
         let map_path = plan.resolve_map_path(&map_root);
-        let (status, _) = crate::body::locate::ensure_localized(
+        let (status, loaded) = crate::body::locate::ensure_localized(
             &self.client,
             &state,
             &plan.map_id,
@@ -3068,7 +3087,14 @@ impl RouteRunner {
             locate_timeout,
         )
         .await?;
-        info!("强制恢复：重新载图完成（loc={status}），准备重发本段");
+        info!(
+            "强制恢复：定位已对齐（loc={status}，本次{}），准备重发本段",
+            if loaded {
+                "载图重定位"
+            } else {
+                "未载图"
+            }
+        );
         Ok(note)
     }
 

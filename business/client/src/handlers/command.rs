@@ -776,6 +776,7 @@ async fn relocate_by_command(
         map_id,
         &map_path,
         &format!("重新定位 {map_id}"),
+        false,
     )
     .await
     {

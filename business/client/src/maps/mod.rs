@@ -329,6 +329,7 @@ pub(crate) async fn push_map_to_body(
         &map_id,
         &robot_map.path,
         &format!("下发地图 {map_id}"),
+        false,
     )
     .await
     {

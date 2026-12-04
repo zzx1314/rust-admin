@@ -171,6 +171,12 @@ pub struct MockOptions {
     /// 开头 N 次巡检 `5000 kind=4` 直接回 `13897 capability busy`（不看本体有没有
     /// 任务），用来回归「能力忙重试时不许把刚收敛的定位重置掉」。
     pub busy_patrol_creates: u32,
+    /// 切导航模式（`1302 cmd=62`）之后把定位状态清掉（`100` → `0`）。
+    ///
+    /// 有些固件的切模式会重置已收敛的定位上下文。客户端的口径是「人工驾驶留痕只切模式、
+    /// 不重载地图」，这条用来回归「真被重置了仍然要回去载图」（不能退回
+    /// 「本体受理了任务却不动底盘」）。
+    pub mode_switch_resets_loc: bool,
 }
 
 /// 起假本体：**巡检任务受理后不驱动底盘**，直到收到 `5006` 恢复才起步。
@@ -297,6 +303,30 @@ pub async fn start_busy_patrol_once(
     .await
 }
 
+/// 起假本体：**切导航模式会把定位重置**（`100` → `0`）。
+///
+/// 用来回归「人工驾驶留痕只切模式」的兑底：切完定位真丢了，派单守卫必须回去载图，
+/// 不能拿一个 `loc=0` 去发 `5000`（那正是「受理了任务却不动底盘」）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_mode_switch_resets_loc(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            mode_switch_resets_loc: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 async fn start_with_options(
     port: u16,
     step: Duration,
@@ -316,10 +346,7 @@ async fn start_with_options(
         step,
         map_dirs,
         route_exist,
-        options.stall_patrol,
-        options.stall_navigation,
-        options.ctrl_source.unwrap_or(2),
-        options.busy_patrol_creates,
+        options,
     )));
     let client_seq = Arc::new(AtomicU64::new(1));
     let events: EventLog = Arc::new(Mutex::new(Vec::new()));
@@ -438,6 +465,8 @@ struct MockState {
     stall_navigation: StallNavigation,
     /// 还要拒绝几次巡检 `5000 kind=4`（见 [`MockOptions::busy_patrol_creates`]）。
     busy_patrol_left: u32,
+    /// 切导航模式后是否把定位状态清掉（见 [`MockOptions::mode_switch_resets_loc`]）。
+    mode_switch_resets_loc: bool,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -448,15 +477,7 @@ struct MockState {
 pub type EventLog = Arc<Mutex<Vec<String>>>;
 
 impl MockState {
-    fn new(
-        step: Duration,
-        map_dirs: Vec<String>,
-        route_exist: bool,
-        stall_patrol: bool,
-        stall_navigation: StallNavigation,
-        ctrl_source: i64,
-        busy_patrol_creates: u32,
-    ) -> Self {
+    fn new(step: Duration, map_dirs: Vec<String>, route_exist: bool, options: MockOptions) -> Self {
         Self {
             boot_id: format!("mock-boot-{}", now_ms()),
             snapshot_seq: 0,
@@ -466,7 +487,7 @@ impl MockState {
             loc_status: 100,
             loc_pending: 0,
             mode: "remote".to_string(),
-            ctrl_source,
+            ctrl_source: options.ctrl_source.unwrap_or(2),
             owner: None,
             map_dirs,
             paths: std::collections::HashMap::new(),
@@ -475,9 +496,10 @@ impl MockState {
             battery: 86.0,
             odometer: 12.4,
             pose: (0.0, 0.0),
-            stall_patrol,
-            stall_navigation,
-            busy_patrol_left: busy_patrol_creates,
+            stall_patrol: options.stall_patrol,
+            stall_navigation: options.stall_navigation,
+            busy_patrol_left: options.busy_patrol_creates,
+            mode_switch_resets_loc: options.mode_switch_resets_loc,
         }
     }
 
@@ -858,6 +880,12 @@ async fn run_control<S>(
                 let cmd = env.data.get("cmd").and_then(Value::as_u64).unwrap_or(0);
                 if cmd == 62 {
                     guard.mode = "remote".to_string();
+                    if guard.mode_switch_resets_loc {
+                        // 固定固件行为：切模式把已收敛的定位上下文清掉
+                        // （见 `MockOptions::mode_switch_resets_loc`）
+                        guard.loc_status = 0;
+                        guard.loc_pending = 0;
+                    }
                 }
                 let _ = tx
                     .send(notify(
@@ -1215,10 +1243,7 @@ mod tests {
             Duration::from_millis(1500),
             vec![DEFAULT_MAP_DIR.to_string()],
             true,
-            false,
-            StallNavigation::Normal,
-            2,
-            0,
+            MockOptions::default(),
         )
     }
 

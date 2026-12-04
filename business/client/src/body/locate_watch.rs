@@ -65,6 +65,18 @@ pub(crate) const BAD_GRACE: Duration = Duration::from_secs(10);
 /// 本体自己在载图 / 重定位（`120/121`）时**永远不动手**，这句就是原因（只进日志）
 pub(crate) const BODY_LOADING: &str = "本体自己在载图 / 重定位（120/121），不抢它";
 
+/// 本体自己已判「重定位失败」（`210`）/「定位异常」（`203`）：**不再自动重载**
+///
+/// 这两个状态的意思是「图载进去了、但 SLAM 在这张图上认不出自己在哪」——狗不在建图时的
+/// 位姿 / 地图与现场对不上。同一张图再载一遍只会复现（`120 → 121 → 210`），每次都要
+/// 再吃一份 6.5~8.8 GB：2026-12-04 18:04–18:16 现场就是这样每 2~3 分钟重载一次，把算法机
+/// 推到 OOM 边上（那张图载一次就常驻 6.9 GB）。
+///
+/// 所以只交给人工：把狗摆回地图覆盖范围内，或者用遥控器摆好位姿后点「重新定位」
+/// （平台指令那条路走 `body::locate::ensure_localized`，不受这里限制）。
+pub(crate) const LOCALIZE_FAILED: &str =
+    "本体报定位失败（Relocalization failed）——重载同一张图解决不了，等人工摆位 / 重新定位";
+
 /// 本体动过（1315 里程在涨）之后多久内不碰定位
 ///
 /// `ctrl_source = 1` 是 APP / 平板，**待命时也是 1**，分不出「人正在遥控」和「App 挂着」；
@@ -278,6 +290,10 @@ pub(crate) fn decide(input: &WatchInput) -> Decision {
     if mapping::loc_status_loading(input.loc_status) {
         return Decision::Wait(BODY_LOADING);
     }
+    // 本体自己已判「重定位失败」：重载同一张图只会复现，不再自动重试（见 [`LOCALIZE_FAILED`]）
+    if mapping::loc_status_fatal(input.loc_status) {
+        return Decision::Wait(LOCALIZE_FAILED);
+    }
     if input.bad_for.unwrap_or_default() < BAD_GRACE {
         return Decision::Wait(GRACE_REASON);
     }
@@ -309,6 +325,8 @@ async fn run(
     let mut failures: u32 = 0;
     let mut next_attempt_at: Option<Instant> = None;
     let mut reported_ready = false;
+    // 「本体报重定位失败」只提醒一次，不跟 15s 巡检刷屏
+    let mut reported_locate_failed = false;
     let mut first = true;
     info!(
         "定位看门狗已启动：{}s 后做启动自检，之后每 {}s 巡检一次\
@@ -396,6 +414,20 @@ async fn run(
                 next_attempt_at = None;
             }
             Decision::Wait(reason) => {
+                if reason == LOCALIZE_FAILED {
+                    if !reported_locate_failed {
+                        warn!(
+                            "定位看门狗：本体报重定位失败（status={}）——狗多半不在建图时的位姿 / \
+                             地图覆盖范围内。不再自动重载地图（每次常驻 6.5~8.8 GB，而且重载也\
+                             解决不了这个问题）；请把狗摆回地图范围，或用遥控器摆好位姿后点\
+                             「重新定位」",
+                            input.loc_status
+                        );
+                        reported_locate_failed = true;
+                    }
+                } else {
+                    reported_locate_failed = false;
+                }
                 debug!(
                     "定位看门狗：本轮不动作（{reason}；status={}，持续 {}ms）",
                     input.loc_status,
@@ -415,6 +447,9 @@ async fn run(
                     &map_root,
                     startup,
                     input.loc_status,
+                    // 同一张图已经失败过：**强制**重启一次定位节点，把上一份地图占的
+                    // 6.5~8.8 GB 还回去（否则每失败一次就再叠一份，直到 OOM）
+                    failures > 0,
                 )
                 .await;
                 match outcome {
@@ -482,6 +517,7 @@ async fn relocalize(
     map_root: &str,
     startup: bool,
     loc_status: i64,
+    force_restart: bool,
 ) -> WatchOutcome {
     let path = mapping::default_map_path(map_root, target);
     if startup {
@@ -563,6 +599,7 @@ async fn relocalize(
         &target_id,
         &path,
         &format!("map={target}"),
+        force_restart,
     )
     .await
     {
@@ -782,6 +819,37 @@ mod watch_tests {
         ));
     }
 
+    /// 本体自己已判「重定位失败」（`210`/`203`）：**永不自动重载**
+    ///
+    /// 那是「图载进去了、但 SLAM 在这张图上认不出自己在哪」—— 重载同一张图只会复现
+    /// （`120 → 121 → 210`），每次白吃一份 6.5~8.8 GB。2026-12-04 18:04–18:16 现场就是
+    /// 这样每 2~3 分钟重载一次（`.234` 那张图载一次常驻 6.9 GB），把算法机推到 OOM 边上。
+    /// 交给人：把狗摆回地图范围内，或摆好位姿后点「重新定位」。
+    #[test]
+    fn a_body_that_failed_to_relocalize_is_not_reloaded_over_and_over() {
+        for status in [203, 210] {
+            // 宽限到了也不动手
+            assert_eq!(
+                decide(&bad_input(status, 30)),
+                Decision::Wait(LOCALIZE_FAILED),
+                "status={status} 是「狗不在图上」，重载救不了"
+            );
+            // 已验证「等再久」也一样（不是「过一会儿就重试」）
+            assert_eq!(
+                decide(&bad_input(status, 3600)),
+                Decision::Wait(LOCALIZE_FAILED),
+                "status={status} 不该随时间升级成 Relocalize"
+            );
+        }
+        // 对照：`0/1`（图没载）与 `122`（图在、定位丢了）仍然自愈
+        for status in [0, 1, 122] {
+            assert!(
+                matches!(decide(&bad_input(status, 30)), Decision::Relocalize { .. }),
+                "status={status} 属于可自愈的那一类"
+            );
+        }
+    }
+
     /// 不健康时：没有目标图 / 目标图不在本体上 / 退避中都等，不硬发 4030
     #[test]
     fn unhealthy_waits_when_it_cannot_act() {
@@ -894,6 +962,7 @@ mod watch_tests {
                 "/ota/alg_data/map",
                 false,
                 122,
+                false,
             ),
         )
         .await
@@ -977,6 +1046,7 @@ mod watch_tests {
                 "/ota/alg_data/map",
                 false,
                 121,
+                false,
             ),
         )
         .await
@@ -1027,6 +1097,7 @@ mod watch_tests {
                 "/ota/alg_data/map",
                 false,
                 121,
+                false,
             ),
         )
         .await
@@ -1072,6 +1143,7 @@ mod watch_tests {
                 "/ota/alg_data/map",
                 false,
                 121,
+                false,
             ),
         )
         .await

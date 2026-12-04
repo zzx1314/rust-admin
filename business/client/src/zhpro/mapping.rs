@@ -654,6 +654,114 @@ pub async fn latest_loc_status(client: &ZhProClient, wait: Duration) -> Option<i
     }
 }
 
+/// 切完导航模式（`1302 cmd=62`）之后确认**定位没被重置**：看 `grace` 窗口里的后续帧
+///
+/// 有些固件切模式会把已收敛的定位上下文清掉（`100` → `0/120/121`），而那些帧要等
+/// 1~2 个快照节拍（`5009` 是 500ms）才到——只读「下一帧」看不出重置，所以这里看一整个
+/// 窗口：
+///
+/// - 窗口内**出现过非 `100`** → 立刻返回那个状态（调用方据此退回全量载图重定位）；
+/// - 一直是 `100` → 走满窗口返回 `100`（定位没被动过，不用白载一份地图）；
+/// - 一帧都没等到 → `None`（没法确认，调用方按「没确认」处理）。
+///
+/// 这条判据是为了「人工驾驶留痕只切模式、不重载地图」：一次载图在 `robot_localization`
+/// 里常驻 6.5~8.8 GB，不敢凭「我记得它没重置」就放过。
+pub async fn loc_status_after_mode_switch(client: &ZhProClient, grace: Duration) -> Option<i64> {
+    let mut rx = client.subscribe();
+    let deadline = tokio::time::Instant::now() + grace;
+    // 同 boot_id 内丢弃重复 / 更旧快照（文档 §2.6.10 第 2 条）
+    let mut gate = super::status::SeqGate::default();
+    let mut last: Option<i64> = None;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return last;
+        }
+        let Ok(Ok(env)) = tokio::time::timeout(remaining, rx.recv()).await else {
+            return last;
+        };
+        if env.head.msg_type != T_TASK_STATUS {
+            continue;
+        }
+        let Some(frame) = super::status::StatusFrame::parse(&env.data) else {
+            continue;
+        };
+        if !gate.accept(&frame).accepted {
+            continue;
+        }
+        last = Some(frame.loc_status);
+        if !loc_status_ready(frame.loc_status) {
+            // 被重置了，不用再等满窗口
+            return last;
+        }
+    }
+}
+
+/// 重启 `.1` 的 `dog_task` 之后，等本体回到「可以发 `5000`」的状态
+///
+/// 两种结果都算就绪，返回那个 `loc_state.status`：
+///
+/// - `0 Idle` / `1 Standby`：定位节点活着、手上没图 → 调用方去载图；
+/// - `100 Locating`：**定位一直没丢** —— `robot-launch restart dog_task` 在 `.1`，不碰 `.234`
+///   的定位节点，图还在内存里、位姿还是收敛的 → 不用白载一份 6.5~8.8 GB。这一条要**连续
+///   保持满 `settle`** 才算，免得把重启前的旧帧当成结果。
+///
+/// ⚠️ 以前只认 `0/1`，于是「定位没丢」这种（更常见的）情况必然白等 90 s 超时，还把一次
+/// 成功的恢复写成「自动重启算法服务也失败」（2026-12-04 17:42 `TK-1204-31`：紧接着平台
+/// 自动重发又触发一次全量重载，把 `.234` 顶到 OOM）。
+///
+/// `120/121`（本体自己在载图）继续等它出结论；其余状态也继续等，直到 `timeout`。
+pub async fn wait_body_ready_after_restart(
+    client: &ZhProClient,
+    timeout: Duration,
+    settle: Duration,
+) -> Result<i64, String> {
+    let mut rx = client.subscribe();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = 255_i64;
+    let mut ready_since: Option<std::time::Instant> = None;
+    // 同 boot_id 内丢弃重复 / 更旧快照（文档 §2.6.10 第 2 条）
+    let mut gate = super::status::SeqGate::default();
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "等本体回到可发任务的状态超时（{}s），当前状态：{}（status={last}）",
+                timeout.as_secs(),
+                describe_loc_status(last)
+            ));
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(env)) => {
+                if env.head.msg_type != T_TASK_STATUS {
+                    continue;
+                }
+                let Some(frame) = super::status::StatusFrame::parse(&env.data) else {
+                    continue;
+                };
+                if !gate.accept(&frame).accepted {
+                    continue;
+                }
+                last = frame.loc_status;
+                if loc_status_idle(last) {
+                    return Ok(last);
+                }
+                if !loc_status_ready(last) {
+                    // 120/121（本体自己在载图）或 122/203/210：都不是「可以发 5000」的结论
+                    ready_since = None;
+                    continue;
+                }
+                let since = *ready_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() >= settle {
+                    return Ok(last);
+                }
+            }
+            Ok(Err(_)) => return Err("推送通道关闭，无法确认本体状态".to_string()),
+            Err(_) => continue,
+        }
+    }
+}
+
 /// 等定位收敛到 `100 Locating`。
 ///
 /// - 超时 → 返回超时错误（附最后一次状态的可读描述）
@@ -957,5 +1065,62 @@ mod tests {
         assert_eq!(map.map_id, "2026_06_12_03_10_49");
         assert!(map.route_exist);
         assert!(!map.charge_point_exist);
+    }
+
+    /// 重启 `dog_task` 之后「定位一直没丢」（`loc=100`）要**立刻**认，不能死等 `0/1`
+    ///
+    /// 2026-12-04 17:42 `TK-1204-31` 现场：`robot-launch restart dog_task` 在 `.1`，
+    /// 根本不动 `.234` 的定位节点，`loc` 一直是 100；旧实现只认 `0/1`，必然白等 90s 超时，
+    /// 还把一次成功的恢复写成「自动重启算法服务也失败」，紧接着平台自动重发又多载一份
+    /// 地图（6.5~8.8 GB）→ 把算法机顶到 OOM。
+    #[tokio::test]
+    async fn a_body_that_stayed_localized_is_ready_right_after_a_restart() {
+        let (host, _events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let started = std::time::Instant::now();
+        let status = wait_body_ready_after_restart(
+            &client,
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("定位还在就该直接返回，不该等到超时");
+        assert_eq!(status, 100);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "定位一直没丢时不能白等：{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// 重启后本体手上真的没图（`loc=0`）→ 也要立刻认，交给调用方去载图
+    #[tokio::test]
+    async fn a_body_without_a_map_is_ready_right_after_a_restart() {
+        // `mode_switch_resets_loc`：收 `1302 cmd=62` 就把定位清成 0（模拟没载图的新节点）
+        let (host, _events) = crate::body::mock_body::start_mode_switch_resets_loc(
+            0,
+            Duration::from_millis(100),
+            vec!["2026_11_10_16_15_06".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let _ = crate::zhpro::teleop::enter_navigation_mode(&client).await;
+        let status = wait_body_ready_after_restart(
+            &client,
+            Duration::from_secs(5),
+            Duration::from_millis(300),
+        )
+        .await
+        .expect("loc=0 也是「起来了」，应直接返回");
+        assert!(super::loc_status_idle(status), "应当是 0/1：{status}");
     }
 }

@@ -34,6 +34,12 @@ pub(crate) const LOCATE_READY_TIMEOUT: Duration = Duration::from_secs(90);
 /// 这一段只在**真的重启过**之后付（换图才走这条路）。
 pub(crate) const LOCATE_READY_SETTLE: Duration = Duration::from_secs(5);
 
+/// 人工驾驶留痕「只切导航模式」之后，看多久的 `5009` 确认定位没被重置
+///
+/// `5009` 是 500ms 周期，切模式若会把定位上下文清掉，那几帧在 1~2 s 内就到；
+/// 3 s 足够覆盖，又不至于让派单在快路径上白等。
+pub(crate) const LOCATE_MODE_SETTLE: Duration = Duration::from_secs(3);
+
 /// 平台下发的初始位姿：`initialPose: { x, y, heading }`（heading 单位度，与路线航点一致）
 ///
 /// 缺字段或未下发时返回 `None`，交给 SLAM 读取上一份位姿文件做完整重定位。
@@ -90,6 +96,17 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 /// → **放弃**（两份地图同时进内存更糟）。本体自己在载图（`120/121`，我们没登记过，多半是
 /// `robot-launch` 重启节点后节点自己载的）也**放弃**：等它出结论，平台「定位重试」会重派。
 ///
+/// ⚠️ **被人工遥控过（`manual_drive`）时只切导航模式、不重载地图**：人用遥控器 / APP /
+/// 平台摇杆开过之后本体停在 `remote`（遥控 / 通用）模式，这个模式下它照样报 `loc=100`，
+/// 但 nav2 的 `cmd_vel` 被运控丢掉（2026-12-03 `TK-1202-26`：受理了 `5000`、5009 一路
+/// `running/navigating/loc=100`，底盘一厘米不动）。所以「同图 + 100 + 遥控过」仍然必须发
+/// `1302 cmd=62`——但**不必**再 `4030` 重载地图：载一次就在 `robot_localization` 里常驻
+/// 6.5~8.8 GB，2026-12-04 现场那张 5.9 GB 的图被「遥控留痕 → 强制重定位」来回载了几遍，
+/// 第三次直接把 16 GB 的算法机打进 OOM（整栈重启、任务报「定位未就绪」）。
+/// 切完模式用 [`crate::zhpro::mapping::loc_status_after_mode_switch`] 看一小段 `5009`：
+/// 定位还是 `100` 就到此为止，真被重置了才退回下面那条全量载图重定位（不会回到
+/// 「受理了任务却不动底盘」）。
+///
 /// 返回 `(定位状态, 本次是否真的载图定位过)`。
 pub(crate) async fn ensure_localized(
     client: &ZhProClient,
@@ -134,31 +151,44 @@ pub(crate) async fn ensure_localized(
         )
     };
     let same_map = map_matches(active_map.as_deref(), map_id, map_path);
-    let loc_status = match cached_status {
+    let mut loc_status = match cached_status {
         Some(status) => {
             debug!("用缓存 5009 快照判定位（status={status}），不等下一帧");
             Some(status)
         }
         None => crate::zhpro::mapping::latest_loc_status(client, Duration::from_secs(2)).await,
     };
+    // ── 人工驾驶留痕：**同图 + 定位已就绪 → 只切导航模式，不重载地图** ──────
+    //
+    // 「遥控过就必须切模式」这条不能松（见函数文档）：遥控模式下本体照样报 `loc=100`，
+    // 但 nav2 的 `cmd_vel` 被运控丢掉。以前这里直接落到下面的全量重定位，代价是每轮
+    // 多一次 `4030` = 再多一份 6.5~8.8 GB 的地图进内存（2026-12-04 现场就是这么 OOM 的）。
+    //
+    // 现在：切完模式看一小段 `5009`，定位还是 `100` 就到此为止；真被重置了才往下走。
+    if manual_drive.is_some()
+        && same_map
+        && loc_status.is_some_and(crate::zhpro::mapping::loc_status_ready)
+    {
+        if let Some(status) =
+            switch_mode_keeping_localization(client, state, manual_drive, manual_note.as_deref())
+                .await
+        {
+            // 位姿没被动过、图还是那张：把上报给平台的图名对准本任务就收工
+            let loaded = reported_map_name(map_id, map_path);
+            state
+                .lock()
+                .await
+                .set_loaded_map(loaded.as_str(), target_dir_opt.as_deref());
+            return Ok((status, false));
+        }
+        // 切模式把定位重置了 / 切模式本身失败：**别再用那份「切之前」的缓存快照**去命中
+        // 下面「同图 + 100 直接放行」的短路（那份快照现在已经不成立了），直接按
+        // 「定位未就绪」走全量载图重定位。
+        loc_status = Some(0);
+    }
     match loc_status {
-        // ⚠️ 必须排在下面「同图 + 100 直接放行」**之前**：本体刚被人工遥控过就不能放行。
-        //
-        // 人用遥控器 / APP / 平台摇杆开过之后，本体停在 `remote`（遥控 / 通用）模式；这个
-        // 模式下本体照样能报 `loc=100`，但 nav2 得到的 `cmd_vel` 会被运控丢掉——5009 一路
-        // `running / navigation.navigating / loc=100`、平台显示「前往航点」，底盘一动不动
-        // （2026-12-03 18:04 `TK-1202-26` 现场）。所以「定位收敛」只是能跑导航的**必要**
-        // 条件，不是充分条件：遥控过就必须「切导航模式（`1302 cmd=62`）→ 重新定位（`4030`）」。
-        //
-        // 代价 10~40s，只在真的被人工驱动过时才付；没遥控的正常派单还是走下面的快路径。
-        Some(_) if manual_drive.is_some() && same_map => info!(
-            "本体 {}s 前被人工遥控过（停在遥控模式，nav2 的速度指令会被丢），即使「同图 + \
-             定位已就绪」也要先切导航模式再重新定位 map={map_path}；留痕采样：{}",
-            manual_drive.unwrap_or_default().as_secs(),
-            manual_note
-                .as_deref()
-                .unwrap_or("（无：老版本记录 / 已销账）")
-        ),
+        // ⚠️ 人工驾驶留痕在**上面**就已经处理过了（只切模式、不载图）；走到这里说明
+        // 「没遥控过」或者「切模式之后定位真被重置了」，照旧判是否需要全量载图。
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
             info!(
                 "定位已就绪（status={status}，本体载的就是 {}），跳过 1302 cmd=62 与 4030 载图重定位",
@@ -167,26 +197,18 @@ pub(crate) async fn ensure_localized(
             // 既然这轮已确认「本体载的就是本任务地图」，就把上报给平台的图名也对准本任务
             // （同一张本体图可能有多条已发布记录 v1.0/v1.1，各是一个业务 ID；心跳里的
             // `map_id` 是平台比对「本体载图 vs 路线地图」的唯一依据）
-            let loaded = if map_id.trim().is_empty() {
-                map_path.to_string()
-            } else {
-                map_id.trim().to_string()
-            };
+            let loaded = reported_map_name(map_id, map_path);
             state
                 .lock()
                 .await
-                .set_loaded_map(loaded, target_dir_opt.as_deref());
+                .set_loaded_map(loaded.as_str(), target_dir_opt.as_deref());
             return Ok((status, false));
         }
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) => info!(
             "定位正常（status={status}）但本体载的不是本任务地图（当前 {}，需要 {}），\
              自动载图重定位 map={map_path}",
             active_map.as_deref().unwrap_or("<未知>"),
-            if map_id.trim().is_empty() {
-                map_path
-            } else {
-                map_id.trim()
-            }
+            reported_map_name(map_id, map_path)
         ),
         Some(status) => info!(
             "定位未就绪（{}，status={status}），自动载图重定位 map={map_path}",
@@ -297,8 +319,15 @@ pub(crate) async fn ensure_localized(
     // 载图前先把定位节点重启一次（`[body] restart_locate_before_load`，默认关）：
     // 一次载图常驻 6.5~8.8 GB，不重启再载第二张就把 16 GB 的算法机顶到 OOM。
     // 重启失败 / 节点没就绪：把登记收掉，后面的重试才能再发。
-    if let Err(error) =
-        restart_locate_node(client, state, map_id, map_path, &format!("map={map_path}")).await
+    if let Err(error) = restart_locate_node(
+        client,
+        state,
+        map_id,
+        map_path,
+        &format!("map={map_path}"),
+        false,
+    )
+    .await
     {
         if let Some(id) = flight_id {
             state.lock().await.finish_locate_flight(id);
@@ -534,13 +563,21 @@ pub(crate) async fn restart_locate_node(
     map_id: &str,
     map_path: &str,
     reason: &str,
+    // `force` = 同图**连续失败**后的重试：跳过「同图不重启」那条优惠，强制重启一次。
+    // 实测同一张图重复载是「替换」（RSS 不涨），但**失败的那种载之后**（`120 → 121 → 210`）
+    // 那一份 6.5~8.8 GB 就挂在 `robot_localization` 里了，不重启就会一份叠一份。
+    // 看门狗第二次以后的尝试传 `true`（见 `body::locate_watch::relocalize`）。
+    force: bool,
 ) -> Result<(), String> {
     let job = state.lock().await.locate_restart.clone();
     let Some(job) = job else {
         return Ok(());
     };
-    // 判「要不要重启」：同图 / 手上根本没图 → 不重启（每次载图多 26 s，没必要就不付）
-    let skipped = {
+    // 判「要不要重启」：同图 / 手上根本没图 → 不重启（每次载图多 26 s，没必要就不付）。
+    // `force`（同图已经失败过）是唯一的例外：那一份地图的内存必须还回去。
+    let skipped = if force {
+        None
+    } else {
         let guard = state.lock().await;
         skip_locate_restart(
             guard.active_map.as_deref(),
@@ -555,8 +592,13 @@ pub(crate) async fn restart_locate_node(
         return Ok(());
     }
     info!(
-        "载图前先重启定位节点（{reason}，{}）：换图不会释放上一张图的内存（6.5~8.8 GB），不重启会 OOM",
-        job.target()
+        "载图前先重启定位节点（{reason}，{}）：{}",
+        job.target(),
+        if force {
+            "同一张图上次载图定位失败，重启把那一份 6.5~8.8 GB 还回去"
+        } else {
+            "换图不会释放上一张图的内存（6.5~8.8 GB），不重启会 OOM"
+        }
     );
     // 重启之后本体手上没有任何地图了：先作废 `active_map`，否则派单会以为「已经是这张图」
     // 直接放行，结果狗在没载图的坐标系里跑。
@@ -578,6 +620,62 @@ pub(crate) async fn restart_locate_node(
     Ok(())
 }
 
+/// 上报给平台的地图名：优先业务 ID，空则用路径（与 `set_loaded_map` 的入参一致）
+fn reported_map_name(map_id: &str, map_path: &str) -> String {
+    if map_id.trim().is_empty() {
+        map_path.to_string()
+    } else {
+        map_id.trim().to_string()
+    }
+}
+
+/// 人工驾驶留痕的**降级处理**：只切导航模式（`1302 cmd=62`），不重载地图
+///
+/// 返回 `Some(status)` = 处理完了（定位仍然就绪、人工留痕销账）；`None` = 切模式之后定位
+/// 不再就绪 / 切模式本身失败 → 调用方退回全量载图重定位（不能退回的是「本体受理了任务
+/// 却不动底盘」）。
+///
+/// 为什么不直接重载：一次载图在 `robot_localization` 里常驻 6.5~8.8 GB。2026-12-04 现场
+/// 那张 5.9 GB 的图一天里被「人工留痕 → 强制重定位」来回载了几遍，第三次把 16 GB 的
+/// 算法机打进 OOM：`robot_localization` 被杀、`robot-launch` 整栈重启、任务报
+/// 「定位未就绪」，连感知 / gateway / dog_task 一起断。
+async fn switch_mode_keeping_localization(
+    client: &ZhProClient,
+    state: &Shared<RobotState>,
+    manual_drive: Option<Duration>,
+    manual_note: Option<&str>,
+) -> Option<i64> {
+    info!(
+        "本体 {}s 前被人工遥控过（停在遥控模式，nav2 的速度指令会被丢）：同图 + 定位已就绪，\
+         只切导航模式、不重载地图（载一次常驻 6.5~8.8 GB，现场因此 OOM）；留痕采样：{}",
+        manual_drive.unwrap_or_default().as_secs(),
+        manual_note.unwrap_or("（无：老版本记录 / 已销账）")
+    );
+    if let Err(error) = crate::zhpro::teleop::enter_navigation_mode(client).await {
+        warn!("切导航模式失败（{error}）：改为全量载图重定位");
+        return None;
+    }
+    match crate::zhpro::mapping::loc_status_after_mode_switch(client, LOCATE_MODE_SETTLE).await {
+        Some(status) if crate::zhpro::mapping::loc_status_ready(status) => {
+            // 位姿没被重置、本体也回到导航模式了：人工留痕销账，下一次派单回到快路径
+            state.lock().await.clear_manual_drive();
+            info!("切导航模式后定位仍然就绪（status={status}），本次不载图（省下一次 6.5~8.8 GB）");
+            Some(status)
+        }
+        Some(status) => {
+            warn!(
+                "切导航模式把定位重置了（status={status}）：改为全量载图重定位\
+                 （不重载的话本体会受理任务却不动底盘）"
+            );
+            None
+        }
+        None => {
+            warn!("切导航模式后没等到 5009 定位状态：保守起见改为全量载图重定位");
+            None
+        }
+    }
+}
+
 /// 载图收敛后收口：写回 `active_map`（业务 ID）+ 目标图（本体目录名），清掉「载图在飞」
 ///
 /// 三条路径（等别人 / 自己载 / 只继续等）都收口到这里，免得漏一处把
@@ -595,12 +693,11 @@ async fn settle_locate(
     // 目标图**存本体目录名**（看门狗按它推 4030 路径）；拿不到目录名才退回业务 ID
     let dir = crate::zhpro::mapping::candidate_dir_name(map_path)
         .or_else(|| Some(map_id.trim().to_string()).filter(|value| !value.is_empty()));
-    let loaded = if map_id.trim().is_empty() {
-        map_path.to_string()
-    } else {
-        map_id.trim().to_string()
-    };
-    state.lock().await.set_loaded_map(loaded, dir.as_deref());
+    let loaded = reported_map_name(map_id, map_path);
+    state
+        .lock()
+        .await
+        .set_loaded_map(loaded.as_str(), dir.as_deref());
     // 位姿刷新完、本体也回到导航模式了：人工驱动留痕到此销账（下一次派单回到快路径）
     state.lock().await.clear_manual_drive();
     // 只收自己那次登记（`None` = 这次是等别人发的，不许替它收尾）
@@ -870,14 +967,19 @@ mod locate_guard_tests {
         );
     }
 
-    /// 刚被人工遥控过：**即使「同图 + 定位 100」也必须**「先切导航模式、再重新定位」
+    /// 刚被人工遥控过：**必须切导航模式，但定位已就绪 + 同图时不重载地图**
     ///
     /// 2026-12-03 18:04 `TK-1202-26` 现场：有人遥控开过一趟之后本体停在 `remote` 模式，
     /// 派单时判据只有「同图 + 100」，于是连 `1302 cmd=62` 一起跳过；本体在遥控模式下受理了
     /// `5000 kind=2`，5009 一路 `running/navigating/loc=100`、平台显示「前往航点」，
-    /// 底盘一厘米没动，白等 60s 才被看门狗发现。
+    /// 底盘一厘米没动，白等 60s 才被看门狗发现。——切模式这一步不能松。
+    ///
+    /// 2026-12-04 现场：这条路径以前还会接着发 `4030` 全量重载。那张 5.9 GB 的图每次载进
+    /// `robot_localization` 就是 6.5~8.8 GB，一天里被「遥控留痕 → 强制重定位」载了几遍，
+    /// 第三次直接把 16 GB 的算法机打进 OOM（整栈重启、任务报「定位未就绪」）。
+    /// 现在只切模式：切完 `5009` 还报 `100` 就到此为止。
     #[tokio::test]
-    async fn a_body_that_was_driven_by_hand_relocalizes_before_the_task() {
+    async fn a_body_driven_by_hand_only_switches_the_navigation_mode() {
         let (host, events) = crate::body::mock_body::start_with_log(
             0,
             Duration::from_millis(100),
@@ -893,6 +995,7 @@ mod locate_guard_tests {
             // 5 分钟前用遥控器开过：早已超过 moved 宽限窗口，但留痕不该过期
             guard.manual_drive_at = Some(std::time::Instant::now() - Duration::from_secs(300));
         }
+        let started = std::time::Instant::now();
         let (status, loaded) = ensure_localized(
             &client,
             &state,
@@ -902,25 +1005,77 @@ mod locate_guard_tests {
             Duration::from_secs(5),
         )
         .await
-        .expect("遥控过就该切模式 + 重新定位");
+        .expect("遥控过：切完模式、定位还在就该放行");
         assert_eq!(status, 100);
-        assert!(loaded, "遥控过不能拿「同图 + 100」放行，必须重新定位");
+        assert!(
+            !loaded,
+            "同图 + 定位已就绪时不该再重载地图（一次 6.5~8.8 GB）"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "快路径不该等满 60s 的载图超时"
+        );
+
+        let log = events.lock().await.clone();
+        assert!(
+            log.iter().any(|event| event == "1302:62"),
+            "遥控过就必须切导航模式（否则 nav2 的 cmd_vel 会被丢掉）：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "定位已就绪且同图，不该再载一份地图：{log:?}"
+        );
+        // 已经确认「本体载的就是本任务地图」→ 上报给平台的图名对准本任务（业务 ID）
+        {
+            let guard = state.lock().await;
+            assert_eq!(guard.active_map.as_deref(), Some(MAP_ID));
+            assert!(guard.manual_drive_for().is_none(), "人工留痕要销账");
+        }
+    }
+
+    /// 切模式真把定位重置了（有些固件会）→ 仍然回去载图，不能拿 `loc=0` 去发 `5000`
+    ///
+    /// 这条是上一条的兑底：「只切模式」绝不能退回成「本体受理了任务却不动底盘」。
+    #[tokio::test]
+    async fn a_mode_switch_that_resets_localization_still_reloads_the_map() {
+        let (host, events) = crate::body::mock_body::start_mode_switch_resets_loc(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(Some("MAP-ZJ-01_v2.1"));
+        state.lock().await.manual_drive_at =
+            Some(std::time::Instant::now() - Duration::from_secs(120));
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("切模式重置了定位时应该回去载图");
+        assert_eq!(status, 100);
+        assert!(loaded, "定位被重置了就必须重新载图，否则任务动不了");
 
         let log = events.lock().await.clone();
         let mode = log
             .iter()
             .position(|event| event == "1302:62")
-            .expect("必须先切导航模式");
-        let load = log
+            .unwrap_or_else(|| panic!("遥控过就该切导航模式：{log:?}"));
+        let locate = log
             .iter()
             .position(|event| event == "4030")
-            .expect("必须重新载图定位");
-        assert!(mode < load, "顺序必须是先切模式、再载图：{log:?}");
-
-        let guard = state.lock().await;
+            .expect("定位被重置后必须载图定位");
+        assert!(mode < locate, "顺序必须是先切模式、再载图：{log:?}");
         assert!(
-            guard.manual_drive_for().is_none(),
-            "重定位成功后留痕要销账，下一次派单回到快路径"
+            state.lock().await.manual_drive_for().is_none(),
+            "载图收敛后人工留痕要销账"
         );
     }
 

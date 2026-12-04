@@ -893,7 +893,8 @@ pub(crate) async fn dispatch(
                     if loaded {
                         "载图重定位"
                     } else {
-                        "未触发重定位（已是「本任务地图 + 100」，连 1302 cmd=62 一起跳过）"
+                        "未触发载图重定位（已是「本任务地图 + 100」；被人工遥控过时\
+                         只补一发 1302 cmd=62 切回导航模式）"
                     },
                     locate_timeout.as_secs(),
                     config.task_mode.as_str(),

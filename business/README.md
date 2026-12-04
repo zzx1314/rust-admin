@@ -1777,6 +1777,17 @@ POST /api/devices/{id}/teleop/take
 （2026-12-01 `TK-1201-24`：第一次 13897 时补的 cmd=62 把刚收敛的定位又重置成 0，白多花 19s）；
 「重新定位」/「下发地图」也是先切模式再 `4030`。
 
+⚠️ **被人工遥控过（`manual_drive`）时只切模式、不重载地图**（2026-12-04 起）：人用遥控器 /
+APP 开过之后本体停在 `remote` 模式，那个模式下 `loc` **照样报 100**，但 nav2 的 `cmd_vel` 被
+运控丢掉——所以「同图 + 100」仍然得补一发 `1302 cmd=62`（`2026-12-03 TK-1202-26`：受理了任务、
+底盘一厘米不动）。但**不再跟着 `4030`**：载一次就在 `robot_localization` 里常驻 6.5~8.8 GB，
+2026-12-04 那张 5.9 GB 的图被「遥控留痕 → 强制重定位」载了三遍，第三次把 16 GB 的算法机
+打进 OOM（`robot_localization` 被杀 → `robot-launch` 整栈重启 → 本体断链、任务报「定位未就绪」）。
+切完模式看 3s 的 `5009`：还是 100 就销账、直接起步；真被重置了 / 等不到帧 / 切模式失败 →
+照旧全量载图重定位（不能退回「受理了任务却不动底盘」）。回归
+`locate_guard_tests::a_body_driven_by_hand_only_switches_the_navigation_mode` /
+`a_mode_switch_that_resets_localization_still_reloads_the_map`。
+
 「返回起点」（`endTaskMode=return_to_start` → 巡检 `end_task=1`）回到的是**起步时本体
 `capture_origin_pose` 采的起点位姿**，不是地图原点。所以若载图时误发了单位四元数 + 原点
 （协议里那是一个**合法位姿**，不是「没给」），起点位姿会被采成原点，表现就是「返航回地图

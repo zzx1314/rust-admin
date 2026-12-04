@@ -892,13 +892,20 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 `ctrl_source=1`/`mode=remote`，nav2 的 `cmd_vel` 全被丢，狗 60s 一厘米没动，同一条路走第二遍
 才生效）；② 150s 还是没动 → `run_navigation` 里 **重启 `.1` 的 `dog_task`**
 （`robot-launch restart dog_task`，不动 `motion_control`、腿不掉力、清掉卡死的急停/残留任务）
-→ **等定位节点就绪（`wait_locate_ready`）→ 重新载图（`ensure_localized`）→ 重发本段**。
+→ **等本体回到可发任务的状态（`wait_body_ready_after_restart`：`0/1` 或连续满 `LOCATE_READY_SETTLE`
+的 `100`）→ `ensure_localized` → 重发本段**。
 三条不能松：**一条任务只重启一次**（`should_restart_body`，再不动就按原逻辑报错，别把狗
-反复重启）；**重启完必须先重新载图**再发 `5000`（新 `dog_task` 手里没图，`loc=0`，直接发
-只会拿到 `localization not ready: not converged`，2026-12-03 18:17:43 就是这么挂的）；
+反复重启）；**重启完先看定位还在不在，再决定载不载图**（`loc=0/1` = 新 `dog_task` 手里没图，
+**必须** `ensure_localized` 载图，否则 `5000` 只会拿到 `localization not ready: not converged`，
+2026-12-03 18:17:43 就是这么挂的；`loc=100` = `.234` 的定位节点根本没被动过，图还在内存里，
+**不要**再载一份 6.5~8.8 GB）——2026-12-04 17:42 `TK-1204-31` 就是旧实现死等 `0/1`：必然白等
+90s 超时、把一次成功的恢复写成「自动重启算法服务也失败」，紧接着平台自动重发又多载一份图，
+把 `.234` 顶到 OOM；
 **只认「没驱动底盘」这条结论**（`is_no_drive_failure`，跑得慢 / 定位失效 / 取消 / 断链
 一律不碰本体）。回归 `zhpro::route::tests::only_a_no_drive_failure_restarts_the_body_once` /
 `navigation_segment_nudges_when_the_body_never_moves`（断言 `1302:62` 在 `5004` 之前）、
+`mapping::tests::a_body_that_stayed_localized_is_ready_right_after_a_restart` /
+`a_body_without_a_map_is_ready_right_after_a_restart`、
 `client tests/config_tests.rs::body_force_recovery_defaults_on_and_can_be_disabled`。
 ⚠️ **`navigation.settling` / `navigation.succeeded` 也算「还在航点上」**（客户端与平台两
 份 `is_point_stage` 都不能漏）：本体到点后连发 `goal_arrived` → `settling`（`lifecycle`
@@ -1103,15 +1110,27 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
   （1315 里程涨 / `speed`）才落，而且**不过期**（人开完放着不动，模式仍停在遥控；`moved_at` 的
   120s 宽限窗口不够用，17:59 开的狗 18:04 才派单）。跑任务时的移动不算（否则每轮任务结束重下发
   都要白花一次重定位）。
-- 消费：`body/locate.rs::ensure_localized` 里那条「同图 + `loc_status_ready` → 直接放行」的
-  快路径**必须让位**（该 arm 排在它前面），走「先 `1302 cmd=62`、再 `4030`」，成功后
-  `settle_locate` 里 `clear_manual_drive` 销账。
+- 消费（2026-12-04 起**降级成「只切模式」**）：`body/locate.rs::ensure_localized` 里那条
+  「同图 + `loc_status_ready` → 直接放行」的快路径仍然**必须让位**（先发 `1302 cmd=62`），
+  但**不再跟着发 `4030` 重载地图**：载一次就在 `robot_localization` 里常驻 6.5~8.8 GB，
+  2026-12-04 现场那张 5.9 GB 的图被「人工留痕 → 强制重定位」载了三遍（17:27 / 17:38 /
+  17:44），第三次直接把 16 GB 的 `.234` 打进 OOM（`robot_localization` 被杀 →
+  `robot-launch` 整栈重启 → 本体链路断、任务报「定位未就绪」，连带一条 `13504 内部节点异常`）。
+  切完模式用 `mapping::loc_status_after_mode_switch`（`LOCATE_MODE_SETTLE`=3s 窗口）看一小段
+  `5009`：
+  - 还是 `100` → `clear_manual_drive` 销账，**不载图**；
+  - 变成别的状态（有些固件切模式真会把定位上下文清掉）/ 窗口内一帧都没等到 / 切模式本身失败
+    → 把 `loc_status` 改写成 `0` 再走下面的全量载图重定位（否则退回 2026-12-03 的
+    「受理了任务却不动底盘」）。
+  ⚠️ 别把「降级」写成「不切模式」：遥控模式下 `loc` 照样 100，但 nav2 的 `cmd_vel` 被运控丢弃，
+  少那一发 `1302 cmd=62` 就是白等 60s 看门狗（`TK-1202-26`）。
 - ⛔ **别用 `ctrl_source=1` / `robot_mode=remote` 判「被遥控过」**：待命时也是这两个值
   （`deploy/robodog-body.md` §4.7），分不出「人正在开」和「App 只是挂着」；`route.rs` 里那句
   「ctrl_source=1（APP / 平板占着控制权）」的文案就是这么把现场判断带偏的。
 - 已知边界：「接管了但一次都没动就下发」不会留痕（那种情形狗没动过，位姿也是对的，
   仍走快路径）；平台「远程接管」释放时会自己 `1302 cmd=62` 切回来。
-回归 `client body::locate::locate_guard_tests::a_body_that_was_driven_by_hand_relocalizes_before_the_task`、
+回归 `client body::locate::locate_guard_tests::a_body_driven_by_hand_only_switches_the_navigation_mode` /
+`a_mode_switch_that_resets_localization_still_reloads_the_map`（假本体 `MockOptions::mode_switch_resets_loc`）、
 `client task::state::moved_tests::idle_movement_is_latched_as_a_manual_drive` /
 `movement_while_a_task_runs_is_not_a_manual_drive`。
 
@@ -1160,7 +1179,16 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 本体重启过 / 空闲时 SLAM 漂了」这些情况下，**第一个点「开始执行」的人**要吃一次 10~30s 全量重定位。
 看门狗把它挪到没人等的时刻：启动 8s 后做一次**启动自检**（定位正常但 `active_map` 确认不了 +
 有目标图 → 按目标图主动 `4030` 一次），之后每 15s 巡检，定位**持续**不健康（10s；`120/121` 是
-本体自己在载图/重定位，给 90s）就按目标图重新载图定位，失败 `20s→40s→80s…`（封顶 600s）退避。
+本体自己在载图/重定位，一直等它出结论）就按目标图重新载图定位，失败 `20s→40s→80s…`（封顶 600s）退避。
+⚠️ **只给「可以自愈」的状态自愈**：`0 Idle` / `1 Standby`（图没载）与 `122`（图在、定位丢了）才重载；
+**`210 Relocalization failed` / `203 定位异常` 一律不自动重载**（`LOCALIZE_FAILED`）——那意思是
+「图载进去了、但 SLAM 在这张图上认不出自己在哪」，同一张图再载一遍只会复现 `120 → 121 → 210`，
+每次白吃一份 6.5~8.8 GB（2026-12-04 18:04–18:16 现场就这么每 2~3 分钟重载一次，`.234` 那张图
+载一次常驻 6.9 GB，把算法机推到 OOM 边上）。这种只能人工：把狗摆回地图范围，或用遥控器摆好位姿后点
+「重新定位」（平台指令那条路走 `ensure_localized`，不受这条限制）；客户端只打**一次** warn（`reported_locate_failed`）。
+⚠️ **同图连续失败后的重试要先重启定位节点**：`restart_locate_node(.., force=true)` 跳过「同图不重启」
+那条优惠（`failures > 0` 就传 `true`）。失败的载图（`120 → 121 → 210`）那份 6.5~8.8 GB 会一直挂在
+`robot_localization` 里，不重启就一份叠一份。
 「目标图」= `RobotState::locate_target`（**存本体目录名**；来源：平台 `register_ack` 的 `mapId`/`mapDir`
 （服务端按 `devices.active_map_id` → 园区基线解析，**新装的机器也能启动即定位**）→ 派单时的计划地图
 （失败也写）→ 载图成功后的实际目录；随留痕落盘；**没有目标图就不动手**）。
@@ -1193,6 +1221,8 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 「没有任务、遥控着走着走着就停了、要重新去拿控制权」。回归：
 `body::link::body_reconnect_tests::dropping_the_link_aborts_its_background_tasks`、
 `watch_tests::a_body_that_just_moved_is_never_relocalized` /
+`a_body_that_failed_to_relocalize_is_not_reloaded_over_and_over` /
+`a_body_that_is_loading_is_never_nudged` /
 `startup_pass_does_not_interrupt_someone_driving` /
 `a_human_who_picks_up_the_remote_before_the_4030_is_left_alone` /
 `the_last_check_before_taking_control_catches_a_human`、
@@ -1239,11 +1269,12 @@ RealSense 的 USB 链路一起掉**——平台看到的是「`12672 传感器�
 `mapping::tests::a_stale_ready_frame_right_after_the_load_is_not_convergence` /
 `a_status_that_never_left_ready_settles_after_the_grace`；假本体（`mock_body`）现在也按真机节奏
 `120 → 121 → 100`。
-⚠️ **任务结束后的「被人工遥控过」留痕会让下一次派单全量重定位**（设计如此，2026-12-03 加）：
-现场 `ctrl_source` 3→1、`1205 client_id=1`（APP）都在任务终态后 16~33s 出现，而
-`manual_drive_at` 只要本体空闲时动过（`speed ≥ 0.05 m/s` / `yaw ≥ 0.15 rad/s` / 里程 ≥ 5cm
-一帧即算，**不过期**）就逼一次 `1302 cmd=62` + `4030`。同一天 10:27(93s) / 10:34(199s) /
-10:47(1s) / 10:59(5s) / 11:21(3s) / 11:26(100s) / 11:30(240s) / 11:37(86s) 全是这条路径。
+⚠️ **任务结束后的「被人工遥控过」留痕会让下一次派单多一发 `1302 cmd=62`**（2026-12-03 加，
+2026-12-04 降级）：现场 `ctrl_source` 3→1、`1205 client_id=1`（APP）都在任务终态后 16~33s
+出现，而 `manual_drive_at` 只要本体空闲时动过（`speed ≥ 0.05 m/s` / `yaw ≥ 0.15 rad/s` / 里程
+≥ 5cm 一帧即算，**不过期**）就一定会切一次导航模式；**定位已就绪 + 同图时不再跟着重载地图**
+（见上一节）。同一天 10:27(93s) / 10:34(199s) / 10:47(1s) / 10:59(5s) / 11:21(3s) / 11:26(100s) /
+11:30(240s) / 11:37(86s) 全是这条路径——那会儿每一条都是一次 7.4 GB 的载图。
 ⚠️ **先收集证据，别急着收紧判据**（2026-12-04）：判据一帧就命中、且不过期，单帧噪声也会
 留痕；但直接放宽会把 2026-12-03 的坑（人开完狗、下一次任务底盘不动）又放开。所以每次留痕都
 采一份样本（`task/move_probe.rs`）：journal INFO 一行 + `<ROBODOG_STATE_FILE 目录>/move-probe.jsonl`
