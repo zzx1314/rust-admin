@@ -715,7 +715,12 @@ pub async fn wait_localized_after_load(
     client: &ZhProClient,
     timeout: Duration,
 ) -> Result<i64, String> {
-    wait_localized_inner(client, timeout, Some(LocateSettle::new(LOCATE_SETTLE_GRACE))).await
+    wait_localized_inner(
+        client,
+        timeout,
+        Some(LocateSettle::new(LOCATE_SETTLE_GRACE)),
+    )
+    .await
 }
 
 async fn wait_localized_inner(
@@ -750,9 +755,7 @@ async fn wait_localized_inner(
                 }
                 last = frame.loc_status;
                 // `settle` 对非 `100` 只记账（见过载图过程），对 `100` 才判「能不能当真」
-                let settled = settle
-                    .as_mut()
-                    .is_none_or(|settle| settle.accept(last));
+                let settled = settle.as_mut().is_none_or(|settle| settle.accept(last));
                 if settled && loc_status_ready(last) {
                     return Ok(last);
                 }

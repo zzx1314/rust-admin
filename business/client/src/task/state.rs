@@ -1627,7 +1627,10 @@ mod moved_tests {
         state.apply_robot_status(&json!({ "speed": { "x": 0.2, "y": 0.0 } }));
         assert_eq!(state.moving_frames, 2);
         assert!(
-            state.manual_drive_note().unwrap_or_default().contains("第 2 帧"),
+            state
+                .manual_drive_note()
+                .unwrap_or_default()
+                .contains("第 2 帧"),
             "连续帧数要跟着涨"
         );
 
@@ -2145,7 +2148,10 @@ mod locate_flight_tests {
                 .begin_locate_flight(MAP, LocateSource::Guard, Duration::from_secs(60))
                 .is_some()
         );
-        assert!(state.locate_flight_in_progress(OTHER).is_none(), "不是这张图");
+        assert!(
+            state.locate_flight_in_progress(OTHER).is_none(),
+            "不是这张图"
+        );
         assert!(
             state
                 .begin_locate_flight(OTHER, LocateSource::Watch, Duration::from_secs(60))

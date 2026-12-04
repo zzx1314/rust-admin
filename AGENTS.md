@@ -1177,16 +1177,32 @@ Nms`、`任务下发耗时：收到 task_dispatch → 本体受理 5000 共 Nms`
 `the_last_check_before_taking_control_catches_a_human`、
 `state::moved_tests::*`（含「里程恒 0 靠 speed 判」）。
 
-**⑤ 同一张图同一时刻只允许一次载图在飞**（2026-12-02 起，`RobotState::locate_flight` +
-`begin/finish_locate_flight`）。锁只挡「同时发」，挡不住「一前一后各发一条」：现场那张
+**⑤ 同一时刻只允许一次载图在飞（不按图分）**（2026-12-02 起，`RobotState::locate_flight` +
+`begin/finish_locate_flight`；2026-12-04 收紧）。锁只挡「同时发」，挡不住「一前一后各发一条」：现场那张
 **5.9 GB / 409 万点**的图被看门狗 8 次 + 派单守卫 5 次（`.234` 上 19 次 `load map successfully`）
 来回载，`robot_localization` 吃到 8.8 GB + 4.3 GB swap 后被 OOM 杀掉，**OOM 风暴里 GPS 驱动 /
 RealSense 的 USB 链路一起掉**——平台看到的是「`12672 传感器无数据` + 没有相机画面」，看着像相机
-坏了，其实是内存。所以三个来源（看门狗 / 派单守卫 / 平台「重新定位·下发地图」）发 `4030` 前都登记，
-拿到锁后先看登记：**同一张图还在飞就等它收敛**（`wait_localized`），不再发第二条；派单守卫的第 2 次
-重试若本体还在 `120/121` 也只继续等、不重发（再发会打断它正在做的重定位，等于再来一份地图）。
-⚠️ 取锁后判登记不要写 `if let Some(x) = state.lock().await.f()`——`MutexGuard` 的临时值会活到
-整个 `if let` 结束（含 body），后面的 `await` 直接自锁死。
+坏了，其实是内存。所以三个来源（看门狗 / 派单守卫 / 平台「重新定位·下发地图」）发 `4030` 前都**先登记**
+（排在「重启定位节点」之前：那 31s 窗口不占位别人就会各自再发一条），**登记全局唯一**——换一张图
+同样要再吃一份内存（换图还不释放旧图），所以「在飞」的次数是 1 而不是「每张图各 1」。
+`finish_locate_flight(id)` 按**编号**只清自己那次：join 别人的载图等超时了也不许把它的登记抹掉
+（抹掉后下一个触发方立刻又发一条 = 又来一份地图）。⚠️ 取锁后判登记不要写
+`if let Some(x) = state.lock().await.f()`——`MutexGuard` 的临时值会活到整个 `if let` 结束（含 body），
+后面的 `await` 直接自锁死。
+
+**⑤a 看到「正在载图」就放弃，不再排队重发**（2026-12-04 `.246` 现场，31 分钟 5 次 OOM）：
+`robot-launch` 重启定位节点后节点自己会按 `prior_pose` 再载一遍图，这时的 `120/121` **我们根本没
+发过 `4030`**，以前的「不是我们发起的就照常重发」正好把它顶成两份地图。现在的口径：
+- **本体在载（`120/121`）一律不发**：`mapping::loc_status_loading`；看门狗永不动手（删掉了原来
+  `LOCATING_GRACE`=90s 后抢发的那条路），派单守卫直接报「本体正在载图…本次不再重复载图」；
+- **平台指令直接放弃**（`body::locate::refuse_new_locate`）：「重新定位」「下发地图」在登记在飞 /
+  本体 `120/121` 时不排队、不发 `4030`，回执里写清是谁在载、还剩几秒作废；
+- 派单守卫 join 的那次若**不是自己发起的**、收敛后又确认不了 `active_map` 是不是本计划的图，
+  也不许拿它冒充「地图已载入」，直接报错让平台重试。
+回归：`platform_commands_give_up_while_a_load_is_in_flight` /
+`a_body_that_is_already_loading_the_map_is_not_given_another_4030` /
+`watch_tests::a_body_that_is_loading_is_never_nudged` / `state::locate_flight_tests::*`
+（含 `a_load_of_another_map_also_blocks`、`finishing_clears_only_my_own_flight`）。
 
 **⑤b `4030` 发出去之后的第一帧 `100` 不能当「收敛」**（2026-12-04 `TK-1203-29` 现场）：本体受理
 `4031` 之后还会再推 1~2 帧**上一轮的** `100`（11:37:09.200 发 `4030`、11:37:09.246 回 `4031`、

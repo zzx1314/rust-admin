@@ -83,10 +83,12 @@ pub(crate) fn parse_initial_pose(value: Option<&Value>) -> Option<Pose> {
 /// 反过来，计划地图与本体载的图**不一致**时仍然必须重新载图：否则本体会在错的坐标系里
 /// 跑完整条航线才报错。
 ///
-/// 真要载图时先看 [`RobotState::locate_flight`]：同一张图已经有一次载图在飞（看门狗 /
-/// 平台指令发起的，甚至就是刚才让路给这次派单的那一次）就**等它收敛**，不再发第二条
-/// `4030`——每多发一条本体就多载一份完整地图，现场那张 5.9 GB 的图连载几次就把算法机
-/// 打爆（OOM 后 GPS / 相机链路一起掉，表现为 `12672 传感器无数据` + 没有画面）。
+/// 真要载图时先看 [`RobotState::locate_flight`]：已经有载图在飞（看门狗 / 平台指令发起的，
+/// 甚至就是刚才让路给这次派单的那一次）就不再发第二条 `4030`——每多发一条本体就多载一份
+/// 完整地图，现场那张 5.9 GB 的图连载几次就把算法机打爆（OOM 后 GPS / 相机链路一起掉，
+/// 表现为 `12672 传感器无数据` + 没有画面）。同一张图 → **等它收敛**；载的是**另一张图**
+/// → **放弃**（两份地图同时进内存更糟）。本体自己在载图（`120/121`，我们没登记过，多半是
+/// `robot-launch` 重启节点后节点自己载的）也**放弃**：等它出结论，平台「定位重试」会重派。
 ///
 /// 返回 `(定位状态, 本次是否真的载图定位过)`。
 pub(crate) async fn ensure_localized(
@@ -153,7 +155,9 @@ pub(crate) async fn ensure_localized(
             "本体 {}s 前被人工遥控过（停在遥控模式，nav2 的速度指令会被丢），即使「同图 + \
              定位已就绪」也要先切导航模式再重新定位 map={map_path}；留痕采样：{}",
             manual_drive.unwrap_or_default().as_secs(),
-            manual_note.as_deref().unwrap_or("（无：老版本记录 / 已销账）")
+            manual_note
+                .as_deref()
+                .unwrap_or("（无：老版本记录 / 已销账）")
         ),
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
             info!(
@@ -242,6 +246,30 @@ pub(crate) async fn ensure_localized(
             Err(error) => Err(format!("等已发起的载图定位失败：{error}")),
         };
     }
+    // 本体**自己**正在载图 / 重定位（`120/121`，而我们没有登记）：多半是 `robot-launch`
+    // 刚重启过定位节点、节点自己在按 `prior_pose` 再载一遍，我们根本没有那次 `4030`。
+    // 这时派单**直接放弃**，不重发——再发一条就是本体同时载两份地图（现场 5.9 GB 的图
+    // 两下就把 16 GB 的算法机打进 OOM，OOM 风暴里 GPS / 相机 USB 一起掉）。
+    // 平台 20s 后的「定位重试」会在它载完之后正常跑起来。
+    let body_loading = {
+        let guard = state.lock().await;
+        guard
+            .status_fresh()
+            .then_some(guard.loc_status)
+            .filter(|status| crate::zhpro::mapping::loc_status_loading(*status))
+    };
+    if let Some(status) = body_loading {
+        let described = crate::zhpro::mapping::describe_loc_status(status);
+        warn!(
+            "本体正在载图 / 重定位（{described}，status={status}），本次派单不再重复载图\
+             （map={map_path}）"
+        );
+        return Err(format!(
+            "本体正在载图 / 重定位（{described}），本体同一时刻只允许载一份地图，\
+             本次不再重复载图；请等它出结论（5009 回到 100 或报失败）后由平台\
+             「定位重试」重新派单"
+        ));
+    }
     // ⚠️ 登记必须排在「重启定位节点」**之前**：那一步最长 26s + 5s 沉降，这段时间里
     // 看门狗 / 平台指令若也来一次，它们看不到登记就会各自再发一条 `4030`。
     let flight_id = match target_dir_opt.as_deref() {
@@ -326,14 +354,9 @@ pub(crate) async fn ensure_localized(
                                 state.lock().await.finish_locate_flight(id);
                             }
                             if confirmed {
-                                return Ok(settle_locate(
-                                    state,
-                                    map_id,
-                                    map_path,
-                                    None,
-                                    status,
-                                )
-                                .await);
+                                return Ok(
+                                    settle_locate(state, map_id, map_path, None, status).await
+                                );
                             }
                             return Err(format!(
                                 "本体自己在载图 / 重定位（不是本次派单发起的），已等到它收敛\
@@ -569,16 +592,15 @@ async fn settle_locate(
     // 只有真的载进去了才更新（它同时被心跳的 map_id、「召回充电」5014 的校验参数复用）。
     // `set_loaded_map` 还顺手落盘一份：客户端重启后据此跳过无谓的全量重定位
     // （见 `task::body_map_state`），并把**目录名**留作看门狗的目标。
-    let dir = crate::zhpro::mapping::candidate_dir_name(map_path);
+    // 目标图**存本体目录名**（看门狗按它推 4030 路径）；拿不到目录名才退回业务 ID
+    let dir = crate::zhpro::mapping::candidate_dir_name(map_path)
+        .or_else(|| Some(map_id.trim().to_string()).filter(|value| !value.is_empty()));
     let loaded = if map_id.trim().is_empty() {
         map_path.to_string()
     } else {
         map_id.trim().to_string()
     };
-    state
-        .lock()
-        .await
-        .set_loaded_map(loaded, dir.as_deref());
+    state.lock().await.set_loaded_map(loaded, dir.as_deref());
     // 位姿刷新完、本体也回到导航模式了：人工驱动留痕到此销账（下一次派单回到快路径）
     state.lock().await.clear_manual_drive();
     // 只收自己那次登记（`None` = 这次是等别人发的，不许替它收尾）
@@ -667,7 +689,7 @@ mod locate_guard_tests {
 
     /// 最近一帧 5009 说的定位状态是权威的：不再为它等下一帧
     ///
-    /// 快照说「重定位中（121）」就当 121——即使本体随后的帧已经变回 100。
+    /// 快照说「定位异常（203）」就当 203——即使本体随后的帧已经变回 100。
     /// 以前这里每次都要先等一帧（最多 2s），派单链路因此白白慢一截。
     #[tokio::test]
     async fn fresh_snapshot_is_used_without_waiting_for_the_next_frame() {
@@ -682,9 +704,10 @@ mod locate_guard_tests {
         let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
         let state = test_state(Some(MAP_ID));
         {
-            // 快照新鲜，但定位还在重定位中（假本体随后的帧会报 100）
+            // 快照新鲜，但定位没收敛（假本体随后的帧会报 100）。
+            // 用 203 而不是 121：121 是「本体正在载图」，那条路现在会直接放弃（见下一条用例）
             let mut guard = state.lock().await;
-            guard.loc_status = 121;
+            guard.loc_status = 203;
             guard.status_at = Some(std::time::Instant::now());
         }
         let (status, loaded) = ensure_localized(
@@ -703,6 +726,55 @@ mod locate_guard_tests {
         assert!(
             log.iter().any(|event| event == "4030"),
             "应发 4030：{log:?}"
+        );
+    }
+
+    /// 本体自己正在载图 / 重定位（`120/121`，我们没登记）：派单**放弃**，不再发 4030
+    ///
+    /// 现场 2026-12-04：`robot-launch` 重启定位节点后节点自己按 `prior_pose` 再载一遍，
+    /// 卡里报 120/121；派单守卫（以及看门狗 / 「重新定位」）各自又发一条 `4030`，
+    /// 结果那张 5.9 GB 的图被反复载，`robot_localization` 每次涨到 7~13 GB 就被 OOM
+    /// 杀掉（31 分钟里 5 次），定位永远起不来，还带掉 GPS / 相机的 USB 链路。
+    #[tokio::test]
+    async fn a_body_that_is_already_loading_the_map_is_not_given_another_4030() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(None);
+        {
+            // 本体正在载图，而且这次载图不是我们发起的（没有 locate_flight 登记）
+            let mut guard = state.lock().await;
+            guard.loc_status = 120;
+            guard.status_at = Some(std::time::Instant::now());
+        }
+        let error = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("本体正在载图时派单必须放弃，不能再发一条 4030");
+        assert!(
+            error.contains("只允许载一份地图"),
+            "文案要说清为什么放弃：{error}"
+        );
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "本体自己在载图时不许再发 4030：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "1302:62"),
+            "放弃时也不该切导航模式（那会把本体正在做的重定位重置）：{log:?}"
         );
     }
 
@@ -928,9 +1000,71 @@ mod locate_guard_tests {
         }
         // 没有可信快照 → 按「重发」处理（信息不足，不拿它当理由阻断）
         assert_eq!(locate_retry_plan(true, None), LocateRetry::Reload);
-        // 在飞的不是我们这张图（ours=false）→ 别替别人做决定，照常重发
+        // ⚠️ 在飞的那次**不是我们发起的**（ours=false）也不能重发：那多半是
+        // `robot-launch` 重启定位节点后节点自己在按 prior_pose 载图，再发一条
+        // 就是两份完整地图同时进内存（现场 5.9 GB 的图两下就 OOM）。
+        for status in [120, 121] {
+            assert_eq!(
+                locate_retry_plan(false, Some(status)),
+                LocateRetry::Wait,
+                "status={status} 说明本体在载图（不管是谁发起的），只等不重发"
+            );
+        }
+        // 122 且不是我们发起的：图不是我们的，重发一次有意义
         assert_eq!(locate_retry_plan(false, Some(122)), LocateRetry::Reload);
-        assert_eq!(locate_retry_plan(false, Some(121)), LocateRetry::Reload);
+    }
+
+    /// 「重新定位」/「下发地图」在已经有载图在飞（或本体自己在载图）时必须**放弃**
+    ///
+    /// 不排队、不再发 `4030`：每多发一条本体就再吃一份完整地图。现场那张 5.9 GB 的图
+    /// 就是这么被「人工点一次 + 平台自动重试 + 看门狗」叠成 OOM 的。
+    #[tokio::test]
+    async fn platform_commands_give_up_while_a_load_is_in_flight() {
+        let state = test_state(None);
+        // 没有载图在飞、本体也没在载 → 允许
+        {
+            let mut guard = state.lock().await;
+            assert!(refuse_new_locate(&mut guard, MAP_PATH).is_ok());
+        }
+        // 客户端自己登记的一次载图还在飞（不管是不是同一张图）
+        assert!(
+            state
+                .lock()
+                .await
+                .begin_locate_flight(
+                    "OTHER_MAP",
+                    crate::task::state::LocateSource::Watch,
+                    Duration::from_secs(60),
+                )
+                .is_some()
+        );
+        {
+            let mut guard = state.lock().await;
+            let error = refuse_new_locate(&mut guard, MAP_PATH).expect_err("载图在飞时必须放弃");
+            assert!(
+                error.contains("只允许载一份地图"),
+                "文案要说清原因：{error}"
+            );
+            assert!(error.contains("定位看门狗"), "要写清是谁在载：{error}");
+        }
+        // 清掉登记后，改由「本体自己在载」挡住
+        state.lock().await.locate_flight = None;
+        {
+            let mut guard = state.lock().await;
+            guard.loc_status = 121;
+            guard.status_at = Some(std::time::Instant::now());
+        }
+        {
+            let mut guard = state.lock().await;
+            let error = refuse_new_locate(&mut guard, MAP_PATH).expect_err("本体在载图时必须放弃");
+            assert!(error.contains("本体正在载图"), "文案要说清原因：{error}");
+        }
+        // 不再载图（0/1）就放行
+        state.lock().await.loc_status = 0;
+        {
+            let mut guard = state.lock().await;
+            assert!(refuse_new_locate(&mut guard, MAP_PATH).is_ok());
+        }
     }
 
     /// 只有**换图**才重启定位节点：同图重载 / 手上没图都不重启（省那 26 s）
@@ -984,11 +1118,17 @@ mod locate_guard_tests {
         let state = test_state(None);
         state.lock().await.active_map_file = None;
         // 看门狗刚发过一条 4030，还在等收敛
-        assert!(state.lock().await.begin_locate_flight(
-            "MAP-ZJ-01_v2.1",
-            crate::task::state::LocateSource::Watch,
-            Duration::from_secs(30),
-        ));
+        assert!(
+            state
+                .lock()
+                .await
+                .begin_locate_flight(
+                    "MAP-ZJ-01_v2.1",
+                    crate::task::state::LocateSource::Watch,
+                    Duration::from_secs(30),
+                )
+                .is_some()
+        );
 
         let (status, loaded) = ensure_localized(
             &client,
@@ -1008,13 +1148,16 @@ mod locate_guard_tests {
             "已经有载图在飞时不该再发 4030：{log:?}"
         );
         assert_eq!(state.lock().await.active_map.as_deref(), Some(MAP_ID));
-        // 等完之后把登记清掉，下一轮重试才能再发
+        // ⚠️ 别人的登记**不许**由我等完就清掉：清了下一个触发方立刻又发一条
+        // `4030`，本体上那份地图还在载 = 又来一份（OOM 的直接推手）。
+        // 登记由发起人自己收尾，或者超时（`deadline`）自动作废。
         assert!(
             state
                 .lock()
                 .await
                 .locate_flight_in_progress("MAP-ZJ-01_v2.1")
-                .is_none()
+                .is_some(),
+            "等别人那次载图的人不许替它收尾"
         );
     }
 }
