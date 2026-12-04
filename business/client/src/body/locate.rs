@@ -118,7 +118,7 @@ pub(crate) async fn ensure_localized(
         warn!("取 RoamerX 控制权失败（4030 可能被网关丢弃）: {e}");
     }
     // 先取快照再 await，避免把 state 的锁带过 await 点
-    let (active_map, cached_status, manual_drive) = {
+    let (active_map, cached_status, manual_drive, manual_note) = {
         let guard = state.lock().await;
         (
             guard.active_map.clone(),
@@ -127,6 +127,8 @@ pub(crate) async fn ensure_localized(
             guard.status_fresh().then_some(guard.loc_status),
             // 自上次定位确认以来本体被人工驱动过（遥控器 / APP / 平台摇杆）
             guard.manual_drive_for(),
+            // 留痕时的采样（连续第几帧 / 原始读数）：现场判「真开狗还是 1315 噪声」
+            guard.manual_drive_note().map(str::to_string),
         )
     };
     let same_map = map_matches(active_map.as_deref(), map_id, map_path);
@@ -149,8 +151,9 @@ pub(crate) async fn ensure_localized(
         // 代价 10~40s，只在真的被人工驱动过时才付；没遥控的正常派单还是走下面的快路径。
         Some(_) if manual_drive.is_some() && same_map => info!(
             "本体 {}s 前被人工遥控过（停在遥控模式，nav2 的速度指令会被丢），即使「同图 + \
-             定位已就绪」也要先切导航模式再重新定位 map={map_path}",
-            manual_drive.unwrap_or_default().as_secs()
+             定位已就绪」也要先切导航模式再重新定位 map={map_path}；留痕采样：{}",
+            manual_drive.unwrap_or_default().as_secs(),
+            manual_note.as_deref().unwrap_or("（无：老版本记录 / 已销账）")
         ),
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
             info!(

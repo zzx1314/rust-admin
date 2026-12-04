@@ -98,7 +98,17 @@ pub(crate) struct RobotState {
     ///
     /// ⚠️ 不能用 `ctrl_source=1` 或 `robot_mode=remote` 直接判「被遥控过」：待命时也是这两个值
     /// （`deploy/robodog-body.md` §4.7），分不出「人正在开」和「App 只是挂着」。
+    ///
+    /// ⚠️ 判据只有一帧（`speed ≥ 0.05` 就算）、而且不过期——单帧噪声也会留痕，代价是一次
+    /// 全量重定位。所以留痕时同步采一份样本（`task::move_probe`：连续帧数 / 原始读数 /
+    /// 空闲多久），**先收证据再决定要不要收紧**（2026-12-04）。
     pub(crate) manual_drive_at: Option<Instant>,
+    /// 上一次人工驾驶留痕的采样摘要（`task::move_probe`）：派单守卫打日志时带上
+    manual_drive_note: Option<String>,
+    /// 连续第几帧在动（1315 是 1 Hz）：区分「真开狗」与「单帧 `speed` 噪声」的输入
+    moving_frames: u32,
+    /// 本体从什么时刻开始空闲（任务终态 / 上电）：采样里记「空闲多久才动」
+    idle_since: Option<Instant>,
     pub(crate) current_task: Option<String>,
     pub(crate) firmware: String,
     /// 本体型号（智航 1201 `type`），未知时为空
@@ -251,6 +261,9 @@ impl RobotState {
             mile_last: None,
             moved_at: None,
             manual_drive_at: None,
+            manual_drive_note: None,
+            moving_frames: 0,
+            idle_since: None,
             current_task: None,
             firmware: config.firmware.clone(),
             model: None,
@@ -349,16 +362,6 @@ impl RobotState {
         false
     }
 
-    /// 本体在**空闲**时动了 = 人工驱动（遥控器 / APP / 平台摇杆）：落一条不过期的留痕。
-    ///
-    /// 跑任务时的移动不算（`body_idle = false`）：那正是我们让它走的，不该让下一次派单
-    /// 为此白花 10~40s 重新定位。
-    fn latch_manual_drive(&mut self) {
-        if self.body_idle {
-            self.manual_drive_at = self.moved_at;
-        }
-    }
-
     /// 一帧 5009 的快照：快照时刻、本体是否空闲、定位状态、本体上挂着哪条任务
     pub(crate) fn on_status_snapshot(
         &mut self,
@@ -368,6 +371,12 @@ impl RobotState {
         body_task: Option<(String, String)>,
     ) -> Option<String> {
         self.status_at = Some(Instant::now());
+        if idle && !self.body_idle {
+            // 记下「从什么时候开始空闲」：采样里要能看出「刚终态就动」还是「空闲很久才动」
+            self.idle_since = Some(Instant::now());
+        } else if !idle {
+            self.idle_since = None;
+        }
         self.body_idle = idle;
         self.body_task = body_task;
         // `boot_id` 是「载图留痕」能不能认的依据，空值不当真值写
@@ -650,6 +659,7 @@ impl RobotState {
     /// 定位确认 / 任务起步后销账：位姿已经刷新、本体也回到导航模式了。
     pub(crate) fn clear_manual_drive(&mut self) {
         self.manual_drive_at = None;
+        self.manual_drive_note = None;
     }
 
     /// 电量读数是否可信：低电守卫只认这个。
@@ -849,35 +859,34 @@ impl RobotState {
             self.ctrl_source = Some(source);
         }
 
+        // 「这一帧本体在不在动」：里程 / 瞬时速度任一命中即算（判据不变，只是把
+        // 采样留到本函数末尾，好让 `motion_status` / `mode` 已经是这一帧的值）。
+        // 噪声 vs 真开狗靠 `task::move_probe` 收的证据判（连续帧数 / 原始读数）。
+        let mut moved_by: Option<&'static str> = None;
+        let mut speed_snapshot: Option<[f64; 3]> = None;
+        let mut mile_snapshot: Option<(f64, f64)> = None;
         if let Some(mile) = data.get("mile_data").and_then(Value::as_f64) {
             // 里程在涨 = 本体真的在动（人工遥控 / 上一轮任务还没收尾都算）。定位看门狗
             // 据此避开「人正开着狗，我们把位姿重置掉」。第一帧没有基准，只记不判
             // （否则客户端刚起来时里程从 0 跳到 42 m，会白等一整个宽限窗口）。
-            if let Some(last) = self.mile_last
-                && (mile - last).abs() >= MOVED_STEP_METERS
-            {
-                self.moved_at = Some(Instant::now());
-                self.latch_manual_drive();
+            let delta = self.mile_last.map(|last| mile - last);
+            if delta.is_some_and(|delta| delta.abs() >= MOVED_STEP_METERS) {
+                moved_by = Some("mile");
             }
             self.mile_last = Some(mile);
             self.odometer = mile;
+            mile_snapshot = Some((mile, delta.unwrap_or_default()));
         }
         // 瞬时速度：现场有些固件的 `mile_data` 恒为 0（`.246` 实测就是），只靠里程
         // 永远判不出「人在开」。1315 `speed{x,y,yaw}` 是 1Hz 瞬时值，m/s / rad/s。
         if let Some(speed) = data.get("speed") {
-            let linear = ["x", "y"].iter().any(|key| {
-                speed
-                    .get(*key)
-                    .and_then(Value::as_f64)
-                    .is_some_and(|value| value.abs() >= MOVED_SPEED_MPS)
-            });
-            let turning = speed
-                .get("yaw")
-                .and_then(Value::as_f64)
-                .is_some_and(|value| value.abs() >= MOVED_TURN_RPS);
+            let read = |key: &str| speed.get(key).and_then(Value::as_f64).unwrap_or(0.0);
+            let values = [read("x"), read("y"), read("yaw")];
+            speed_snapshot = Some(values);
+            let linear = values[0].abs() >= MOVED_SPEED_MPS || values[1].abs() >= MOVED_SPEED_MPS;
+            let turning = values[2].abs() >= MOVED_TURN_RPS;
             if linear || turning {
-                self.moved_at = Some(Instant::now());
-                self.latch_manual_drive();
+                moved_by.get_or_insert("speed");
             }
         }
 
@@ -922,7 +931,58 @@ impl RobotState {
             self.fill_light_front = Some(front);
         }
 
+        // 运动采样 / 人工驾驶留痕放到最后：上面的 `motion_status` / `mode` / `ctrl_source`
+        // 已经是这一帧的值，采样里才能对上「当时本体是什么状态」（见 `task::move_probe`）。
+        self.note_movement(moved_by, speed_snapshot, mile_snapshot);
+
         self.runtime_minutes += 1;
+    }
+
+    /// 这一帧本体在不在动 → 刷新 `moved_at`，空闲时落「人工驾驶」留痕并采集证据
+    ///
+    /// 判据沿用现场口径（一帧 `speed ≥ 0.05 m/s` / `yaw ≥ 0.15 rad/s` / 里程涨 ≥ 5cm 即算）。
+    /// ⚠️ **先别收紧它**：2026-12-03 现场「人开完狗、下一次任务底盘不动」就是靠这条
+    /// 拦住的（`1302 cmd=62` + `4030`）。但这条判据单帧噪声也会命中、而且不过期，
+    /// 所以这里把「连续第几帧 / 原始读数 / 空闲多久」记下来（`task::move_probe`），
+    /// 攒够证据再决定要不要改成「连续 N 帧才算」。
+    fn note_movement(
+        &mut self,
+        moved_by: Option<&'static str>,
+        speed: Option<[f64; 3]>,
+        mile: Option<(f64, f64)>,
+    ) {
+        let Some(trigger) = moved_by else {
+            // 这一帧没动：连续帧计数清零。1315 是 1 Hz，真开狗会一直命中，
+            // 单帧噪声（`frames == 1`）就不该被当成人工驾驶——证据在 move_probe 里。
+            self.moving_frames = 0;
+            return;
+        };
+        self.moving_frames = self.moving_frames.saturating_add(1);
+        self.moved_at = Some(Instant::now());
+        if !self.body_idle {
+            // 跑任务时的移动是我们让它走的，不算人工驾驶
+            return;
+        }
+        self.manual_drive_at = self.moved_at;
+        let sample = crate::task::move_probe::MoveSample {
+            frames: self.moving_frames,
+            trigger,
+            idle_for: self.idle_since.map(|at| at.elapsed()),
+            speed,
+            mile,
+            motion: self.motion_status.as_deref(),
+            ctrl_source: self.ctrl_source,
+            mode: self.robot_mode.as_deref(),
+            loc_status: self.loc_status,
+            active_map: self.active_map.as_deref(),
+        };
+        self.manual_drive_note = Some(sample.summary());
+        sample.record();
+    }
+
+    /// 上一次「人工驾驶」留痕的采样摘要（派单守卫打日志时带上，排查用）
+    pub(crate) fn manual_drive_note(&self) -> Option<&str> {
+        self.manual_drive_note.as_deref()
     }
 
     /// 处理 1401 实时位姿（bulkdata）
@@ -1512,6 +1572,48 @@ mod moved_tests {
         // 定位确认后销账
         state.clear_manual_drive();
         assert!(state.manual_drive_for().is_none());
+    }
+
+    /// 留痕同时采集证据：连续第几帧、原始读数、空闲多久
+    ///
+    /// 现场 2026-12-04：任务结束后几乎每次下发都打「本体 Ns 前被人工遥控过」，付一次
+    /// 全量重定位（还各载一份 6.5~8.8 GB 地图）。判据只是「一帧 speed ≥ 0.05 m/s 就留痕、
+    /// 且不过期」，所以先把证据收起来（`task::move_probe`）再决定要不要收紧。
+    #[test]
+    fn manual_drive_latch_collects_the_sample_that_tells_noise_from_a_real_drive() {
+        let mut state = robot();
+        state.body_idle = true;
+        // 第一帧就动 → `frames = 1`（单帧最可疑：1315 是 1 Hz，真开狗不会只有一帧）
+        state.apply_robot_status(&json!({
+            "speed": { "x": 0.061, "y": 0.0, "yaw": 0.0 },
+            "mode": "remote",
+            "ctrl_source": 1,
+            "motion_status": "walk",
+        }));
+        assert_eq!(state.moving_frames, 1);
+        let note = state
+            .manual_drive_note()
+            .expect("留痕要带采样摘要")
+            .to_string();
+        assert!(note.contains("第 1 帧/speed"), "{note}");
+        assert!(note.contains("motion=walk"), "{note}");
+        assert!(note.contains("ctrl=Some(1)"), "{note}");
+
+        // 连续第二帧还在动（真开狗就是这个样子）
+        state.apply_robot_status(&json!({ "speed": { "x": 0.2, "y": 0.0 } }));
+        assert_eq!(state.moving_frames, 2);
+        assert!(
+            state.manual_drive_note().unwrap_or_default().contains("第 2 帧"),
+            "连续帧数要跟着涨"
+        );
+
+        // 站住一帧：计数清零，下一段动从 1 重新算
+        state.apply_robot_status(&json!({ "speed": { "x": 0.0, "y": 0.0, "yaw": 0.0 } }));
+        assert_eq!(state.moving_frames, 0);
+
+        // 定位确认后销账：摘要一起清掉
+        state.clear_manual_drive();
+        assert!(state.manual_drive_note().is_none());
     }
 
     /// 跑任务时的移动不算人工驱动：否则每轮任务结束后重新下发都要白花一次重定位
