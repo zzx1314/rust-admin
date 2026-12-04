@@ -518,7 +518,12 @@ fn nav_stall_message(
 fn describe_ctrl_source(source: Option<i64>) -> String {
     match source {
         Some(0) => "ctrl_source=0（未知，多半算法节点刚起来 / 刚重连）".to_string(),
-        Some(1) => "ctrl_source=1（APP / 平板占着控制权）".to_string(),
+        // `ctrl_source=1` 在**在线待命时也是 1**（`deploy/robodog-body.md` §4.7），所以这里
+        // 不能写成「APP / 平板占着控制权」——2026-12-03 现场就是这句文案把人带到「APP 抢控制权」
+        // 上了，真因是本体停在 `remote`（手动/遥控）模式，nav2 的 `cmd_vel` 被丢。
+        Some(1) => {
+            "ctrl_source=1（APP / 平板，或本体只是待命——要看 mode / 运动状态才分得清）".to_string()
+        }
         Some(2) => "ctrl_source=2（SDK）".to_string(),
         Some(3) => "ctrl_source=3（本体内部任务，正常）".to_string(),
         Some(other) => format!("ctrl_source={other}"),
@@ -3911,10 +3916,14 @@ mod tests {
     /// 立刻变绿运动）。客户端必须**自动补那一下**，而不是无声挂住。
     #[tokio::test]
     async fn accepted_but_stalled_task_gets_an_automatic_pause_resume() {
-        let (host, events) =
-            crate::body::mock_body::start_stalled_patrol(0, Duration::from_millis(50), vec![], true)
-                .await
-                .expect("假本体启动失败");
+        let (host, events) = crate::body::mock_body::start_stalled_patrol(
+            0,
+            Duration::from_millis(50),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
         let runner = RouteRunner::new(client);
         // 起步看门狗是**巡检（kind=4）**独有的行为（默认形态已是 navigation，这里显式切回来）
@@ -4434,14 +4443,10 @@ mod tests {
     /// 返程另发一段单目标导航，并打上 `nav_return_trip`（不重跑起点作业）。
     #[tokio::test]
     async fn navigation_mode_returns_to_start_as_a_separate_segment() {
-        let (host, events) = crate::body::mock_body::start_with_log(
-            0,
-            Duration::from_millis(100),
-            vec![],
-            true,
-        )
-        .await
-        .expect("假本体启动失败");
+        let (host, events) =
+            crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+                .await
+                .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
         let runner = RouteRunner::new(client);
         runner.set_mode(DispatchMode::Navigation).await;
@@ -4471,7 +4476,9 @@ mod tests {
         );
 
         let guard = active.lock().await;
-        let task = guard.as_ref().expect("返程结束前 active 不能被业务终态清掉");
+        let task = guard
+            .as_ref()
+            .expect("返程结束前 active 不能被业务终态清掉");
         assert!(task.nav_return_trip, "返程段不能重跑起点航点的作业");
         assert!(task.nav_final_segment);
         assert_eq!(task.nav_offset, 2, "返程期间进度保持在最后一个航点");

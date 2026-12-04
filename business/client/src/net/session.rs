@@ -1,36 +1,39 @@
 //! 业务连接主循环：注册、心跳/进度/事件定时器与本体链路的 select 调度。
 
-use crate::media::agent_relay::AgentRelay;
 use crate::actions::ai_patrol::AiPatrol;
+use crate::actions::lights::PointLights;
+use crate::actions::photo::Photographer;
+use crate::actions::record::Recorder;
+use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
 use crate::body::link::BodyContext;
 use crate::body::link::BodyLink;
 use crate::body::link::finish_relink;
 use crate::body::link::start_relink;
 use crate::body::link::wait_body_down;
 use crate::handlers::handle_server_message;
-use crate::actions::lights::PointLights;
 use crate::maps::MapSyncRunning;
 use crate::maps::sync_maps_from_robot;
-use crate::actions::photo::Photographer;
-use crate::actions::record::Recorder;
-use crate::task::report::ProgressReporter;
-use crate::task::report::progress_pct;
-use robodog_device_client::core::signal::SignalProbe;
-use crate::actions::speak::Speaker;
-use crate::actions::thermal::Thermal;
-use crate::task::state::ActiveTask;
-use crate::task::state::RobotState;
-use crate::task::state::Shared;
-use crate::task::state::clear_active_task;
+use crate::media::agent_relay::AgentRelay;
 use crate::net::wire::DeviceEventPayload;
 use crate::net::wire::TaskProgressPayload;
 use crate::net::wire::WsMessage;
 use crate::net::wire::send;
+use crate::task::report::ProgressReporter;
+use crate::task::report::progress_pct;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
+use crate::task::state::clear_active_task;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
+use crate::zhpro::status::TaskMonitor;
 use crate::zhpro::teleop;
+use crate::zhpro::teleop::SharedTeleop;
+use crate::zhpro::teleop::TeleopState;
 use rand::Rng;
+use robodog_device_client::core::signal::SignalProbe;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -38,9 +41,6 @@ use tokio::sync::mpsc;
 use tokio::time::interval;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-use crate::zhpro::status::TaskMonitor;
-use crate::zhpro::teleop::SharedTeleop;
-use crate::zhpro::teleop::TeleopState;
 
 use crate::*;
 use futures_util::{SinkExt, StreamExt};
@@ -95,8 +95,13 @@ async fn connect_with_timeout(
     let connect = async {
         match robodog_device_client::core::tls::ws_connector() {
             Some(connector) => {
-                tokio_tungstenite::connect_async_tls_with_config(ws_url, None, false, Some(connector))
-                    .await
+                tokio_tungstenite::connect_async_tls_with_config(
+                    ws_url,
+                    None,
+                    false,
+                    Some(connector),
+                )
+                .await
             }
             None => connect_async(ws_url).await,
         }
@@ -809,8 +814,11 @@ mod connect_timeout_tests {
         });
 
         let started = Instant::now();
-        let result =
-            connect_with_timeout(&format!("ws://{addr}/ws/device"), Duration::from_millis(300)).await;
+        let result = connect_with_timeout(
+            &format!("ws://{addr}/ws/device"),
+            Duration::from_millis(300),
+        )
+        .await;
         assert!(result.is_err(), "半开的握手必须超时失败，不能一直等");
         assert!(
             started.elapsed() < Duration::from_secs(5),

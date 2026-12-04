@@ -4,16 +4,17 @@ use crate::actions::ai_patrol::AiPatrol;
 use crate::actions::lights;
 use crate::actions::photo::Photographer;
 use crate::actions::record::Recorder;
-use crate::task::report::report_progress;
 use crate::actions::speak::Speaker;
 use crate::actions::thermal::Thermal;
+use crate::net::wire::WsMessage;
+use crate::task::report::report_progress;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
 use crate::task::state::clear_active_task;
 use crate::task::state::clear_active_task_if;
-use crate::net::wire::WsMessage;
 use crate::zhpro::mapping::MappingSession;
+use crate::zhpro::route::Control;
 use crate::zhpro::route::RouteRunner;
 use lights::PointLights;
 use std::sync::Arc;
@@ -21,7 +22,6 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
-use crate::zhpro::route::Control;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn apply(

@@ -1,24 +1,27 @@
 //! 远程指令：本体动作、地图操作与媒体同步。
 
+use crate::actions::record::Recorder;
+use crate::actions::speak;
 use crate::body::locate::LOCATE_TIMEOUT;
 use crate::body::locate::parse_initial_pose;
 use crate::maps::push_map_to_body;
 use crate::maps::sync_maps_from_robot;
 use crate::media::media_sync;
-use crate::actions::record::Recorder;
-use crate::actions::speak;
-use crate::task::state::ActiveTask;
-use crate::task::state::RobotState;
-use crate::task::state::Shared;
 use crate::net::wire::DeviceEventPayload;
 use crate::net::wire::WsMessage;
 use crate::net::wire::command_request_id;
 use crate::net::wire::send;
 use crate::net::wire::send_command_result;
 use crate::net::wire::send_command_result_with;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
 use crate::zhpro::client::ZhProClient;
+use crate::zhpro::mapping::MapManager;
 use crate::zhpro::mapping::MappingSession;
+use crate::zhpro::route::Control;
 use crate::zhpro::route::RouteRunner;
+use crate::zhpro::teleop::SharedTeleop;
 use chrono::Local;
 use robodog_device_client::core::config::Config;
 use serde_json::Value;
@@ -27,9 +30,6 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tracing::info;
 use tracing::warn;
-use crate::zhpro::mapping::MapManager;
-use crate::zhpro::route::Control;
-use crate::zhpro::teleop::SharedTeleop;
 
 use crate::zhpro::protocol::*;
 
@@ -638,7 +638,8 @@ pub(crate) async fn handle(
                                 // 收敛的定位上下文重置掉，先定位再切模式 = 白定位一遍
                                 // （现场表现：「已重定位」之后位姿马上飘走，再过 30 s 才收敛）。
                                 // 而且不切回导航模式，后续 5000 会被回 13897 capability busy。
-                                if let Err(e) = crate::zhpro::teleop::enter_navigation_mode(&client).await
+                                if let Err(e) =
+                                    crate::zhpro::teleop::enter_navigation_mode(&client).await
                                 {
                                     warn!("重定位前切导航模式失败: {e}");
                                 }

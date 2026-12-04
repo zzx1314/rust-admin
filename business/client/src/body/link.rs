@@ -2,36 +2,36 @@
 
 use crate::actions::ai_patrol::AiPatrol;
 use crate::actions::lights::PointLights;
-use crate::maps::upload_mapping_to_zentai;
-use crate::maps::mapupload::UploadOutcome;
 use crate::actions::photo::Photographer;
-use crate::actions::thermal::Thermal;
-use crate::task::pump::spawn_zhpro_pump;
 use crate::actions::record::Recorder;
-use crate::task::report::report_progress;
 use crate::actions::speak::Speaker;
-use crate::task::state::ActiveTask;
-use crate::task::state::RobotState;
-use crate::task::state::Shared;
+use crate::actions::thermal::Thermal;
+use crate::maps::mapupload::UploadOutcome;
+use crate::maps::upload_mapping_to_zentai;
 use crate::net::wire::DeviceEventPayload;
 use crate::net::wire::WsMessage;
 use crate::net::wire::send;
+use crate::task::pump::spawn_zhpro_pump;
+use crate::task::report::report_progress;
+use crate::task::state::ActiveTask;
+use crate::task::state::RobotState;
+use crate::task::state::Shared;
 use crate::zhpro::client::ZhProClient;
+use crate::zhpro::mapping::MapManager;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
+use crate::zhpro::status::StatusFrame;
+use crate::zhpro::status::TaskMonitor;
 use crate::zhpro::teleop;
+use crate::zhpro::teleop::SharedTeleop;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-use crate::zhpro::mapping::MapManager;
-use crate::zhpro::status::StatusFrame;
-use crate::zhpro::status::TaskMonitor;
-use crate::zhpro::teleop::SharedTeleop;
 
-use crate::*;
 use crate::zhpro::protocol::*;
+use crate::*;
 
 /// 本体断连后的**进程内**重连参数
 ///
@@ -535,7 +535,11 @@ pub(crate) async fn finish_relink(
     if crate::body::orphan::len().await > 0 {
         let cancel_client = client.clone();
         tokio::spawn(async move {
-            crate::zhpro::route::flush_pending_cancels(&cancel_client, crate::zhpro::route::IDLE_WAIT).await;
+            crate::zhpro::route::flush_pending_cancels(
+                &cancel_client,
+                crate::zhpro::route::IDLE_WAIT,
+            )
+            .await;
         });
     }
     info!(

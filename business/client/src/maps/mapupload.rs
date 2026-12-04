@@ -1411,9 +1411,9 @@ mod tests {
         };
         report.skipped = 1;
         report.unchanged = 1;
-        report.notes.push(
-            "2026_11_23_10_49_02: 业务记录 ROS-MAP-1@v1.0 已归档，同步不改动".to_string(),
-        );
+        report
+            .notes
+            .push("2026_11_23_10_49_02: 业务记录 ROS-MAP-1@v1.0 已归档，同步不改动".to_string());
         let summary = report.summary();
         assert!(summary.contains("无需更新 1"), "{summary}");
         assert!(summary.contains("跳过说明"), "{summary}");

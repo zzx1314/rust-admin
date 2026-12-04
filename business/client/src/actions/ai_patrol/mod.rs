@@ -349,6 +349,13 @@ pub fn ai_point_at(points: &[AiPoint], index: i64) -> Option<&AiPoint> {
 /// 窗口时长跟着停留时间算（不再截断成 30 s），所以「离开航点」必须由阶段来收口：
 /// `patrol.navigating` / `patrol.returning*` 这些一出现就关窗，否则相机会把路过的
 /// 东西当成这个点的目标。
+///
+/// `navigation.succeeded`（与 `goal_arrived` / `settling`）也是「在航点上」：导航模式的
+/// 到点收尾 / 段完成阶段 `lifecycle` 还是 `running`，狗**还站在点上**，后面还有
+/// `hold_at_point` 停留，点级窗口必须继续活。2026-12-02 `TK-1202-28`：本体到点后连发
+/// `goal_arrived` → `settling`，这两个阶段不在白名单里就会被当成「已离开航点」，
+/// 点级 AI 窗口开了 300ms 就被关掉（一帧都没识别完），现场表现就是「只有航段有告警、
+/// 航点一条都没有」。
 pub fn is_point_stage(stage: &str) -> bool {
     matches!(
         stage,
@@ -361,11 +368,6 @@ pub fn is_point_stage(stage: &str) -> bool {
             | "navigation.goal_arrived"
             | "navigation.settling"
             | "navigation.succeeded"
-            // 导航模式的「到点收尾 / 段完成」（`lifecycle` 还是 running）：狗**还站在点上**，
-            // 后面还有 `hold_at_point` 停留，点级窗口必须继续活。
-            // 2026-12-02 `TK-1202-28`：本体到点后连发 `goal_arrived` → `settling`，
-            // 这两个阶段不在白名单里就会被当成「已离开航点」，点级 AI 窗口开了 300ms
-            // 就被关掉（一帧都没识别完），现场表现就是「只有航段有告警、航点一条都没有」。
     )
 }
 

@@ -1139,14 +1139,21 @@ mod tests {
             .iter()
             .map(|call| call["path"].as_str().unwrap_or_default())
             .collect();
-        assert_eq!(paths, vec!["speak", "stop", "speak"], "先停航点、再起航段：{calls_now:?}");
+        assert_eq!(
+            paths,
+            vec!["speak", "stop", "speak"],
+            "先停航点、再起航段：{calls_now:?}"
+        );
         let speaks: Vec<&Value> = calls_now
             .iter()
             .filter(|call| call["path"] == "speak")
             .collect();
         assert_eq!(speaks.len(), 2);
         assert_eq!(speaks[0]["body"]["scope"], "point");
-        assert_eq!(speaks[1]["body"]["scope"], "leg", "同一点的航段播报要接着播");
+        assert_eq!(
+            speaks[1]["body"]["scope"], "leg",
+            "同一点的航段播报要接着播"
+        );
         assert_eq!(speaks[1]["body"]["text"], "设备巡检，请勿围观");
 
         // 行进帧每 500ms 一帧：不能反复起播

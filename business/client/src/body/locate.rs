@@ -5,8 +5,8 @@ use crate::task::state::Shared;
 use crate::zhpro::client::ZhProClient;
 use serde_json::Value;
 
-use crate::*;
 use crate::zhpro::protocol::*;
+use crate::*;
 
 /// 定位收敛等待上限：设备被搬运后重定位通常 10~30s，超过就该判失败而不是干等
 pub(crate) const LOCATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -118,13 +118,15 @@ pub(crate) async fn ensure_localized(
         warn!("取 RoamerX 控制权失败（4030 可能被网关丢弃）: {e}");
     }
     // 先取快照再 await，避免把 state 的锁带过 await 点
-    let (active_map, cached_status) = {
+    let (active_map, cached_status, manual_drive) = {
         let guard = state.lock().await;
         (
             guard.active_map.clone(),
             // 最近一帧 5009 够新就直接用，别为了「等下一帧」白花 0~2s：
             // 5009 是 500ms 周期推送，派单时手上那帧通常就是 0.1~0.5s 前的。
             guard.status_fresh().then_some(guard.loc_status),
+            // 自上次定位确认以来本体被人工驱动过（遥控器 / APP / 平台摇杆）
+            guard.manual_drive_for(),
         )
     };
     let same_map = map_matches(active_map.as_deref(), map_id, map_path);
@@ -136,6 +138,20 @@ pub(crate) async fn ensure_localized(
         None => crate::zhpro::mapping::latest_loc_status(client, Duration::from_secs(2)).await,
     };
     match loc_status {
+        // ⚠️ 必须排在下面「同图 + 100 直接放行」**之前**：本体刚被人工遥控过就不能放行。
+        //
+        // 人用遥控器 / APP / 平台摇杆开过之后，本体停在 `remote`（遥控 / 通用）模式；这个
+        // 模式下本体照样能报 `loc=100`，但 nav2 得到的 `cmd_vel` 会被运控丢掉——5009 一路
+        // `running / navigation.navigating / loc=100`、平台显示「前往航点」，底盘一动不动
+        // （2026-12-03 18:04 `TK-1202-26` 现场）。所以「定位收敛」只是能跑导航的**必要**
+        // 条件，不是充分条件：遥控过就必须「切导航模式（`1302 cmd=62`）→ 重新定位（`4030`）」。
+        //
+        // 代价 10~40s，只在真的被人工驱动过时才付；没遥控的正常派单还是走下面的快路径。
+        Some(_) if manual_drive.is_some() && same_map => info!(
+            "本体 {}s 前被人工遥控过（停在遥控模式，nav2 的速度指令会被丢），即使「同图 + \
+             定位已就绪」也要先切导航模式再重新定位 map={map_path}",
+            manual_drive.unwrap_or_default().as_secs()
+        ),
         Some(status) if crate::zhpro::mapping::loc_status_ready(status) && same_map => {
             info!(
                 "定位已就绪（status={status}，本体载的就是 {}），跳过 1302 cmd=62 与 4030 载图重定位",
@@ -457,6 +473,8 @@ async fn settle_locate(
         map_id.trim().to_string()
     };
     state.lock().await.set_loaded_map(loaded, dir);
+    // 位姿刷新完、本体也回到导航模式了：人工驱动留痕到此销账（下一次派单回到快路径）
+    state.lock().await.clear_manual_drive();
     if let Some(dir) = dir {
         state.lock().await.finish_locate_flight(dir);
     }
@@ -670,6 +688,60 @@ mod locate_guard_tests {
         assert!(
             !log.iter().any(|event| event == "4030"),
             "不该再载图定位：{log:?}"
+        );
+    }
+
+    /// 刚被人工遥控过：**即使「同图 + 定位 100」也必须**「先切导航模式、再重新定位」
+    ///
+    /// 2026-12-03 18:04 `TK-1202-26` 现场：有人遥控开过一趟之后本体停在 `remote` 模式，
+    /// 派单时判据只有「同图 + 100」，于是连 `1302 cmd=62` 一起跳过；本体在遥控模式下受理了
+    /// `5000 kind=2`，5009 一路 `running/navigating/loc=100`、平台显示「前往航点」，
+    /// 底盘一厘米没动，白等 60s 才被看门狗发现。
+    #[tokio::test]
+    async fn a_body_that_was_driven_by_hand_relocalizes_before_the_task() {
+        let (host, events) = crate::body::mock_body::start_with_log(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(Some("MAP-ZJ-01_v2.1"));
+        {
+            let mut guard = state.lock().await;
+            // 5 分钟前用遥控器开过：早已超过 moved 宽限窗口，但留痕不该过期
+            guard.manual_drive_at = Some(std::time::Instant::now() - Duration::from_secs(300));
+        }
+        let (status, loaded) = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("遥控过就该切模式 + 重新定位");
+        assert_eq!(status, 100);
+        assert!(loaded, "遥控过不能拿「同图 + 100」放行，必须重新定位");
+
+        let log = events.lock().await.clone();
+        let mode = log
+            .iter()
+            .position(|event| event == "1302:62")
+            .expect("必须先切导航模式");
+        let load = log
+            .iter()
+            .position(|event| event == "4030")
+            .expect("必须重新载图定位");
+        assert!(mode < load, "顺序必须是先切模式、再载图：{log:?}");
+
+        let guard = state.lock().await;
+        assert!(
+            guard.manual_drive_for().is_none(),
+            "重定位成功后留痕要销账，下一次派单回到快路径"
         );
     }
 

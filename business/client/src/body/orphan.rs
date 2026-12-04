@@ -136,7 +136,9 @@ pub async fn len() -> usize {
 /// 本体上占着导航能力，直到它自己失败为止。
 ///
 /// 失败只 `warn` 并继续下一拍，不退出循环：这条循环本身不该成为故障点。
-pub(crate) fn spawn_retry(client: std::sync::Arc<crate::zhpro::client::ZhProClient>) -> tokio::task::JoinHandle<()> {
+pub(crate) fn spawn_retry(
+    client: std::sync::Arc<crate::zhpro::client::ZhProClient>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(RETRY_INTERVAL);
         // 卡顿（断链重连 / 休眠）后不要连着补好几拍

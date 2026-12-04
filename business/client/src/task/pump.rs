@@ -5,43 +5,43 @@ use crate::actions::ai_patrol::ai_point_at;
 use crate::actions::ai_patrol::is_arrival_stage;
 use crate::actions::ai_patrol::is_point_stage;
 use crate::actions::lights::PointLights;
-use crate::maps::send_map_saved_event;
-use crate::maps::upload_mapping_to_zentai;
-use crate::maps::mapupload::UploadOutcome;
 use crate::actions::photo::Photographer;
 use crate::actions::record::Recorder;
+use crate::actions::speak::Speaker;
+use crate::actions::thermal::Thermal;
+use crate::maps::mapupload::UploadOutcome;
+use crate::maps::send_map_saved_event;
+use crate::maps::upload_mapping_to_zentai;
+use crate::net::wire::DeviceEventPayload;
+use crate::net::wire::TaskProgressPayload;
+use crate::net::wire::WsMessage;
+use crate::net::wire::send;
 use crate::task::body_path::BodyPathReporter;
 use crate::task::body_path::PathKind;
 use crate::task::report::EventDedup;
 use crate::task::report::ProgressReporter;
 use crate::task::report::report_progress;
 use crate::task::report::send_deduped_event;
-use crate::actions::speak::Speaker;
-use crate::actions::thermal::Thermal;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
 use crate::task::state::clear_active_task_if;
-use crate::net::wire::DeviceEventPayload;
-use crate::net::wire::TaskProgressPayload;
-use crate::net::wire::WsMessage;
-use crate::net::wire::send;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::mapping::describe_loc_status;
+use crate::zhpro::status::StatusFrame;
+use crate::zhpro::status::TaskMonitor;
+use crate::zhpro::status::TaskSnapshot;
 use crate::zhpro::teleop;
+use crate::zhpro::teleop::SharedTeleop;
 use serde_json::Value;
 use serde_json::json;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::mpsc;
-use crate::zhpro::status::StatusFrame;
-use crate::zhpro::status::TaskMonitor;
-use crate::zhpro::status::TaskSnapshot;
-use crate::zhpro::teleop::SharedTeleop;
 
-use crate::*;
 use crate::zhpro::protocol::*;
+use crate::*;
 
 /// 本体推送处理：5009 状态、1315 本体状态、1401 位姿、1405/1407 规划路径、
 /// 4001 建图收尾、4021 故障
@@ -341,9 +341,7 @@ pub(crate) fn spawn_zhpro_pump(
                     // 心跳里的位置默认 10s 才更新一次，任务执行期间单独按 1Hz 补一条，
                     // 监控地图上的狗才不是每 10s 瞬移一次（`body_pose`）
                     let task = active.lock().await.clone();
-                    if let Some(payload) =
-                        body_path.on_pose(&env.data, now_ms(), task.as_ref())
-                    {
+                    if let Some(payload) = body_path.on_pose(&env.data, now_ms(), task.as_ref()) {
                         send(&out_tx, "body_pose", payload).await;
                     }
                 }
@@ -571,9 +569,8 @@ pub(crate) async fn record_snapshot(
     frame: &StatusFrame,
 ) -> Option<String> {
     // 与 `wait_body_idle` 同一判据：`task_state=idle` 且没有 current / pending
-    let idle = frame.robot_task_state == "idle"
-        && frame.current.is_none()
-        && frame.pending.is_none();
+    let idle =
+        frame.robot_task_state == "idle" && frame.current.is_none() && frame.pending.is_none();
     // 本体上挂着的那条任务（空闲时没有）：给「本体忙」拒单文案用，现场一眼看得出
     // 是谁占着导航能力（可能是**已删计划**留下的孤儿任务）。
     let body_task = frame
@@ -2104,8 +2101,12 @@ mod tests {
 
         // ③ 本体到点后连发的收尾 / 段完成帧：狗还站在点上，不能当「已离开」
         for stage in ["navigation.settling", "navigation.succeeded"] {
-            h.feed(&frame(nav_frame_at("robot-1", stage), Value::Null, json!([])))
-                .await;
+            h.feed(&frame(
+                nav_frame_at("robot-1", stage),
+                Value::Null,
+                json!([]),
+            ))
+            .await;
             tokio::time::sleep(Duration::from_millis(30)).await;
             assert!(drain_ai_points(&mut h).is_empty(), "{stage} 不该开新窗口");
         }
@@ -2129,8 +2130,12 @@ mod tests {
         //    这时既不能关点窗，也不能开航段窗；上报的阶段要仍是「已到达航点」，
         //    否则平台一看到 `navigation.navigating` 就把窗口收掉。
         h.active.lock().await.as_mut().unwrap().holding_point = true;
-        h.feed(&frame(nav_frame("robot-1", Some(0)), Value::Null, json!([])))
-            .await;
+        h.feed(&frame(
+            nav_frame("robot-1", Some(0)),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         let progress = h.drain_progress();
         assert!(

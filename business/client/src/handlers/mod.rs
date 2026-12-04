@@ -1,23 +1,24 @@
 //! 业务服务下行消息处理：按消息类型分发到各业务分支。
 
-use crate::media::agent_relay;
 use crate::actions::ai_patrol::AiPatrol;
 use crate::actions::ai_patrol::AiStart;
 use crate::actions::lights::PointLights;
-use crate::media::phone_relay::PhoneRelay;
 use crate::actions::photo::Photographer;
 use crate::actions::record::Recorder;
-use crate::task::report::clear_teleop_blocked;
-use crate::task::report::notify_teleop_blocked;
 use crate::actions::speak::Speaker;
 use crate::actions::thermal::Thermal;
+use crate::media::agent_relay;
+use crate::media::phone_relay::PhoneRelay;
+use crate::net::wire::WsMessage;
+use crate::task::report::clear_teleop_blocked;
+use crate::task::report::notify_teleop_blocked;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
-use crate::net::wire::WsMessage;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
 use crate::zhpro::route::RouteRunner;
+use crate::zhpro::teleop::SharedTeleop;
 use agent_relay::AgentRelay;
 use robodog_device_client::core::config::Config;
 use std::sync::Arc;
@@ -26,7 +27,6 @@ use tracing::debug;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
-use crate::zhpro::teleop::SharedTeleop;
 
 mod command;
 mod control;
@@ -92,9 +92,7 @@ pub(crate) async fn handle_server_message(
                         Some(target) => info!(
                             "平台下发定位目标图: {target}（mapId={map_id}）：定位看门狗会按它做启动自检"
                         ),
-                        None => debug!(
-                            "定位目标图已是 {map_id}/{map_dir} 或正在跑任务，不改目标"
-                        ),
+                        None => debug!("定位目标图已是 {map_id}/{map_dir} 或正在跑任务，不改目标"),
                     }
                 }
                 // 注册成功后立刻打个招呼：本机 Agent 真的连得上，平台才会把背包页的
@@ -340,7 +338,8 @@ pub(crate) async fn handle_server_message(
             }
             // 门禁通过：清掉上次拒绝原因，下一次拒绝立刻重新上报
             clear_teleop_blocked(state).await;
-            if let Err(e) = crate::zhpro::teleop::handle_teleop(&client, teleop, &msg.payload).await {
+            if let Err(e) = crate::zhpro::teleop::handle_teleop(&client, teleop, &msg.payload).await
+            {
                 warn!("遥控摇杆处理失败: {e}");
                 notify_teleop_blocked(state, out_tx, &format!("接管失败：{e}")).await;
             }

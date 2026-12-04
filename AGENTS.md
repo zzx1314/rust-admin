@@ -1059,6 +1059,28 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 `capability_busy_retry_does_not_reset_localization`
 （假本体记录 `1302:62 / 4030 / 4024 / 5000:4` 的顺序来断言）。
 
+⚠️ **唯一的例外：本体刚被人工遥控过就必须切（哪怕「同图 + 100」）**（2026-12-03 18:04
+`TK-1202-26` 现场）：人用遥控器 / APP / 平台摇杆开过之后本体停在 `remote`（遥控 / 通用）模式，
+这个模式下它**照样报 `loc=100`**，但 nav2 的 `cmd_vel` 被运控丢掉——5009 一路
+`running / navigation.navigating / loc=100`、平台显示「前往航点」，底盘一厘米不动，白等 60s 才被
+起步看门狗发现，之后取消拿不到 5003 回执、留下僵尸任务把后续每次下发都堵成「本体正在执行上一轮
+任务」。所以「定位收敛」只是能跑导航的**必要**条件：
+- 留痕：`RobotState::manual_drive_at`——**只在空闲时**（5009 `body_idle`，本体上没有任务）动了
+  （1315 里程涨 / `speed`）才落，而且**不过期**（人开完放着不动，模式仍停在遥控；`moved_at` 的
+  120s 宽限窗口不够用，17:59 开的狗 18:04 才派单）。跑任务时的移动不算（否则每轮任务结束重下发
+  都要白花一次重定位）。
+- 消费：`body/locate.rs::ensure_localized` 里那条「同图 + `loc_status_ready` → 直接放行」的
+  快路径**必须让位**（该 arm 排在它前面），走「先 `1302 cmd=62`、再 `4030`」，成功后
+  `settle_locate` 里 `clear_manual_drive` 销账。
+- ⛔ **别用 `ctrl_source=1` / `robot_mode=remote` 判「被遥控过」**：待命时也是这两个值
+  （`deploy/robodog-body.md` §4.7），分不出「人正在开」和「App 只是挂着」；`route.rs` 里那句
+  「ctrl_source=1（APP / 平板占着控制权）」的文案就是这么把现场判断带偏的。
+- 已知边界：「接管了但一次都没动就下发」不会留痕（那种情形狗没动过，位姿也是对的，
+  仍走快路径）；平台「远程接管」释放时会自己 `1302 cmd=62` 切回来。
+回归 `client body::locate::locate_guard_tests::a_body_that_was_driven_by_hand_relocalizes_before_the_task`、
+`client task::state::moved_tests::idle_movement_is_latched_as_a_manual_drive` /
+`movement_while_a_task_runs_is_not_a_manual_drive`。
+
 **派单链路不许「为了等下一帧 5009」空转**（2026-12 起）：5009 是 500ms 周期快照，客户端的
 派单流程里每一处「订阅等一帧」都要 0~500ms（线上现场叠加起来就是「点了开始执行、狗 1~2s
 后才动」）。现在三处改成**先用缓存快照、快照过期（`RobotState::status_fresh`，3s 窗口）

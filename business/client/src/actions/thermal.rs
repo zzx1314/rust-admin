@@ -93,7 +93,10 @@ fn threshold_from_text(text: &str) -> Option<f64> {
             break;
         }
     }
-    current.parse::<f64>().ok().filter(|value| value.is_finite())
+    current
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// 阈值：数字字段 `thermalThreshold` 优先，老数据退回 `threshold` 文案 → 默认 65℃。
@@ -303,7 +306,11 @@ impl Thermal {
                         "航点测温：任务 {task_code} 航点 {point_index}（{}）{region_name} {temperature_text}，阈值 {}℃{}",
                         point.name,
                         point.threshold,
-                        if over { "（超阈值，已上报平台）" } else { "" }
+                        if over {
+                            "（超阈值，已上报平台）"
+                        } else {
+                            ""
+                        }
                     );
                     Some(event_of(task_code, &point, &value))
                 }
@@ -509,7 +516,10 @@ mod tests {
     fn only_waypoint_thermal_actions_count() {
         assert!(is_thermal_action("红外测温"));
         assert!(is_thermal_action("测温"));
-        assert!(!is_thermal_action("连续测温"), "航段连续测温不是到点单次测温");
+        assert!(
+            !is_thermal_action("连续测温"),
+            "航段连续测温不是到点单次测温"
+        );
         assert!(!is_thermal_action("AI 识别"));
         assert!(!is_thermal_action("录像采集"));
         let plan = parse_thermal_plan(&json!({
@@ -527,7 +537,9 @@ mod tests {
         let thermal = Arc::new(Thermal::new(&test_config(&agent), true));
         let (tx, mut rx) = mpsc::channel(8);
 
-        thermal.start_task("TK-1", parse_thermal_plan(&route())).await;
+        thermal
+            .start_task("TK-1", parse_thermal_plan(&route()))
+            .await;
         thermal.point_arrived(&tx, "TK-1", 0).await;
         thermal.point_arrived(&tx, "TK-1", 0).await; // 5009 重复帧
         thermal.point_arrived(&tx, "TK-1", 1).await; // 没有测温动作
@@ -567,7 +579,9 @@ mod tests {
         let agent = spawn_agent(calls.clone(), 400).await;
         let thermal = Arc::new(Thermal::new(&test_config(&agent), true));
         let (tx, mut rx) = mpsc::channel(8);
-        thermal.start_task("TK-1", parse_thermal_plan(&route())).await;
+        thermal
+            .start_task("TK-1", parse_thermal_plan(&route()))
+            .await;
         thermal.point_arrived(&tx, "TK-1", 0).await;
 
         let message = rx.try_recv().expect("失败也要上报事件（任务时间线留痕）");
@@ -588,7 +602,9 @@ mod tests {
         let agent = spawn_agent(calls.clone(), 404).await;
         let thermal = Arc::new(Thermal::new(&test_config(&agent), true));
         let (tx, mut _rx) = mpsc::channel(8);
-        thermal.start_task("TK-1", parse_thermal_plan(&route())).await;
+        thermal
+            .start_task("TK-1", parse_thermal_plan(&route()))
+            .await;
         thermal.point_arrived(&tx, "TK-1", 0).await;
         assert!(thermal.state.lock().await.unsupported);
     }

@@ -81,6 +81,24 @@ pub(crate) struct RobotState {
     /// 「人正在开」和「App 只是挂在后台」；里程在涨才是真的有人在开。
     /// 见 `body::locate_watch`（现场 2026-12「遥控着走着走着就停了、要重新去拿控制权」）。
     pub(crate) moved_at: Option<Instant>,
+    /// 自上次「定位确认」以来，本体被**人工驱动**过（遥控器 / APP / 平台摇杆）。
+    ///
+    /// 与 `moved_at` 的区别：`moved_at` 只要本体在动就刷新（含正在跑任务），是给定位看门狗
+    /// 「别打断人开车」用的**短窗口**；这里只在**本体空闲时**（5009 `body_idle`，本体上没有
+    /// 任务）动过才落的**留痕**，而且不随时间过期——派单守卫拿它判「起步前要不要先切导航
+    /// 模式 + 重新定位」。
+    ///
+    /// 为什么需要它（2026-12-03 18:04 `TK-1202-26` 现场）：17:53~17:59 有人用遥控器把狗开了
+    /// 一趟（walk → lie_down → stand_up → walk），本体停在 `remote`（遥控 / 通用）模式；
+    /// 18:04 派单时判据只有「同图 + `loc=100`」，于是连 `1302 cmd=62`（切导航模式）一起跳过，
+    /// 本体在遥控模式下受理了 `5000 kind=2`：5009 一路 `running / navigation.navigating /
+    /// loc=100`、平台显示「前往航点 50%」，底盘一厘米没动（nav2 的 `cmd_vel` 被运控丢掉），
+    /// 白等 60s 后取消又拿不到 5003 回执，留下的僵尸任务把后续每次下发都堵成
+    /// 「本体正在执行上一轮任务」。
+    ///
+    /// ⚠️ 不能用 `ctrl_source=1` 或 `robot_mode=remote` 直接判「被遥控过」：待命时也是这两个值
+    /// （`deploy/robodog-body.md` §4.7），分不出「人正在开」和「App 只是挂着」。
+    pub(crate) manual_drive_at: Option<Instant>,
     pub(crate) current_task: Option<String>,
     pub(crate) firmware: String,
     /// 本体型号（智航 1201 `type`），未知时为空
@@ -232,6 +250,7 @@ impl RobotState {
             odometer: 0.0,
             mile_last: None,
             moved_at: None,
+            manual_drive_at: None,
             current_task: None,
             firmware: config.firmware.clone(),
             model: None,
@@ -328,6 +347,16 @@ impl RobotState {
             return true;
         }
         false
+    }
+
+    /// 本体在**空闲**时动了 = 人工驱动（遥控器 / APP / 平台摇杆）：落一条不过期的留痕。
+    ///
+    /// 跑任务时的移动不算（`body_idle = false`）：那正是我们让它走的，不该让下一次派单
+    /// 为此白花 10~40s 重新定位。
+    fn latch_manual_drive(&mut self) {
+        if self.body_idle {
+            self.manual_drive_at = self.moved_at;
+        }
     }
 
     /// 一帧 5009 的快照：快照时刻、本体是否空闲、定位状态、本体上挂着哪条任务
@@ -610,6 +639,19 @@ impl RobotState {
         self.moved_at.map(|at| at.elapsed())
     }
 
+    /// 距离上次「本体被人工驱动」多久（`None` = 自上次定位确认以来没被遥控 / 摇杆开过）
+    ///
+    /// **不过期**：人开了狗又放着不动，模式仍然停在遥控，派单前照样要先切导航模式。
+    /// 挑出来给 `body::locate::ensure_localized` 用，成功后由 `clear_manual_drive` 销账。
+    pub(crate) fn manual_drive_for(&self) -> Option<Duration> {
+        self.manual_drive_at.map(|at| at.elapsed())
+    }
+
+    /// 定位确认 / 任务起步后销账：位姿已经刷新、本体也回到导航模式了。
+    pub(crate) fn clear_manual_drive(&mut self) {
+        self.manual_drive_at = None;
+    }
+
     /// 电量读数是否可信：低电守卫只认这个。
     ///
     /// 现场事故（2026-11-27 18:10，`AL-BAT-0202222672400230-20261127181011907`）：
@@ -815,6 +857,7 @@ impl RobotState {
                 && (mile - last).abs() >= MOVED_STEP_METERS
             {
                 self.moved_at = Some(Instant::now());
+                self.latch_manual_drive();
             }
             self.mile_last = Some(mile);
             self.odometer = mile;
@@ -834,6 +877,7 @@ impl RobotState {
                 .is_some_and(|value| value.abs() >= MOVED_TURN_RPS);
             if linear || turning {
                 self.moved_at = Some(Instant::now());
+                self.latch_manual_drive();
             }
         }
 
@@ -1439,6 +1483,48 @@ mod moved_tests {
         let mut state = robot();
         state.apply_robot_status(&json!({ "speed": { "x": 0.0, "y": -0.3 } }));
         assert!(state.moved_for().is_some(), "侧移也算在动");
+    }
+
+    /// 空闲时本体在动 = 有人在遥控 / 摇杆开它：落一条**不过期**的留痕，派单前据此切模式
+    ///
+    /// 2026-12-03 18:04 `TK-1202-26` 现场：17:53~17:59 遥控开过一趟，18:04 派单时判据只有
+    /// 「同图 + loc=100」→ 跳过 `1302 cmd=62` → 本体在 remote 模式下受理任务、底盘不动。
+    #[test]
+    fn idle_movement_is_latched_as_a_manual_drive() {
+        let mut state = robot();
+        assert!(state.manual_drive_for().is_none(), "没动过就没有留痕");
+
+        // 本体空闲（5009 说 idle）时开了 0.4 m/s
+        state.body_idle = true;
+        state.apply_robot_status(&json!({ "speed": { "x": 0.4, "y": 0.0 } }));
+        assert!(
+            state.manual_drive_for().is_some(),
+            "空闲时在动 = 人工驱动，要留痕"
+        );
+
+        // 留痕**不过期**：人开着狗跑了 5 分钟，然后放着不动，模式仍然停在遥控
+        state.manual_drive_at = Some(std::time::Instant::now() - Duration::from_secs(300));
+        assert!(
+            state.manual_drive_for().is_some(),
+            "过了 moved 宽限窗口也不能当没被遥控过"
+        );
+
+        // 定位确认后销账
+        state.clear_manual_drive();
+        assert!(state.manual_drive_for().is_none());
+    }
+
+    /// 跑任务时的移动不算人工驱动：否则每轮任务结束后重新下发都要白花一次重定位
+    #[test]
+    fn movement_while_a_task_runs_is_not_a_manual_drive() {
+        let mut state = robot();
+        state.body_idle = false; // 本体上挂着我们下发的任务
+        state.apply_robot_status(&json!({ "speed": { "x": 0.4, "y": 0.0 } }));
+        assert!(state.moved_for().is_some(), "看门狗那边照样算「在动」");
+        assert!(
+            state.manual_drive_for().is_none(),
+            "自己跑任务不该被当成被遥控过"
+        );
     }
 }
 

@@ -842,4 +842,3 @@ fn body_force_recovery_defaults_on_and_can_be_disabled() {
     assert!(!config.body_force_control);
     assert!(!config.body_auto_restart);
 }
-

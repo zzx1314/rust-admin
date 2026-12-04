@@ -3,30 +3,32 @@
 use crate::actions::ai_patrol::AiPatrol;
 use crate::actions::ai_patrol::parse_ai_legs;
 use crate::actions::ai_patrol::parse_ai_points;
-use crate::task::dispatch;
 use crate::actions::lights;
+use crate::actions::photo::Photographer;
+use crate::actions::photo::parse_photo_plan;
+use crate::actions::record::{Recorder, parse_record_plan};
+use crate::actions::speak::Speaker;
+use crate::actions::speak::parse_speak_plan;
+use crate::actions::thermal::{Thermal, parse_thermal_plan};
 use crate::body::locate::LOCATE_ATTEMPTS;
 use crate::body::locate::ensure_localized;
 use crate::body::locate::parse_initial_pose;
 use crate::maps::clear_local_runner;
 use crate::maps::is_current_runner;
-use crate::actions::photo::Photographer;
-use crate::actions::photo::parse_photo_plan;
-use crate::actions::record::{Recorder, parse_record_plan};
+use crate::net::wire::WsMessage;
+use crate::task::dispatch;
 use crate::task::report::report_abnormal;
 use crate::task::report::report_progress;
-use crate::actions::speak::Speaker;
-use crate::actions::thermal::{Thermal, parse_thermal_plan};
-use crate::actions::speak::parse_speak_plan;
 use crate::task::state::ActiveTask;
 use crate::task::state::RobotState;
 use crate::task::state::Shared;
 use crate::task::state::bind_nav_task;
 use crate::task::state::clear_active_task;
 use crate::task::state::clear_active_task_if;
-use crate::net::wire::WsMessage;
 use crate::zhpro::client::ZhProClient;
+use crate::zhpro::mapping::MapManager;
 use crate::zhpro::mapping::MappingSession;
+use crate::zhpro::route::Control;
 use crate::zhpro::route::RouteRunner;
 use dispatch::TaskMode;
 use dispatch::parse_flight_plan;
@@ -43,8 +45,6 @@ use tokio::sync::mpsc;
 use tracing::error;
 use tracing::info;
 use tracing::warn;
-use crate::zhpro::mapping::MapManager;
-use crate::zhpro::route::Control;
 
 use crate::zhpro::protocol::*;
 
@@ -438,7 +438,11 @@ pub(crate) async fn dispatch(
     // 去自动重派：这不是这条任务的错，重派只会在上一轮身上再撞一次。
     let (body_idle, status_fresh, busy_task) = {
         let guard = state.lock().await;
-        (guard.body_idle, guard.status_fresh(), guard.busy_body_task())
+        (
+            guard.body_idle,
+            guard.status_fresh(),
+            guard.busy_body_task(),
+        )
     };
     // ③-a 本体上挂着一条**孤儿任务**：本地既没有 runner 也没有 `active` 上下文
     //（计划被删 / 上一轮 5002 没送达 / 客户端重启过）。它占着导航能力，不先收掉的话

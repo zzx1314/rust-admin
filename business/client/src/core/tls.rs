@@ -73,10 +73,7 @@ fn pinned_verifier(path: &Path) -> Result<Arc<dyn ServerCertVerifier>, String> {
     let mut reader = pem.as_slice();
     for cert in rustls_pemfile::certs(&mut reader) {
         let cert = cert.map_err(|error| {
-            format!(
-                "server.tls_ca 不是 PEM 证书（{}）: {error}",
-                path.display()
-            )
+            format!("server.tls_ca 不是 PEM 证书（{}）: {error}", path.display())
         })?;
         pinned.push(cert);
     }
@@ -126,13 +123,8 @@ impl ServerCertVerifier for PinnedVerifier {
         if self.pinned.iter().any(|cert| cert == end_entity) {
             return Ok(ServerCertVerified::assertion());
         }
-        self.webpki.verify_server_cert(
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        )
+        self.webpki
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
