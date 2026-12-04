@@ -950,6 +950,17 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 后按断点 + 策略重派（`startIndex`）。文案里不能出现「定位 / 低电 / 急停」这类词，否则会
 被 `is_localization_failure` / `is_untouchable_failure` 分流掉、绕开航点策略。
 判据用 `RouteRunner::body_unmoved_for`（1315 里程 + `speed`，`mile_data` 恒 0 也能判）。
+⚠️ **这个 90 s 必须是「已经开始要求它为这个点动」之后的 90 s，不是「上次动到现在」**
+（`route.rs::StallWatch`，2026-12-04 现场：「有人挡了一下，几秒钟就跳到下一个航点」）：
+航点停留（`dwell` + AI + 拍照 + 录像）本来就一动不动，段与段之间那几十秒会被算进“停住
+时长”，新一段刚下发就快满窗了，行人一挡（`13378` 每 5 s 一条，3 条只要 15 s）就判
+「P{n} 进不去」→ 平台按「跳过继续」把**整点作业**跳掉，而那个人一会儿就走开了。现在
+基线是「本段进入行进阶段（`navigation.navigating` / `patrol.navigating`）的时刻」，与
+「本体多久没动」取小；暂停恢复也重新起算。另外**第一次满窗只让一次**（只记日志、时钟
+归零），第二次仍然一动不动才给结论——总等待 180 s，与老的 `180 s/点` 同量级。
+回归：`the_stall_clock_starts_when_the_segment_asks_for_motion` /
+`a_long_dwell_before_the_segment_is_not_a_stall` /
+`a_blocked_waypoint_fails_fast_with_the_point_name`。
 厂商文档里**没有**巡检（kind=4）的到点容差（`goal_tolerance` 只在 `kind=2` 有，`4024`
 路径点只有 `type/tasks`），所以「差 0.3 m 就收尾」做不到——长期解是向厂商要巡检容差，
 停车点与巡检点解耦的设计见 `business/docs/waypoint-clearance.md`。

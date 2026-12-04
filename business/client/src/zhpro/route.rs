@@ -740,6 +740,10 @@ pub const FINAL_POINT_STALL_FAULTS: usize = 3;
 /// 而那期间平台的航点异常策略（`跳过继续` / `重试 N 次`）根本没有机会接管。
 /// 90 s 足够放过「绕一下 / 让人先过」这类会自己好的情形（规划器每 5 s 重试一次，
 /// 9 次都没成功），又不至于让人对着一条挂住的任务干等十几分钟。
+///
+/// ⚠️ 这个窗口是「**已经开始要求它为这个目标动**」之后的时长，不是「上次动到现在」
+/// （见 [`StallWatch`]）；而且第一次满窗只让一次（记日志 + 时钟归零），
+/// 第二次仍然一动不动才给结论——总等待 2 × 90 = 180 s，与老的 `180 s/点` 同量级。
 pub const WAYPOINT_STALL_WINDOW: Duration = Duration::from_secs(90);
 
 /// 窗口内至少这么多次规划类故障 + 本体**一厘米没动**才判「这个点到不了」。
@@ -941,6 +945,87 @@ pub fn final_point_stall_reason(
     ))
 }
 
+/// 这一帧是不是「本体该在往前走」的阶段。
+///
+/// 只认两种协议值（导航模式 `kind=2` / 巡检 `kind=4`）；到点 / 停留 / 作业
+/// （`navigation.settling`、`patrol.waiting`、`patrol.point_arrived` …）期间狗本来就该
+/// 一动不动，那段时间不能算「卡住」（见 [`StallWatch`]）。
+fn is_travel_stage(stage: &str) -> bool {
+    matches!(stage, "navigation.navigating" | "patrol.navigating")
+}
+
+/// 「要求它为这个目标动起来」到现在的计时器，判「航点进不去」的基线。
+///
+/// 两件事必须一起做对（2026-12-04 现场：「有人挡了一下，几秒钟就跳到下一个航点」）：
+///
+/// 1. **基线不能是「上一次动」**。航点停留（`dwell` + AI 识别 / 拍照 / 录像）本来就一动不动，
+///    段与段之间那几十秒会被算进「停住时长」：新一段刚下发就已经「停了 80 s」，
+///    行人稍微挡一下（`13378` 每 5 s 重推一条，3 条只要 15 s）就够 90 s，客户端当场判
+///    「P{n} 进不去」，平台随即按「跳过继续」把这个航点的整点作业跳掉——而那个人
+///    一会儿就走开了。现在基线是「本段开始要求它动」的时刻（每次进入行进阶段重新起算），
+///    与「本体多久没动」**取小**：真的在走就不算停，静止也只从该走的那一刻算。
+/// 2. **第一次满窗先让一次**。规划器的原文就是 `13377` / `13378`「…等待中」，挡住路的
+///    多半是人 / 临时堆物，一会儿就走。所以第一次满窗只记日志、时钟归零，第二次仍然
+///    一动不动才给结论（见 [`waypoint_stall_reason`]）。走起来了就重新给一次机会。
+#[derive(Debug)]
+struct StallWatch {
+    /// 从「要求它为这个目标动」算起的时刻
+    since: tokio::time::Instant,
+    /// 上一帧是不是行进阶段（行进阶段的**第一次**帧要重新起算）
+    traveling: bool,
+    /// 这一轮「让一让」的机会已经用掉了
+    excused: bool,
+}
+
+impl StallWatch {
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            traveling: false,
+            excused: false,
+        }
+    }
+
+    /// 每帧调一次：阶段从「不是行进」（到点 / 停留 / 暂停 / 收尾）切到「行进」时重新起算。
+    ///
+    /// `unmoved` 是 1315 合成的「本体多久没动」：它掉到窗口以内说明狗又走起来了，
+    /// 障碍物已经让开，下一次卡住重新给一次「让一让」的机会。
+    fn observe(&mut self, stage: &str, unmoved: Option<Duration>, window: Duration) {
+        let traveling = is_travel_stage(stage);
+        if traveling && !self.traveling {
+            self.since = tokio::time::Instant::now();
+        }
+        self.traveling = traveling;
+        if unmoved.is_some_and(|unmoved| unmoved < window) {
+            self.excused = false;
+        }
+    }
+
+    /// 「已经要求它为这个目标动多久」：与「本体多久没动」取小。
+    ///
+    /// `None` = 不知道本体动没动（没装状态源 / 1315 过期）→ 不判，退回段预算的老行为。
+    fn waiting(&self, unmoved: Option<Duration>) -> Option<Duration> {
+        unmoved.map(|unmoved| unmoved.min(self.since.elapsed()))
+    }
+
+    /// 暂停恢复：暂停期间狗本来就不该动，那段时间不算「卡住」，重新起算。
+    fn restart(&mut self) {
+        self.since = tokio::time::Instant::now();
+        self.traveling = false;
+    }
+
+    /// 第一次满窗：放过这一轮、时钟归零。返回 `true` = 这一次让掉了；
+    /// `false` = 已经让过了，该给结论了。
+    fn excuse(&mut self) -> bool {
+        if self.excused {
+            return false;
+        }
+        self.excused = true;
+        self.since = tokio::time::Instant::now();
+        true
+    }
+}
+
 /// 故障码里属于「规划不出来」的那部分（排序去重，便于写进文案）。
 fn planning_fault_codes(faults: &[i64]) -> Vec<i64> {
     let mut codes: Vec<i64> = faults
@@ -977,27 +1062,34 @@ fn stalled_target(last_arrived: Option<i64>, origin: usize, total: usize) -> usi
 /// 判定（三条同时满足）：
 /// 1. 目标是**中途点**（`target + 1 < total`）——只剩最后一个点时归
 ///    [`final_point_stall_reason`] 管（那段文案讲的是「原地待命的停车位」）；
-/// 2. 本体至少 [`WAYPOINT_STALL_WINDOW`] 没动过（1315 里程 / 速度，见
-///    `RouteRunner::body_unmoved_for`）——「在绕路 / 在走」不算，只有停住才是进不去。
-///    故障计数窗也是从**最后一次动**起算的（`recent_fault_codes(stalled_for)`）：
-///    上一段挤过障碍时那几下告警会被「还在走」持续推出窗口，不会把之后一段
-///    正常停留（`dwell` / 录像）误判成「这个点进不去」；
+/// 2. 窗口（[`WAYPOINT_STALL_WINDOW`]，调用方可以缩短给回归用例用）这么多秒里
+///    本体**一直没动**（1315 里程 / 速度，见 `RouteRunner::body_unmoved_for`）——
+///    「在绕路 / 在走」不算，只有停住才是进不去。
+///    ⚠️ 这个时长由 [`StallWatch`] 给：基线是「本段开始要求它为这个目标动」的时刻，
+///    **不是**「上一次动」——否则上一个航点的停留 / 作业会被算进来（2026-12-04 现场：
+///    新一段刚下发就已经「停了 80 s」，行人一挡就跳过整个航点）。
+///    故障计数窗同样从这个基线起算（`recent_fault_codes(stalled_for)`）：
+///    上一段挤过障碍时那几下告警不会被算进来，到点后一段正常停留（`dwell` / 录像）
+///    也不会被误判成「这个点进不去」；
 /// 3. 这段时间里规划类故障（[`PLANNING_FAULT_CODES`]，含 `13378`）
 ///    ≥ [`WAYPOINT_STALL_FAULTS`] 次。
 ///
 /// ⚠️ 这里**只给结论、不自己跳点**：`onFail` 的消费方是平台
 /// （`business/server/src/domain/waypoint.rs`），客户端一报「异常」，平台就按断点 + 策略
 /// 重派（`startIndex`）：`跳过继续` 从下一个点跑、`重试 N 次` 从同一个点重跑。
+/// 调用方还要先过 [`StallWatch::excuse`]：第一次满窗只让一次（临时障碍物一会儿就走），
+/// 第二次仍不动才把这条文案交出去。
 /// 所以文案里点名 `P{n}` 只是给人看的，平台认的是上报的 `waypointIndex`。
 /// 文案里也不能出现「定位」「低电」「急停」这类词：那会被服务端当成定位类 / 不碰的
 /// 失败，反而绕开了航点策略（见 `domain::waypoint::is_untouchable_failure`）。
 pub fn waypoint_stall_reason(
     target: usize,
     total: usize,
+    window: Duration,
     stalled_for: Duration,
     faults: &[i64],
 ) -> Option<String> {
-    if total < 2 || target + 1 >= total || stalled_for < WAYPOINT_STALL_WINDOW {
+    if total < 2 || target + 1 >= total || stalled_for < window {
         return None;
     }
     let count = faults
@@ -1340,6 +1432,9 @@ pub struct RouteRunner {
     /// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`，默认见 [`START_STALL_GRACE`] /
     /// [`START_STALL_TIMEOUT`]。联调 / 回归用例可以缩短，免得每个用例干等 60 s。
     start_watchdog: Mutex<(Duration, Duration)>,
+    /// 「航点进不去」的判定窗（默认 [`WAYPOINT_STALL_WINDOW`]）。联调 / 回归用例可以缩短，
+    /// 免得每个用例要干等 90 s × 2（见 [`StallWatch`]）。
+    waypoint_stall_window: Mutex<Duration>,
     /// 本体状态（心跳 / 5009 快照）：**可选**，只在 `handlers/task.rs` 里装上。
     ///
     /// 有了它，`wait_body_idle` 可以拿「最近一帧 5009 说本体 idle」当依据直接过，
@@ -1373,6 +1468,7 @@ impl RouteRunner {
             battery_percent: Mutex::new(None),
             body_down,
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
+            waypoint_stall_window: Mutex::new(WAYPOINT_STALL_WINDOW),
             state: Mutex::new(None),
             dispatch_started: Mutex::new(None),
             recovery: Mutex::new(Recovery::default()),
@@ -1449,6 +1545,12 @@ impl RouteRunner {
     #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
     pub async fn set_start_watchdog(&self, grace: Duration, timeout: Duration) {
         *self.start_watchdog.lock().await = (grace, timeout);
+    }
+
+    /// 改「航点进不去」的判定窗（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_waypoint_stall_window(&self, window: Duration) {
+        *self.waypoint_stall_window.lock().await = window;
     }
 
     /// 本体链路是不是已经断了（断了就不要再等任何东西）
@@ -2121,6 +2223,9 @@ impl RouteRunner {
         let mut seen_stage = String::new();
         let mut seen_progress: Option<f64> = None;
         let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
+        // 「航点进不去」的判定窗 + 时钟（基线是本段开始要求它动，不是「上一次动」）
+        let stall_window = *self.waypoint_stall_window.lock().await;
+        let mut stall = StallWatch::new();
         let mut gate = super::status::SeqGate::default();
         loop {
             if self.is_cancelled() {
@@ -2128,6 +2233,8 @@ impl RouteRunner {
             }
             if let Some(paused_for) = clock.sync(self.is_paused()) {
                 accepted_at += paused_for;
+                // 暂停期间狗本来就不该动，别把这段算进「这个点进不去」（[`StallWatch`]）
+                stall.restart();
                 info!(
                     "导航段暂停 {}s（累计 {}s，本轮预算 {}s）不计入超时，恢复后继续跟 5009",
                     paused_for.as_secs(),
@@ -2286,10 +2393,13 @@ impl RouteRunner {
             // （`13378 无有效绕障轨迹，机器人离障碍物太近，等待中` 就是它）。
             // 以前只能等段预算跑完再报一句「导航任务超时」，配了「跳过继续」的现场
             // 就只能看着狗干等（见 [`waypoint_stall_reason`]）。
+            // 时钟基线是「本段开始要求它动」，而不是「上一次动」（见 [`StallWatch`]）。
+            let unmoved = self.body_unmoved_for().await;
+            stall.observe(&task.stage, unmoved, stall_window);
             if !clock.is_paused()
                 && !task.is_terminal()
-                && let Some(stalled_for) = self.body_unmoved_for().await
-                && stalled_for >= WAYPOINT_STALL_WINDOW
+                && let Some(stalled_for) = stall.waiting(unmoved)
+                && stalled_for >= stall_window
             {
                 // 本段内已到达的最后一个目标（段内 0 基）→ 原始下标；一个都没到就是段起点。
                 // ⚠ 有的固件（假本体也是）段首就把 `last_arrived_goal.index` 填成 0，
@@ -2301,7 +2411,23 @@ impl RouteRunner {
                 let seg_last = absolute_start.saturating_add(round_points.saturating_sub(1));
                 let target = stalled_target(absolute, absolute_start, total).min(seg_last);
                 let faults = self.client.recent_fault_codes(stalled_for).await;
-                if let Some(reason) = waypoint_stall_reason(target, total, stalled_for, &faults) {
+                if let Some(reason) =
+                    waypoint_stall_reason(target, total, stall_window, stalled_for, &faults)
+                {
+                    // 第一次满窗先让一次：挡住路的往往是人 / 临时堆物，一会儿就走。
+                    // 直接报「进不去」会让平台把整个航点的作业跳掉（2026-12-04 现场）。
+                    if stall.excuse() {
+                        warn!(
+                            "导航段（第 {} 点起）：P{} 已经 {}s 没动、期间 {} 次规划失败，\
+                             先给障碍物让开的机会（再等 {}s 才给「进不去」的结论）",
+                            absolute_start + 1,
+                            target + 1,
+                            stalled_for.as_secs(),
+                            faults.len(),
+                            stall_window.as_secs()
+                        );
+                        continue;
+                    }
                     warn!(
                         "导航段（第 {} 点起）判定航点 P{} 到不了: {reason}",
                         absolute_start + 1,
@@ -2619,13 +2745,14 @@ impl RouteRunner {
         // 还没真正驱动底盘就判失败。这不是「跑得慢」，是那条 5000 根本没生效：
         // 尾巴灯不会变成任务色，平台却一直显示执行中。
         let mut pending_since: Option<tokio::time::Instant> = None;
-        // 「只剩最后一个点」的起点：用来判终点是不是根本进不去（见 [`final_point_stall_reason`]）
-        let mut final_point_since: Option<tokio::time::Instant> = None;
         // 5009 持续报「重定位中 / 定位丢失 / 定位失败」的起点（见 `LOCALIZATION_LOST_GRACE`）
         let mut loc_lost_since: Option<tokio::time::Instant> = None;
         // 起步看门狗：`5001` 已经给了 task_id，可本体一直没驱动底盘（见 [`START_STALL_GRACE`]）。
         // 现场验证过的解法就是这里自动补的那一对 `5004` / `5006`。
         let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
+        // 「航点进不去」的判定窗 + 时钟（本体在点上停留时 `moved_at` 也会停走，见 [`StallWatch`]）
+        let stall_window = *self.waypoint_stall_window.lock().await;
+        let mut stall = StallWatch::new();
         let mut accepted_at = tokio::time::Instant::now();
         // 见到过「已经起步」的 5009 帧（`patrol.navigating` 及之后）就再也不看这个看门狗
         let mut started = false;
@@ -2639,16 +2766,14 @@ impl RouteRunner {
             // 否则「暂停 3 分钟」会被“排队超时 / 起步卡住 / 终点卡死”各自当成真的故障。
             if let Some(paused_for) = clock.sync(self.is_paused()) {
                 accepted_at += paused_for;
-                for since in [
-                    pending_since.as_mut(),
-                    final_point_since.as_mut(),
-                    loc_lost_since.as_mut(),
-                ]
-                .into_iter()
-                .flatten()
+                for since in [pending_since.as_mut(), loc_lost_since.as_mut()]
+                    .into_iter()
+                    .flatten()
                 {
                     *since += paused_for;
                 }
+                // 「航点 / 终点进不去」的时钟直接重新起算：暂停期间不该动，别把这段算进去
+                stall.restart();
                 info!(
                     "巡检任务暂停 {}s（累计 {}s，本轮预算 {}s）不计入超时与看门狗，恢复后继续跟 5009",
                     paused_for.as_secs(),
@@ -2797,15 +2922,32 @@ impl RouteRunner {
             // 目标点被障碍物占了：本体停在原地反复报规划失败（`13377` / `13378` / `13446`）。
             // 中途中点一样会卡，不能只在「只剩最后一个点」时才管（见 [`waypoint_stall_reason`]）
             // ——现场配了「跳过继续」却一直干等，就是因为这里没有结论可上报。
-            // 暂停期间狗本来就不动，不判。
+            // 暂停期间狗本来就不动，不判；时钟基线是「进入行进阶段」，不是「上一次动」
+            // （巡检在本体侧停留时 `moved_at` 也会停走，见 [`StallWatch`]）。
+            let unmoved = self.body_unmoved_for().await;
+            stall.observe(&task.stage, unmoved, stall_window);
             if !clock.is_paused()
                 && !task.is_terminal()
-                && let Some(stalled_for) = self.body_unmoved_for().await
-                && stalled_for >= WAYPOINT_STALL_WINDOW
+                && let Some(stalled_for) = stall.waiting(unmoved)
+                && stalled_for >= stall_window
             {
                 let target = stalled_target(absolute, offset, total);
                 let faults = self.client.recent_fault_codes(stalled_for).await;
-                if let Some(reason) = waypoint_stall_reason(target, total, stalled_for, &faults) {
+                if let Some(reason) =
+                    waypoint_stall_reason(target, total, stall_window, stalled_for, &faults)
+                {
+                    // 第一次满窗先让一次（临时障碍物一会儿就走，见 [`StallWatch`]）
+                    if stall.excuse() {
+                        warn!(
+                            "巡检任务 {task_id}：P{} 已经 {}s 没动、期间 {} 次规划失败，\
+                             先给障碍物让开的机会（再等 {}s 才给「进不去」的结论）",
+                            target + 1,
+                            stalled_for.as_secs(),
+                            faults.len(),
+                            stall_window.as_secs()
+                        );
+                        continue;
+                    }
                     warn!(
                         "巡检任务 {task_id} 判定航点 P{} 到不了: {reason}",
                         target + 1
@@ -2815,22 +2957,23 @@ impl RouteRunner {
             }
             // 终点卡死：只剩最后一个航点没到，而本体在反复报「规划不出到目标的轨迹」。
             // 不能等 180 s/点 的总超时：那时现场已经对着「执行中」干等十几分钟了。
-            if absolute.is_some() && total >= 2 && absolute == Some(total as i64 - 2) {
-                let since = *final_point_since.get_or_insert_with(tokio::time::Instant::now);
-                let faults = self
-                    .client
-                    .recent_fault_codes(FINAL_POINT_STALL_WINDOW)
-                    .await;
+            // 计时同样走 [`StallWatch`]：到点后本体停留 / 作业那几十秒不算，
+            // 从真的要求它往终点走的那一刻起算（否则停留一长，一被人挡就秒判）。
+            if absolute.is_some()
+                && total >= 2
+                && absolute == Some(total as i64 - 2)
                 // 暂停期间狗本来就不动，不算「终点进不去」
-                if !clock.is_paused()
-                    && let Some(reason) =
-                        final_point_stall_reason(total, absolute, since.elapsed(), &faults)
+                && !clock.is_paused()
+                && let Some(stalled_for) = stall.waiting(unmoved)
+                && stalled_for >= FINAL_POINT_STALL_WINDOW
+            {
+                let faults = self.client.recent_fault_codes(stalled_for).await;
+                if let Some(reason) =
+                    final_point_stall_reason(total, absolute, stalled_for, &faults)
                 {
                     warn!("巡检任务 {task_id} 判定终点不可达: {reason}");
                     return Err(reason);
                 }
-            } else {
-                final_point_since = None;
             }
             // 定位丢失：本体在特征重复的长直道上经常不报错、只是挂着「前往 Pn」
             // 反复规划（位姿已经漂了）。持续 [`LOCALIZATION_LOST_GRACE`] 就主动收尾，
@@ -3983,7 +4126,8 @@ mod tests {
     fn a_blocked_mid_route_point_is_reported_before_the_segment_budget_expires() {
         let stalled = WAYPOINT_STALL_WINDOW + Duration::from_secs(6);
         let faults = [13378, 13378, 13378, 13378];
-        let reason = waypoint_stall_reason(2, 5, stalled, &faults).expect("中途中点卡住要判出来");
+        let reason = waypoint_stall_reason(2, 5, WAYPOINT_STALL_WINDOW, stalled, &faults)
+            .expect("中途中点卡住要判出来");
         assert!(reason.contains("P3"), "文案要点名卡住的点: {reason}");
         assert!(reason.contains("13378"), "文案要带码值: {reason}");
         assert!(
@@ -4005,15 +4149,17 @@ mod tests {
         let window = WAYPOINT_STALL_WINDOW;
         let faults = [13377, 13378, 13446];
         // 刚好到窗口就判（不用再多等）
-        assert!(waypoint_stall_reason(2, 5, window, &faults).is_some());
+        assert!(waypoint_stall_reason(2, 5, window, window, &faults).is_some());
         // 时间没到 / 故障不够 / 只有定位类 / 规划类之外的码
-        assert!(waypoint_stall_reason(2, 5, window - Duration::from_secs(1), &faults).is_none());
-        assert!(waypoint_stall_reason(2, 5, window, &[13378, 13378]).is_none());
-        assert!(waypoint_stall_reason(2, 5, window, &[13120, 13136, 13381]).is_none());
-        assert!(waypoint_stall_reason(2, 5, window, &[12672, 13504, 12608]).is_none());
+        assert!(
+            waypoint_stall_reason(2, 5, window, window - Duration::from_secs(1), &faults).is_none()
+        );
+        assert!(waypoint_stall_reason(2, 5, window, window, &[13378, 13378]).is_none());
+        assert!(waypoint_stall_reason(2, 5, window, window, &[13120, 13136, 13381]).is_none());
+        assert!(waypoint_stall_reason(2, 5, window, window, &[12672, 13504, 12608]).is_none());
         // 最后一个点归终点那条（停车位文案），单点航线没有「下一个点」
-        assert!(waypoint_stall_reason(4, 5, window, &faults).is_none());
-        assert!(waypoint_stall_reason(0, 1, window, &faults).is_none());
+        assert!(waypoint_stall_reason(4, 5, window, window, &faults).is_none());
+        assert!(waypoint_stall_reason(0, 1, window, window, &faults).is_none());
     }
 
     /// 「卡住的是哪个点」= 最近到过的点 + 1；一个点都没到就是本轮起点
@@ -4025,6 +4171,53 @@ mod tests {
         assert_eq!(stalled_target(Some(-1), 3, 5), 3);
         // 全部到过（返程 / 收尾）不会算出越界下标
         assert_eq!(stalled_target(Some(9), 0, 5), 4);
+    }
+
+    /// 「航点进不去」的时钟：基线是「本段开始要求它动」，不是「上一次动」。
+    ///
+    /// 2026-12-04 现场：狗在航点上做作业（停留 + AI + 拍照）一动不动 80 s，下一段刚下发
+    /// 就快满窗了，行人一挡（`13378` 每 5 s 一条，3 条只要 15 s）就被判「P{n} 进不去」，
+    /// 平台随即按「跳过继续」把整个航点的作业跳掉。
+    #[tokio::test(start_paused = true)]
+    async fn the_stall_clock_starts_when_the_segment_asks_for_motion() {
+        let window = WAYPOINT_STALL_WINDOW;
+        let mut stall = StallWatch::new();
+        // 上一个航点的停留 / 作业让它 5 分钟没动过
+        let unmoved = Some(Duration::from_secs(300));
+        stall.observe("navigation.navigating", unmoved, window);
+        assert_eq!(
+            stall.waiting(unmoved),
+            Some(Duration::ZERO),
+            "刚下发这一段还不算「停住」"
+        );
+        tokio::time::advance(Duration::from_secs(60)).await;
+        assert_eq!(stall.waiting(unmoved), Some(Duration::from_secs(60)));
+
+        // 狗在走（`unmoved` 掉到窗口以内）→ 下一次卡住重新给一次「让一让」的机会
+        stall.observe(
+            "navigation.navigating",
+            Some(Duration::from_secs(1)),
+            window,
+        );
+        assert!(!stall.excused);
+
+        // 到点停留（巡检由本体执行作业）：阶段不是行进 → 不计时；再起步时重新起算
+        tokio::time::advance(Duration::from_secs(600)).await;
+        stall.observe("patrol.waiting", Some(Duration::from_secs(600)), window);
+        stall.observe("patrol.navigating", unmoved, window);
+        assert_eq!(
+            stall.waiting(unmoved),
+            Some(Duration::ZERO),
+            "停留期间的时间不能算成「这个点进不去」"
+        );
+
+        // 第一次满窗只让一次（临时障碍物一会儿就走），第二次仍不动才给结论
+        tokio::time::advance(window).await;
+        assert_eq!(stall.waiting(unmoved), Some(window));
+        assert!(stall.excuse(), "第一次满窗应当先让一次");
+        assert_eq!(stall.waiting(unmoved), Some(Duration::ZERO));
+        tokio::time::advance(window).await;
+        assert!(!stall.excuse(), "让过之后就该给结论了");
     }
 
     /// 短航线不能因为几何估算变宽容：下界仍是 `180 s/点`（老行为）
@@ -4381,21 +4574,36 @@ mod tests {
         .await
         .expect("假本体启动失败");
         let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
-        // 本体在旁边每 5s 重推一条（`4021`），这里直接把最近几条塞进故障日志
+        // 本体在旁边每 5s 重推一条（`4021`）；用例里缩成每 50ms 一条，免得“让一次”之后
+        // 旧的那几条已经出了计数窗（现场 90s 窗口里会一直重推）
+        let feeder = tokio::spawn({
+            let client = client.clone();
+            async move {
+                loop {
+                    client.note_fault(13378).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+        });
         for _ in 0..3 {
             client.note_fault(13378).await;
         }
         let runner = RouteRunner::new(client);
         runner.set_mode(DispatchMode::Navigation).await;
+        // 判定窗缩到 300ms：现场是 90 s，用例不干等（两段窗口 = 600ms）
+        let window = Duration::from_millis(300);
+        runner.set_waypoint_stall_window(window).await;
         // `ctrl_source=3`（本体自己在跑任务）：起步看门狗不插手，只验「规划不出来」这一条
         let state = robot_state_with(3, 12.4).await;
         {
             let mut guard = state.lock().await;
-            // 上一次动是两分钟前 → 已经停够 `WAYPOINT_STALL_WINDOW`
+            // 上一个航点的停留 / 作业已经让它一动不动很久了：这段时间**不能**算进
+            // 「要求它为 P2 动」的时钟（2026-12-04 现场就是被它凑够了 90 s）
             guard.moved_at =
                 Some(std::time::Instant::now() - WAYPOINT_STALL_WINDOW - Duration::from_secs(30));
         }
         runner.set_state(state).await;
+        let started = tokio::time::Instant::now();
 
         let plan = plan("原地待命");
         // 5 个点的路线，这一段从 P2（下标 1）起、目标是 P2：卡住的就是 P2
@@ -4405,12 +4613,63 @@ mod tests {
         )
         .await
         .expect("停在原地 + 反复规划失败应当当场给结论，而不是等段预算");
+        feeder.abort();
         let reason = outcome.expect_err("这一段本来就到不了，必须报失败");
+        assert!(
+            started.elapsed() >= Duration::from_millis(500),
+            "第一次满窗先让一次（障碍物可能一会儿就走），不许一满窗就判死：实际 {:?}",
+            started.elapsed()
+        );
         assert!(reason.contains("P2 进不去"), "文案要点名卡住的点: {reason}");
         assert!(reason.contains("13378"), "文案要带本体码值: {reason}");
         assert!(
             reason.contains("跳过继续"),
             "要告诉现场平台的异常策略会怎么处理: {reason}"
+        );
+    }
+
+    /// 上一个航点停留 / 作业一动不动，**不能**算进「要求它为这个点动」的时钟。
+    ///
+    /// 2026-12-04 现场：狗刚到点上做作业（停留 + AI + 拍照）站了 80 s，下一段刚下发又
+    /// 碰上有人挡路，十几秒就被当成「停了 90 s + 3 次规划失败」，平台按「跳过继续」把整个
+    /// 航点跳掉——而那个人一会儿就走开了。这里的窗口缩到 2 s：老逻辑（基线是「上一次动」）
+    /// 在**第一帧**就满窗，新逻辑要 2 × 2 s 才给结论。
+    #[tokio::test]
+    async fn a_long_dwell_before_the_segment_is_not_a_stall() {
+        let (host, _events) = crate::body::mock_body::start_blocked_navigation(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        for _ in 0..3 {
+            client.note_fault(13378).await;
+        }
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        runner
+            .set_waypoint_stall_window(Duration::from_secs(2))
+            .await;
+        let state = robot_state_with(3, 12.4).await;
+        {
+            let mut guard = state.lock().await;
+            // 上一个航点的停留 / 作业：已经一动不动 200 s
+            guard.moved_at = Some(std::time::Instant::now() - Duration::from_secs(200));
+        }
+        runner.set_state(state).await;
+
+        let plan = plan("原地待命");
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(2500),
+            runner.run_navigation_segment(&plan, Some(&point("A", 0.0)), &[point("C", 20.0)], 1, 5),
+        )
+        .await;
+        assert!(
+            outcome.is_err(),
+            "上一段停留的时间不许算成「这一段 P2 进不去」: {outcome:?}"
         );
     }
 
