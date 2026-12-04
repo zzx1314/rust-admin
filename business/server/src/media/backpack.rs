@@ -418,10 +418,15 @@ fn status_body(
 /// 没有 Agent 地址只意味着 AI 用不了（`configured: true` + `agent.reachable: false`）。
 fn not_configured_body(target: &Target, tunnel: &Value, tunnel_error: &str) -> Value {
     let named = !target.id.is_empty();
+    // ⚠️ 两句要分开写：把 `请求失败: error sending request for url (http://127.0.0.1:8000/…)`
+    // 直接接在「视频仍可在平台中继下观看」后面，现场会读成「视频请求失败」——
+    // 2026-12-04 就是这么把「板端 Agent 没起来」误读成「平台没配 Agent 地址」的。
+    // 现在是三句：① 配置缺什么（可选项）；② 视频不受影响；③ 隧道到底怎么了。
     let error = if named {
         format!(
-            "设备 {} 没有配 Agent 地址：在业务服务 [[backpack.devices]]（或 ROBODOG_BACKPACK_DEVICES）\
-             里补 base_url / browser_url；视频仍可在「平台中继」下观看：{tunnel_error}",
+            "设备 {} 没有配 Agent 地址（可选：[[backpack.devices]] / ROBODOG_BACKPACK_DEVICES 里的 \
+             base_url / browser_url），AI 识别与模型目录用不了；视频不受影响，可在「平台中继」下观看。\
+             隧道代调：{tunnel_error}",
             target.id
         )
     } else {

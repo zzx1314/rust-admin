@@ -225,6 +225,10 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: Option<Strin
             info!("device {} disconnected, marked offline", did);
             // 离线就不该再显示「它打算怎么走」：路径 / 位姿缓存一并清掉
             state.caches.body_path.clear(did);
+            // 板端 Agent 隧道也是「这条连接借出去的能力」：不销账的话 `status` 会一直
+            // 报 `tunnel.available = true`，页面把每次失败读成「配置没写对」
+            // （真实原因是那台设备的 :8000 没起来 / 板子断网了）。
+            state.agent_tunnel.forget(did).await;
         } else {
             info!(
                 "device {} stale connection closed, current registration kept",

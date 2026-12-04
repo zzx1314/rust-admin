@@ -367,6 +367,72 @@ async fn status_comes_from_the_device_client() {
     drop(temp);
 }
 
+/// 客户端断开后隧道必须当场销账
+///
+/// 登记只说明「这台设备的客户端曾经连上过本机 Agent」。不销账的话，页面会同时看到
+/// 「隧道 available」和「请求失败: error sending request for url
+/// (http://127.0.0.1:8000/api/cameras)」，把「板端 Agent 没起来」误读成
+/// 「平台没配 Agent 地址」—— 2026-12-04 现场就是这个形态（`.246` 的 unit 停在
+/// `failed`，平台提示却在让人去改配置）。
+#[tokio::test]
+async fn a_disconnected_client_takes_its_tunnel_registration_with_it() {
+    let (state, temp) = test_state().await;
+    let port = spawn_server(state).await;
+    let token = login_token(port).await;
+    let base = format!("http://127.0.0.1:{port}");
+    let device = connect_device(port, "RD-TUNNEL-4").await;
+
+    // ① 在线：隧道可用，status 走隧道
+    let serving = serve_in_background(device, 4);
+    let online: Value = get(&base, "/api/backpack/status?device=RD-TUNNEL-4", &token)
+        .send()
+        .await
+        .expect("status 请求失败")
+        .json()
+        .await
+        .expect("status 不是 JSON");
+    serving.await.expect("假客户端任务失败");
+    assert_eq!(online["data"]["mode"], json!("tunnel"));
+    assert_eq!(online["data"]["tunnel"]["available"], json!(true));
+
+    // ② 客户端断开（假客户端任务结束时 WS 被 drop）：等平台摘掉登记
+    // 真的发请求时客户端还会回一次错误，所以这里轮询到 `available=false` 为止。
+    let mut data = Value::Null;
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let body: Value = get(
+            &base,
+            "/api/backpack/status?device=RD-TUNNEL-4&transport=tunnel",
+            &token,
+        )
+        .send()
+        .await
+        .expect("status 请求失败")
+        .json()
+        .await
+        .expect("status 不是 JSON");
+        data = body["data"].clone();
+        if data["tunnel"]["available"] == json!(false) {
+            break;
+        }
+    }
+
+    assert_eq!(
+        data["tunnel"]["available"],
+        json!(false),
+        "客户端断开后不许留着僵尸登记：{data}"
+    );
+    assert_eq!(data["mode"], json!("none"));
+    // 这台设备配了编号但没配 Agent 地址：文案要把「配置可选」与「视频不受影响」分开说，
+    // 隧道到底怎么了单独一句，别再把两者拼成一个「视频请求失败」
+    let error = data["agent"]["error"].as_str().unwrap_or_default().to_string();
+    assert!(error.contains("没有配 Agent 地址"), "文案：{error}");
+    assert!(error.contains("视频不受影响"), "文案：{error}");
+    assert!(error.contains("隧道代调"), "文案：{error}");
+
+    drop(temp);
+}
+
 /// AI 启停：请求体原样穿过隧道（平台不改写场景/类别/阈值/相机）
 #[tokio::test]
 async fn detect_start_forwards_body_through_the_tunnel() {

@@ -105,6 +105,25 @@ impl AgentTunnel {
         }
     }
 
+    /// 设备客户端断开：把这条隧道的登记摘掉
+    ///
+    /// 登记只说明「这台设备的客户端**曾经**连上过本机 Agent」，而 [`Self::device`]
+    /// 只额外校验客户端 WS 还在线。掉线后不销账，`tunnel.available` 就会一直是
+    /// `true`，页面每次请求都拿到客户端回的错误原文
+    /// （`请求失败: error sending request for url (http://127.0.0.1:8000/api/cameras)`）
+    /// —— 2026-12-04 现场就是这样把「板端 Agent 没起来」误读成「平台没配 Agent 地址」的：
+    /// 一句提示里同时出现「隧道 available」和「连不上」互相打架。
+    /// 客户端重连后 `register_ack` 会让它重新 `announce`（`agent_relay::announce`），
+    /// 登记自然补回来，所以这里直接摘干净比留一条僵尸登记好。
+    pub async fn forget(&self, device: &str) {
+        let mut agents = self.agents.write().await;
+        let before = agents.len();
+        agents.retain(|(code, _)| code != device);
+        if agents.len() != before {
+            info!("板端 Agent 隧道已注销：设备 {device}（客户端断开）");
+        }
+    }
+
     /// 隧道当前指向的设备：配了 `[backpack] tunnel_device` 就只认它，
     /// 否则取「最近上报且仍然在线」的那台（单背包部署不用配任何东西）。
     pub async fn device(
