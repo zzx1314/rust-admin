@@ -1130,6 +1130,52 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261203-1849 \
 `JOINT_FREE`）、`loc` 在 `120/121/210` 之间循环。**先解除急停、让狗站起来、等 `loc=100`**，
 否则任何任务都会栽在 `CheckLocalization`。
 
+## 4.22 2026-12-04 18:59：临时遮挡不再「几秒就跳走一个航点」（设备客户端）
+
+现场反馈：「最近一次计划执行中有人遮挡了一下，立马就跳到另一个航点去执行，一会儿那个人
+就走了」——按「跳过继续」跳掉的航点里，AI 识别 / 播报 / 测温 / 拍照整套作业都没跑。
+
+根因是 12-04 刚上的「中途航点卡住判定」（`route.rs::waypoint_stall_reason`，commit
+`cf3e4a3d`）两个判据太急：
+
+1. 「停住时长」的基线是**上一次动**（`RobotState::moved_at`）。航点停留 + AI + 拍照 /
+   录像本来就一动不动，段与段之间那几十秒被算进「停住时长」——新一段刚下发就已经
+   「停了 80 s」；行人一挡，规划器每 5 s 推一条 `13378 离障碍物太近，等待中`，3 条只要
+   15 s，凑满 90 s 就判「航点 P{n} 进不去」→ 平台 20 s 后按 `跳过继续` 带
+   `startIndex=n+1` 重派，整个航点被跳掉；
+2. 满窗一次判死。`13377` / `13378` 的原文就是「…等待中」，临时障碍物会自己消失，
+   但客户端不给第二次机会。
+
+| 对象 | 改成什么 | 备份 |
+| --- | --- | --- |
+| `business/client/src/zhpro/route.rs` | 新增 `StallWatch`：基线 = 本段进入行进阶段（`navigation.navigating` / `patrol.navigating`）的时刻，与「本体多久没动」取小；暂停恢复重新起算；**第一次满窗只让一次**（warn + 时钟归零），第二次仍不动才报「进不去」（总等待 2 × 90 = 180 s，与老的 `180 s/点` 同量级）；「终点进不去」也改用同一套时钟 | — |
+| `/opt/robodog/client/robodog-device-client` | 新二进制 `md5 c864cebd15ce06f2dcdb35db0f30eb97`（上一版 `bd74a9637e74153baf1c4a431316f24f`）；**先传 `/tmp` 再 `install`** | `robodog-device-client.bak-20261204-1858` |
+
+发版：`./deploy/external-hz/push.sh --plan` 确认 11 个改动文件全在
+`business/client/`（板端单独发，服务端无需发布）→ `business/client/deploy/build-aarch64.sh`
+（cargo-zigbuild，GLIBC 2.35）→ `scp -P 3006` → `install -m 0755` →
+`systemctl restart robodog-device-client`（18:59 完成，`设备注册成功: 0202222672400230`）。
+
+验证点：
+
+- 航点作业停留之后再起步，日志里**不该**出现「P{n} 已经 …s 没动」；
+- 真被挡住：先出现 `先给障碍物让开的机会（再等 90s 才给「进不去」的结论）`（warn，
+  不报平台），人走开后狗自己继续走；
+- 挡满两轮（≈180 s）才出现 `判定航点 P{n} 到不了`，此时平台才按 `onFail` 处理；
+- 暂停 → 恢复不会接着算停住时长（`StallWatch::restart`）。
+
+回滚：
+
+```bash
+install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261204-1858 \
+      /opt/robodog/client/robodog-device-client && systemctl restart robodog-device-client
+```
+
+⚠️ 重启后板上 `loc` 报 `210(定位失败)`（`Relocalization failed, please reset`），与本次
+发布无关（12-04 白天起就是这个状态）：按 `AGENTS.md` 的看门狗口径，`210` **不会**自动
+重载地图，需要人工把狗摆回地图范围 / 遥控器摆好位姿后点「重新定位」，否则任务会栽在
+定位守卫。
+
 ## 5. 备份文件现状与清理建议
 
 | 位置 | 数量 / 体积 | 说明 |
