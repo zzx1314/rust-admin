@@ -245,6 +245,35 @@ pub async fn start_never_moving_navigation(
     .await
 }
 
+/// 起假本体：导航任务受理后**规划不出来、一直停在原地**（`ctrl_source=3`，本体自己在跑任务）。
+///
+/// 模拟「设计点位被障碍物 / 未知区占了」：5009 一路 `running / navigation.navigating`、
+/// 里程不动，本体在旁边反复报 `13378 无有效绕障轨迹，机器人离障碍物太近，等待中`
+/// （故障码由用例用 `ZhProClient::note_fault` 塞进去）。
+///
+/// `ctrl_source=3` 是故意的：让段内「没驱动底盘」那条看门狗不要插手——现场那时本体
+/// **确实在跑**，只是规划器拒绝出轨迹（见 `zhpro::route::waypoint_stall_reason`）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_blocked_navigation(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::Forever,
+            ctrl_source: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// 起假本体：开头一次巡检 `5000 kind=4` 回 `13897 capability busy`，重试才受理。
 ///
 /// 用来回归「13897 重试时不许补 `1302 cmd=62`」（那会把刚收敛的定位重置掉）。

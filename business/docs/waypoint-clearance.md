@@ -63,14 +63,50 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 `180 s/点` 的总超时（5 个点要 15 分钟）。文案里点名 `code=`、「原地待命」的语义、
 以及「把终点往空旷处挪 0.5 m / 清走障碍物」的改法。
 
-为什么只认「只剩最后一个点」：中途点卡住是另一个问题（多数是起点净空或定位降级），
-「返回起点 / 返回充电点」时最后一个点已经到过，`last_arrived` 变成 `total-1`，
-天然不会误判。定位类（`13120`/`13136`/`13381`）与传感器类（`12672`/`13504`）
-故障码**故意不算**：那要修的是定位和传感器，报成「终点被占」会把现场带偏。
+为什么只认「只剩最后一个点」：中途点卡住由下一节的 `waypoint_stall_reason` 管
+（任何点都适用，90 s，且要求本体真的停住）；「返回起点 / 返回充电点」时最后一个点
+已经到过，`last_arrived` 变成 `total-1`，天然不会误判。定位类（`13120`/`13136`/`13381`）
+与传感器类（`12672`/`13504`）故障码**故意不算**：那要修的是定位和传感器，
+报成「终点被占」会把现场带偏。
 
 故障码从哪来：`4021`（`T_FAULT_CODE`）在 `pump.rs` 里除了上报平台，还
 `client.note_fault(code)` 记进客户端本地日志（`ZhProClient::recent_fault_codes`，
 10 分钟 / 256 条封顶）。
+
+### 4.1 客户端：中途点进不去也不再干等（2026-12）
+
+`business/client/src/zhpro/route.rs::waypoint_stall_reason`
+
+现场反馈：「前往下一个航点一直报 `无有效绕障轨迹，机器人离障碍物太近，等待中`
+（code=13378, 级别=1），多半是设计的点位被占了；配了跳过执行就应该不抵达这个点、
+执行下一个点」。以前客户端**只认最后一个点**，中途点卡住只能等段预算（`180 s/点` 起）
+跑完才报「导航任务超时」，之后才轮到平台的航点异常策略——现场看到的就是「明明配了
+『跳过继续』，狗还是在那儿干等十几分钟」。
+
+判定（三条同时满足，导航模式 `kind=2` 与巡检 `kind=4` 都适用）：
+
+1. 目标是**中途点**（`target + 1 < total`）；最后一个点仍归上一节那条
+   `final_point_stall_reason`（文案讲的是「原地待命的停车位」）；
+2. 本体至少 `WAYPOINT_STALL_WINDOW` = **90 s** 没动过
+   （`RouteRunner::body_unmoved_for`，取 1315 里程 / `speed` 合成的 `moved_at`，
+   `mile_data` 恒 0 的机器也能判）——在绕路 / 一直在走不算，只有停住才是进不去；
+3. 这段时间里规划类故障 ≥ `WAYPOINT_STALL_FAULTS` = **3** 次
+   （`PLANNING_FAULT_CODES`：`13377` / **`13378`** / `13440` / `13446`）。
+
+故障计数窗也是从「最后一次动」起算的（`recent_fault_codes(stalled_for)`）：
+上一段挤过障碍时那几下告警会被「还在走」持续推出窗口，所以到点后一段正常停留
+（`dwell` / 录像）不会被误判成「这个点进不去」。
+
+命中就带一句人能看懂的原因结束任务（→ 平台「异常」），文案点名 `P{n}`（0 基下标 + 1，
+与路线编辑器一致）、`code=`、「跳过继续会从 P{n+1} 接着跑」以及「把点挪到净空 ≥0.5 m 处」。
+
+⚠️ **客户端不自己跳点**：`onFail` 的消费方是平台，收到「异常」后按断点 + 策略重派
+（载荷带 `startIndex`），语义见 `business/server/src/domain/waypoint.rs`。
+所以文案里也不能出现「定位 / 低电 / 急停」这类词——那会被
+`is_localization_failure` / `is_untouchable_failure` 分流掉，反而绕开航点策略。
+「卡住的是哪个点」= 最近到过的点 + 1（`waypointIndex` / 断点都是「最近到过」的口径）；
+导航模式还按**本段的目标范围**卡一下：有的固件段首就把 `last_arrived_goal.index` 填成 0，
+不卡的话「往 P2 走」会被报成 P3。
 
 ## 5. 厂商侧还缺什么（2026-11 核实）
 
@@ -123,6 +159,12 @@ cd business/client && cargo test --bins final_point fault_log
   中间点贴障碍也要报、空点列表不产生校验项；
 - `zhpro::route::tests::final_point_stall_*`：只剩最后一点 + 3 次规划故障才判；
   中途点 / 故障次数不够 / 窗口没到 / 只有定位类故障 / 单点航线 / 返程任务都不误判；
+- `zhpro::route::tests::a_blocked_mid_route_point_is_reported_before_the_segment_budget_expires` /
+  `a_mid_route_stall_needs_a_next_point_time_and_planning_faults` /
+  `the_stalled_target_is_the_point_we_are_heading_to`：中途点进不去的判据、点名与
+  「文案不能出现定位 / 低电 / 急停」；
+- `zhpro::route::tests::a_blocked_waypoint_fails_fast_with_the_point_name`（假本体
+  `start_blocked_navigation`：`13378` 一直重推 + 本体停在原地 → 段预算没到就报 P{n}）；
 - `zhpro::client::tests::fault_log_keeps_recent_codes_only`：同一故障重推各自计数。
 
 ## 8. 航段穿越（直连）与「未知 205」的语义（2026-11-24 追加）

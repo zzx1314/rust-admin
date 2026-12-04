@@ -733,15 +733,32 @@ pub const FINAL_POINT_STALL_WINDOW: Duration = Duration::from_secs(150);
 /// `4021` 是**周期性重推**（同一故障每 5s 一条，实测），所以计次数是有效的。
 pub const FINAL_POINT_STALL_FAULTS: usize = 3;
 
+/// **中途**航点「明明要去、本体却一直原地不动」的判定窗（见 [`waypoint_stall_reason`]）。
+///
+/// 与终点那条（[`FINAL_POINT_STALL_WINDOW`] = 150 s，只认「只剩最后一个点」）分开：
+/// 中途点进不去时现场没有任何提示，只能等 180 s/点 的段预算、甚至整条任务的超时，
+/// 而那期间平台的航点异常策略（`跳过继续` / `重试 N 次`）根本没有机会接管。
+/// 90 s 足够放过「绕一下 / 让人先过」这类会自己好的情形（规划器每 5 s 重试一次，
+/// 9 次都没成功），又不至于让人对着一条挂住的任务干等十几分钟。
+pub const WAYPOINT_STALL_WINDOW: Duration = Duration::from_secs(90);
+
+/// 窗口内至少这么多次规划类故障 + 本体**一厘米没动**才判「这个点到不了」。
+pub const WAYPOINT_STALL_FAULTS: usize = 3;
+
 /// 指向「规划不出到目标的轨迹」的故障码（全文见 `deploy/robodog-body.md` §10.8）：
 ///
 /// - `13377` 无有效绕障轨迹，搜索失败，等待中；
-/// - `13446` 全局规划失败，起点/目标被障碍物占据；
-/// - `13440` 导航指令非法（常与 `13446` 成对出现）。
+/// - `13378` 无有效绕障轨迹，机器人离障碍物太近，等待中（级别1，2026-12 现场码）；
+/// - `13440` 导航指令非法（常与 `13446` 成对出现）；
+/// - `13446` 全局规划失败，起点/目标被障碍物占据。
+///
+/// `13378` 与 `13377` 是同一种「规划器拒绝出轨迹」的两个形态（都是「等待中」，每 5 s
+/// 重推一次），区别只在判据落在「离障碍物太近」：**设计点位被障碍物 / 未知区占了**时
+/// 现场看到的就是它（2026-12：前往下一个航点时一直刷 `code=13378, 级别=1`）。
 ///
 /// 定位类（`13120` / `13136` / `13381`）与传感器类（`12672` / `13504`）**不算**：
-/// 它们要给的是「修定位/修传感器」，报成「终点被占」会把现场带偏。
-pub const PLANNING_FAULT_CODES: [i64; 3] = [13377, 13446, 13440];
+/// 它们要给的是「修定位/修传感器」，报成「目标点被占」会把现场带偏。
+pub const PLANNING_FAULT_CODES: [i64; 4] = [13377, 13378, 13440, 13446];
 
 /// 定位类故障码（长直道 / 特征重复路段实测）：
 /// - `13120` 定位超时 / 重定位失败；
@@ -886,7 +903,8 @@ fn wait_task_count(dwell: i64) -> usize {
 /// （5 个点 15 分钟），现场看起来就是「任务挂住了、灯也不灭」。
 ///
 /// 只认「只剩最后一个点」：
-/// - 中途点卡住时 `last_arrived` 更小，不归这条管（那是另一个问题）；
+/// - 中途点卡住时 `last_arrived` 更小，不归这条管——那是 [`waypoint_stall_reason`]
+///   （90 s + 本体停住，任何点都适用）；
 /// - 「返回起点 / 返回充电点」时最后一个点已经到过，不会误判。
 pub fn final_point_stall_reason(
     total: usize,
@@ -908,13 +926,7 @@ pub fn final_point_stall_reason(
     if count < FINAL_POINT_STALL_FAULTS {
         return None;
     }
-    let mut codes: Vec<i64> = faults
-        .iter()
-        .copied()
-        .filter(|code| PLANNING_FAULT_CODES.contains(code))
-        .collect();
-    codes.sort_unstable();
-    codes.dedup();
+    let codes = planning_fault_codes(faults);
     let codes: Vec<String> = codes.into_iter().map(|code| code.to_string()).collect();
     Some(format!(
         "终点（第 {total} 个航点）进不去：本体在「已到达 P{}」之后 {}s 内连续 {count} 次报规划失败\
@@ -926,6 +938,87 @@ pub fn final_point_stall_reason(
         elapsed.as_secs(),
         codes.join(" / "),
         total - 1,
+    ))
+}
+
+/// 故障码里属于「规划不出来」的那部分（排序去重，便于写进文案）。
+fn planning_fault_codes(faults: &[i64]) -> Vec<i64> {
+    let mut codes: Vec<i64> = faults
+        .iter()
+        .copied()
+        .filter(|code| PLANNING_FAULT_CODES.contains(code))
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes
+}
+
+/// 「正在前往哪个航点」（0 基原始下标）：`last_arrived` 是**最近到过**的点，不是目标。
+///
+/// `waypointIndex` / 断点的语义都是「最近到过的航点」（见 `AGENTS.md` 里那段事故记录），
+/// 所以「卡住的是哪个点」= 到过 + 1；一个点都还没到（`None` / 负值）时就是本轮起点
+/// `origin`（断点续跑要按原始下标算，不能当 0）。
+fn stalled_target(last_arrived: Option<i64>, origin: usize, total: usize) -> usize {
+    let target = match last_arrived.filter(|index| *index >= 0) {
+        Some(index) => index as usize + 1,
+        None => origin,
+    };
+    target.min(total.saturating_sub(1))
+}
+
+/// 中途航点「进不去」判定：本体**停在原地**、又反复报规划类故障时，返回一句人能看懂的原因。
+///
+/// 现场背景（2026-12）：狗在前往下一个航点的路上一直报
+/// `13378 无有效绕障轨迹，机器人离障碍物太近，等待中（code=13378, 级别=1）`，5009 停在
+/// 「前往 P{n}」，既不终态也不报错——**设计点位被障碍物 / 未知区占了**，规划器本来就
+/// 走不到那里。以前只能等段预算（`180 s/点` 起）跑完才报一句「导航任务超时」，之后才
+/// 轮到平台的航点异常策略；现场看到的却是「明明配了『跳过继续』，狗还是在那儿干等」。
+///
+/// 判定（三条同时满足）：
+/// 1. 目标是**中途点**（`target + 1 < total`）——只剩最后一个点时归
+///    [`final_point_stall_reason`] 管（那段文案讲的是「原地待命的停车位」）；
+/// 2. 本体至少 [`WAYPOINT_STALL_WINDOW`] 没动过（1315 里程 / 速度，见
+///    `RouteRunner::body_unmoved_for`）——「在绕路 / 在走」不算，只有停住才是进不去。
+///    故障计数窗也是从**最后一次动**起算的（`recent_fault_codes(stalled_for)`）：
+///    上一段挤过障碍时那几下告警会被「还在走」持续推出窗口，不会把之后一段
+///    正常停留（`dwell` / 录像）误判成「这个点进不去」；
+/// 3. 这段时间里规划类故障（[`PLANNING_FAULT_CODES`]，含 `13378`）
+///    ≥ [`WAYPOINT_STALL_FAULTS`] 次。
+///
+/// ⚠️ 这里**只给结论、不自己跳点**：`onFail` 的消费方是平台
+/// （`business/server/src/domain/waypoint.rs`），客户端一报「异常」，平台就按断点 + 策略
+/// 重派（`startIndex`）：`跳过继续` 从下一个点跑、`重试 N 次` 从同一个点重跑。
+/// 所以文案里点名 `P{n}` 只是给人看的，平台认的是上报的 `waypointIndex`。
+/// 文案里也不能出现「定位」「低电」「急停」这类词：那会被服务端当成定位类 / 不碰的
+/// 失败，反而绕开了航点策略（见 `domain::waypoint::is_untouchable_failure`）。
+pub fn waypoint_stall_reason(
+    target: usize,
+    total: usize,
+    stalled_for: Duration,
+    faults: &[i64],
+) -> Option<String> {
+    if total < 2 || target + 1 >= total || stalled_for < WAYPOINT_STALL_WINDOW {
+        return None;
+    }
+    let count = faults
+        .iter()
+        .filter(|code| PLANNING_FAULT_CODES.contains(code))
+        .count();
+    if count < WAYPOINT_STALL_FAULTS {
+        return None;
+    }
+    let codes = planning_fault_codes(faults);
+    let codes: Vec<String> = codes.into_iter().map(|code| code.to_string()).collect();
+    let no = target + 1;
+    let next = no + 1;
+    Some(format!(
+        "航点 P{no} 进不去：本体已经停在原地 {}s 没动，期间连续 {count} 次报规划失败\
+         （code={}，即「无有效绕障轨迹 / 离障碍物太近，等待中 / 目标被障碍物占据」）。\
+         这个航点多半被障碍物或未知区占了，规划器本来就走不到那里——按该点的异常策略处理：\
+         「跳过继续」会从 P{next} 接着跑，「重试 N 次」会从 P{no} 重跑；\
+         也可以先把它挪到净空 ≥0.5 m 的空旷处再下发",
+        stalled_for.as_secs(),
+        codes.join(" / "),
     ))
 }
 
@@ -1817,12 +1910,12 @@ impl RouteRunner {
                 }
             }
             EndTask::ReturnToStart => {
-                self.navigate_back_to_start(plan, &plan.waypoints, total, offset)
+                self.navigate_back_to_start(plan, &plan.waypoints, total)
                     .await?;
             }
             // 闭环且没有显式结束动作：与巡检 `end_task=1` 的兑底一致，回起点。
             EndTask::None if return_to_start => {
-                self.navigate_back_to_start(plan, &plan.waypoints, total, offset)
+                self.navigate_back_to_start(plan, &plan.waypoints, total)
                     .await?;
             }
             EndTask::None => info!("航线结束（导航模式），原地待命"),
@@ -1844,7 +1937,6 @@ impl RouteRunner {
         plan: &FlightPlan,
         route_points: &[Waypoint],
         total: usize,
-        offset: usize,
     ) -> Result<(), String> {
         let Some(first) = route_points.first().cloned() else {
             return Ok(());
@@ -1858,7 +1950,12 @@ impl RouteRunner {
                 plan,
                 route_points.last(),
                 std::slice::from_ref(&first),
-                offset,
+                // 返程段按**最后一个航点**算起（不是 `offset`）：进度早就是 `total`，
+                // 回到起点再改一次没意义；更重要的是「航点 P{n} 进不去」那条判定
+                // （[`waypoint_stall_reason`]）不能在返程上开火：平台那边
+                // `resume_index` 已空、`is_return_stage` 也不套航点策略，
+                // 报出来只会给现场一句「「跳过继续」会从 P…接着跑」的误导文案。
+                total.saturating_sub(1),
                 total,
             )
             .await
@@ -2185,6 +2282,34 @@ impl RouteRunner {
                     *completed = done;
                 }
             }
+            // 目标点被障碍物占了：本体停在原地反复报规划失败
+            // （`13378 无有效绕障轨迹，机器人离障碍物太近，等待中` 就是它）。
+            // 以前只能等段预算跑完再报一句「导航任务超时」，配了「跳过继续」的现场
+            // 就只能看着狗干等（见 [`waypoint_stall_reason`]）。
+            if !clock.is_paused()
+                && !task.is_terminal()
+                && let Some(stalled_for) = self.body_unmoved_for().await
+                && stalled_for >= WAYPOINT_STALL_WINDOW
+            {
+                // 本段内已到达的最后一个目标（段内 0 基）→ 原始下标；一个都没到就是段起点。
+                // ⚠ 有的固件（假本体也是）段首就把 `last_arrived_goal.index` 填成 0，
+                // 那会把「往 P2 走」报成 P3；这里再按本段的目标范围卡一下。
+                let absolute = task
+                    .detail_index
+                    .filter(|index| *index >= 0)
+                    .map(|index| absolute_start as i64 + index);
+                let seg_last = absolute_start.saturating_add(round_points.saturating_sub(1));
+                let target = stalled_target(absolute, absolute_start, total).min(seg_last);
+                let faults = self.client.recent_fault_codes(stalled_for).await;
+                if let Some(reason) = waypoint_stall_reason(target, total, stalled_for, &faults) {
+                    warn!(
+                        "导航段（第 {} 点起）判定航点 P{} 到不了: {reason}",
+                        absolute_start + 1,
+                        target + 1
+                    );
+                    return Err(reason);
+                }
+            }
             if task.is_terminal() {
                 let result = terminal_result(task);
                 let result = match result {
@@ -2379,11 +2504,7 @@ impl RouteRunner {
                 busy_waits += 1;
                 if busy_waits > BUSY_RETRIES {
                     return Ok(self
-                        .outcome(
-                            false,
-                            capability_busy_give_up("巡检任务", &error),
-                            total,
-                        )
+                        .outcome(false, capability_busy_give_up("巡检任务", &error), total)
                         .await);
                 }
                 warn!(
@@ -2673,6 +2794,25 @@ impl RouteRunner {
                     *completed = done;
                 }
             }
+            // 目标点被障碍物占了：本体停在原地反复报规划失败（`13377` / `13378` / `13446`）。
+            // 中途中点一样会卡，不能只在「只剩最后一个点」时才管（见 [`waypoint_stall_reason`]）
+            // ——现场配了「跳过继续」却一直干等，就是因为这里没有结论可上报。
+            // 暂停期间狗本来就不动，不判。
+            if !clock.is_paused()
+                && !task.is_terminal()
+                && let Some(stalled_for) = self.body_unmoved_for().await
+                && stalled_for >= WAYPOINT_STALL_WINDOW
+            {
+                let target = stalled_target(absolute, offset, total);
+                let faults = self.client.recent_fault_codes(stalled_for).await;
+                if let Some(reason) = waypoint_stall_reason(target, total, stalled_for, &faults) {
+                    warn!(
+                        "巡检任务 {task_id} 判定航点 P{} 到不了: {reason}",
+                        target + 1
+                    );
+                    return Err(reason);
+                }
+            }
             // 终点卡死：只剩最后一个航点没到，而本体在反复报「规划不出到目标的轨迹」。
             // 不能等 180 s/点 的总超时：那时现场已经对着「执行中」干等十几分钟了。
             if absolute.is_some() && total >= 2 && absolute == Some(total as i64 - 2) {
@@ -2790,6 +2930,28 @@ impl RouteRunner {
         let guard = state.lock().await;
         let value = if guard.body_status_fresh() {
             Some(guard.odometer)
+        } else {
+            None
+        };
+        drop(guard);
+        value
+    }
+
+    /// 本体「已经多久没动过」（1315 里程 / 速度刷新 `moved_at`，见 `RobotState::note_movement`）。
+    ///
+    /// 「前往某个航点却进不去」靠它：规划类故障 + **停在原地**才是「点到不了」，
+    /// 在绕路 / 一直在走不算（见 [`waypoint_stall_reason`]）。
+    ///
+    /// `None` = 不知道：没装状态源 / 1315 过期 / 上电后本体一次都没动过（`moved_at` 是
+    /// 拿第一帧做基准的）。一律**不判**，退回段预算与 [`final_point_stall_reason`] 的老行为。
+    ///
+    /// ⚠️ 不能只看 1315 `mile_data`：现场 `.246` 实测它恒为 0，`speed` 才是可靠的那个
+    /// （`RobotState::note_movement` 已经把两种信号合在 `moved_at` 里）。
+    async fn body_unmoved_for(&self) -> Option<Duration> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            guard.moved_for()
         } else {
             None
         };
@@ -3789,6 +3951,56 @@ mod tests {
         assert!(final_point_stall_reason(3, Some(2), window, &faults).is_none());
     }
 
+    /// 2026-12 现场：前往下一个航点一直刷 `13378 离障碍物太近，等待中`，
+    /// 5009 停在「前往 P3」——配了「跳过继续」的现场也得先等段预算跑完才有人管。
+    #[test]
+    fn a_blocked_mid_route_point_is_reported_before_the_segment_budget_expires() {
+        let stalled = WAYPOINT_STALL_WINDOW + Duration::from_secs(6);
+        let faults = [13378, 13378, 13378, 13378];
+        let reason = waypoint_stall_reason(2, 5, stalled, &faults).expect("中途中点卡住要判出来");
+        assert!(reason.contains("P3"), "文案要点名卡住的点: {reason}");
+        assert!(reason.contains("13378"), "文案要带码值: {reason}");
+        assert!(
+            reason.contains("跳过继续") && reason.contains("P4"),
+            "文案要写清策略会怎么处理: {reason}"
+        );
+        // 服务端靠这几个关键字分流：命中任何一个都会绕开航点策略（定位重试 / 不碰）
+        assert!(
+            !reason.contains("定位")
+                && !reason.contains("低电")
+                && !reason.contains("急停")
+                && !reason.contains("离线"),
+            "不能把「目标点被占」写成定位 / 电量 / 急停类失败: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_mid_route_stall_needs_a_next_point_time_and_planning_faults() {
+        let window = WAYPOINT_STALL_WINDOW;
+        let faults = [13377, 13378, 13446];
+        // 刚好到窗口就判（不用再多等）
+        assert!(waypoint_stall_reason(2, 5, window, &faults).is_some());
+        // 时间没到 / 故障不够 / 只有定位类 / 规划类之外的码
+        assert!(waypoint_stall_reason(2, 5, window - Duration::from_secs(1), &faults).is_none());
+        assert!(waypoint_stall_reason(2, 5, window, &[13378, 13378]).is_none());
+        assert!(waypoint_stall_reason(2, 5, window, &[13120, 13136, 13381]).is_none());
+        assert!(waypoint_stall_reason(2, 5, window, &[12672, 13504, 12608]).is_none());
+        // 最后一个点归终点那条（停车位文案），单点航线没有「下一个点」
+        assert!(waypoint_stall_reason(4, 5, window, &faults).is_none());
+        assert!(waypoint_stall_reason(0, 1, window, &faults).is_none());
+    }
+
+    /// 「卡住的是哪个点」= 最近到过的点 + 1；一个点都没到就是本轮起点
+    /// （断点续跑不能算成 P1，否则 P4 会被报成 P1）。
+    #[test]
+    fn the_stalled_target_is_the_point_we_are_heading_to() {
+        assert_eq!(stalled_target(Some(1), 0, 5), 2);
+        assert_eq!(stalled_target(None, 3, 5), 3);
+        assert_eq!(stalled_target(Some(-1), 3, 5), 3);
+        // 全部到过（返程 / 收尾）不会算出越界下标
+        assert_eq!(stalled_target(Some(9), 0, 5), 4);
+    }
+
     /// 短航线不能因为几何估算变宽容：下界仍是 `180 s/点`（老行为）
     #[test]
     fn patrol_timeout_keeps_the_per_point_floor() {
@@ -4123,6 +4335,56 @@ mod tests {
         assert!(
             !error.contains("导航任务超时"),
             "已经能判定「没动」了，不许再报成「超时」: {error}"
+        );
+    }
+
+    /// 目标点被障碍物占了：本体停在原地反复报 `13378 离障碍物太近，等待中`。
+    ///
+    /// 现场 2026-12（用户反馈）：狗在去下一个航点的路上一路刷这条（级别1），5009 停在
+    /// 「前往 P{n}」，既不终态也不报错；配了「跳过继续」的计划也只能等到段预算跑完才
+    /// 轮到平台处理。现在客户端当场给结论并**点名卡住的点**，平台的航点异常策略
+    /// （`跳过继续` / `重试 N 次`）随即接管（重派载荷带 `startIndex`）。
+    #[tokio::test]
+    async fn a_blocked_waypoint_fails_fast_with_the_point_name() {
+        let (host, _events) = crate::body::mock_body::start_blocked_navigation(
+            0,
+            Duration::from_millis(100),
+            vec![],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+        // 本体在旁边每 5s 重推一条（`4021`），这里直接把最近几条塞进故障日志
+        for _ in 0..3 {
+            client.note_fault(13378).await;
+        }
+        let runner = RouteRunner::new(client);
+        runner.set_mode(DispatchMode::Navigation).await;
+        // `ctrl_source=3`（本体自己在跑任务）：起步看门狗不插手，只验「规划不出来」这一条
+        let state = robot_state_with(3, 12.4).await;
+        {
+            let mut guard = state.lock().await;
+            // 上一次动是两分钟前 → 已经停够 `WAYPOINT_STALL_WINDOW`
+            guard.moved_at =
+                Some(std::time::Instant::now() - WAYPOINT_STALL_WINDOW - Duration::from_secs(30));
+        }
+        runner.set_state(state).await;
+
+        let plan = plan("原地待命");
+        // 5 个点的路线，这一段从 P2（下标 1）起、目标是 P2：卡住的就是 P2
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(20),
+            runner.run_navigation_segment(&plan, Some(&point("A", 0.0)), &[point("C", 20.0)], 1, 5),
+        )
+        .await
+        .expect("停在原地 + 反复规划失败应当当场给结论，而不是等段预算");
+        let reason = outcome.expect_err("这一段本来就到不了，必须报失败");
+        assert!(reason.contains("P2 进不去"), "文案要点名卡住的点: {reason}");
+        assert!(reason.contains("13378"), "文案要带本体码值: {reason}");
+        assert!(
+            reason.contains("跳过继续"),
+            "要告诉现场平台的异常策略会怎么处理: {reason}"
         );
     }
 

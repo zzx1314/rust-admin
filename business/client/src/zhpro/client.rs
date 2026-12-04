@@ -547,7 +547,9 @@ impl ZhProClient {
     /// 记一条本体故障码（`4021` 的 `code`）。
     ///
     /// 航线执行引擎靠它区分「跑得慢」与「规划器根本进不去」，见
-    /// `route.rs::final_point_stall_reason`。只留码值，不留全文：
+    /// `route.rs::final_point_stall_reason`（只剩最后一个点）与
+    /// `route.rs::waypoint_stall_reason`（中途点，含 `13378 离障碍物太近`）。
+    /// 只留码值，不留全文：
     /// 平台侧的告警/工单由 `report.rs` 负责，这里纯粹是本地判定用。
     pub async fn note_fault(&self, code: i64) {
         let now = Instant::now();

@@ -935,6 +935,14 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 <0.5 m 在 `task_events` 留痕；客户端在「只剩最后一个点 + 150 s 内 3 次规划类故障」时提前
 报「终点进不去」并给出改法（`route.rs::final_point_stall_reason`，故障码来自 4021 的本地
 日志 `ZhProClient::recent_fault_codes`），不再干等 `180 s/点` 的总超时。
+**中途点进不去也一样要当场给结论**（`route.rs::waypoint_stall_reason`）：本体停在原地
+≥90 s 且期间 ≥3 次规划类故障（`13377` / **`13378` 离障碍物太近，等待中** / `13440` /
+`13446`）就报「航点 P{n} 进不去」——现场 2026-12 就是前往下一个航点时一直刷
+`code=13378, 级别=1`，配了「跳过继续」也只能干等段预算跑完。客户端**只给结论、不自己
+跳点**：`onFail` 的消费方是平台（`business/server/src/domain/waypoint.rs`），收到「异常」
+后按断点 + 策略重派（`startIndex`）。文案里不能出现「定位 / 低电 / 急停」这类词，否则会
+被 `is_localization_failure` / `is_untouchable_failure` 分流掉、绕开航点策略。
+判据用 `RouteRunner::body_unmoved_for`（1315 里程 + `speed`，`mile_data` 恒 0 也能判）。
 厂商文档里**没有**巡检（kind=4）的到点容差（`goal_tolerance` 只在 `kind=2` 有，`4024`
 路径点只有 `type/tasks`），所以「差 0.3 m 就收尾」做不到——长期解是向厂商要巡检容差，
 停车点与巡检点解耦的设计见 `business/docs/waypoint-clearance.md`。
