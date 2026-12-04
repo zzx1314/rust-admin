@@ -30,6 +30,8 @@ const props = withDefaults(
 
 /** 局部规划路径：只做排障（它每个控制周期都重画，常显是一团抖动的毛刺） */
 const showLocalPath = ref(false);
+/** 计划直连航段：本体已上报规划路径时默认不画（两条线叠在一起分不清），要对照才勾上 */
+const showPlanLegs = ref(false);
 
 /** 本体规划路径的点数（两个图层分开算，给运维一个「到底有没有收到」的判据） */
 const planPoints = computed(() => props.path?.global.points.length ?? 0);
@@ -129,6 +131,7 @@ const pathNote = computed(() => {
           :progress="task?.progress ?? 0"
           :path="path"
           :show-local-path="showLocalPath"
+          :show-plan-legs="showPlanLegs"
         />
       </div>
     </div>
@@ -160,6 +163,13 @@ const pathNote = computed(() => {
       >
         <AppIcon name="route" />规划 {{ planPoints ? `${planPoints} 点` : "未上报" }}
       </span>
+      <label
+        class="tlmon-chip tlmon-toggle"
+        title="计划的航点直连（相邻航点之间的直线）：本体上报了规划路径时默认不画，勾上才两条一起看"
+      >
+        <input v-model="showPlanLegs" type="checkbox" />
+        计划直连
+      </label>
       <label
         class="tlmon-chip tlmon-toggle"
         title="局部规划路径只覆盖狗前面几米、每帧都在重画：只在排查「它为什么不走」时打开"

@@ -17,7 +17,8 @@ import AppIcon from "./AppIcon.vue";
  *
  * 用「路线地图版本」的米制坐标系把三样东西画在同一张图上：
  * 1. ROS 栅格底图（有地图包时）；
- * 2. 路线航点 / 航段（已走过 = 绿色实线，待执行 = 蓝色虚线）；
+ * 2. 路线航点 / 航段（已走过 = 绿色实线，待执行 = 蓝色虚线；本体上报了规划路径时
+ *    直连航段默认不画 —— 那是计划的连线，不是狗实际走的路，见 `showPlanLegs`）；
  * 3. **本体自己规划的路径**（`1405` 局部 / `1407` 全局）：我们下发的航点只是计划，
  *    狗实际绕开墙 / 走廊障碍怎么走，只有它的规划器知道；全局常显（靛蓝细实线），
  *    局部只在「显示局部路径（调试）」打开时画（它每帧都在重算，常显是一团毛刺）；
@@ -46,6 +47,14 @@ const props = withDefaults(
     path?: BodyPath | null;
     /** 是否叠加局部规划路径（排障用，默认关：它每帧都在重画） */
     showLocalPath?: boolean;
+    /**
+     * 是否叠加「计划直连」航段（相邻航点之间的直线）。
+     *
+     * 默认关：本体上报了全局规划路径时，那条线才是狗实际怎么走，计划的直线只是
+     * 下发的目标点连线，两条叠在一起既看不清、也容易被读成「狗要走直线」。
+     * 本体没上报规划路径时**不受这个开关影响**（否则地图上只剩几个孤立航点）。
+     */
+    showPlanLegs?: boolean;
   }>(),
   {
     device: null,
@@ -55,7 +64,8 @@ const props = withDefaults(
     progress: 0,
     label: "",
     path: null,
-    showLocalPath: false
+    showLocalPath: false,
+    showPlanLegs: false
   }
 );
 
@@ -158,6 +168,15 @@ function polylineOf(track?: BodyPathTrack | null): string {
 const globalPlan = computed(() => polylineOf(props.path?.global));
 /** 局部规划路径（排障时打开） */
 const localPlan = computed(() => (props.showLocalPath ? polylineOf(props.path?.local) : ""));
+
+/**
+ * 计划直连航段（航点 → 航点直线）要不要画。
+ *
+ * 默认「有本体规划路径就不画」：全局规划才是它打算怎么走，两条线叠在地图上时
+ * 运维分不清哪条是真的。勾上「计划直连」才两条都画；本体没上报规划路径时
+ * 必须画（那是唯一能说明任务去哪的线）。
+ */
+const planLegs = computed(() => props.showPlanLegs || !globalPlan.value);
 
 /** 本体规划路径给的坐标系不是地图：那一条画不了，得说清楚原因 */
 const foreignFrame = computed(() => {
@@ -547,49 +566,53 @@ const note = computed(() => {
           </polyline>
         </g>
 
-        <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线 -->
+        <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线。
+             `planLegs` = 假时（本体已上报规划路径、且没勾「计划直连」）整组直连航段
+             连箭头一起不画，只留航点圆点 —— 规划路径才是狗实际怎么走。 -->
         <g v-if="points.length">
-          <template v-for="(point, index) in points" :key="`leg-${index}`">
+          <template v-if="planLegs">
+            <template v-for="(point, index) in points" :key="`leg-${index}`">
+              <line
+                v-if="points[index + 1]"
+                :x1="point.cx"
+                :y1="point.cy"
+                :x2="points[index + 1].cx"
+                :y2="points[index + 1].cy"
+                :stroke="legDone(index) ? '#10b981' : '#0284c7'"
+                :stroke-width="legDone(index) ? 3.4 : 3"
+                :stroke-dasharray="legDone(index) ? '' : '9 7'"
+                :opacity="legDone(index) ? 0.95 : 0.85"
+                vector-effect="non-scaling-stroke"
+              />
+            </template>
+
+            <!-- 航段方向箭头：按**屏幕尺寸**画（缩放组里的 `<marker>` 会跟着放大 8 倍），
+                 位置固定在该段中点，已走过 / 太短的段不画（否则箭头盖住航点） -->
+            <path
+              v-for="(arrow, index) in legArrows"
+              :key="`arrow-${index}`"
+              d="M-4.2 -4 L1.8 0 L-4.2 4"
+              fill="none"
+              stroke="#0284c7"
+              :stroke-width="mark.legArrowStroke"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              opacity=".8"
+              :transform="`translate(${arrow.x},${arrow.y}) rotate(${arrow.angle}) scale(${markerScale * mark.legArrowScale})`"
+            />
             <line
-              v-if="points[index + 1]"
-              :x1="point.cx"
-              :y1="point.cy"
-              :x2="points[index + 1].cx"
-              :y2="points[index + 1].cy"
-              :stroke="legDone(index) ? '#10b981' : '#0284c7'"
-              :stroke-width="legDone(index) ? 3.4 : 3"
-              :stroke-dasharray="legDone(index) ? '' : '9 7'"
-              :opacity="legDone(index) ? 0.95 : 0.85"
+              v-if="loopClosed"
+              :x1="points[points.length - 1].cx"
+              :y1="points[points.length - 1].cy"
+              :x2="points[0].cx"
+              :y2="points[0].cy"
+              :stroke="doneCount >= points.length ? '#10b981' : '#94a3b8'"
+              stroke-width="2.4"
+              stroke-dasharray="4 7"
               vector-effect="non-scaling-stroke"
+              opacity=".85"
             />
           </template>
-
-          <!-- 航段方向箭头：按**屏幕尺寸**画（缩放组里的 `<marker>` 会跟着放大 8 倍），
-               位置固定在该段中点，已走过 / 太短的段不画（否则箭头盖住航点） -->
-          <path
-            v-for="(arrow, index) in legArrows"
-            :key="`arrow-${index}`"
-            d="M-4.2 -4 L1.8 0 L-4.2 4"
-            fill="none"
-            stroke="#0284c7"
-            :stroke-width="mark.legArrowStroke"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            opacity=".8"
-            :transform="`translate(${arrow.x},${arrow.y}) rotate(${arrow.angle}) scale(${markerScale * mark.legArrowScale})`"
-          />
-          <line
-            v-if="loopClosed"
-            :x1="points[points.length - 1].cx"
-            :y1="points[points.length - 1].cy"
-            :x2="points[0].cx"
-            :y2="points[0].cy"
-            :stroke="doneCount >= points.length ? '#10b981' : '#94a3b8'"
-            stroke-width="2.4"
-            stroke-dasharray="4 7"
-            vector-effect="non-scaling-stroke"
-            opacity=".85"
-          />
 
           <!-- 航点标记：与路线编辑器（`views/routes/index.vue`）同一套口径 ——
                半径按**屏幕像素**取值（外层 `scale(markerScale)` 反向缩放），
@@ -712,8 +735,8 @@ const note = computed(() => {
     </div>
 
     <div class="tlm-legend">
-      <span><i style="background: #10b981" />已走过</span>
-      <span><i style="background: #0284c7" />待执行</span>
+      <span v-if="planLegs"><i style="background: #10b981" />已走过</span>
+      <span v-if="planLegs"><i style="background: #0284c7" />待执行</span>
       <span><i style="background: #f59e0b" />下一目标</span>
       <span v-if="globalPlan"><i style="background: #6366f1; height: 3px" />本体规划</span>
       <span v-if="localPlan"><i style="background: #a855f7; height: 3px" />局部规划</span>
