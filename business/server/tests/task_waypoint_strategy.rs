@@ -307,11 +307,13 @@ async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
 }
 
 /// (task_status, resume_index, waypoint_round_start, waypoint_retry_point,
-///  waypoint_retry_count, skipped_waypoints)
-async fn task_row(state: &AppState) -> (String, Option<i64>, i64, Option<i64>, i64, i64) {
+///  waypoint_retry_count, skipped_waypoints, skipped_waypoint_indexes)
+async fn task_row(
+    state: &AppState,
+) -> (String, Option<i64>, i64, Option<i64>, i64, i64, Option<String>) {
     sqlx::query_as(
         "SELECT task_status, resume_index, waypoint_round_start, waypoint_retry_point,
-                waypoint_retry_count, skipped_waypoints
+                waypoint_retry_count, skipped_waypoints, skipped_waypoint_indexes
            FROM tasks WHERE task_code = ?1",
     )
     .bind(TASK_CODE)
@@ -373,7 +375,8 @@ async fn skip_moves_on_and_retry_stops_after_its_budget() {
         }),
     )
     .await;
-    let (status, resume, round_start, _, retry_count, skipped) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, skipped, skipped_idx) =
+        task_row(&state).await;
     assert_eq!(status, "异常");
     assert_eq!(resume, Some(2), "跳过 P2 后断点落在 P3（0 基下标 2）");
     assert_eq!(round_start, 2, "本轮起点跟着前进，否则跳过会原地打转");
@@ -381,6 +384,11 @@ async fn skip_moves_on_and_retry_stops_after_its_budget() {
     assert_eq!(
         skipped, 1,
         "跳过要记账：卡片 / 列表靠它显示「跳过 N 个航点」"
+    );
+    assert_eq!(
+        skipped_idx.as_deref(),
+        Some("1"),
+        "还要记下跳掉的是哪个点（0 基：P2 = 1），地图 / 详情靠它标出来"
     );
 
     let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
@@ -427,7 +435,7 @@ async fn skip_moves_on_and_retry_stops_after_its_budget() {
             json!(2),
             "第 {attempt} 次重试要从同一个点（P3）重跑：{frame}"
         );
-        let (status, resume, _, retry_point, retry_count, _) = task_row(&state).await;
+        let (status, resume, _, retry_point, retry_count, _, _) = task_row(&state).await;
         assert_eq!(status, "执行中");
         assert_eq!(resume, Some(2));
         assert_eq!(retry_point, Some(2));
@@ -662,7 +670,7 @@ async fn failure_while_heading_to_the_first_waypoint_still_honours_the_policy() 
         json!(1),
         "跳过 P1，从 P2（下标 1）继续：{frame}"
     );
-    let (status, resume, round_start, _, retry_count, _) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, _, _) = task_row(&state).await;
     assert_eq!(status, "执行中");
     assert_eq!(resume, Some(1));
     assert_eq!(round_start, 1, "本轮起点跟着前进，否则跳过会原地打转");
@@ -719,7 +727,7 @@ async fn capability_busy_before_moving_never_skips_the_first_waypoint() {
             .is_none(),
         "能力忙不是这个航点的错：不许按「跳过继续」重派（那会把 P1 整点作业跳掉）"
     );
-    let (status, resume, round_start, _, retry_count, _) = task_row(&state).await;
+    let (status, resume, round_start, _, retry_count, _, _) = task_row(&state).await;
     assert_eq!(status, "异常", "留给现场/下一轮处理，不能被平台自己跑起来");
     assert_eq!(resume, None, "断点不能被改写成「从 P2 继续」");
     assert_eq!(round_start, 0, "本轮起点还是 P1");
@@ -912,13 +920,16 @@ async fn skipped_waypoints_stay_visible_after_completion_and_reset_next_round() 
         }),
     )
     .await;
-    let (status, _, _, _, _, skipped) = task_row(&state).await;
+    let (status, _, _, _, _, skipped, skipped_idx) = task_row(&state).await;
     assert_eq!(status, "已完成");
     assert_eq!(skipped, 1, "「已完成」不许清零：这一轮确实有 1 个点没做");
+    assert_eq!(skipped_idx.as_deref(), Some("1"), "完成了也要留得住是哪个点");
     let note = latest_event_title(&state, id, "%已完成（跳过%").await;
     assert!(
         note.as_deref()
-            .is_some_and(|text| text.contains("AI 识别") && text.contains("补跑")),
+            .is_some_and(|text| text.contains("第 2 个航点")
+            && text.contains("AI 识别")
+            && text.contains("补跑")),
         "时间线要写清「跑完了但有作业没做」以及怎么补：{note:?}"
     );
 

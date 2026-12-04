@@ -553,15 +553,18 @@ pub(crate) async fn handle_task_progress(
         if status == crate::core::status::DONE
             && previous_status.as_deref() != Some(crate::core::status::DONE)
         {
-            let skipped: i64 =
-                sqlx::query_scalar("SELECT skipped_waypoints FROM tasks WHERE task_code = ?1")
-                    .bind(&payload.task_code)
-                    .fetch_optional(db)
-                    .await
-                    .ok()
-                    .flatten()
-                    .unwrap_or(0);
+            let (skipped, indexes): (i64, Option<String>) = sqlx::query_as(
+                "SELECT skipped_waypoints, skipped_waypoint_indexes
+                   FROM tasks WHERE task_code = ?1",
+            )
+            .bind(&payload.task_code)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((0, None));
             if skipped > 0 {
+                let points = crate::domain::models::skip_index_labels(indexes.as_deref());
                 sqlx::query(
                     "INSERT INTO task_events (event_type, title, description, device_id, task_id,
                         actor, created_at)
@@ -573,7 +576,7 @@ pub(crate) async fn handle_task_progress(
                     payload.task_code
                 ))
                 .bind(format!(
-                    "这一轮按航点异常策略「跳过继续」跳过了 {skipped} 个航点：这些点的作业（AI 识别 / 播报 / 测温 / 拍照 / 录像）没有执行，其余航点正常跑完。要补跑就重新下发（或「从断点继续」）；如果那个点本身没问题（当时只是被临时挡住），建议把它的异常策略改成「重试 N 次」"
+                    "这一轮按航点异常策略「跳过继续」跳过了 {skipped} 个航点{points}：                     这些点的作业（AI 识别 / 播报 / 测温 / 拍照 / 录像）没有执行，其余航点正常跑完。                     任务详情的实时地图上它们标成「已跳过」。要补跑就重新下发（或「从断点继续」）；                     如果那个点本身没问题（当时只是被临时挡住），建议把它的异常策略改成「重试 N 次」"
                 ))
                 .bind(device_id)
                 .bind(&payload.task_code)
@@ -1069,13 +1072,20 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
             let claimed = sqlx::query(
                 "UPDATE tasks SET resume_index = ?1, waypoint_round_start = ?1,
                     waypoint_retry_point = NULL, waypoint_retry_count = 0,
-                    skipped_waypoints = skipped_waypoints + 1, updated_at = ?2
+                    skipped_waypoints = skipped_waypoints + 1,
+                    -- 跳掉的是**哪个**点：地图 / 详情要能把它标出来（迁移 046）
+                    skipped_waypoint_indexes = CASE
+                        WHEN skipped_waypoint_indexes IS NULL
+                          OR skipped_waypoint_indexes = '' THEN ?5
+                        ELSE skipped_waypoint_indexes || ',' || ?5 END,
+                    updated_at = ?2
                   WHERE id = ?3 AND task_status = '异常' AND waypoint_round_start = ?4",
             )
             .bind(next)
             .bind(now())
             .bind(row.id)
             .bind(row.waypoint_round_start)
+            .bind(target.to_string())
             .execute(&state.db)
             .await
             .map(|result| result.rows_affected() > 0)

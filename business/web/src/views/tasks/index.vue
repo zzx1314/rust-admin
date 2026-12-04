@@ -1060,6 +1060,24 @@ const detailRoute = computed(() => {
   return routes.value.find(route => route.id === routeId) ?? null;
 });
 
+/**
+ * 本轮被跳过的航点（人看的那句话）：`P2 新航点2、P5`。
+ *
+ * 下标是 0 基（= `routeData.points` 下标）：路线上找不到（路线改过 / 临时路径）时退回
+ * 「第 N 个航点」，别显示成空白。
+ */
+function skippedLabels(task: Task): string {
+  const indexes = task.skippedWaypointIndexes ?? [];
+  if (!indexes.length) return "";
+  const data = detailRoute.value ? parseRouteData(detailRoute.value.routeData) : null;
+  return indexes
+    .map(index => {
+      const point = data?.points[index];
+      return point?.name ? `P${index + 1} ${point.name}` : `第 ${index + 1} 个航点`;
+    })
+    .join("、");
+}
+
 /** 任务对应的执行设备（实时位置 / 电量 / 定位状态），来自设备列表轮询 */
 function deviceOf(task: Task | null): Device | null {
   if (!task?.deviceId) return null;
@@ -1973,9 +1991,15 @@ onBeforeUnmount(() => {
               本次执行已结束，但有 {{ detailTask.skippedWaypoints }} 个航点按异常策略被跳过
             </b>
             <b v-else>本轮已跳过 {{ detailTask.skippedWaypoints }} 个航点</b>
+            <div v-if="skippedLabels(detailTask)" style="margin-top: 3px">
+              <b>跳过：</b><span class="mono">{{ skippedLabels(detailTask) }}</span>
+              <span class="muted" style="margin-left: 6px">
+                （实时地图上是红圈加斜杠，图例「已跳过」）
+              </span>
+            </div>
             <div class="muted" style="line-height: 1.7; margin-top: 2px">
               跳过的航点里，AI 识别 / 播报 / 测温 / 拍照 / 录像这些作业<b>没有执行</b>，
-              其余航点正常跑完。是哪几个点看下方「执行记录」里的「航点异常·已跳过」。
+              其余航点正常跑完。逐条记录看下方「执行记录」里的「航点异常·已跳过」。
               要补跑就重新下发（或「从断点继续」）；如果那个点本身没问题（当时只是被临时
               挡住 / 有人经过），建议把它在路线里的异常策略从「跳过继续」改成「重试 N 次」。
             </div>

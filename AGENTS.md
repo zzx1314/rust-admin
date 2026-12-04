@@ -748,6 +748,15 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 黄色提示条（`.skip-banner`）都读它；③ 只有**新一轮**（`push_task_dispatch` 里 `startIndex = 0`、
 人工下发、拖回待执行）清零——自动重派带着 `resume_index`，不能顺手抹掉。不做成新状态
 （「部分完成」）：执行状态是前端契约 + 调度判据，而「跳过了几个」是这一轮的结果明细。
+**「是哪几个点」也要存**（迁移 046 `tasks.skipped_waypoint_indexes`，0 基 = `routeData.points`
+下标，库里 CSV、对外 `Vec<i64>`）：只有数量时现场问「地图上能看到没执行的航点吗」是答不了的，
+而且进度按比例算（`TaskLiveMap::doneCount`）会把跳过的点画成和正常完成一样的绿点。现在
+任务详情横幅列出 `P2 新航点2、P5`，**实时地图**把它们画成红圈 + 斜杠 + 图例「已跳过（作业未执行）」
+（`TaskLiveMap` 的 `skippedIndexes` prop，由 `TaskLiveMonitor` 从 `task.skippedWaypointIndexes` 透传；
+起点被跳过的航段也不再画「待执行」箭头）；完成事件文案同样带「（第 2、5 个航点）」。
+生命周期与 `skipped_waypoints` **完全一致**（同一个 CAS 写、同一批地方清空）。
+回归 `domain::models::tests::skipped_point_indexes_are_parsed_leniently` /
+`skipped_point_labels_are_one_based`、`task_waypoint_strategy::skipped_waypoints_stay_visible_after_completion_and_reset_next_round`。
 回归 `task_waypoint_strategy::skipped_waypoints_stay_visible_after_completion_and_reset_next_round`。
 ⚠️ **「没有断点」不等于「在返程」**（2026-11-29 `TK-1129-23` 现场：P1 配了「跳过继续」，
 狗在**去 P1 的路上**报 `[step AwaitArrival] navigation aborted`，任务停在异常、后面的点全不跑）：

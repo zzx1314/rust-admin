@@ -260,6 +260,11 @@ pub struct Task {
     /// 的作业没做」。任务「已完成」**不清零**——「跑完了但有 2 个点没做」正是现场最
     /// 容易误解的那句话，卡片 / 列表 / 详情都靠它说话；人工下发或拖回待执行才清零。
     pub skipped_waypoints: i64,
+    /// 本轮被跳过的航点下标（0 基，`routeData.points` 下标；迁移 046）。
+    ///
+    /// 数量（`skipped_waypoints`）只能提示「少了作业」，要对到地图上 / 说出是哪几个点，
+    /// 必须知道下标。库里存逗号分隔的 TEXT（只追加 / 整列清空），对外是数组。
+    pub skipped_waypoint_indexes: Vec<i64>,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -303,6 +308,34 @@ pub struct Task {
     pub created_by: Option<i64>,
 }
 
+/// `"1,4"` → `[1, 4]`：跳过的航点下标（脏值 / 空值一律忽略，不让一条坏数据把任务接口打挂）。
+fn parse_index_list(raw: Option<&str>) -> Vec<i64> {
+    let Some(raw) = raw else {
+        return Vec::new();
+    };
+    let mut list: Vec<i64> = raw
+        .split(',')
+        .filter_map(|item| item.trim().parse::<i64>().ok())
+        .filter(|index| *index >= 0)
+        .collect();
+    list.sort_unstable();
+    list.dedup();
+    list
+}
+
+/// 跳过的航点下标 → 事件文案用的「第 2、5 个航点」；没有 / 坏值给空串。
+pub fn skip_index_labels(raw: Option<&str>) -> String {
+    let list = parse_index_list(raw);
+    if list.is_empty() {
+        return String::new();
+    }
+    let text: Vec<String> = list
+        .iter()
+        .map(|index| (index + 1).to_string())
+        .collect();
+    format!("（第 {} 个航点）", text.join("、"))
+}
+
 /// `tasks` 的**持久化投影**：`TASK_SELECT`（任务行 + 设备/园区/区域/路线名称）1:1 对应。
 ///
 /// 为什么和 [`Task`] 分开：
@@ -337,6 +370,7 @@ pub struct TaskRow {
     pub auto_retry_count: i64,
     pub auto_retry_at: Option<String>,
     pub skipped_waypoints: i64,
+    pub skipped_waypoint_indexes: Option<String>,
     pub level: Option<String>,
     pub device_id: Option<i64>,
     pub device_code: Option<String>,
@@ -392,6 +426,7 @@ impl From<TaskRow> for Task {
             auto_retry_count: row.auto_retry_count,
             auto_retry_at: row.auto_retry_at,
             skipped_waypoints: row.skipped_waypoints,
+            skipped_waypoint_indexes: parse_index_list(row.skipped_waypoint_indexes.as_deref()),
             level: row.level,
             device_id: row.device_id,
             device_code: row.device_code,
@@ -1251,4 +1286,25 @@ pub struct WorkOrderQuery {
     pub page: Option<i64>,
     /// 每页条数。缺省 20，上限 200（见 `handlers::workorders::MAX_PAGE_SIZE`）
     pub page_size: Option<i64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_index_list, skip_index_labels};
+
+    #[test]
+    fn skipped_point_indexes_are_parsed_leniently() {
+        assert_eq!(parse_index_list(Some("1,4")), vec![1, 4]);
+        // 排序 + 去重 + 忽略坏值（手工改库 / 老数据不该把任务接口打挂）
+        assert_eq!(parse_index_list(Some(" 4 , 1,1,x,-2,")), vec![1, 4]);
+        assert!(parse_index_list(Some("")).is_empty());
+        assert!(parse_index_list(None).is_empty());
+    }
+
+    #[test]
+    fn skipped_point_labels_are_one_based() {
+        assert_eq!(skip_index_labels(Some("1")), "（第 2 个航点）");
+        assert_eq!(skip_index_labels(Some("1,4")), "（第 2、5 个航点）");
+        assert_eq!(skip_index_labels(None), "");
+    }
 }

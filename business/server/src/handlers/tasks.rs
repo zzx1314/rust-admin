@@ -19,7 +19,7 @@ pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_typ
     t.locate_retries, t.locate_timeout_secs, t.locate_retry_count,
     t.waypoint_round_start, t.waypoint_retry_point, t.waypoint_retry_count,
     t.fail_streak, t.fail_streak_started_at, t.auto_retry_count, t.auto_retry_at,
-    t.skipped_waypoints,
+    t.skipped_waypoints, t.skipped_waypoint_indexes,
     t.level, t.device_id, d.device_id AS device_code, t.park_id, p.park_name, t.zone_id,
     z.zone_name, t.route_id, r.route_code, r.route_name, t.plan_start, t.plan_end,
     t.schedule_days, t.last_dispatched_on, t.publish_status, t.published_at,
@@ -570,6 +570,8 @@ pub(crate) async fn push_task_dispatch(
             -- 否则「跳过之后紧接着重派」这一步就把刚记下的徽章抹掉了。
             skipped_waypoints = CASE WHEN COALESCE(resume_index, 0) = 0 THEN 0
                                      ELSE skipped_waypoints END,
+            skipped_waypoint_indexes = CASE WHEN COALESCE(resume_index, 0) = 0 THEN NULL
+                                           ELSE skipped_waypoint_indexes END,
             updated_at = ?1
          WHERE id = ?2",
     )
@@ -810,7 +812,7 @@ pub async fn dispatch_task(
         "UPDATE tasks SET resume_index = ?1, locate_retry_count = 0,
             waypoint_retry_point = NULL, waypoint_retry_count = 0,
             auto_retry_count = 0, auto_retry_at = NULL,
-            skipped_waypoints = 0, updated_at = ?2
+            skipped_waypoints = 0, skipped_waypoint_indexes = NULL, updated_at = ?2
          WHERE id = ?3",
     )
     .bind(start)
@@ -1279,7 +1281,7 @@ pub async fn update_task_status(
             "UPDATE tasks SET resume_index = NULL, locate_retry_count = 0,
                 waypoint_retry_point = NULL, waypoint_retry_count = 0,
                 auto_retry_count = 0, auto_retry_at = NULL,
-                skipped_waypoints = 0
+                skipped_waypoints = 0, skipped_waypoint_indexes = NULL
              WHERE id = ?1",
         )
         .bind(id)
@@ -1304,7 +1306,7 @@ pub async fn update_task_status(
             "UPDATE tasks SET task_status = ?1, progress = ?2, resume_index = NULL,
                 locate_retry_count = 0, waypoint_retry_point = NULL, waypoint_retry_count = 0,
                 auto_retry_count = 0, auto_retry_at = NULL, skipped_waypoints = 0,
-                updated_at = ?3
+                skipped_waypoint_indexes = NULL, updated_at = ?3
              WHERE id = ?4",
         )
         .bind(&payload.task_status)

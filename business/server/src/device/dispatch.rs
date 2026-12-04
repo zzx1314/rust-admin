@@ -598,6 +598,7 @@ mod tests {
             fail_streak_started_at: None,
             auto_retry_count: 0,
             skipped_waypoints: 0,
+            skipped_waypoint_indexes: Vec::new(),
             auto_retry_at: None,
             level: None,
             device_id: None,

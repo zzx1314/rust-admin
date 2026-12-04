@@ -132,6 +132,7 @@ const pathNote = computed(() => {
           :path="path"
           :show-local-path="showLocalPath"
           :show-plan-legs="showPlanLegs"
+          :skipped-indexes="task?.skippedWaypointIndexes ?? []"
         />
       </div>
     </div>

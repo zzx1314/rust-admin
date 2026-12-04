@@ -55,6 +55,14 @@ const props = withDefaults(
      * 本体没上报规划路径时**不受这个开关影响**（否则地图上只剩几个孤立航点）。
      */
     showPlanLegs?: boolean;
+    /**
+     * 本轮按异常策略「跳过继续」跳过的航点下标（0 基，= `routeData.points` 下标）。
+     *
+     * 这些点**作业没做**：进度按比例算（`doneCount`）会把它当成「已走过」，地图上
+     * 和正常完成的点一样是绿的。现场 2026-12-04 的问法是「地图上能看到没有执行的
+     * 航点吗」——所以单独标出来（红圈 + 斜杠 + 图例），别让人对着绿点以为做了。
+     */
+    skippedIndexes?: number[];
   }>(),
   {
     device: null,
@@ -65,7 +73,8 @@ const props = withDefaults(
     label: "",
     path: null,
     showLocalPath: false,
-    showPlanLegs: false
+    showPlanLegs: false,
+    skippedIndexes: () => []
   }
 );
 
@@ -81,6 +90,9 @@ const points = computed(() => {
     return { index, name: point.name, cx: x, cy: y };
   });
 });
+
+/** 本轮被跳过的航点（0 基下标）：作业没做，不能和「已走过」一个颜色 */
+const skippedSet = computed(() => new Set(props.skippedIndexes ?? []));
 
 const loopClosed = computed(() => {
   const data = parseRouteData(props.route?.routeData);
@@ -116,6 +128,8 @@ const legArrows = computed(() => {
   const arrows: { x: number; y: number; angle: number }[] = [];
   for (let index = 0; index < list.length - 1; index += 1) {
     if (legDone(index)) continue;
+    // 起点被跳过 = 狗没从这个点继续走，别给这一段画「待执行」箭头
+    if (skippedSet.value.has(index)) continue;
     const from = list[index];
     const to = list[index + 1];
     const dx = to.cx - from.cx;
@@ -622,7 +636,10 @@ const note = computed(() => {
             :key="`wp-${point.index}`"
             :transform="`translate(${point.cx},${point.cy}) scale(${markerScale})`"
           >
-            <title>P{{ point.index + 1 }} {{ point.name }}</title>
+            <title>
+              P{{ point.index + 1 }} {{ point.name
+              }}{{ skippedSet.has(point.index) ? "（本轮跳过：作业未执行）" : "" }}
+            </title>
             <circle
               v-if="point.index === nextIndex"
               :r="mark.wpRing"
@@ -633,26 +650,49 @@ const note = computed(() => {
               class="tlm-next"
             />
             <circle
+              v-if="skippedSet.has(point.index)"
+              :r="mark.wpRing"
+              fill="none"
+              stroke="#ef4444"
+              stroke-width="1.4"
+              :stroke-dasharray="`${mark.wp * 0.34} ${mark.wp * 0.26}`"
+            />
+            <circle
               :r="mark.wp"
               fill="#fff"
               :stroke="
-                point.index === nextIndex
-                  ? '#f59e0b'
-                  : point.index < doneCount
-                    ? '#10b981'
-                    : '#0284c7'
+                skippedSet.has(point.index)
+                  ? '#ef4444'
+                  : point.index === nextIndex
+                    ? '#f59e0b'
+                    : point.index < doneCount
+                      ? '#10b981'
+                      : '#0284c7'
               "
               :stroke-width="mark.wpStroke"
             />
             <circle
               :r="mark.wpInner"
               :fill="
-                point.index === nextIndex
-                  ? '#f59e0b'
-                  : point.index < doneCount
-                    ? '#10b981'
-                    : '#0284c7'
+                skippedSet.has(point.index)
+                  ? '#ef4444'
+                  : point.index === nextIndex
+                    ? '#f59e0b'
+                    : point.index < doneCount
+                      ? '#10b981'
+                      : '#0284c7'
               "
+            />
+            <!-- 跳过 = 作业没做：一道斜杠，光看颜色容易被当成「已完成」 -->
+            <line
+              v-if="skippedSet.has(point.index)"
+              :x1="-mark.wp * 0.62"
+              :y1="-mark.wp * 0.62"
+              :x2="mark.wp * 0.62"
+              :y2="mark.wp * 0.62"
+              stroke="#fff"
+              :stroke-width="mark.wpStroke"
+              stroke-linecap="round"
             />
             <text
               :y="mark.wpFont * 0.36"
@@ -738,6 +778,7 @@ const note = computed(() => {
       <span v-if="planLegs"><i style="background: #10b981" />已走过</span>
       <span v-if="planLegs"><i style="background: #0284c7" />待执行</span>
       <span><i style="background: #f59e0b" />下一目标</span>
+      <span v-if="skippedSet.size"><i style="background: #ef4444" />已跳过（作业未执行）</span>
       <span v-if="globalPlan"><i style="background: #6366f1; height: 3px" />本体规划</span>
       <span v-if="localPlan"><i style="background: #a855f7; height: 3px" />局部规划</span>
       <span><i style="background: #0284c7; border-radius: 50%" />机器狗</span>

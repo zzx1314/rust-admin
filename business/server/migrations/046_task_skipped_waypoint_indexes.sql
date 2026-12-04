@@ -1,0 +1,15 @@
+-- 「跳过继续」跳掉了**哪几个**航点：光有数量只能提示「少了作业」，对不到地图上。
+--
+-- 现场问法（2026-12-04）：「在地图上可以看到没有执行的航点吗」。`skipped_waypoints`
+-- 只记个数（迁移 045），时间和名字还得点进执行记录里翻；任务详情的实时地图 / 航点列表
+-- 又只能靠 `progress` 比例猜「走过没有」，跳过的点会和走过的点一样显示成完成。
+--
+-- `skipped_waypoint_indexes`：本轮被跳过的航点下标（**0 基，`routeData.points` 下标**，
+-- 与 `waypointIndex` / `resume_index` 同一口径），逗号分隔，如 `"1,4"` = P2、P5。
+-- 为什么是 CSV 而不是 JSON：这里只追加 / 整列清空，没有结构化查询需求，
+-- 一条 UPDATE 里 `|| ',' || ?` 就能追加；对外在 `Task` 里解析成数组给前端。
+--
+-- 生命周期与 `skipped_waypoints` 完全一致（同一个 CAS 里写、同一批地方清零）：
+-- 任务「已完成」不清零（要能回看「这轮哪几个点没做」），人工下发 / 拖回待执行 /
+-- 从起点重下发（`startIndex = 0`）才清空。
+ALTER TABLE tasks ADD COLUMN skipped_waypoint_indexes TEXT;

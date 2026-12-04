@@ -249,6 +249,13 @@ export interface Task {
    * 读成「全都做了」的那句话；人工下发 / 拖回待执行才清零。
    */
   skippedWaypoints: number;
+  /**
+   * 本轮被跳过的航点下标（0 基，`routeData.points` 下标；迁移 046）。
+   *
+   * 数量只能提示「少了作业」，要对到地图上必须知道是哪几个点：
+   * 任务实时地图把它们标成红圈 + 斜杠（图例「已跳过（作业未执行）」）。
+   */
+  skippedWaypointIndexes: number[];
   level: string | null;
   deviceId: number | null;
   deviceCode: string | null;
