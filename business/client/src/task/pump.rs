@@ -667,6 +667,7 @@ pub(crate) async fn handle_status_frame(
         nav_return_trip,
         nav_total,
         index,
+        arrived,
         leg_from,
         holding_point,
     ) = {
@@ -676,6 +677,26 @@ pub(crate) async fn handle_status_frame(
                 let index = match task.detail_index {
                     Some(index) => Some(active_task.route_index(index)),
                     None if active_task.nav_mode => Some(active_task.nav_offset),
+                    None => None,
+                };
+                // 「最近**到过**的航点」（上报 `waypointIndex` / `pointIndex` 用）。
+                //
+                // 导航模式**段首** `detail_index` 还是空，`index`（= 本段目标点）是「要去的那
+                // 一点」——**不能当到过上报**：平台把它记进 `tasks.last_waypoint_index`，
+                // 于是「前往 P1 途中定位失败」被算成「P1 已经过了」，断点 / 自动重试直接
+                // 从 P2 开始，P1 一次都没执行（2026-12-04 `TK-1203-29`：一个航点没跑，时间线
+                // 却写着「从 P1 继续」，真正下发时又变成 `startIndex = 1`）。
+                // 巡检（`kind=4`）行进中带的就是「刚离开的那个点」，这里对齐它：
+                // 段首 = 出发的那个航点；返程段 = 最后一个航点（`nav_offset`）；
+                // 整条路线第一段没有上一个 → 不知道（`None`，一个点都还没到过）。
+                let arrived = match task.detail_index {
+                    Some(index) => Some(active_task.route_index(index)),
+                    None if active_task.nav_mode && active_task.nav_return_trip => {
+                        Some(active_task.nav_offset)
+                    }
+                    None if active_task.nav_mode => {
+                        (active_task.nav_offset > 0).then(|| active_task.nav_offset - 1)
+                    }
                     None => None,
                 };
                 let leg_from = if !active_task.nav_mode {
@@ -699,6 +720,7 @@ pub(crate) async fn handle_status_frame(
                     active_task.nav_return_trip,
                     active_task.nav_total,
                     index,
+                    arrived,
                     leg_from,
                     // 停在航点上做作业（导航模式的 `hold_at_point`）：本体收尾期的
                     // `navigation.navigating` 帧不算「离开航点」
@@ -711,6 +733,7 @@ pub(crate) async fn handle_status_frame(
                 true,
                 false,
                 0,
+                task.detail_index,
                 task.detail_index,
                 task.detail_index,
                 false,
@@ -738,7 +761,10 @@ pub(crate) async fn handle_status_frame(
             } else {
                 task.stage.clone()
             });
-            a.point_index = index;
+            // 「最近到过的航点」只能用 `arrived`（`index` 在导航模式段首是「要去的那一点」）：
+            // 5s 定时摘要把它当 `waypointIndex` 上报，赋值错了一样把平台骗成
+            // 「已经离开 P1」。
+            a.point_index = arrived;
         }
     }
 
@@ -752,7 +778,7 @@ pub(crate) async fn handle_status_frame(
     // 在「已完成 3/10 = 30%」和「本轮第 1/7 = 14%」之间来回跳。按偏移换算成
     // 整条路线的百分比，与 5s 定时摘要（`progress_pct(done, total)`）同一口径。
     // 导航模式同理：分母是整条路线（`nav_total`），不能拿段内 `detail_total`。
-    let progress = match (index, task.detail_total) {
+    let progress = match (arrived, task.detail_total) {
         (Some(absolute), _) if nav_mode && nav_total > 0 => {
             ((absolute + 1) * 100 / nav_total).clamp(0, 100)
         }
@@ -763,7 +789,7 @@ pub(crate) async fn handle_status_frame(
         _ => task
             .progress
             .map(|p| p.round() as i64)
-            .or_else(|| index.map(|i| (i + 1) * 10))
+            .or_else(|| arrived.map(|i| (i + 1) * 10))
             .unwrap_or(0),
     };
 
@@ -787,8 +813,8 @@ pub(crate) async fn handle_status_frame(
         },
         status: status.to_string(),
         progress,
-        point_index: index,
-        waypoint_index: index,
+        point_index: arrived,
+        waypoint_index: arrived,
         message: Some(message),
         // 段终态在平台看来仍是「停在段尾航点」：`navigation.goal_arrived` 是
         // `is_point_stage`，平台据此保留 AI 窗口，等下一段起步（`navigation.navigating`）
@@ -1639,6 +1665,69 @@ mod tests {
         );
     }
 
+    /// 导航模式段首的 `waypointIndex` 必须是「最近到过的航点」，不是「本段要去的那一点」。
+    ///
+    /// 2026-12-04 `TK-1203-29`：第一段（去 P1 的路上）定位不收敛，客户端每帧都把
+    /// `nav_offset`（= 目标点 P1，下标 0）当 `waypointIndex` 上报，平台把它记进
+    /// `tasks.last_waypoint_index`，于是「正在前往 P1 时中断」被算成「已经离开 P1」——
+    /// 断点 / 自动重试从 P2 开始，P1 一次都没执行（一个航点都没跑，时间线却写着
+    /// 「从 P2 继续」）。
+    #[tokio::test]
+    async fn navigation_leg_start_reports_the_departure_point_not_the_target() {
+        // 第一段：一个点都还没到过 → 不带 `waypointIndex`
+        let mut task = active_task("TK-1", Some("nav-1"));
+        task.nav_mode = true;
+        task.nav_offset = 0;
+        task.nav_total = 2;
+        task.nav_final_segment = false;
+        let mut h = Harness::new(task);
+        let mut first = nav_frame("nav-1", None);
+        // 本段任务自己的百分比（段首刚受理就是 0）
+        first["progress"] = json!(0.0);
+        h.feed(&frame(first, Value::Null, json!([]))).await;
+        let sent = h.drain_progress();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(
+            sent[0].get("waypointIndex").is_none(),
+            "还没到过任何航点时不能说自己在 P1: {}",
+            sent[0]
+        );
+        assert_eq!(
+            sent[0]["progress"],
+            json!(0),
+            "一个点都没跑完，进度不能是 50%: {}",
+            sent[0]
+        );
+        assert_eq!(
+            h.active
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|task| task.point_index),
+            None,
+            "定时摘要（5s）也读这个字段，不能记成目标点"
+        );
+
+        // 第二段（从 P1 出发去 P2）：上报的是出发的 P1（下标 0），不是目标 P2
+        h.active.lock().await.as_mut().unwrap().nav_offset = 1;
+        h.feed(&frame(nav_frame("nav-1", None), Value::Null, json!([])))
+            .await;
+        let sent = h.drain_progress();
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert_eq!(
+            sent[0]["waypointIndex"],
+            json!(0),
+            "出发点是 P1（下标 0），报成 P2 平台就会跳过 P2: {}",
+            sent[0]
+        );
+        assert_eq!(
+            sent[0]["progress"],
+            json!(50),
+            "P1 跑完了 = 1/2: {}",
+            sent[0]
+        );
+    }
+
     /// 导航模式（`5000 kind=2`）的中间段终态只是「这一段跑完了」：
     /// 要上报「执行中」、保留业务上下文、把阶段报成「停在段尾航点」让平台保留 AI 窗口。
     /// 当成业务终态会让后面几段根本没人跟（5009 不再跟随），平台也会提前通知「已完成」。
@@ -1699,8 +1788,13 @@ mod tests {
     }
 
     /// 导航任务刚起步、还没到第一个目标时 `detail` 里没有 `last_arrived_goal`：
-    /// 当前位置就是**段起点**（返程段 = 最后一个航点），不能报成空下标——
+    /// 「从哪个航点出发」是**段起点**（返程段 = 最后一个航点），不能报成空下标——
     /// 否则「离开航点」查不到航段动作表（returnLeg 的 AI / 录像 / 播报 / 灯光全不生效）。
+    ///
+    /// 但上报的 `waypointIndex`（平台记成「最近到过的航点」，断点续跑据此算）**不能**
+    /// 跟着段起点：段起点是「要去的那一点」，狗还没到。报成目标点后，「前往 P{n} 途中失败」
+    /// 会被算成「P{n} 已过」，自动重试 / 断点直接跳到下一个点（2026-12-04 `TK-1203-29`）。
+    /// 这里出发的是 P3（下标 2）、要去 P4（下标 3）→ 报 2。
     #[tokio::test]
     async fn navigation_navigating_without_a_goal_uses_the_segment_start_index() {
         let mut active = active_task("TK-1", Some("nav-1"));
@@ -1720,9 +1814,14 @@ mod tests {
         let sent = h.drain_progress();
         assert_eq!(sent.len(), 1, "{sent:?}");
         assert_eq!(sent[0]["status"], "执行中");
-        assert_eq!(sent[0]["waypointIndex"], json!(3));
-        assert_eq!(sent[0]["pointIndex"], json!(3));
-        assert_eq!(sent[0]["progress"], json!(80), "(3+1)/5");
+        assert_eq!(
+            sent[0]["waypointIndex"],
+            json!(2),
+            "最近到过的是 P3（下标 2），P4 还没到: {}",
+            sent[0]
+        );
+        assert_eq!(sent[0]["pointIndex"], json!(2));
+        assert_eq!(sent[0]["progress"], json!(60), "走了 3/5 个点");
     }
 
     /// `pending_task` 是「已受理、等旧任务停稳 / 释放资源」：必须能跟随、能上报，

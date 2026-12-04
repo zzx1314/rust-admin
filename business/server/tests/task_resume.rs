@@ -591,3 +591,135 @@ async fn dispatch_resets_the_previous_run_position() {
     next_msg_type(&mut ws, "task_dispatch").await;
     assert_eq!(last_waypoint(&state).await, Some(1));
 }
+
+/// 导航模式（`5000 kind=2`）段首上报的 `waypointIndex` 是「本段**要去**的那一点」，
+/// 不能记成「已经到过」。
+///
+/// 2026-12-04 `TK-1203-29`：第一段（去 P1 的路上）定位没收敛，客户端每帧都把
+/// `nav_offset`（目标 P1，下标 0）当 `waypointIndex` 上报 → 平台记成
+/// `last_waypoint_index = 0` → 断点按「已经离开 P1」算成 P2，自动重试那句还写着
+/// 「（无断点）从起点重试」，20s 后真正下发时却带 `startIndex = 1`：
+/// **一个航点都没执行，P1 被静默跳过**。
+#[tokio::test]
+async fn travel_reports_do_not_mark_the_target_waypoint_as_visited() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    let (status, _) = dispatch_task(port, &token, id, None).await;
+    assert_eq!(status, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 第一段：前往 P1 的路上（段首 `detail_index` 还是空，客户端只能拿目标点顶上）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 0,
+            "waypointIndex": 0, "stage": "navigation.navigating",
+            "message": "前往航点",
+        }),
+    )
+    .await;
+    assert_eq!(
+        last_waypoint(&state).await,
+        None,
+        "还在去 P1 的路上，P1 不能算「到过」"
+    );
+
+    // 定位不收敛 → 异常：这里一个航点都没跑完，不该有断点
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 0,
+            "waypointIndex": 0, "stage": "navigation.localizing",
+            "failureKind": "localization",
+            "message": "导航任务失败: 定位失效: localization not ready: not converged",
+        }),
+    )
+    .await;
+    assert_eq!(task_status(&state).await, "异常");
+    assert_eq!(
+        resume_index(&state).await,
+        None,
+        "一个航点都没执行，断点只能是「无断点（从起点重跑）」，不能是 P2"
+    );
+
+    // 续跑请求要报「没有断点」，重新下发仍然从起点（P1）跑
+    let (status, body) = dispatch_task(port, &token, id, Some(json!({ "resume": true }))).await;
+    assert_eq!(status, 400, "没有断点时不能静默跳到 P2：{body}");
+    let (status, _) = dispatch_task(port, &token, id, None).await;
+    assert_eq!(status, 200);
+    let frame = next_msg_type(&mut ws, "task_dispatch").await;
+    assert!(
+        frame["payload"].get("startIndex").is_none(),
+        "重新下发必须从 P1 开始：{frame}"
+    );
+}
+
+/// 反过来的一半：真到过 P1 之后再去 P2 的路上中断，断点仍是 P2（P1 的作业做完了）。
+///
+/// 上面那条收紧不能把「已经离开的点」也算成没到过——否则每一条导航模式航线中断后
+/// 都会把上一个点重跑一遍（每条航点都有 AI / 拍照 / 停留，白跑就是几分钟）。
+#[tokio::test]
+async fn arriving_then_leaving_still_advances_the_breakpoint() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    let (status, _) = dispatch_task(port, &token, id, None).await;
+    assert_eq!(status, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 到 P1（`navigation.goal_arrived` 是「到点」阶段）：这才记成到过
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 25,
+            "waypointIndex": 0, "stage": "navigation.goal_arrived",
+            "message": "已到达航点",
+        }),
+    )
+    .await;
+    assert_eq!(last_waypoint(&state).await, Some(0));
+
+    // 第二段：从 P1 出发去 P2，客户端报的是「本段目标 P2」（下标 1）→ 不能前进
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 25,
+            "waypointIndex": 1, "stage": "navigation.navigating",
+            "message": "前往航点",
+        }),
+    )
+    .await;
+    assert_eq!(
+        last_waypoint(&state).await,
+        Some(0),
+        "P2 还没到，不能算到过"
+    );
+
+    // 在去 P2 的路上失败：P1 已经做完了 → 断点 = P2
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 25,
+            "waypointIndex": 1, "stage": "navigation.navigating",
+            "failureKind": "localization",
+            "message": "导航任务失败: 定位失效: localization not ready: not converged",
+        }),
+    )
+    .await;
+    assert_eq!(
+        resume_index(&state).await,
+        Some(1),
+        "P1 跑完了，从 P2（下标 1）继续"
+    );
+}

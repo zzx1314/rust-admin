@@ -241,17 +241,41 @@ pub(crate) fn resume_point_index(
     Some(next)
 }
 
-/// 最近一次上报的已到达航点下标（库里那一份）
-async fn stored_last_waypoint(db: &SqlitePool, task_code: &str) -> Option<i64> {
-    sqlx::query_scalar::<_, Option<i64>>(
-        "SELECT last_waypoint_index FROM tasks WHERE task_code = ?1",
-    )
-    .bind(task_code)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten()
-    .flatten()
+/// 这一条进度上报里的 `waypointIndex` 能不能记成「最近到过的航点」。
+///
+/// `waypointIndex` 的语义是「狗此刻站在哪个航点」，但导航模式（`5000 kind=2`）
+/// 在**段首**根本没有这个值：5009 的 `detail_index` 还是空，客户端只能拿
+/// `nav_offset`（本段**要去的**目标点）顶上。落到库里就是「还没走到 P1，
+/// `last_waypoint_index` 已经是 0（P1）」，于是「前往 P1 途中定位失败」被
+/// `resume_point_index` 算成「已经离开 P1」→ 断点 / 自动重试从 P2 开始，
+/// P1 一次都没执行（2026-12-04 `TK-1203-29`：自动重试那句还写着「从起点重试」，
+/// 20s 后真正下发时却带了 `startIndex = 1`）。
+///
+/// 所以：**下标往前跳只认「到点」阶段**（`is_point_stage`：`point_arrived` /
+/// `waiting` / `patrol.point_completed` / `navigation.goal_arrived` /
+/// `navigation.settling` …）与**返程阶段**（`patrol.returning*`：巡检的返程帧里带的就是
+/// 「最后一个到过的点」，那一步的到点上报可能被丢，前跳是合法的）。
+/// 行进 / 定位 / 排队阶段报来的下标是「要去的那一点」，
+/// 不前进（`None` = 沿用库里上一次到过的点）。
+///
+/// 三条边界：
+/// 1. **不前进 / 往回退的上报照旧**：巡检（`kind=4`）行进中带的就是「刚离开的那个点」，
+///    与库里一致，丢掉它没有任何影响；
+/// 2. **不带 `stage` 的老客户端照旧**：它们只在真到点时上报 `waypointIndex`，没阶段
+///    就分不出行进 / 到点，按老行为收下（宁可多跑一个点，不要漏检）；
+/// 3. 到点阶段的下标可能**一次跳好几个**（段内多目标 / 丢帧），照收不误。
+pub(crate) fn accept_waypoint_index(
+    stored: Option<i64>,
+    reported: i64,
+    stage: Option<&str>,
+) -> bool {
+    let Some(stage) = stage else {
+        return true;
+    };
+    if stored.is_some_and(|stored| reported <= stored) {
+        return true;
+    }
+    crate::ai_patrol::is_point_stage(stage) || crate::domain::waypoint::is_return_stage(Some(stage))
 }
 
 /// 任务路线的航点数（`routeData.points`）：没绑路线 / 解析失败返回 `None`
@@ -337,10 +361,23 @@ pub(crate) async fn handle_task_progress(
     // 断点续跑：把「最近一次到达的航点」落库；异常时据此算「下次从哪个点继续」。
     // 只认 `waypointIndex`（0 基下标，= 5009 的 `detail_index`）：老客户端不发就只能
     // 退回库里那一份（上一次上报的），两者都没有就一直从头跑。
-    let waypoint_index = payload.waypoint_index.filter(|index| *index >= 0);
+    //
+    // 上一状态（判「执行中 → 异常」跳变）与库里那一份一起取：两个查询合成一次。
+    let (previous_status, stored_last): (Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT task_status, last_waypoint_index FROM tasks WHERE task_code = ?1")
+            .bind(&payload.task_code)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or((None, None));
+    let waypoint_index = payload
+        .waypoint_index
+        .filter(|index| *index >= 0)
+        .filter(|index| accept_waypoint_index(stored_last, *index, payload.stage.as_deref()));
     let resume_index = if status == crate::core::status::ABNORMAL {
         // 客户端一次性报的「异常」往往不带 stage / waypointIndex，用库里最后一次到点兜底
-        let last = waypoint_index.or(stored_last_waypoint(db, &payload.task_code).await);
+        let last = waypoint_index.or(stored_last);
         resume_point_index(
             last,
             payload.stage.as_deref(),
@@ -352,13 +389,6 @@ pub(crate) async fn handle_task_progress(
 
     // 定位自动重试只在「执行中 → 异常」这一跳触发：同一条失败会被 5009 pump 与
     // 客户端收尾各上报一次，若按「异常再报异常」也重试，一次故障就会把预算吃光。
-    let previous_status: Option<String> =
-        sqlx::query_scalar("SELECT task_status FROM tasks WHERE task_code = ?1")
-            .bind(&payload.task_code)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten();
     // 「这一次异常」= 状态真的从别的值跳到异常。只有这一跳才计一次连续失败
     // （同一轮的两条异常上报不能算两次，否则熔断阈值还没到就先翻倍了）。
     //

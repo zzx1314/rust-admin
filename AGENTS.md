@@ -675,7 +675,20 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 `ActiveTask.start_index` 把 5009 的本轮 `detail_index` 加回偏移——AI / 灯光 / 录像 / 播报 / 拍照
 与上报的 `waypointIndex` 全按**原始**下标，**不加偏移续跑那一轮会把 P4 当成 P1**。
 不带 `resume` 的「开始执行 / 重新下发」= 从起点重跑并清断点；报「已完成」清断点；所有航点都走过
-（返程失败）时 `resume_index = NULL`、续跑请求直接 400（不静默从头跑）。回归
+（返程失败）时 `resume_index = NULL`、续跑请求直接 400（不静默从头跑）。
+⚠️ **`waypointIndex` 的语义必须是「最近到过的航点」，不是「要去的那一点」**（2026-12-04
+`TK-1203-29`）：导航模式（`5000 kind=2`）**段首** `detail_index` 还是空，客户端以前拿
+`nav_offset`（本段目标点）顶上，平台把它记成 `last_waypoint_index`，「前往 P1 途中定位失败」
+就被算成「P1 已经过了」→ 断点 / 自动重试从 P2 开始，**P1 一次都没执行**（时间线还写着
+「从 P1 继续」，20s 后真下发时却带 `startIndex = 1`）。现在客户端段首报的是出发的那个航点
+（第一段没有 → 不带），平台 `gateway::tasks::accept_waypoint_index` 也兜一刀：**下标往前跳
+只认「到点」阶段**（`is_point_stage`）与 `patrol.returning*`（返程帧带的是最后到过的点），
+行进 / 定位 / 排队阶段的前跳一律不记（老平台 + 新客户端、新平台 + 老客户端都安全）。回归
+`client pump::tests::navigation_leg_start_reports_the_departure_point_not_the_target` /
+`navigation_navigating_without_a_goal_uses_the_segment_start_index`、
+`gateway::tests::waypoint_index_acceptance::*`、
+`tests/task_resume.rs::travel_reports_do_not_mark_the_target_waypoint_as_visited` /
+`arriving_then_leaving_still_advances_the_breakpoint`。回归
 `tests/task_resume.rs`、`gateway::tests::resume_point::*`、
 `client pump::tests::resumed_run_reports_the_original_waypoint_index`、
 `client dispatch::tests::start_index_is_parsed_for_breakpoint_resume`。

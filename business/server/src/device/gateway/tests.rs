@@ -286,3 +286,67 @@ mod resume_point {
         );
     }
 }
+
+/// 「这一条上报里的 `waypointIndex` 能不能记成到过的点」。
+///
+/// 记错的后果不是显示问题：`last_waypoint_index` 是断点 / 自动重试起点的唯一依据，
+/// 多记一格就会跳过一整段航点（漏检），少记一格就要白跑一遍（每条航点都有
+/// AI / 拍照 / 停留，几分钟）。
+mod waypoint_index_acceptance {
+    use super::super::tasks::accept_waypoint_index;
+
+    #[test]
+    fn a_travel_report_never_moves_the_visited_point_forward() {
+        // 导航模式段首（`detail_index` 还是空）：客户端只能拿「本段要去的那一点」顶上
+        assert!(!accept_waypoint_index(
+            None,
+            0,
+            Some("navigation.navigating")
+        ));
+        assert!(!accept_waypoint_index(
+            Some(1),
+            2,
+            Some("navigation.navigating")
+        ));
+        // 现场那次是「前往 P1 时定位还没收敛 / 排队」：同样不是「到过」
+        assert!(!accept_waypoint_index(
+            Some(1),
+            2,
+            Some("navigation.localizing")
+        ));
+        assert!(!accept_waypoint_index(Some(1), 2, Some("pending")));
+    }
+
+    #[test]
+    fn an_arrival_report_is_taken_even_when_it_jumps() {
+        assert!(accept_waypoint_index(
+            None,
+            0,
+            Some("navigation.goal_arrived")
+        ));
+        assert!(accept_waypoint_index(
+            Some(0),
+            1,
+            Some("patrol.point_arrived")
+        ));
+        // 段内多目标 / 丢帧：到点下标可能一次跳好几个
+        assert!(accept_waypoint_index(Some(1), 4, Some("patrol.waiting")));
+        // 段终态（客户端把它报成 goal_arrived）也要能落
+        assert!(accept_waypoint_index(
+            Some(2),
+            3,
+            Some("navigation.settling")
+        ));
+    }
+
+    #[test]
+    fn return_and_old_client_reports_are_untouched() {
+        // 巡检的返程帧带的是「最后一个到过的点」：那一步的到点上报可能丢了，前跳合法
+        assert!(accept_waypoint_index(Some(1), 3, Some("patrol.returning")));
+        // 老客户端没有 stage：分不出行进 / 到点，保持老行为（宁可多跑，不要漏检）
+        assert!(accept_waypoint_index(Some(1), 2, None));
+        // 巡检（kind=4）行进中带的就是「刚离开的那个点」/ 不前进：照收
+        assert!(accept_waypoint_index(Some(2), 2, Some("patrol.navigating")));
+        assert!(accept_waypoint_index(Some(2), 1, Some("patrol.navigating")));
+    }
+}
