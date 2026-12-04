@@ -89,10 +89,6 @@ pub(crate) const LOCATE_TIMEOUT: Duration = crate::body::locate::LOCATE_TIMEOUT;
 /// 启动自检的有效窗口：这么久还没确认下来就不再当成「启动自检」（回到常规巡检）
 const STARTUP_PASS_WINDOW: Duration = Duration::from_secs(180);
 
-/// `4030` 发出去之后的沉降窗口：这段时间里看到的 `100` 是**上一张图**的，
-/// 不能当「新图已经载好」（否则会把 `active_map` 写成错的那张，派单就会跳过重定位）
-pub(crate) const LOCATE_SETTLE: Duration = Duration::from_millis(300);
-
 /// 看门狗总开关（`ROBODOG_LOCATE_WATCH=0` / `off` / `false` 关闭）
 pub(crate) fn enabled() -> bool {
     match std::env::var("ROBODOG_LOCATE_WATCH") {
@@ -607,8 +603,10 @@ async fn relocalize(
     }
     // 等收敛；一旦有派单进来立刻让路（别让人家卡在我们的锁上）
     let deadline = tokio::time::Instant::now() + LOCATE_TIMEOUT;
-    // 4030 刚发出去的头几百毫秒，本体还没开始动，这时看到的 100 是**上一张图**的
-    let ignore_before = std::time::Instant::now() + LOCATE_SETTLE;
+    // 4030 刚发出去时本体还会再推上一轮的 `100`（实测 400ms 就有一帧，比原来 300ms 的
+    // 沉降窗口还晚），那一帧不能当「新图已经载好」——否则会把 `active_map` 写成错的那张，
+    // 派单就会跳过重定位。与派单守卫共用同一套判据（见 `mapping::LocateSettle`）。
+    let mut settle = mapping::LocateSettle::new(mapping::LOCATE_SETTLE_GRACE);
     let mut last = loc_status;
     let mut gate = crate::zhpro::status::SeqGate::default();
     loop {
@@ -644,7 +642,7 @@ async fn relocalize(
             info!("定位看门狗：有派单进来，让路（已发的 4030 由本体继续收敛，map={target}）");
             return WatchOutcome::GaveWay;
         }
-        if mapping::loc_status_ready(last) && std::time::Instant::now() >= ignore_before {
+        if settle.accept(last) {
             // 真载进去了才算数：目标图是目录名，但**上报给平台的图名**优先用业务 ID
             // （否则任务实时地图会一直提示「本体载图 ≠ 路线地图」）
             state.lock().await.mark_loaded_by_dir(target);

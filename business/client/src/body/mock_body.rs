@@ -387,6 +387,10 @@ struct MockState {
     current: Option<MockTask>,
     terminals: VecDeque<MockTask>,
     loc_status: i64,
+    /// 4030 之后的载图收敛进度（几帧后变 100）：真机是 `100 → 0/120/121 → 100`，
+    /// 客户端据此才能分清「载图前的旧 100」和「载完了的 100」
+    /// （见 `zhpro::mapping::LOCATE_SETTLE_GRACE`）。
+    loc_pending: u8,
     mode: String,
     ctrl_source: i64,
     owner: Option<u32>,
@@ -431,6 +435,7 @@ impl MockState {
             current: None,
             terminals: VecDeque::new(),
             loc_status: 100,
+            loc_pending: 0,
             mode: "remote".to_string(),
             ctrl_source,
             owner: None,
@@ -499,6 +504,12 @@ impl MockState {
 
     fn snapshot(&mut self) -> Value {
         self.snapshot_seq += 1;
+        // 4030 之后按真机的节奏推进：120（载图中）→ 121（重定位中）→ 100。
+        // 少了这一段，客户端会拿载图前那一帧旧 `100` 当收敛（现场 2026-12-04 11:37:09）。
+        if self.loc_pending > 0 {
+            self.loc_pending -= 1;
+            self.loc_status = if self.loc_pending == 1 { 121 } else { 100 };
+        }
         json!({
             "schema_version": 2,
             "boot_id": self.boot_id,
@@ -844,7 +855,8 @@ async fn run_control<S>(
                     "← 4030 载图定位: map={map_path} {}",
                     describe_initial_pose(env.data.get("initial_pose"))
                 );
-                guard.loc_status = 100;
+                guard.loc_status = 120;
+                guard.loc_pending = 2;
                 let _ = tx.send(ok_ack(T_LOCATE, msg_id)).await;
             }
             T_SET_AVOID_LEVEL => {

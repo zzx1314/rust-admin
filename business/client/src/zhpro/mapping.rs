@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 /// 建图遥测（4035）
 #[derive(Debug, Clone, Default)]
@@ -649,6 +649,70 @@ pub async fn latest_loc_status(client: &ZhProClient, wait: Duration) -> Option<i
 /// - 超时 → 返回超时错误（附最后一次状态的可读描述）
 /// - SLAM 明确失败（`203 Error` / `210 Fail`）→ 立即返回，不再干等
 pub async fn wait_localized(client: &ZhProClient, timeout: Duration) -> Result<i64, String> {
+    wait_localized_inner(client, timeout, None).await
+}
+
+/// 「刚发完 `4030`，多久之内收到的 `100` 不能当真」。
+///
+/// 现场实测（2026-12-04 11:37:09，`TK-1203-29`）：`4030` 在 11:37:09.200 发出、
+/// 11:37:09.246 收到 `4031`，但 `5009` 还会再推 1~2 帧**上一轮的** `100`
+/// （11:37:09.600 就是），本体直到 11:37:11 才把状态改成 `0 → 120`（开始载图）。
+/// 直接认那一帧 = 「以为收敛了」：立刻发 `5000` 却被回 `13897 capability busy`，
+/// 随后真正的载图才把定位上下文重置，只能等看门狗再发一次 `4030`（那次花了 19s）。
+pub const LOCATE_SETTLE_GRACE: Duration = Duration::from_secs(5);
+
+/// 载图后「哪一帧 `100` 才算真的收敛」的判据。
+///
+/// 规则：看到过非 `100`（载图 / 重定位过程）之后的 `100` 立刻算数；从头到尾一直是
+/// `100`（本体认为同图重载不用重算，状态根本没变）则要连续保持满 `grace` 才算——
+/// 两种都会收敛，前者零额外等待，后者只多等 `grace`。
+#[derive(Debug)]
+pub(crate) struct LocateSettle {
+    grace: Duration,
+    /// 见过非 `100`（= 本体真的在载图 / 重定位）
+    saw_pending: bool,
+    /// 本轮连续 `100` 的起点
+    ready_since: Option<std::time::Instant>,
+}
+
+impl LocateSettle {
+    pub(crate) fn new(grace: Duration) -> Self {
+        Self {
+            grace,
+            saw_pending: false,
+            ready_since: None,
+        }
+    }
+
+    /// 喂一帧状态，返回「这次收敛能不能当真」
+    pub(crate) fn accept(&mut self, status: i64) -> bool {
+        if !loc_status_ready(status) {
+            self.saw_pending = true;
+            self.ready_since = None;
+            return false;
+        }
+        if self.saw_pending {
+            return true;
+        }
+        let since = *self.ready_since.get_or_insert_with(std::time::Instant::now);
+        since.elapsed() >= self.grace
+    }
+}
+
+/// [`wait_localized`] 的「载图之后」版本：`4030` 刚发出去时本体可能还在上报上一轮的 `100`，
+/// 那一帧不能当成收敛（见 [`LOCATE_SETTLE_GRACE`]）。
+pub async fn wait_localized_after_load(
+    client: &ZhProClient,
+    timeout: Duration,
+) -> Result<i64, String> {
+    wait_localized_inner(client, timeout, Some(LocateSettle::new(LOCATE_SETTLE_GRACE))).await
+}
+
+async fn wait_localized_inner(
+    client: &ZhProClient,
+    timeout: Duration,
+    mut settle: Option<LocateSettle>,
+) -> Result<i64, String> {
     let mut rx = client.subscribe();
     let deadline = tokio::time::Instant::now() + timeout;
     let mut last = 255_i64;
@@ -675,8 +739,20 @@ pub async fn wait_localized(client: &ZhProClient, timeout: Duration) -> Result<i
                     continue;
                 }
                 last = frame.loc_status;
-                if loc_status_ready(last) {
+                // `settle` 对非 `100` 只记账（见过载图过程），对 `100` 才判「能不能当真」
+                let settled = settle
+                    .as_mut()
+                    .is_none_or(|settle| settle.accept(last));
+                if settled && loc_status_ready(last) {
                     return Ok(last);
+                }
+                if loc_status_ready(last) {
+                    // 4030 之后的第一帧「100」可能还是上一轮的：继续看后面的帧
+                    debug!(
+                        "定位报 {last} 但还没见过载图过程（刚发完 4030，可能是上一轮的旧状态），\
+                         继续等（宽限 {}s）",
+                        LOCATE_SETTLE_GRACE.as_secs()
+                    );
                 }
                 if loc_status_fatal(last) {
                     return Err(format!(
@@ -724,7 +800,10 @@ pub async fn relocalize(
             LOCATE_ACK_WAIT.as_secs()
         ),
     }
-    wait_localized(client, timeout).await
+    // ⚠️ 必须用 `wait_localized_after_load`：刚发完 4030 时本体往往还会再推一两帧
+    // **上一轮的** `100`（现场实测 400ms 就有一帧），认了它就等于「以为收敛了」，
+    // 接下来 5000 撞 13897、还得等看门狗再发一次 4030。详见 [`LOCATE_SETTLE_GRACE`]。
+    wait_localized_after_load(client, timeout).await
 }
 
 #[cfg(test)]
@@ -780,6 +859,35 @@ mod tests {
                 "status={status} 不能当「节点刚起来」（否则没载完图就发 4030）"
             );
         }
+    }
+
+    /// 4030 之后收到的第一帧「100」不能当真（现场 2026-12-04 11:37:09）。
+    ///
+    /// 本体在 4030 受理后还会再推 1~2 帧**上一轮的** `100`（400ms 就有一帧），
+    /// 真正的载图从 11:37:11 才开始（`100 → 0 → 120`）。认了那帧就是「以为收敛了」：
+    /// 5000 撞 13897，随后载图重置定位上下文，只能等看门狗再发一次 4030。
+    #[test]
+    fn a_stale_ready_frame_right_after_the_load_is_not_convergence() {
+        let mut settle = LocateSettle::new(Duration::from_millis(20));
+        // 4030 刚发出去，本体还在报上一轮的 100：不算
+        assert!(!settle.accept(100), "载图前的旧 100 不能当收敛");
+        // 载图过程（0 / 120 / 121）：这时候不能算收敛
+        assert!(!settle.accept(120));
+        assert!(!settle.accept(121));
+        // 载图完之后真的收敛：立刻算数
+        assert!(settle.accept(100));
+        // 收敛后又抖了一下（122），下一次 100 也是「看过 pending」的，立刻算数
+        assert!(!settle.accept(122));
+        assert!(settle.accept(100));
+    }
+
+    /// 本体认为同图重载不用重算（状态一直是 100）：连续保持满 `grace` 才算，不白等超时
+    #[test]
+    fn a_status_that_never_left_ready_settles_after_the_grace() {
+        let mut settle = LocateSettle::new(Duration::from_millis(30));
+        assert!(!settle.accept(100), "刚发完 4030 的第一帧不算");
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(settle.accept(100), "一直 100 时，过了宽限窗口就该放行");
     }
 
     /// 自动重定位只在「没收敛」时重试；SLAM 明确失败（203/210）不白等第二轮
