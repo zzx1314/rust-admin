@@ -943,6 +943,27 @@ pub fn is_capability_busy(error: &str) -> bool {
     error.contains(CODE_CAPABILITY_BUSY)
 }
 
+/// 能力忙重试预算用完时的失败文案。
+///
+/// ⚠️ **必须带 [`BUSY_MARKER`]**（"本体正在执行上一轮任务"）：服务端
+/// `domain::waypoint::is_untouchable_failure` 认这个词，命中就**不套航点异常策略**。
+/// 这里是「一条任务都没下发给本体」——狗还在原地（多半就是停车点），把它算成那个
+/// 航点的作业失败会让 `跳过继续` 把整点作业跳掉：2026-12-04 10:48 `TK-1203-29`
+/// 的 P1（停车点，带 AI 识别 / 播报 / 测温）就这样被跳过了，而且 10:59 又跳了一次。
+///
+/// 以前只写「本体上仍有未结束的任务，请先取消或重启本体」，平台一个白名单词都不命中，
+/// 于是走了航点策略→跳过→`startIndex=1` 重派，现场看到的就是「自动重试后直接路过
+/// 航点 1」。
+fn capability_busy_give_up(kind: &str, error: &str) -> String {
+    format!(
+        "{}（13897 能力忙，已等 {} 次 × {}s，本体上仍有未结束的任务）：{}失败: {error}",
+        crate::handlers::BUSY_MARKER,
+        BUSY_RETRIES,
+        BUSY_BACKOFF.as_secs(),
+        kind
+    )
+}
+
 /// 错误串里是否为「任务不存在」（13896）
 pub fn is_task_not_found(error: &str) -> bool {
     error.contains(CODE_TASK_NOT_FOUND)
@@ -1754,11 +1775,16 @@ impl RouteRunner {
                     }
                     let failed = seg_points.last();
                     let name = failed.map(|point| point.name.as_str()).unwrap_or("");
+                    // 位置写 **P{n}**（1 基原始下标，与路线编辑器 / 平台告警同一口径）：
+                    // 航点名不跟着增删点重编号，只写名字时现场会把「第 2 个点」读成别的点
+                    // （2026-12-04 `TK-1203-29`：三个点叫新航点 2 / 新航点 3 / 新航点 3）。
+                    let failed_no = range.end + offset;
                     return Ok(self
                         .outcome(
                             false,
                             format!(
-                                "航点 {name} 执行失败: {e}（导航模式 5000 kind=2，第 {}/{} 点起 {} 个目标）",
+                                "航点 P{failed_no}「{name}」执行失败: {e}（导航模式 5000 kind=2，\
+                                 第 {}/{} 点起 {} 个目标）",
                                 range.start + offset + 1,
                                 total,
                                 seg_points.len()
@@ -1918,9 +1944,7 @@ impl RouteRunner {
             if is_capability_busy(&error) {
                 busy_waits += 1;
                 if busy_waits > BUSY_RETRIES {
-                    return Err(format!(
-                        "导航任务失败: {error}（本体上仍有未结束的任务，请先取消或重启本体）"
-                    ));
+                    return Err(capability_busy_give_up("导航任务", &error));
                 }
                 warn!(
                     "本体能力忙（13897），{}s 后重试 {busy_waits}/{BUSY_RETRIES}",
@@ -2357,7 +2381,7 @@ impl RouteRunner {
                     return Ok(self
                         .outcome(
                             false,
-                            format!("巡检任务失败: {error}（本体上仍有未结束的任务，请先取消或重启本体）"),
+                            capability_busy_give_up("巡检任务", &error),
                             total,
                         )
                         .await);
@@ -3623,6 +3647,25 @@ mod tests {
         assert!(!is_capability_busy(
             "5001 响应失败: code=13898 map not found or invalid"
         ));
+    }
+
+    /// 能力忙重试预算用完的文案**必须**带平台认的那句（`BUSY_MARKER`）。
+    ///
+    /// 不带的话平台把它当航点作业失败，套用该点的「跳过继续」→ 带 `startIndex` 重派：
+    /// 2026-12-04 10:48 `TK-1203-29` 狗还在停车点（第 1 个航点，带 AI / 播报 / 测温），
+    /// 被这么整点跳过，10:59 又跳一次。
+    #[test]
+    fn capability_busy_give_up_carries_the_platform_busy_marker() {
+        let busy = "5001 响应失败: code=13897 resource conflict (capability busy)";
+        for kind in ["导航任务", "巡检任务"] {
+            let message = capability_busy_give_up(kind, busy);
+            assert!(
+                message.contains(crate::handlers::BUSY_MARKER),
+                "平台靠这句话认「不是这个航点的错」: {message}"
+            );
+            assert!(message.contains(kind), "{message}");
+            assert!(message.contains("13897"), "{message}");
+        }
     }
 
     /// 取消**不能**被写成「定位失效」（现场 2026-12-02 11:50 `TK-1127-21`）

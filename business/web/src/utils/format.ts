@@ -389,6 +389,15 @@ export function insertPointInLeg(
   const index = legIndex + 1;
   const point = newPoint(index + 1, x, y);
   point.dwell = 0;
+  // 名字不能和已有的撞：`newPoint` 按「插入位置」取名，插在中间时会和后面那个点重名
+  // （2026-12-04 现场 `RT-030` 三个点叫「新航点 2 / 新航点 3 / 新航点 3」）。
+  // 告警 / 时间线现在会带 `P{n}`，但点名也保持唯一，现场才对得上。
+  const names = new Set(data.points.map(item => item.name));
+  if (names.has(point.name)) {
+    let serial = data.points.length + 1;
+    while (names.has(`新航点 ${serial}`)) serial += 1;
+    point.name = `新航点 ${serial}`;
+  }
   // 历史路线可能只存了前几段：先补齐到 [legIndex] 再插，否则 splice 会跳到末尾、
   // 「S3 的段任务」会错挂到别的段上
   while (data.legs.length <= legIndex) {

@@ -557,7 +557,17 @@ pub async fn count_matched(ctx: &NotifyCtx, matched: CountMatched<'_>) {
                 "计划",
                 format!("{}（{}）", matched.task_name, matched.task_code),
             ),
-            (matched.scope_label, matched.point_name.to_string()),
+            (
+                matched.scope_label,
+                // 带 1 基的 P 编号（与路线编辑器一致）：航点名不跟着增删点重编号，
+                // 只写名字时「第二个点」会被读成别的点（现场 `TK-1203-29` 三个点里两个
+                // 都叫「新航点 3」）。航段名本身就是 `航段 1→2`，不补。
+                if matched.scope_label == "航段" {
+                    matched.point_name.to_string()
+                } else {
+                    format!("P{} {}", matched.point_index.max(0) + 1, matched.point_name)
+                },
+            ),
             (
                 "核对",
                 format!(

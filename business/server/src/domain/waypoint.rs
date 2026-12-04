@@ -128,9 +128,16 @@ pub async fn route_points(db: &SqlitePool, route_id: i64) -> Option<Vec<Value>> 
 /// - 低电 / 电量：本体自己按 `min_recharge_battery` 回充，重派必然再被客户端低电守卫拦；
 /// - 急停 / 本体离线 / 未连接本体：设备不可用，重派只会得到一条失败事件；
 /// - 已取消：人工叫停，不能再自己跑起来；
-/// - 本体正在执行上一轮任务：客户端**根本没把这条任务下发下去**（`dispatch` 的
-///   「本体忙」门禁，文案前缀就这句），重派 20s 后还是撞在同一轮身上。
+/// - 本体正在执行上一轮任务 / `13897 capability busy` / 「本体上仍有未结束的任务」：
+///   客户端**根本没把这条任务下发下去**（`dispatch` 的「本体忙」门禁，文案前缀就那句；
+///   或段内 `5000` 一直回 13897、客户端重试 6×5s 后放弃——见
+///   `client zhpro::route::capability_busy_give_up`），重派 20s 后还是撞在同一轮身上。
 ///   注意这个 3 是**我们自己任务**造成的正常上报，不是抢权。
+///
+/// ⛔ 不认 13897 的后果（2026-12-04 10:48 `TK-1203-29` 现场）：平台把这次
+/// **下发级**失败当成「第 1 个航点作业失败」，套用该点的 `跳过继续`，20s 后带
+/// `startIndex=1` 重派——狗还在停车点没动，整点作业（AI / 播报 / 测温）被静默跳过，
+/// 时间线上写着「第 1 个航点异常」，可它一次都没开始过（10:59 又跳了一次）。
 ///
 /// 定位类失败不在这里判：它有自己的计划级预算（`locate_retries`），
 /// 两套预算叠加会把一次故障的重试次数放大成 10 次。
@@ -138,7 +145,7 @@ pub fn is_untouchable_failure(message: Option<&str>) -> bool {
     let Some(message) = message else {
         return false;
     };
-    const BLOCKERS: [&str; 8] = [
+    const BLOCKERS: [&str; 11] = [
         "低电",
         "电量",
         "急停",
@@ -147,6 +154,10 @@ pub fn is_untouchable_failure(message: Option<&str>) -> bool {
         "本体链路",
         "已取消",
         "正在执行上一轮任务",
+        // 旧客户端（不带 BUSY_MARKER）只写这两句，认码 / 认原文都能拦住
+        "13897",
+        "capability busy",
+        "本体上仍有未结束的任务",
     ];
     BLOCKERS.iter().any(|word| message.contains(word))
 }
@@ -257,5 +268,28 @@ mod tests {
             "终点（第 4 个航点）进不去：本体连续 3 次报规划失败（code=13377）"
         )));
         assert!(!is_untouchable_failure(None));
+    }
+
+    /// 段内 `5000` 一直回 13897、客户端重试预算用完的失败也不许套航点策略。
+    ///
+    /// 2026-12-04 10:48 `TK-1203-29`：狗还在停车点（就是第 1 个航点），`5000` 回
+    /// `13897 capability busy`，平台当成第一点的作业失败 → 套「跳过继续」→ 带
+    /// `startIndex=1` 重派，整点 AI / 播报 / 测温被静默跳过。
+    #[test]
+    fn capability_busy_during_dispatch_is_not_a_waypoint_failure() {
+        // 新版客户端：文案带 BUSY_MARKER
+        assert!(is_untouchable_failure(Some(
+            "航点 新航点 2 执行失败: 本体正在执行上一轮任务（13897 能力忙，已等 6 次 × 5s，\
+             本体上仍有未结束的任务）：导航任务失败: 5001 响应失败: code=13897 \
+             resource conflict (capability busy)"
+        )));
+        // 老客户端：只有原文 / 错误码，没有那句前缀
+        assert!(is_untouchable_failure(Some(
+            "航点 新航点 2 执行失败: 导航任务失败: 5001 响应失败: code=13897 resource \
+             conflict (capability busy)（本体上仍有未结束的任务，请先取消或重启本体）"
+        )));
+        assert!(is_untouchable_failure(Some(
+            "巡检任务失败: 5001 响应失败: capability busy"
+        )));
     }
 }

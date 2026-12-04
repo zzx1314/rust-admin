@@ -1034,11 +1034,12 @@ async fn count_mismatch_alert_is_recorded_once() {
         "数量结论也要写清是哪一路拍到的（`plan_hit.found_cam`）: {}",
         contents[0]
     );
-    // 文案里**不写**航点下标（页面上航点从 P1 开始编号，写「航点 0」会让人
-    // 以为凭空多了一个点／少了航点），只写航点名。
+    // 文案里带 **1 基的 P 编号**（与路线编辑器同一口径），但**不能**写 0 基下标。
+    // 航点名是操作员自己填的、删点后不会重编号，只写名字对不上「狗站在第几个点」
+    // （现场 `TK-1203-29` 三个点里两个都叫「新航点 3」）。
     assert!(
-        contents[0].contains("航点「新航点 1」") && !contents[0].contains("航点 0"),
-        "告警文案只写航点名、不带 0 基下标: {}",
+        contents[0].contains("航点 P1「新航点 1」") && !contents[0].contains("航点 0"),
+        "告警文案带 P 编号（`航点 P1「新航点 1」`），不带 0 基下标: {}",
         contents[0]
     );
 
@@ -1066,13 +1067,13 @@ async fn count_mismatch_alert_is_recorded_once() {
         events.iter().any(|text| text.contains("数量核对不一致")),
         "任务时间线应记录数量不一致: {events:?}"
     );
-    // 时间线标题同理：只写航点名，不写 0 基下标
+    // 时间线标题同理：带 1 基 P 编号，不写 0 基下标
     let titles = event_titles(&state).await;
     assert!(
         titles
             .iter()
-            .any(|text| text == "AI 识别 · 航点「新航点 1」"),
-        "事件标题只写航点名: {titles:?}"
+            .any(|text| text == "AI 识别 · 航点 P1「新航点 1」"),
+        "事件标题带 P 编号: {titles:?}"
     );
 
     state.ai_patrol.stop("用例结束").await;

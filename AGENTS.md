@@ -737,6 +737,19 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 「跳过」算回原处。
 ⚠️ 老路线里存的 `跳过继续`（2026-11-26 之前编辑器给的默认值）**从本次起真的会跳过**——这是字段
 第一次有消费方，升级后行为会变（`终止任务` 与「没配」保持原样）。
+⚠️ **「一直 13897、客户端重试预算用完」不是那个航点的作业失败，不许跳点**（2026-12-04 10:48
+`TK-1203-29` 现场）：狗还在停车点（就是 P1，带 AI 识别 / 播报 / 测温）时 `5000` 回
+`13897 resource conflict (capability busy)`（上一轮没释放导航能力），客户端 `run_navigation_segment`
+重试 6×5s 后放弃、文案只写「本体上仍有未结束的任务，请先取消或重启本体」——
+`waypoint::is_untouchable_failure` 一个词都不命中 → 平台把它当「第 1 个航点作业失败」→
+套 P1 的 `跳过继续` → 20s 后带 `startIndex=1` 重派：整点作业被静默跳过，时间线上却写着
+「第 1 个航点异常」（它一次都没开始过），10:59 又跳了一次。现在两层收口：① 客户端
+能力忙放弃重试的文案带 `BUSY_MARKER`（`handlers::BUSY_MARKER`，`zhpro::route::capability_busy_give_up`；
+导航 / 巡检两条路径都带）；② 平台 `is_untouchable_failure` 也认 `13897` / `capability busy` /
+「本体上仍有未结束的任务」（照顾没升级的客户端）。回归
+`task_waypoint_strategy::capability_busy_before_moving_never_skips_the_first_waypoint` /
+`waypoint::tests::capability_busy_during_dispatch_is_not_a_waypoint_failure` /
+`client zhpro::route::tests::capability_busy_give_up_carries_the_platform_busy_marker`。
 
 **连续失败熔断 + 事件留痕「谁做的」（迁移 044：`tasks.fail_streak` / `fail_streak_started_at` /
 `auto_retry_count` / `auto_retry_at`、`task_events.actor`）**。现场背景（2026-11-30

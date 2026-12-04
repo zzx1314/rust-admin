@@ -670,6 +670,61 @@ async fn failure_while_heading_to_the_first_waypoint_still_honours_the_policy() 
     );
 }
 
+/// 「一直 13897、客户端重试预算用完」不是航点作业失败，**不许跳点**。
+///
+/// 以前这条文案只写「本体上仍有未结束的任务，请先取消或重启本体」，`is_untouchable_failure`
+/// 一个词都不命中 → 平台当成那个航点的作业失败 → 套 `跳过继续` → 带 `startIndex` 重派：
+/// 狗还在停车点，整点作业就被跳掉了。
+///
+/// 现场 2026-12-04 10:48 `TK-1203-29`：狗还在停车点（就是 P1，带 AI 识别 / 播报 /
+/// 测温）时 `5000` 回了 `13897 resource conflict (capability busy)`（上一轮没释放导航
+/// 能力），客户端重试 6×5s 后报「航点 新航点 2 执行失败: … 13897 …」。平台把它当
+/// 「第 1 个航点作业失败」→ 套 P1 的「跳过继续」→ 20s 后带 `startIndex=1` 重派：
+/// 整点作业被静默跳过，时间线上却写着「第 1 个航点异常」（它一次都没开始过）。
+#[tokio::test]
+async fn capability_busy_before_moving_never_skips_the_first_waypoint() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_two_point_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 客户端段内重试预算用完后的原文（老客户端只有这两句，没有 BUSY_MARKER）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 0,
+            "stage": "navigation.navigating",
+            "message": "航点 P1 执行失败: 导航任务失败: 5001 响应失败: code=13897 \
+                        resource conflict (capability busy)（本体上仍有未结束的任务，\
+                        请先取消或重启本体）（导航模式 5000 kind=2，第 1/2 点起 1 个目标）",
+        }),
+    )
+    .await;
+
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "能力忙不是这个航点的错：不许按「跳过继续」重派（那会把 P1 整点作业跳掉）"
+    );
+    let (status, resume, round_start, _, retry_count) = task_row(&state).await;
+    assert_eq!(status, "异常", "留给现场/下一轮处理，不能被平台自己跑起来");
+    assert_eq!(resume, None, "断点不能被改写成「从 P2 继续」");
+    assert_eq!(round_start, 0, "本轮起点还是 P1");
+    assert_eq!(retry_count, 0);
+    assert!(
+        latest_event_title(&state, id, "%已跳过%").await.is_none(),
+        "时间线里不能出现「已跳过」"
+    );
+}
+
 /// 真的在返程失败（所有航点都到过）时**不能**按策略重跑：那等于白跑一整轮。
 #[tokio::test]
 async fn return_trip_failure_does_not_rerun_the_route() {

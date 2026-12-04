@@ -279,11 +279,7 @@ pub(crate) async fn insert_task_event(
          VALUES ('ai', ?1, ?2, ?3,
                  (SELECT id FROM tasks WHERE task_code = ?4), ?5)",
     )
-    .bind(format!(
-        "AI 识别 · {}「{}」",
-        scope_label(config),
-        config.point_name
-    ))
+    .bind(format!("AI 识别 · {}", place_label(config)))
     .bind(content)
     .bind(config.device_id)
     .bind(&config.task_code)

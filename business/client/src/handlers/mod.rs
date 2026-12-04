@@ -32,6 +32,8 @@ mod command;
 mod control;
 mod task;
 
+pub(crate) use task::BUSY_MARKER;
+
 /// `task_dispatch` 的串行化门闩
 ///
 /// 下发链路可能要走 `4030` 全量重定位（10~60s）：如果内联在业务 WS 的主读循环

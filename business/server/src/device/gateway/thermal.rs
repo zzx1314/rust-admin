@@ -51,12 +51,20 @@ pub(crate) async fn handle_thermal_report(
         .and_then(Value::as_f64);
     let timestamp = now();
 
+    // 位置标识带 **1 基 P 编号**（与路线编辑器一致）：航点名是操作员自己填的，
+    // 删点 / 插点后不会重编号（现场 `TK-1203-29` 三个点叫「新航点 2 / 新航点 3 /
+    // 新航点 3」），只写名字时告警会被读成错的航点。没有下标（老客户端）就只写名字。
+    let place = match point_index {
+        Some(index) => format!("航点 P{}「{point_name}」", index.max(0) + 1),
+        None => format!("航点「{point_name}」"),
+    };
+
     // 任务时间线：正常读数 / 超阈值 / 测温失败都留一行，现场能对出「哪一轮哪一点量了多少」。
     let (title, description) = match (ok, temperature) {
         (true, Some(temperature)) => {
             let threshold = threshold.unwrap_or_default();
             (
-                format!("红外测温 · 航点「{point_name}」"),
+                format!("红外测温 · {place}"),
                 format!(
                     "{region} {temperature:.1}℃（告警阈值 {threshold:.1}℃），{}",
                     if over { "超阈值，已告警" } else { "正常" }
@@ -64,7 +72,7 @@ pub(crate) async fn handle_thermal_report(
             )
         }
         _ => (
-            format!("红外测温失败 · 航点「{point_name}」"),
+            format!("红外测温失败 · {place}"),
             format!("未读到温度：{}", payload.message.trim()),
         ),
     };
@@ -105,7 +113,7 @@ pub(crate) async fn handle_thermal_report(
         chrono::Local::now().format("%Y%m%d%H%M%S%3f")
     );
     let content = format!(
-        "设备 {device_id} 航点「{point_name}」红外测温 {temperature:.1}℃，\
+        "设备 {device_id} {place}红外测温 {temperature:.1}℃，\
          超过告警阈值 {threshold:.1}℃（{region}）：请尽快核查"
     );
     if let Err(error) = sqlx::query(

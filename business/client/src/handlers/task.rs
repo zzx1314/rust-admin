@@ -65,7 +65,13 @@ fn count_light_scope(points: &[lights::LightPoint], scope: lights::LightScope) -
 ///
 /// 服务端 `domain::waypoint::is_untouchable_failure` 认这个词：命中就**不按航点异常
 /// 策略自动重派**——这条任务根本没下发，重派只会在上一轮身上再撞一次。
-const BUSY_MARKER: &str = "本体正在执行上一轮任务";
+///
+/// 下发门禁（本模块）与「段内 5000 一直回 13897、重试预算用完」
+/// （`zhpro::route::capability_busy_give_up`）两处都要带：后者以前只写
+/// 「本体上仍有未结束的任务」，平台认不出，把这次**下发级**失败当成第一点的作业失败，
+/// 套了那个点的「跳过继续」——2026-12-04 10:48 `TK-1203-29` 就是这么把 P1（停车点，
+/// 带 AI / 播报 / 测温）整点跳过的。
+pub(crate) const BUSY_MARKER: &str = "本体正在执行上一轮任务";
 
 /// 平台重复下发同一条任务的判定（见 `dispatch` 里的 ② 段）。
 ///

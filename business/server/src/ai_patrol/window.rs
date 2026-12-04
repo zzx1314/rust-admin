@@ -442,10 +442,9 @@ pub(crate) async fn record_hit(
     let at = now();
     let key = ai_dedup_key(config, label);
     let mut content = format!(
-        "AI 识别：任务「{}」{}「{}」检出 {}{}",
+        "AI 识别：任务「{}」{}检出 {}{}",
         config.task_name,
-        scope_label(config),
-        config.point_name,
+        place_label(config),
         label,
         cam_note(cam, cam_title)
     );
@@ -510,10 +509,9 @@ pub(crate) async fn record_count_alert(
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对不一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个{}",
+        "AI 识别数量核对不一致：任务「{}」{}检查 {} 个，实际检出 {} 个{}",
         config.task_name,
-        scope_label(config),
-        config.point_name,
+        place_label(config),
         expect,
         found,
         cam_note(cam, cam_title)
@@ -557,10 +555,9 @@ pub(crate) async fn record_count_ok(
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对一致：任务「{}」{}「{}」检查 {} 个，实际检出 {} 个{}",
+        "AI 识别数量核对一致：任务「{}」{}检查 {} 个，实际检出 {} 个{}",
         config.task_name,
-        scope_label(config),
-        config.point_name,
+        place_label(config),
         expect,
         found,
         cam_note(cam, cam_title)
@@ -605,10 +602,9 @@ pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig
         config.labels.join("/")
     };
     let content = format!(
-        "AI 识别未检出：任务「{}」{}「{}」窗口 {}s 内没找到 {}（场景 {}）",
+        "AI 识别未检出：任务「{}」{}窗口 {}s 内没找到 {}（场景 {}）",
         config.task_name,
-        scope_label(config),
-        config.point_name,
+        place_label(config),
         config.secs,
         if targets.trim().is_empty() {
             "目标"
@@ -683,6 +679,27 @@ pub(crate) fn scope_label(config: &WindowConfig) -> &'static str {
     } else {
         "航点"
     }
+}
+
+/// 告警正文 / 任务时间线里的**位置标识**：`航点 P3「新航点 5」` / `航段「航段 2→3」`。
+///
+/// P 编号是**1 基的路线下标**，与路线编辑器（「航点 P{selIdx+1}」）同一口径。
+/// 为什么必须带：航点名是操作员自己填的，删点 / 插点后不会自动重编号——现场
+/// 2026-12-04 `TK-1203-29` 的路线三个点就叫「新航点 2 / 新航点 3 / 新航点 3」，
+/// 告警里只写名字的话「在第二个点上识别」会被读成「航点 3」，根本对不上。
+///
+/// ⚠️ 不能写成裸的「航点 3」：页面上按 1 基编号（P1、P2…），`航点 3` 会让人以为
+/// 凭空多了一个点（2026-11-19 那条 `航点 3「新航点 5」` 其实是 P4）。`P{n}` 与页面一致。
+pub(crate) fn place_label(config: &WindowConfig) -> String {
+    if config.scope == SCOPE_LEG {
+        // 航段名本身就是 `航段 1→2`，再补 P 编号只会更乱
+        return format!("航段「{}」", config.point_name);
+    }
+    format!(
+        "航点 P{}「{}」",
+        config.point_index.max(0) + 1,
+        config.point_name
+    )
 }
 
 /// 狗在这个点上看够了没有：窗口开了至少 `dwell.max(4)` 秒。
