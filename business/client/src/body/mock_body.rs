@@ -177,6 +177,11 @@ pub struct MockOptions {
     /// 不重载地图」，这条用来回归「真被重置了仍然要回去载图」（不能退回
     /// 「本体受理了任务却不动底盘」）。
     pub mode_switch_resets_loc: bool,
+    /// 假本体一上来就报这个定位状态（`None` = 原来的 `100`），而且**永远不变**。
+    ///
+    /// 用 `Some(120)` 复刻「`robot-launch` 重启定位节点后节点自己在按 `prior_pose` 载图」：
+    /// 这时客户端根本没有 `locate_flight` 登记，只能靠 5009 的 `120/121` 认出来。
+    pub initial_loc_status: Option<i64>,
 }
 
 /// 起假本体：**巡检任务受理后不驱动底盘**，直到收到 `5006` 恢复才起步。
@@ -321,6 +326,31 @@ pub async fn start_mode_switch_resets_loc(
         route_exist,
         MockOptions {
             mode_switch_resets_loc: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：一上来就报 **`120 加载地图中`** 且永远不收敛。
+///
+/// 复刻「`robot-launch` 重启定位节点后节点自己按 `prior_pose` 再载一遍」——那次载图
+/// 客户端没有登记，只能靠 5009 的 `120/121` 认出来。用来回归「快照过期时也不许漏看，
+/// 又发一条 `4030`」（见 `body::locate` 的 `body_loading` 闸门）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_already_loading_map(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            initial_loc_status: Some(120),
             ..Default::default()
         },
     )
@@ -484,7 +514,7 @@ impl MockState {
             task_seq: 0,
             current: None,
             terminals: VecDeque::new(),
-            loc_status: 100,
+            loc_status: options.initial_loc_status.unwrap_or(100),
             loc_pending: 0,
             mode: "remote".to_string(),
             ctrl_source: options.ctrl_source.unwrap_or(2),

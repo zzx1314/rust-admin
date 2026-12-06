@@ -273,11 +273,18 @@ pub(crate) async fn ensure_localized(
     // 这时派单**直接放弃**，不重发——再发一条就是本体同时载两份地图（现场 5.9 GB 的图
     // 两下就把 16 GB 的算法机打进 OOM，OOM 风暴里 GPS / 相机 USB 一起掉）。
     // 平台 20s 后的「定位重试」会在它载完之后正常跑起来。
+    //
+    // ⚠️ 快照过期时**不能只看缓存**：上面为了判「定位好不好」已经读过一帧
+    // （`latest_loc_status`，客户端刚启动 / 5009 断了几秒就会走到那条路），那一帧才是现场。
+    // 只认 `status_fresh()` 的缓存会把「本体正在载图」漏成「不知道」→ 再发一条 `4030`，
+    // 同一份地图并发载两份（这条缝的回归见
+    // `a_stale_snapshot_does_not_miss_a_body_that_is_already_loading`）。
     let body_loading = {
         let guard = state.lock().await;
         guard
             .status_fresh()
             .then_some(guard.loc_status)
+            .or(loc_status)
             .filter(|status| crate::zhpro::mapping::loc_status_loading(*status))
     };
     if let Some(status) = body_loading {
@@ -872,6 +879,60 @@ mod locate_guard_tests {
         assert!(
             !log.iter().any(|event| event == "1302:62"),
             "放弃时也不该切导航模式（那会把本体正在做的重定位重置）：{log:?}"
+        );
+    }
+
+    /// 快照过期 + 本体自己在载图：**也不许**再发一条 `4030`
+    ///
+    /// 客户端刚启动 / 5009 断了几秒时缓存快照是过期的，守卫会退回「等一帧」
+    /// （`latest_loc_status`）。修复前那一帧只用来判「定位好不好」，`120/121` 的门禁却只看
+    /// 缓存 → 明明读到「本体正在载图」也照样往下发 `4030`，同一份地图并发载两份
+    /// （现场 5.9 GB 的图两下就把 16 GB 的算法机打进 OOM）。
+    #[tokio::test]
+    async fn a_stale_snapshot_does_not_miss_a_body_that_is_already_loading() {
+        let (host, events) = crate::body::mock_body::start_already_loading_map(
+            0,
+            Duration::from_millis(100),
+            vec!["MAP-ZJ-01_v2.1".to_string()],
+            true,
+        )
+        .await
+        .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+        let state = test_state(None);
+        {
+            // 过期快照写的是「定位正常」（客户端刚启动时手上就是这种旧值），
+            // 本体现在其实正在载图，而且这次载图不是我们发起的
+            let mut guard = state.lock().await;
+            guard.loc_status = 100;
+            guard.status_at = Some(
+                std::time::Instant::now()
+                    - crate::task::state::STATUS_FRESH
+                    - Duration::from_secs(1),
+            );
+        }
+        let error = ensure_localized(
+            &client,
+            &state,
+            MAP_ID,
+            MAP_PATH,
+            None,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("刚读到的那一帧说本体正在载图时，派单必须放弃，不能再发一条 4030");
+        assert!(
+            error.contains("只允许载一份地图"),
+            "文案要说清为什么放弃：{error}"
+        );
+        let log = events.lock().await.clone();
+        assert!(
+            !log.iter().any(|event| event == "4030"),
+            "本体自己在载图时不许再发 4030（哪怕缓存快照过期）：{log:?}"
+        );
+        assert!(
+            !log.iter().any(|event| event == "1302:62"),
+            "放弃时也不该切导航模式：{log:?}"
         );
     }
 
