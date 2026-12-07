@@ -32,6 +32,17 @@ x86_64 现场机器把 target 换成 `x86_64-unknown-linux-musl`。
 
 ## 安装（现场机器，需要 root）
 
+一键（推荐，包里带 `install.sh`）：
+
+```bash
+tar xzf robodog-shell-agent-aarch64-*.tgz -C /tmp/shell-agent
+SHELL_AGENT_TOKEN=<中台 APP_DOG__SHELL_TOKEN> \
+SHELL_AGENT_DEVICE_CODE=<中台台账设备编号> \
+  /tmp/shell-agent/install.sh
+```
+
+手工等价步骤：
+
 ```bash
 # 1) 二进制
 install -m 0755 robodog-shell-agent /opt/robodog/shell-agent
@@ -39,11 +50,11 @@ install -m 0755 robodog-shell-agent /opt/robodog/shell-agent
 # 2) 配置（令牌与中台 APP_DOG__SHELL_TOKEN 一致）
 install -d -m 0755 /etc/robodog
 install -m 0600 /dev/null /etc/robodog/shell-agent.env
-#   编辑 /etc/robodog/shell-agent.env（参考 deploy/shell-agent.env.example）
+#   编辑 /etc/robodog/shell-agent.env（参考 deploy/shell-agent/shell-agent.env.example）
 #   SHELL_AGENT_ENABLED=1 / WS_URL / TOKEN / DEVICE_CODE 四项必填
 
 # 3) systemd
-install -m 0644 deploy/shell-agent.service /etc/systemd/system/robodog-shell-agent.service
+install -m 0644 deploy/shell-agent/shell-agent.service /etc/systemd/system/robodog-shell-agent.service
 systemctl daemon-reload
 systemctl enable --now robodog-shell-agent
 

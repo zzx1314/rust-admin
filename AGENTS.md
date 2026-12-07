@@ -1653,7 +1653,7 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 时要用的手段。所以：
 
 - 现场：`business/shell-agent`（`robodog-shell-agent`，装到 `/opt/robodog/shell-agent`，
-  自己的 unit `deploy/shell-agent.service` + `/etc/robodog/shell-agent.env`），出站连
+  自己的 unit `deploy/shell-agent/shell-agent.service` + `/etc/robodog/shell-agent.env`），出站连
   中台 `GET /api/dogDevice/shell/ws`，与 `robodog-client` 的 unit / 连接完全无关；
 - 中台：`backend/src/business/dog/device/shell/`（`hub` 按设备编号路由、`store` 落
   `dog_shell_exec`、`handlers` 是 WS 端点 + 设备页 HTTP 接口），**不经过业务平台**；
