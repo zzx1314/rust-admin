@@ -35,6 +35,13 @@ pub const ALL: [&str; 5] = [PENDING, RUNNING, DONE, ABNORMAL, PAUSED];
 /// `已暂停` 也算：暂停期间 AI 识别窗口要关掉、任务看门狗不该再判它「停滞」。
 pub const TERMINAL: [&str; 4] = [DONE, ABNORMAL, PAUSED, CANCELLED];
 
+/// 占着设备导航能力的状态：同一台设备同一时刻只允许一条（下发门禁用它）。
+///
+/// `已暂停` 必须算：本体对暂停中的任务不回 `5003`，那条任务仍挂在 `dog_task` 里占着
+/// 导航能力（客户端 `body/orphan.rs` 的注释就是这件事），此时再下发新任务只会拿到
+/// `13897 capability busy`，而平台侧两条都显示「执行中」。
+pub const BUSY: [&str; 2] = [RUNNING, PAUSED];
+
 /// 是可以落库 / 可以上报的执行状态吗？
 #[must_use]
 pub fn is_valid(status: &str) -> bool {
@@ -68,6 +75,15 @@ mod tests {
         }
         assert!(!is_terminal(PENDING));
         assert!(!is_terminal(RUNNING));
+    }
+
+    /// 「占着设备」的两条必须同时覆盖：暂停中的任务本体不会自动释放导航能力。
+    #[test]
+    fn busy_covers_running_and_paused() {
+        assert_eq!(BUSY, [RUNNING, PAUSED]);
+        for status in [DONE, ABNORMAL, CANCELLED, PENDING] {
+            assert!(!BUSY.contains(&status), "{status} 不该把设备判成占用");
+        }
     }
 
     /// 客户端会上报 `已取消`（网页端不提供），所以它必须在终态里、不在 ALL 里。

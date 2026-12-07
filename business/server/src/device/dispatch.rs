@@ -344,6 +344,100 @@ pub async fn device_block_reason(
     Ok(None)
 }
 
+/// 设备上占着导航能力的那条任务（`执行中` / `已暂停`）。
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BusyTask {
+    pub id: i64,
+    pub task_code: String,
+    pub task_name: String,
+    pub task_status: String,
+    pub device_code: String,
+}
+
+impl BusyTask {
+    /// 日志 / 事件流里的一行：「巡检-东区（TK-1126-20，执行中）」
+    pub fn label(&self) -> String {
+        format!(
+            "{}（{}，{}）",
+            self.task_name, self.task_code, self.task_status
+        )
+    }
+}
+
+/// 该设备上正在跑或暂停着的**另一条**任务。
+///
+/// 判定口径与客户端 `handlers/task.rs` 的下发门禁一致：`执行中` / `已暂停` 都占着
+/// 本体导航能力（见 [`crate::core::status::BUSY`]）；`待执行` / 已完成 / 异常都不算。
+///
+/// `exclude_task_id` 是「本条任务」：同一台设备**重新下发同一条**计划（现场「重新下发 /
+/// 从断点继续」）是合法操作，不该被自己的占用挡住；只有别的任务在跑才拦。
+pub async fn device_busy_task(
+    db: &SqlitePool,
+    device_pk: i64,
+    exclude_task_id: Option<i64>,
+) -> Result<Option<BusyTask>, AppError> {
+    // 「排除自己」只在真的传了 id 时才拼进 SQL：把 `?4 IS NULL OR t.id <> ?4` 写死对
+    // 编号参数复用有依赖（不同驱动 / 不同 sqlite 版本行为不一致），拼一次更稳。
+    let exclude = if exclude_task_id.is_some() {
+        " AND t.id <> ?4"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT t.id, t.task_code, t.task_name, t.task_status, d.device_id AS device_code\n           FROM tasks t JOIN devices d ON d.id = t.device_id\n          WHERE t.device_id = ?1 AND t.task_status IN (?2, ?3){exclude}\n          ORDER BY t.updated_at DESC, t.id DESC LIMIT 1"
+    );
+    let mut query = sqlx::query_as::<_, BusyTask>(&sql)
+        .bind(device_pk)
+        .bind(crate::core::status::RUNNING)
+        .bind(crate::core::status::PAUSED);
+    if let Some(exclude_task_id) = exclude_task_id {
+        query = query.bind(exclude_task_id);
+    }
+    Ok(query.fetch_optional(db).await?)
+}
+
+/// 「设备被另一条任务占着」→ 拒发原因（`None` = 可以下发）。
+///
+/// 同一台设备同一时刻只允许一条任务：客户端只有一个执行上下文、本体也只有一个导航
+/// 能力。两条同时下发时客户端会拒掉后一条（`BUSY_MARKER`），然后平台侧两条都显示
+/// 「执行中」——现场看到的就是「点了开始执行、狗跑的还是上一条」。
+pub async fn device_busy_block_reason(
+    db: &SqlitePool,
+    device_pk: i64,
+    task: &Task,
+) -> Result<Option<String>, AppError> {
+    let Some(busy) = device_busy_task(db, device_pk, Some(task.id)).await? else {
+        return Ok(None);
+    };
+    Ok(Some(busy_reason(&task.task_code, &busy)))
+}
+
+/// 拒发文案里的固定短语：调用方据此把「设备被占用」与其他 400 分开。
+///
+/// 为什么需要它：`create_task_core` 已经先判过一次占用，但「判完 → 真的发帧」之间仍有
+/// 几毫秒（两人同时点「开始执行」），这一段里 `push_task_dispatch` 的硬门禁会拒单。
+/// 计划那时已经落库了，不能回一条「建计划失败」——按占用处理（保持待执行）才对。
+pub const BUSY_REASON_MARKER: &str = "只允许执行一条任务";
+
+/// 这条拒发原因是不是「设备上还有别的任务」。
+#[must_use]
+pub fn is_device_busy_reason(reason: &str) -> bool {
+    reason.contains(BUSY_REASON_MARKER)
+}
+
+/// 拒发文案（纯函数，便于回归）：现场要能一眼看出是**哪条**任务占着、下一步干什么。
+pub fn busy_reason(task_code: &str, busy: &BusyTask) -> String {
+    format!(
+        "设备 {} 上还有一条{}的任务「{}」：同一台设备同一时刻{BUSY_REASON_MARKER}，\
+         本次任务 {task_code} 未下发。请等那条任务结束，或在任务列表把那条置为「异常」\
+         （会给设备发取消）后重试；两条同时下发的话本体只会回 13897 capability busy，\
+         平台侧却会显示两条都在「执行中」",
+        busy.device_code,
+        busy.task_status,
+        busy.label(),
+    )
+}
+
 /// 本体地图快照的有效期。
 ///
 /// 客户端 60s 刷一次本体 4013 列表；超过这么久没更新（客户端 / 本体长时间不通）就
@@ -655,6 +749,30 @@ mod tests {
         );
         assert_eq!(normalize_end_task("瞎写"), None);
         assert_eq!(normalize_end_task("  "), None);
+    }
+
+    /// 拒发文案必须带上「谁占着」和任务号：现场拿到 400 时不至于只看到「设备忙」。
+    #[test]
+    fn busy_reason_names_the_occupying_task() {
+        let busy = BusyTask {
+            id: 7,
+            task_code: "TK-1126-20".to_string(),
+            task_name: "A区巡检".to_string(),
+            task_status: crate::core::status::PAUSED.to_string(),
+            device_code: "RD-002".to_string(),
+        };
+        let text = busy_reason("TK-1126-21", &busy);
+        assert!(text.contains("RD-002"), "要写设备号：{text}");
+        assert!(text.contains("A区巡检"), "要写占着设备的是哪条计划：{text}");
+        assert!(text.contains("TK-1126-20"), "要写占着的那条任务号：{text}");
+        assert!(text.contains("已暂停"), "要写那条的状态：{text}");
+        assert!(text.contains("TK-1126-21"), "要写被拦的任务号：{text}");
+        assert!(text.contains("13897"), "要说明硬发下去的后果：{text}");
+        assert!(
+            is_device_busy_reason(&text),
+            "要能被 `create_task_core` 认出「设备被占用」，否则并发时会回错的错误"
+        );
+        assert!(!is_device_busy_reason("路线坐标超出地图范围"));
     }
 
     fn body_map(id: &str, dir: &str, path: &str) -> DispatchMap {

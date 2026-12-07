@@ -1297,14 +1297,9 @@ pub(crate) async fn dispatch_pending_tasks(
         return Ok(());
     }
 
-    let occupied: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM tasks WHERE device_id = ?1
-           AND task_status IN ('执行中', '已暂停') LIMIT 1",
-    )
-    .bind(device_pk)
-    .fetch_optional(db)
-    .await?;
-    if occupied.is_some() {
+    let occupied = crate::device::dispatch::device_busy_task(db, device_pk, None).await?;
+    if let Some(busy) = occupied {
+        debug!("device {device_id} 暂不补发任务：还在执行 {}", busy.label());
         return Ok(());
     }
 
@@ -1367,18 +1362,37 @@ pub(crate) async fn dispatch_pending_tasks(
     // 卡住时看门狗会拿上一轮的点当断点（跳过中间航段）；`waypoint_round_start` 也
     // 必须跟着这次的起点走，否则断点续跑的那一轮会被当成从起点开始（航点异常策略
     // 的「跳过」会算回原处）。
-    sqlx::query(
+    let claimed = sqlx::query(
         "UPDATE tasks SET task_status = '执行中', progress = 0, progress_updated_at = ?1,
             robot_task_id = NULL, robot_stage = NULL, robot_updated_at = NULL,
             last_waypoint_index = CASE WHEN resume_index > 0 THEN resume_index - 1 ELSE NULL END,
             waypoint_round_start = COALESCE(resume_index, 0),
             updated_at = ?1
-         WHERE id = ?2",
+         -- 与 `push_task_dispatch` 同一条守卫：心跳补发与人工下发可能撞在一起，
+         -- 只有设备空闲时才能置执行态（否则两条都发下去，客户端只能拒后一条）。
+         WHERE id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks busy
+                WHERE busy.device_id = ?3 AND busy.id <> ?2
+                  AND busy.task_status IN (?4, ?5)
+           )",
     )
     .bind(&timestamp)
     .bind(task.id)
+    .bind(device_pk)
+    .bind(crate::core::status::RUNNING)
+    .bind(crate::core::status::PAUSED)
     .execute(db)
     .await?;
+    if claimed.rows_affected() == 0 {
+        // 设备刚被别的任务占上（人工「开始执行」/ 另一轮心跳补发）：不发、不置态，
+        // 下一轮心跳再看。这里不能写事件（每 10s 一次会把时间线刷爆）。
+        debug!(
+            "device {device_id} 暂不补发任务 {}：设备刚被另一条任务占上",
+            task.task_code
+        );
+        return Ok(());
+    }
 
     if tx
         .send(PendingCommand {

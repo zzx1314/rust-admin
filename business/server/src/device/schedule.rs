@@ -556,6 +556,15 @@ async fn dispatch_due(
         report_waiting(state, task, now, &reason).await?;
         return Ok(false);
     }
+    // 同一台设备同一时刻只允许一条任务：上一条还在跑（或暂停着）时本窗口内继续等，
+    // 不把第二条推下去。以前这里不过门，两条计划到点后会同时下发，客户端拒后一条，
+    // 平台侧却把两条都记成「执行中」，看门狗再各自判一次异常。
+    if let Some(reason) =
+        crate::device::dispatch::device_busy_block_reason(&state.db, device_pk, task).await?
+    {
+        report_waiting(state, task, now, &reason).await?;
+        return Ok(false);
+    }
     match crate::handlers::tasks::push_task_dispatch(state, task).await? {
         Some(device_code) => {
             record_event(

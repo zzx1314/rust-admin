@@ -535,6 +535,25 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 回归：`tests/body_map_gate.rs`（含心跳 `maps` 链路）、`dispatch::tests::body_map_*` /
 `stale_body_map_snapshot_is_not_trusted`、`client state::battery_tests::heartbeat_carries_the_body_map_list`。
 
+**一台设备同一时刻只允许一条任务（2026-12 起，`dispatch::device_busy_task` / `device_busy_block_reason`）**：
+`执行中` + `已暂停` 都算占用（`core::status::BUSY`）——本体对暂停中的任务**不回** `5003`，
+导航能力还挂在它身上，再下发只会拿到 `13897 capability busy`。四条下发路全部过这道门：
+人工「开始执行 / 重新下发」→ **400**，文案点名占着的那条任务（任务名 + 任务号 + 状态）；
+建计划即下发（`create_task_core`）→ 不推、保持待执行，`task_events(event_type='dispatch')`
+写「暂不下发：设备正在执行另一条任务」（**不让建计划本身失败**）；到点 `schedule::sweep`
+→ `schedule_wait` 里写原因、窗口内继续重试；设备上线补发（`dispatch_pending_tasks`）→ 跳过。
+**同一条**任务重新下发（现场「重新下发 / 从断点继续」）靠 `exclude_task_id` 排除自己，
+不受阻挡。`push_task_dispatch` 里还有一道兜底硬门禁：以后新加的路径漏判也发不出去。
+以前没有这道门：第二条照样推下去，客户端只能拒单（`BUSY_MARKER`），平台侧却**两条都显示
+「执行中」**，看门狗再各自判一次异常——现场看到的只是「点了没反应」。
+**并发也要拦**：`push_task_dispatch` / 心跳补发把「置执行态」和「设备上没有别的任务」
+写成**一条** `UPDATE ... WHERE NOT EXISTS`，两个人在同一瞬间点「开始执行」也只有一条真的
+下去（靠 `rows_affected() == 0` 分流）；建计划那条并发输掉时按「设备被占用」处理（保持
+待执行 + 留痕），**不能让建计划失败**（判据是 `dispatch::BUSY_REASON_MARKER` /
+`is_device_busy_reason`）。
+回归：`cargo test --test task_device_busy`（7 条：执行中 / 已暂停拦、已完成不拦、同一条
+可重发、到点等待、建计划即下发、两人同时点只成一条）。
+
 **地图状态 / 版本只有中台一个主库（2026-11-27 起）**：`草稿 / 部分标定 / 已发布 / 已归档`
 全部由中台维护，业务平台只照搬（`sync_map_statuses`），不再自己发布 / 归档——
 以前两边各一套生命周期，才会出现「中台 7 张、业务 12 张」这种对不上（业务侧多的是

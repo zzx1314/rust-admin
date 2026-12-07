@@ -428,49 +428,88 @@ pub async fn create_task_core_as(
             .await?;
             return fetch_task(state, id).await;
         }
-        let blocked = match task.device_id {
-            Some(device_pk) => {
-                match crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
-                    Some(reason) => Some(reason),
-                    // 设备就绪后再看地图：本体上没有这张图时也不推（保持待执行，
-                    // 地图同步上来后由扫描 / 补发自动接上），但**不让建计划本身失败**——
-                    // 现场常常是先把计划建好，再去下地图。要留一条时间线：否则「立即执行」
-                    // 的任务会静默躺在待执行里，只有点「开始执行」才能看到原因。
-                    None => match crate::device::dispatch::task_map_block_reason(&state.db, &task).await? {
-                        Some(reason) => {
-                            record_event(
-                                state,
-                                "dispatch",
-                                format!("任务 {} 暂不下发：地图不在本体上", task.task_code),
-                                reason.clone(),
-                                task.device_id,
-                                Some(id),
-                                actor,
-                            )
-                            .await?;
-                            Some(reason)
-                        }
-                        None => None,
-                    },
+        let mut blocked: Option<String> = None;
+        if let Some(device_pk) = task.device_id {
+            blocked = crate::device::dispatch::device_block_reason(&state.db, device_pk).await?;
+            // 设备上已经有一条在跑 / 暂停着的任务：不推，保持待执行。
+            // 以前建计划即下发不过这道门，两条会同时推下去，客户端只能拒后一条，
+            // 平台却把两条都记成「执行中」（看门狗再各自判一次异常）。
+            if blocked.is_none() {
+                blocked =
+                    crate::device::dispatch::device_busy_block_reason(&state.db, device_pk, &task)
+                        .await?;
+                if let Some(reason) = blocked.as_ref() {
+                    record_event(
+                        state,
+                        "dispatch",
+                        format!("任务 {} 暂不下发：设备正在执行另一条任务", task.task_code),
+                        reason.clone(),
+                        task.device_id,
+                        Some(id),
+                        actor,
+                    )
+                    .await?;
                 }
             }
-            None => None,
-        };
+            // 设备就绪后再看地图：本体上没有这张图时也不推（保持待执行，
+            // 地图同步上来后由扫描 / 补发自动接上），但**不让建计划本身失败**——
+            // 现场常常是先把计划建好，再去下地图。要留一条时间线：否则「立即执行」
+            // 的任务会静默躺在待执行里，只有点「开始执行」才能看到原因。
+            if blocked.is_none()
+                && let Some(reason) =
+                    crate::device::dispatch::task_map_block_reason(&state.db, &task).await?
+            {
+                record_event(
+                    state,
+                    "dispatch",
+                    format!("任务 {} 暂不下发：地图不在本体上", task.task_code),
+                    reason.clone(),
+                    task.device_id,
+                    Some(id),
+                    actor,
+                )
+                .await?;
+                blocked = Some(reason);
+            }
+        }
         if let Some(reason) = blocked {
             warn!(
-                "task {} 暂不下发（保持待执行，设备就绪 / 地图同步后补发）：{reason}",
+                "task {} 暂不下发（保持待执行，设备就绪 / 地图同步 / 上一条任务结束后补发）：{reason}",
                 task.task_code
             );
         } else {
-            match push_task_dispatch(state, &task).await? {
-                Some(device_code) => info!(
+            match push_task_dispatch(state, &task).await {
+                Ok(Some(device_code)) => info!(
                     "task {} pushed via WebSocket to device {}",
                     task.task_code, device_code
                 ),
-                None => warn!(
+                Ok(None) => warn!(
                     "task {} 未下发：设备未连接 WebSocket，等设备上线补发",
                     task.task_code
                 ),
+                // 并发：上一个门禁判完之后，设备在这几毫秒里刚被另一条任务占上。
+                // 计划已经落库了，不能回「建计划失败」——保持待执行 + 时间线留痕，
+                // 那条任务结束后由心跳补发自动接上。
+                Err(error)
+                    if crate::device::dispatch::is_device_busy_reason(&error.to_string()) =>
+                {
+                    warn!(
+                        "task {} 暂不下发（保持待执行，设备刚被占用）：{error}",
+                        task.task_code
+                    );
+                    record_event(
+                        state,
+                        "dispatch",
+                        format!("任务 {} 暂不下发：设备正在执行另一条任务", task.task_code),
+                        error.to_string(),
+                        task.device_id,
+                        Some(id),
+                        actor,
+                    )
+                    .await?;
+                }
+                // 其它错误（路线坐标 / 断点下标等）照旧报给调用方，不要吞成「静默待执行」
+                Err(error) => return Err(error),
             }
         }
     }
@@ -511,6 +550,17 @@ pub(crate) async fn push_task_dispatch(
     let Some(device_code) = device_code else {
         return Ok(None);
     };
+
+    // ⛔ 最后一道门（兜底）：所有 REST 下发都从这里出去，哪条上层路径漏判都拦住。
+    // 上层（建计划即下发 / 到点扫描 / 人工开始执行）各自会先判一次，好把原因写进
+    // 事件流或 400 文案；这里是「真的发 `task_dispatch` 之前」的硬门禁。
+    // 排除本条任务：同一台设备重新下发**同一条**计划是合法操作（重新下发 / 从断点继续）。
+    if let Some(reason) =
+        crate::device::dispatch::device_busy_block_reason(&state.db, device_pk, task).await?
+    {
+        warn!("任务 {} 拒绝下发：{reason}", task.task_code);
+        return Err(AppError::BadRequest(reason));
+    }
 
     let dispatch = crate::device::dispatch::build_dispatch_payload(&state.db, task).await?;
     // 排障：把发往设备的整份 `task_dispatch` 载荷留痕（含 routeData / map / speedLimit）。
@@ -558,7 +608,7 @@ pub(crate) async fn push_task_dispatch(
     let timestamp = now();
     // `last_waypoint_index` 必须清掉（续跑时从 resume_index-1 起算）：留着上一轮的值，
     // 新一轮在第一个点之前就卡住时看门狗会把「上一轮到过的点」当成断点，直接跳过中间段。
-    sqlx::query(
+    let claimed = sqlx::query(
         "UPDATE tasks SET task_status = '执行中', progress = 0, progress_updated_at = ?1,
             robot_task_id = NULL, robot_stage = NULL, robot_updated_at = NULL,
             last_waypoint_index = CASE WHEN resume_index > 0 THEN resume_index - 1 ELSE NULL END,
@@ -573,12 +623,37 @@ pub(crate) async fn push_task_dispatch(
             skipped_waypoint_indexes = CASE WHEN COALESCE(resume_index, 0) = 0 THEN NULL
                                            ELSE skipped_waypoint_indexes END,
             updated_at = ?1
-         WHERE id = ?2",
+         -- 置执行态与「这台设备上没别的任务」写成一条语句：两个人在同一瞬间点
+         -- 「开始执行」时，前面的 SELECT 门禁都会通过，只有这里能保证只有一条真的
+         -- 被置成执行中（否则客户端拒单、平台侧两条都显示执行中）。
+         WHERE id = ?2
+           AND NOT EXISTS (
+               SELECT 1 FROM tasks busy
+                WHERE busy.device_id = ?3 AND busy.id <> ?2
+                  AND busy.task_status IN (?4, ?5)
+           )",
     )
     .bind(&timestamp)
     .bind(task.id)
+    .bind(device_pk)
+    .bind(crate::core::status::RUNNING)
+    .bind(crate::core::status::PAUSED)
     .execute(&state.db)
     .await?;
+    if claimed.rows_affected() == 0 {
+        // 这一行一定存在，所以 0 行只可能是上面的 `NOT EXISTS` 没过：另一个请求在这
+        // 期间把别的任务置成了执行中 / 已暂停。按「设备被占用」回 400（不发帧）。
+        let reason = crate::device::dispatch::device_busy_block_reason(&state.db, device_pk, task)
+            .await?
+            .unwrap_or_else(|| {
+                format!(
+                    "设备上已经有另一条任务在执行，本次任务 {} 未下发",
+                    task.task_code
+                )
+            });
+        warn!("任务 {} 拒绝下发（并发抢占）：{reason}", task.task_code);
+        return Err(AppError::BadRequest(reason));
+    }
 
     if !gateway::dispatch_task_to_device(&state.device_connections, &device_code, &dispatch).await {
         // 没发出去：回滚成下发前的状态。带上「仍是执行中且进度为 0」的条件，
@@ -743,6 +818,14 @@ pub(crate) async fn dispatch_task_or_error(
     // 本体节点 / 急停 / 控制权 / 远程接管：与补发路径共用同一套门禁
     // （`dispatch::device_block_reason`），避免两处判据漂移。
     if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
+        return Err(AppError::BadRequest(reason));
+    }
+    // 同一台设备同一时刻只允许一条任务：另一条正在跑 / 暂停着时直接 400。
+    // 以前人工「开始执行」不过这道门，第二条会被推下去，客户端拒单（`BUSY_MARKER`），
+    // 平台侧两条都显示「执行中」——现场看到的只是「点了没反应」。
+    if let Some(reason) =
+        crate::device::dispatch::device_busy_block_reason(&state.db, device_pk, task).await?
+    {
         return Err(AppError::BadRequest(reason));
     }
 
