@@ -34,13 +34,19 @@ const POLL_MS = 400;
 const STATUS_MS = 5000;
 /** 输出缓冲上限：超过就从最前面截掉（页面只留最后一段，完整输出在历史里） */
 const MAX_OUTPUT_CHARS = 400_000;
-/** 快捷命令：现场排障最常敲的几条 */
+/**
+ * 快捷命令：现场排障最常敲的几条。
+ *
+ * 设备客户端的 unit 名**以现场为准**（本仓库示例板是 `robodog-device-client`，
+ * 老 `.246` 那套文档里写的是 `robodog-client`）；记不住就
+ * `systemctl list-units --type=service | grep robodog`。
+ */
 const QUICK_COMMANDS = [
   "uptime",
   "free -m",
   "df -h",
-  "systemctl status robodog-client --no-pager",
-  "journalctl -u robodog-client -n 100 --no-pager",
+  "systemctl status robodog-device-client --no-pager",
+  "journalctl -u robodog-device-client -n 100 --no-pager",
   "ls -l /opt/robodog",
   "ip -br addr"
 ];
