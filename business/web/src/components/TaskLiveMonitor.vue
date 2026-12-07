@@ -8,7 +8,10 @@ import TaskLiveMap from "./TaskLiveMap.vue";
 import { locStatusMeta, robotStageLabel, timeOnly } from "@/utils/format";
 
 /**
- * 任务执行实时监控：左边本体视频、右边地图上的实时位置。
+ * 任务执行实时监控：地图上的实时位置（整块主视图）+ 右上角画中画前置视频。
+ *
+ * 布局口径：「狗在哪、下一站去哪」看地图，视频只需要看得见有没有挡路 / 有没有人，
+ * 所以地图铺满、视频缩在角落（勾「视频分栏」才并排，`is-split`）。
  *
  * 数据都由父级轮询驱动（任务 5s 一次 + 设备心跳 10s 一次 + 本体规划路径 / 位姿 1~2s
  * 一次），这里只负责渲染，不做请求（除了按地图版本拉一次栅格底图，带进程内缓存）。
@@ -32,6 +35,19 @@ const props = withDefaults(
 const showLocalPath = ref(false);
 /** 计划直连航段：本体已上报规划路径时默认不画（两条线叠在一起分不清），要对照才勾上 */
 const showPlanLegs = ref(false);
+
+/**
+ * 布局：地图是主角，视频缩成右上角的画中画。
+ *
+ * 原来的 1:1 两栏里地图只占一半宽 —— 而现场盯这一屏基本只为一件事：「狗现在在哪、
+ * 下一站去哪」，地图越大越好；前置画面只需要「看得见有没有挡路 / 有没有人」，
+ * 角落一块足够。要看大片视频就勾「视频分栏」（回到并排），或者直接全屏。
+ */
+const videoVisible = ref(true);
+/** 分栏模式：视频并排右侧（默认画中画） */
+const splitView = ref(false);
+/** 画中画是否真的压在图上（无设备 / 收起了 / 已分栏都不压，地图的提示条就不用让位） */
+const pipVisible = computed(() => !!props.device && !splitView.value && videoVisible.value);
 
 /** 本体规划路径的点数（两个图层分开算，给运维一个「到底有没有收到」的判据） */
 const planPoints = computed(() => props.path?.global.points.length ?? 0);
@@ -108,20 +124,16 @@ const pathNote = computed(() => {
 
 <template>
   <div class="tlmon">
-    <div class="tlmon-media">
-      <div class="tlmon-video">
-        <!-- 与「实时视频」页的前置摄像头同源同路（背包 dogcam） -->
-        <FrontCameraVideo
-          v-if="device"
-          :title="`${device.deviceId} · 前置摄像头`"
-          :device="device.deviceId"
-        />
-        <div v-else class="tlmon-empty">
-          <AppIcon name="video" />
-          <p>任务未关联执行设备</p>
-        </div>
-      </div>
-
+    <!--
+      地图铺满整块，视频压在右上角当画中画（同一个播放器，靠 CSS 换位，
+      不做两份 DOM —— 两份就是两条 WebRTC 会话，白占带宽还会互相抢流）。
+      地图四角已有的东西：左下角图例、右下角缩放 / 定位工具条、顶部提示条，
+      所以画中画放右上角，提示条在压着时让出宽度（见 `.has-pip :deep(.tlm-note)`）。
+    -->
+    <div
+      class="tlmon-media"
+      :class="{ 'is-split': splitView && device, 'has-pip': pipVisible }"
+    >
       <div class="tlmon-map">
         <TaskLiveMap
           :device="device"
@@ -134,6 +146,11 @@ const pathNote = computed(() => {
           :show-plan-legs="showPlanLegs"
           :skipped-indexes="task?.skippedWaypointIndexes ?? []"
         />
+      </div>
+
+      <!-- 与「实时视频」页的前置摄像头同源同路（背包 dogcam） -->
+      <div v-if="device" v-show="splitView || videoVisible" class="tlmon-video">
+        <FrontCameraVideo :title="`${device.deviceId} · 前置`" :device="device.deviceId" />
       </div>
     </div>
 
@@ -178,6 +195,21 @@ const pathNote = computed(() => {
         <input v-model="showLocalPath" type="checkbox" />
         局部路径（调试）
       </label>
+      <label
+        class="tlmon-chip tlmon-toggle"
+        :title="splitView ? '视频回到地图角落（地图铺满）' : '视频并排到右侧（画面更大，地图让出一半）'"
+      >
+        <input v-model="splitView" type="checkbox" />
+        视频分栏
+      </label>
+      <label
+        v-if="!splitView"
+        class="tlmon-chip tlmon-toggle"
+        title="收起角落的前置画面，地图可以看全（与「实时视频」页同一路，随时能再打开）"
+      >
+        <input v-model="videoVisible" type="checkbox" />
+        角落视频
+      </label>
       <span class="tlmon-chip muted-chip">
         <AppIcon name="clock" />心跳 {{ timeOnly(device?.lastHeartbeat) }}
         <template v-if="refreshedAt"> · 刷新 {{ refreshedAt }}</template>
@@ -201,40 +233,64 @@ const pathNote = computed(() => {
 }
 
 .tlmon-media {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   align-items: start;
 }
 
-.tlmon-video {
-  min-width: 0;
+/* 分栏模式：地图仍然更大（1.65 : 1），只是把画中画挪到旁边 */
+.tlmon-media.is-split {
+  grid-template-columns: minmax(0, 1.65fr) minmax(0, 1fr);
 }
 
 .tlmon-map {
   min-width: 0;
 }
 
-.tlmon-empty {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: 8px;
-  aspect-ratio: 16 / 9;
+/* 画中画：钉在地图右上角，不占地图面积 */
+.tlmon-video {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  z-index: 3;
+  width: 232px;
+  max-width: 40%;
   border-radius: 10px;
-  border: 1px dashed var(--line);
-  background: #0b1220;
-  color: #94a3b8;
-  text-align: center;
-  padding: 12px;
+  overflow: hidden;
+  box-shadow: 0 6px 18px rgb(15 23 42 / 26%);
 }
 
-.tlmon-empty p {
-  margin: 0;
-  font-size: 11.5px;
-  line-height: 1.6;
-  max-width: 82%;
+.tlmon-media.is-split .tlmon-video {
+  position: static;
+  width: auto;
+  max-width: none;
+  box-shadow: none;
+}
+
+/*
+  小窗里播放器自带的标题 / 细节文字会把画面挤满（它们按半屏宽度设计的）：
+  只留标题，且限宽省略；「抓拍 / 全屏」按钮保留（全屏是看大画面的出口）。
+*/
+.tlmon-video :deep(.stage-title),
+.tlmon-video :deep(.video-badge) {
+  font-size: 10px !important;
+  padding: 2px 6px !important;
+  max-width: 62%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.tlmon-video :deep(.stage-detail),
+.tlmon-video :deep(.video-proto) {
+  display: none;
+}
+
+/* 地图的提示条（定位 / 载图不一致）别被画中画盖住：让出右侧宽度 */
+.tlmon-media.has-pip :deep(.tlm-note) {
+  right: min(256px, 46%);
 }
 
 .tlmon-strip {
@@ -313,8 +369,23 @@ const pathNote = computed(() => {
 }
 
 @media (max-width: 900px) {
-  .tlmon-media {
+  .tlmon-media.is-split {
     grid-template-columns: 1fr;
+  }
+}
+
+/* 窄屏不再叠在图上（图本身就没多宽）：画中画落到地图下面，回到一栏 */
+@media (max-width: 720px) {
+  .tlmon-video {
+    position: static;
+    width: 100%;
+    max-width: none;
+    margin-top: 8px;
+    box-shadow: none;
+  }
+
+  .tlmon-media.has-pip :deep(.tlm-note) {
+    right: 8px;
   }
 }
 </style>

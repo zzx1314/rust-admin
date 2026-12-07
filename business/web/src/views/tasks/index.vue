@@ -599,12 +599,13 @@ async function saveTask() {
 
 // ---------------- 详情分区折叠 ----------------
 //
-// 详情里 7 块内容（视频/地图、任务信息、呼叫、航点序列、录像、照片、事件）叠在一起
+// 详情里 7 块内容（地图/视频、任务信息、呼叫、航点序列、录像、照片、事件）叠在一起
 // 太长，一开详情就要滚半天。每块标题可点折叠（`components/FoldSection.vue`），
 // 顶部再给一个「全部折叠 / 全部展开」。
 //
-// 默认只展开「视频/地图 + 呼叫 + 事件」：「任务信息」15 行静态字段最占地（一展开就是
-// 满满一屏，执行状态与进度在视频那一栏的 chip 里也有），序列 / 录像 / 照片 是翻旧账时
+// 版面按「地图优先」排：第一块就是实时地图（视频缩在它右上角画中画），后面才是文字。
+// 默认只展开「地图/视频 + 呼叫 + 事件」：「任务信息」虽然已改成多列网格（不再一屏），
+// 但它是静态快照（执行状态 / 进度在地图的 chip 里也有），序列 / 录像 / 照片是翻旧账时
 // 才看的 —— 都默认收起。条数写在标题里（「任务照片（12）」），收起也不会把
 // 「有没有东西」藏起来。
 const FOLD_KEYS = ["live", "info", "call", "sequence", "recordings", "photos", "events"] as const;
@@ -1971,10 +1972,10 @@ onBeforeUnmount(() => {
 
     <el-dialog
       v-model="detailVisible"
-      class="task-live-dialog"
+      class="task-live-dialog task-detail-dialog"
       title="任务详情"
-      width="min(1080px, 94vw)"
-      top="5vh"
+      width="min(1020px, 95vw)"
+      top="4vh"
       destroy-on-close
       @closed="onDetailClosed"
     >
@@ -2019,7 +2020,8 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
-        <FoldSection v-model:open="foldOpen.live" title="实时视频 / 地图位置" icon="video">
+        <!-- 地图是这一步的主体（狗在哪 / 下一站去哪），视频缩在它右上角 -->
+        <FoldSection v-model:open="foldOpen.live" title="实时地图 / 前置视频" icon="video">
           <TaskLiveMonitor
             :task="detailTask"
             :device="deviceOf(detailTask)"
@@ -2030,8 +2032,13 @@ onBeforeUnmount(() => {
           />
         </FoldSection>
 
-        <!-- 任务信息：15 行静态字段，全展开能占满满一屏 —— 默认收起，点标题展开 -->
+        <!--
+          任务信息：16 项静态字段。以前「一行一项 + 值右对齐」，全展开能占满满一屏；
+          改成自适应多列（宽屏 3~4 列、窄屏 1 列），同样的信息只占三分之一高度。
+          带长说明的（自动开灯 / 定位容错 / 关联路线 / 断点 / 异常自愈）跨整行。
+        -->
         <FoldSection v-model:open="foldOpen.info" title="任务信息" icon="task">
+        <div class="kv-grid">
         <div class="kv"><span>任务名称</span><b>{{ detailTask.taskName }}</b></div>
         <div class="kv">
           <span>任务类型 / 模式</span><b>{{ detailTask.taskType }} / {{ detailTask.executeMode }}</b>
@@ -2039,11 +2046,11 @@ onBeforeUnmount(() => {
         <div class="kv">
           <span>跑完去哪</span><b>{{ endActionLabel(detailTask.endTask, detailRoute?.loopMode) }}</b>
         </div>
-        <div class="kv">
+        <div class="kv kv-wide">
           <span>自动开灯</span>
           <b>{{ planLightSummary(detailTask) }}</b>
         </div>
-        <div class="kv">
+        <div class="kv kv-wide">
           <span>定位容错</span>
           <b>
             重试 {{ detailTask.locateRetries ?? 0 }} 次 / 单次 {{ detailTask.locateTimeoutSecs ?? 60 }} 秒
@@ -2075,13 +2082,13 @@ onBeforeUnmount(() => {
           <span>最近自动下发</span>
           <b class="mono">{{ detailTask.lastDispatchedOn || "—" }}</b>
         </div>
-        <div class="kv">
+        <div class="kv kv-wide">
           <span>关联路线</span>
           <b>{{ detailRoute ? `${detailRoute.routeCode} · ${detailRoute.routeName}` : "未关联（临时路径）" }}</b>
         </div>
         <div class="kv"><span>下发策略</span><b>{{ detailTask.dispatchPolicy }}</b></div>
         <div class="kv"><span>执行状态</span><b><StatusBadge :status="detailTask.taskStatus" /></b></div>
-        <div v-if="resumePoint(detailTask) !== null" class="kv">
+        <div v-if="resumePoint(detailTask) !== null" class="kv kv-wide">
           <span>中断断点</span>
           <b>
             {{ resumeLabel(detailTask) }}
@@ -2096,7 +2103,10 @@ onBeforeUnmount(() => {
           「计划处于异常，怎么又变成执行中了」十有八九是平台在自动重派，不是有人在点。
           连续失败到熔断阈值后平台会停手，修好本体后人工点「开始执行 / 从断点继续」不受限制。
         -->
-        <div v-if="detailTask.autoRetryCount > 0 || detailTask.failStreak > 0" class="kv">
+        <div
+          v-if="detailTask.autoRetryCount > 0 || detailTask.failStreak > 0"
+          class="kv kv-wide"
+        >
           <span>异常自愈</span>
           <b>
             <span v-if="detailTask.autoRetryCount > 0">
@@ -2115,6 +2125,7 @@ onBeforeUnmount(() => {
               连续失败到阈值（默认 5 次 / 30 分钟）后平台不再自动重派，任务停在「异常」等人工处理
             </div>
           </b>
+        </div>
         </div>
         <div class="bar" style="margin-top: 12px">
           <i :style="{ width: `${detailTask.progress}%` }" />
@@ -2371,7 +2382,11 @@ onBeforeUnmount(() => {
         <div v-else class="empty-box" style="padding: 16px 0">暂无事件记录</div>
         </FoldSection>
 
-        <div class="actions" style="margin-top: 16px">
+        <!--
+          操作栏贴着弹窗底部（详情很高，按钮在末尾时要先滚到底才能点；
+          执行 / 暂停这些恰恰是最常用的）。
+        -->
+        <div class="detail-actions">
           <button
             v-if="detailTask.taskStatus === '待执行'"
             class="btn sm"
@@ -2566,8 +2581,53 @@ onBeforeUnmount(() => {
 /* 详情 / 监控内容较长（视频 + 地图 + 事件流）：弹窗主体自己滚动，
    标题栏固定，避免整页跟着滚、关闭按钮被顶出屏幕 */
 .task-live-dialog :deep(.el-dialog__body) {
-  max-height: 76vh;
+  max-height: 82vh;
   overflow: auto;
+}
+
+/* 详情弹窗底部内边距给 0：操作栏是 sticky 的，它自己带背景与内边距，
+   否则滚动时下面会露出一条透出内容的缝 */
+.task-detail-dialog :deep(.el-dialog__body) {
+  padding-bottom: 0;
+}
+
+/* 任务信息：自适应多列（宽屏 3~4 列），值改成上下排 —— 一行一项的右对齐
+   在窄列里会把长值折成好几行，反而更高。 */
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(196px, 1fr));
+  gap: 0 20px;
+}
+
+.kv-grid .kv {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 2px;
+  padding: 7px 0;
+}
+
+.kv-grid .kv b {
+  text-align: left;
+}
+
+/* 带长说明 / 会换行的项跨整行，不要在窄列里挤成一条 */
+.kv-grid .kv-wide {
+  grid-column: 1 / -1;
+}
+
+/* 详情底部操作栏：始终贴底可见（弹窗主体是滚动容器） */
+.detail-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 4;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 16px -22px 0;
+  padding: 10px 22px;
+  background: rgb(255 255 255 / 97%);
+  border-top: 1px solid var(--line, #e2e8f0);
+  box-shadow: 0 -4px 12px rgb(15 23 42 / 5%);
 }
 
 /* 自动开灯：卡片式布局，勾选框一行、夜间时段单独一块，
