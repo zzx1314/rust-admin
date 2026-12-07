@@ -1,0 +1,281 @@
+//! 路线的数据结构：航点 / 动作 / 飞行计划 / 结束动作 / 控制指令。
+
+use crate::zhpro::protocol::*;
+use serde::{Deserialize, Serialize};
+
+/// 航点动作（业务侧 `actions[]`）
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WaypointAction {
+    #[serde(default, rename = "type")]
+    pub action_type: String,
+    #[serde(default)]
+    pub param: String,
+    #[serde(default)]
+    pub trigger: String,
+    #[serde(default)]
+    pub threshold: String,
+    #[serde(default)]
+    pub retry: i64,
+    /// 「录像采集」：这个航点录多久（秒）。路线编辑器写 `recordSeconds`。
+    ///
+    /// 两处用途：客户端到点让板端起 ffmpeg 录这么久；**同时**把本体路径点的
+    /// 等待任务拉长到至少这么久——否则狗到点拍完照就走，录不到画面。
+    #[serde(default)]
+    pub record_seconds: Option<u32>,
+}
+
+/// 巡检航点
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Waypoint {
+    #[serde(default)]
+    pub name: String,
+    /// 地图坐标系 x（米）
+    #[serde(default)]
+    pub x: f64,
+    /// 地图坐标系 y（米）
+    #[serde(default)]
+    pub y: f64,
+    /// 到位停留秒数
+    #[serde(default)]
+    pub dwell: i64,
+    /// 到点后机身转过头对准的偏航角（度）：写成本体路径点 `orientation` 的 yaw。
+    /// 本体协议没有云台/PTZ 指令，这里转的是整只狗（roll/pitch 恒 0）。
+    #[serde(default)]
+    pub heading: f64,
+    #[serde(default)]
+    pub actions: Vec<WaypointAction>,
+}
+
+impl Waypoint {
+    pub fn pose(&self) -> Pose {
+        Pose::new(self.x, self.y, self.heading.to_radians())
+    }
+
+    /// 这个点要录多久（秒）：取第一条录像动作的 `recordSeconds`，老数据从 `param` 文本里读
+    pub fn record_seconds(&self) -> Option<u32> {
+        self.actions
+            .iter()
+            .filter(|action| crate::actions::record::is_record_action(&action.action_type))
+            .find_map(|action| {
+                action
+                    .record_seconds
+                    .or_else(|| crate::actions::record::seconds_from_param(&action.param))
+            })
+            .map(|seconds| seconds.clamp(3, 300))
+    }
+
+    /// 是否需要在点上执行拍照：动作名包含「拍照 / 摄像 / 录像」或显式 `capture`
+    pub fn wants_photo(&self) -> bool {
+        self.actions.iter().any(|action| {
+            let t = action.action_type.as_str();
+            t.contains("拍照") || t.contains("摄像") || t.contains("录像") || t.contains("capture")
+        })
+    }
+
+    /// 这个点是否需要**停下来做作业**（停留 / 拍照 / 其它动作）。
+    ///
+    /// 巡检里它决定路径点的 `properties.type`：有作业就是 `1`（作业点），否则 `0`
+    /// （途径点）；路径点的 `tasks` 由停留/拍照翻成 `[0 等待…] / [1 拍照]`
+    /// （见 [`point_path_tasks`]）。
+    ///
+    /// 导航模式里它是**分段边界**：一段导航任务只停在这类航点上，客户端在这时做作业
+    /// （见 [`plan_segments`]）。
+    pub fn has_on_point_work(&self) -> bool {
+        self.dwell > 0 || self.wants_photo() || !self.actions.is_empty()
+    }
+}
+
+/// 把「本轮要跑的点」切成若干导航任务段（导航模式 `5000 kind=2`）。
+///
+/// 为什么要分段：本体同一时刻**只允许一个导航任务**，而一条导航任务的目标点
+/// （`params.goals`）到齐就结束了——狗不会在点上等客户端做 AI / 拍照 / 录像。
+/// 所以段尾必须是「要停下来做作业」的航点（或最后一个点）；段内连续的纯导航点
+/// 合并进同一条任务的 `goals` 里，按顺序一次发给本体。
+///
+/// 与已删除的旧实现（`58538330^`）同一套规则：常见「每点都停留 / 拍照」的巡检
+/// 航线上，切出来仍是「一点一段」；纯导航点不会每点白起一条任务、白等一次 13897。
+pub(crate) fn plan_segments(points: &[Waypoint]) -> Vec<std::ops::Range<usize>> {
+    let mut segments = Vec::new();
+    let mut start = 0_usize;
+    for (index, point) in points.iter().enumerate() {
+        let last = index + 1 == points.len();
+        if point.has_on_point_work() || last {
+            segments.push(start..index + 1);
+            start = index + 1;
+        }
+    }
+    if start < points.len() {
+        segments.push(start..points.len());
+    }
+    segments
+}
+
+/// 任务结束后的去向
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EndTask {
+    /// 原地待命
+    #[default]
+    None,
+    /// 返回起点
+    ReturnToStart,
+    /// 返回充电点
+    ReturnToCharge,
+}
+
+impl EndTask {
+    pub fn parse(value: Option<&str>) -> Self {
+        match value.unwrap_or_default().trim() {
+            "返回起点" | "return_to_start" => EndTask::ReturnToStart,
+            "返回充电" | "返回充电点" | "return_to_charge" => EndTask::ReturnToCharge,
+            // 显式「原地」：以前落到 `_ => None`，带 `endTaskMode="none"` 时会被
+            // `patrol_end_task` 的闭环兜底误当成「没指定」→ 还是返航，所以这里要认出来。
+            "原地" | "原地待命" | "待命" | "none" | "return_none" | "stay" => EndTask::None,
+            _ => EndTask::None,
+        }
+    }
+
+    /// 编排用字符串（与业务侧中文枚举一致）
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EndTask::None => "",
+            EndTask::ReturnToStart => "返回起点",
+            EndTask::ReturnToCharge => "返回充电",
+        }
+    }
+}
+
+/// 业务服务下发的任务执行计划
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FlightPlan {
+    pub task_code: String,
+    pub task_name: String,
+    /// 业务侧地图版本号，例如 `MAP-ZJ-01@v2.1`
+    #[serde(default)]
+    pub map_id: String,
+    /// 机器人上的地图绝对路径，可由 mapId 推导
+    #[serde(default)]
+    pub map_path: String,
+    /// 导航地图类型：2D 栅格 / Route 路网
+    #[serde(default = "default_map_type")]
+    pub map_type: u32,
+    #[serde(default)]
+    pub waypoints: Vec<Waypoint>,
+    /// 循环模式：闭环 / 往返（闭环额外回到首点）
+    #[serde(default)]
+    pub loop_mode: String,
+    /// 全局速度上限 m/s
+    #[serde(default = "default_speed")]
+    pub speed_limit: f64,
+    /// 避障等级 10/20/30/40
+    #[serde(default = "default_avoid")]
+    pub avoid_level: u32,
+    /// 结束后动作
+    #[serde(default)]
+    pub end_task: String,
+    /// 结束动作是否为**任务级显式配置**（服务端载荷里的 `endTaskMode`）。
+    ///
+    /// 必须与 `end_task` 分开：`end_task` 为空 / `none` 既可能是「没指定」，也可能是
+    /// 「显式原地」，而这两种在 [`patrol_end_task`] 里的结果完全不同（闭环兜底 vs 0）。
+    #[serde(default)]
+    pub end_task_explicit: bool,
+    /// 这张图是否走路网（决定 5000 用 2D 栅格还是路网地图）：
+    /// 来自服务端下发的地图类型（`mapType=3`），不再看航段的过渡方式
+    #[serde(default)]
+    pub road_network: bool,
+    /// 电子围栏文件路径；空表示不带围栏
+    #[serde(default)]
+    pub fence_path: Option<String>,
+    /// 断点续跑起点（0 基，对应业务侧 `routeData.points` 的下标）。
+    ///
+    /// 业务平台「从断点继续」时下发 `startIndex`：本轮**本体路径里只写这个下标之后的
+    /// 航点**（之前走过的点不再执行），5009 的 `detail_index` 因此是本轮下标，
+    /// 查本地动作表 / 上报平台都要加回这个偏移（见 `ActiveTask.start_index`）。
+    /// `0` / 缺省 = 从起点跑。
+    #[serde(default)]
+    pub start_index: usize,
+}
+
+pub(super) fn default_map_type() -> u32 {
+    1
+}
+pub(super) fn default_speed() -> f64 {
+    1.2
+}
+pub(super) fn default_avoid() -> u32 {
+    40
+}
+
+impl FlightPlan {
+    pub fn end_task(&self) -> EndTask {
+        EndTask::parse(Some(self.end_task.as_str()))
+    }
+
+    /// 日志 / 事件里的结束动作文案。
+    ///
+    /// `EndTask::None` 既可能是「显式原地」也可能是「没配置」（跟随路线 → 闭环兜底），
+    /// 两者的 `params.end_task` 不同，日志必须能区分，否则现场看不出到底是谁决定的。
+    pub fn end_task_label(&self) -> &'static str {
+        match (self.end_task(), self.end_task_explicit) {
+            (EndTask::ReturnToStart, _) => "返回起点",
+            (EndTask::ReturnToCharge, _) => "返回充电点",
+            (EndTask::None, true) => "原地待命（任务显式配置）",
+            (EndTask::None, false) => "跟随路线",
+        }
+    }
+
+    /// 本体地图目录名（4013 `path` 的最后一段）。
+    ///
+    /// 5014 返充、4030 重定位这类接口要的都是**目录名**，不是业务地图 ID
+    /// （`ROS-MAP-3@v1.0` 在本体上并不存在）。下发前 `map_path` 已被替换成本体
+    /// 上报的绝对路径，取最后一段即可；没有路径时退回业务 ID 合成名。
+    pub fn robot_map_dir(&self) -> String {
+        let trimmed = self.map_path.trim().trim_end_matches('/');
+        let last = trimmed.rsplit('/').next().unwrap_or_default();
+        if last.is_empty() {
+            crate::zhpro::mapping::to_map_dir_name(&self.map_id)
+        } else {
+            last.to_string()
+        }
+    }
+
+    /// 断点续跑起点（0 基）；`None` = 下发了一个越界的起点，直接拒绝执行。
+    ///
+    /// 不静默夹到最后一个点：那会让「从 P5 继续」变成「又跑了一遍 P5」，
+    /// 而静默从头跑会把已经巡检过的点全部重来——两种都比报错难查。
+    pub fn resume_offset(&self) -> Option<usize> {
+        if self.start_index == 0 {
+            return Some(0);
+        }
+        (self.start_index < self.waypoints.len()).then_some(self.start_index)
+    }
+
+    /// 地图路径推导：优先使用显式 mapPath，否则用 `map_root/history_map/<目录名>`
+    pub fn resolve_map_path(&self, map_root: &str) -> String {
+        if !self.map_path.trim().is_empty() {
+            return self.map_path.clone();
+        }
+        let dir = crate::zhpro::mapping::to_map_dir_name(&self.map_id);
+        format!("{}/history_map/{dir}", map_root.trim_end_matches('/'))
+    }
+}
+
+/// 执行结果
+#[derive(Debug, Clone)]
+pub struct ExecutionOutcome {
+    pub success: bool,
+    pub message: String,
+    pub completed_points: usize,
+    pub total_points: usize,
+    pub skipped: usize,
+}
+
+/// 5xx 控制命令：暂停 / 恢复 / 取消
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    Pause,
+    Resume,
+    Cancel,
+}

@@ -1,0 +1,413 @@
+//! [`RouteRunner`]：建任务、跟 5009 推进、收尾。按执行形态拆成三个 impl 文件：
+//! - `nav.rs`：导航形态（`5000 kind=2`，按段下发 goals）
+//! - `patrol.rs`：巡检形态（`5000 kind=4`，本体自己跑 `nav_paths`）
+//! - `body.rs`：本体状态查询 / 强制恢复 / 收尾清理
+
+use super::code::*;
+use super::failure::*;
+use super::plan::*;
+use super::watch::*;
+use crate::zhpro::client::ZhProClient;
+use crate::zhpro::protocol::*;
+use robodog_device_client::core::config::DispatchMode;
+use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::Mutex;
+use tracing::warn;
+
+mod body;
+mod nav;
+mod patrol;
+/// 航点执行状态机
+pub struct RouteRunner {
+    client: Arc<ZhProClient>,
+    plan: Mutex<Option<FlightPlan>>,
+    /// 当前正在执行的智航导航任务 ID
+    nav_task_id: Mutex<Option<String>>,
+    /// 取消标记
+    cancelled: AtomicBool,
+    /// 暂停标记（客户端侧作业暂停）
+    paused: AtomicBool,
+    /// 是否真的在跑（`run()` 进入→返回之间）
+    ///
+    /// 业务侧的「忙碌门禁」（下发地图 / 继续任务）只认这个标记，不认
+    /// `local_runner` 槽位是否为空：槽位在任务结束（正常完成 / 取消 / 下发失败）
+    /// 之后可能还残留着上一轮的 runner（2026-11-19 现场 `0202222672400230`
+    /// 下发地图连续 6 次报「设备正在执行任务」的根因）。
+    running: AtomicBool,
+    /// 本 runner 是不是被「同一 taskCode 的新一轮下发」顶替了。
+    ///
+    /// 与 [`Self::cancelled`] 分开是因为两者的**对外语义完全相反**：
+    /// - 取消：平台在等一个结论，必须报「任务已取消」；
+    /// - 顶替：平台已经把这条任务下成新的一轮了，旧一轮再报终态就是**撞车**——
+    ///   2026-11-27 `TK-1127-22` 现场 17:12:30 旧 runner 报了一条「任务已取消」，
+    ///   把平台任务翻成「异常」，紧接着新一轮的「执行中」上报全被终态不可回退
+    ///   的守卫丢掉，平台从 17:12 到 17:16 一条进度都没有。
+    superseded: AtomicBool,
+    total: Mutex<usize>,
+    completed: Mutex<usize>,
+    skipped: Mutex<usize>,
+    /// 巡检路径名前缀（本体 `nav_paths/<前缀>-<task_code>`）
+    patrol_path_prefix: Mutex<String>,
+    /// 任务下发形态：巡检 `kind=4`（默认）/ 导航 `kind=2`（配置见 [`DispatchMode`]）
+    mode: Mutex<DispatchMode>,
+    /// 业务任务上下文（可选，`handlers/task.rs` 里装上）。
+    ///
+    /// 导航模式按段下发：段起点 / 是否最后一段 / 本体任务号都要在发 `5000` 前
+    /// 写给 5009 pump——它才是驱动航点作业（AI / 灯光 / 录像 / 播报 / 拍照 / 测温）
+    /// 的地方，没有这份映射就会把「段内第 0 个目标」当成「路线 P1」。
+    active: Mutex<Option<crate::task::state::Shared<Option<crate::task::state::ActiveTask>>>>,
+    /// 巡检任务返充电量阈值
+    min_recharge_battery: Mutex<f64>,
+    /// 本体可用电量（双电池取较低那节，%）。`None` = 未知 / 坏帧 / 过期，低电守卫不据此拒发
+    battery_percent: Mutex<Option<i64>>,
+    /// 本体链路监视（`true` = control / bulkdata 已断）
+    ///
+    /// 断链后重连会换一个新的 `ZhProClient`，本 runner 里的 `client` 就永久死了：
+    /// 只能靠这个信号**立刻失败**，不能干等到 `180 s/点` 的预算用完（见 [`BODY_LINK_LOST`]）。
+    body_down: tokio::sync::watch::Receiver<bool>,
+    /// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`，默认见 [`START_STALL_GRACE`] /
+    /// [`START_STALL_TIMEOUT`]。联调 / 回归用例可以缩短，免得每个用例干等 60 s。
+    start_watchdog: Mutex<(Duration, Duration)>,
+    /// 「航点进不去」的判定窗（默认 [`WAYPOINT_STALL_WINDOW`]）。联调 / 回归用例可以缩短，
+    /// 免得每个用例要干等 90 s × 2（见 [`StallWatch`]）。
+    waypoint_stall_window: Mutex<Duration>,
+    /// 本体状态（心跳 / 5009 快照）：**可选**，只在 `handlers/task.rs` 里装上。
+    ///
+    /// 有了它，`wait_body_idle` 可以拿「最近一帧 5009 说本体 idle」当依据直接过，
+    /// 不必为了等下一帧白花 0.5~1s（派单链路每一段都在「等一帧」时，加起来就是现场
+    /// 看到的「点了开始执行、好久才动」）。没装就退回原来的等帧行为。
+    state: Mutex<Option<crate::task::state::Shared<crate::task::state::RobotState>>>,
+    /// 收到 `task_dispatch` 的时刻：只用来在日志里拆「下发耗时」
+    dispatch_started: Mutex<Option<std::time::Instant>>,
+    /// 起步不动 / 拿不到完整控制权时的强制恢复手段（`[body] force_control` / `auto_restart`）
+    recovery: Mutex<Recovery>,
+}
+
+impl RouteRunner {
+    pub fn new(client: Arc<ZhProClient>) -> Self {
+        let body_down = client.body_link();
+        Self {
+            client,
+            plan: Mutex::new(None),
+            nav_task_id: Mutex::new(None),
+            cancelled: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            superseded: AtomicBool::new(false),
+            total: Mutex::new(0),
+            completed: Mutex::new(0),
+            skipped: Mutex::new(0),
+            patrol_path_prefix: Mutex::new("平台".to_string()),
+            mode: Mutex::new(DispatchMode::default()),
+            active: Mutex::new(None),
+            min_recharge_battery: Mutex::new(25.0),
+            battery_percent: Mutex::new(None),
+            body_down,
+            start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
+            waypoint_stall_window: Mutex::new(WAYPOINT_STALL_WINDOW),
+            state: Mutex::new(None),
+            dispatch_started: Mutex::new(None),
+            recovery: Mutex::new(Recovery::default()),
+        }
+    }
+
+    /// 接上强制恢复手段（`[body] force_control` / `auto_restart`）：
+    /// 起步一直不动时先强制拿控制权，还不动就重启 `.1` 的 `dog_task` 并重发本段。
+    pub async fn set_recovery(&self, recovery: Recovery) {
+        *self.recovery.lock().await = recovery;
+    }
+
+    /// 从客户端配置组装强制恢复手段（`[body] force_control` / `auto_restart`）
+    pub fn recovery_from_config(
+        config: &robodog_device_client::core::config::Config,
+        locate_timeout: Duration,
+    ) -> Recovery {
+        Recovery {
+            force_control: config.body_force_control,
+            restart: config
+                .body_auto_restart
+                .then(|| crate::body::body_restart::RestartJob::from_config(config)),
+            map_root: config.map_root.clone(),
+            locate_timeout,
+        }
+    }
+
+    /// 是不是允许「强制重启算法服务」：开关开着 + 配了 ssh（否则只按原逻辑报错）。
+    pub(crate) async fn can_restart_body(&self) -> bool {
+        self.recovery.lock().await.restart.is_some()
+    }
+
+    /// 接上本体状态（可选）：`wait_body_idle` 据此用最近的 5009 快照短路。
+    pub async fn set_state(
+        &self,
+        state: crate::task::state::Shared<crate::task::state::RobotState>,
+    ) {
+        *self.state.lock().await = Some(state);
+    }
+
+    /// 接上业务任务上下文（可选）：导航模式按段下发时，段起点 / 最后一段标记 /
+    /// 本体任务号都要实时写给 5009 pump（见 [`Self::mark_active_nav`]）。
+    pub async fn set_active(
+        &self,
+        active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>>,
+    ) {
+        *self.active.lock().await = Some(active);
+    }
+
+    /// 设定任务下发形态（巡检 `kind=4` / 导航 `kind=2`），由 `[robot] task_mode` 决定。
+    pub async fn set_mode(&self, mode: DispatchMode) {
+        *self.mode.lock().await = mode;
+    }
+
+    /// 当前下发形态
+    pub async fn mode(&self) -> DispatchMode {
+        *self.mode.lock().await
+    }
+
+    /// 记下「收到 task_dispatch」的时刻，收尾时在日志里给出整段下发耗时。
+    pub async fn set_dispatch_started(&self, at: std::time::Instant) {
+        *self.dispatch_started.lock().await = Some(at);
+    }
+
+    /// 从收到 `task_dispatch` 到现在过了多少毫秒（没记就返回 `None`）
+    pub(crate) async fn dispatch_elapsed_ms(&self) -> Option<u128> {
+        self.dispatch_started
+            .lock()
+            .await
+            .map(|at| at.elapsed().as_millis())
+    }
+
+    /// 改「起步看门狗」的两个窗口（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_start_watchdog(&self, grace: Duration, timeout: Duration) {
+        *self.start_watchdog.lock().await = (grace, timeout);
+    }
+
+    /// 改「航点进不去」的判定窗（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_waypoint_stall_window(&self, window: Duration) {
+        *self.waypoint_stall_window.lock().await = window;
+    }
+
+    /// 本体链路是不是已经断了（断了就不要再等任何东西）
+    pub(crate) fn body_link_lost(&self) -> bool {
+        *self.body_down.borrow()
+    }
+
+    /// 本体可用电量（双电池取较低那节）。巡检下发前用它和 `min_recharge_battery` 比：
+    /// 低于阈值时本体 ALG 会在起步阶段中断巡检，报的却是
+    /// `origin pose unavailable for return-to-start`（因为起点位姿还没采），
+    /// 现场完全看不出是电量问题，所以这里提前拦掉。
+    ///
+    /// ⚠️ 传 `None` 表示「读不到」（1315 坏帧 / 过期）：重连瞬间的 `power1=power2=0`
+    /// 不是真的没电（见 `state::RobotState::battery_fresh`），拿它去拦会把整轮巡检误杀。
+    pub async fn set_battery_percent(&self, percent: Option<i64>) {
+        *self.battery_percent.lock().await = percent.filter(|value| *value > 0);
+    }
+
+    /// 巡检相关参数：本体路径名前缀、返充电量阈值
+    pub async fn set_patrol_options(&self, prefix: &str, min_recharge_battery: f64) {
+        *self.patrol_path_prefix.lock().await = prefix.trim().to_string();
+        *self.min_recharge_battery.lock().await = min_recharge_battery.clamp(0.0, 100.0);
+    }
+
+    /// 准备执行计划：总点数 = 路线点数（巡检由本体按 `nav_paths` 里的点执行，不做闭环补点）
+    ///
+    /// 断点续跑：`completed` 从起点下标开始，进度条 / 「已完成 n/N」直接体现
+    /// 「前 N 个点已巡检」；`total` 始终是**整条路线**的点数（不是切片后的）。
+    pub async fn prepare(&self, plan: FlightPlan) {
+        let total = plan.waypoints.len();
+        *self.total.lock().await = total;
+        *self.completed.lock().await = plan.start_index.min(total);
+        *self.skipped.lock().await = 0;
+        *self.plan.lock().await = Some(plan);
+        self.cancelled.store(false, Ordering::SeqCst);
+        self.paused.store(false, Ordering::SeqCst);
+        self.superseded.store(false, Ordering::SeqCst);
+    }
+
+    /// 被「同一 taskCode 的新一轮下发」顶替：收尾时**不许**再上报终态、
+    /// 也不许再动 AI / 灯光 / 播报 / 拍照的按 `taskCode` 共享的状态——
+    /// 那些现在归新一轮了。
+    pub fn mark_superseded(&self) {
+        self.superseded.store(true, Ordering::SeqCst);
+    }
+
+    /// 是不是已被新一轮顶替（见 [`Self::mark_superseded`]）
+    pub fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::SeqCst)
+    }
+
+    pub async fn progress(&self) -> (usize, usize) {
+        (*self.completed.lock().await, *self.total.lock().await)
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// 是否处于暂停中（对外同步任务状态用：暂停时不能继续报「执行中」）
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::SeqCst)
+    }
+
+    /// 当前导航任务 ID（对外同步 5009 状态用）
+    pub async fn current_nav_task(&self) -> Option<String> {
+        self.nav_task_id.lock().await.clone()
+    }
+
+    /// 处理业务侧控制
+    pub async fn control(&self, control: Control) -> Result<(), String> {
+        match control {
+            Control::Cancel => {
+                self.cancelled.store(true, Ordering::SeqCst);
+                let current = self.current_nav_task().await;
+                if let Some(task_id) = current {
+                    // 5002 只保证受理，终态以 5009 为准。
+                    // 本体上已经没有这个任务（已终态 / 固件不认这个 id）时目的已达到，不报错。
+                    match self
+                        .client
+                        .call(T_TASK_CANCEL, json!({ "task_id": task_id }))
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(e) if is_task_not_found(&e) => {
+                            warn!("取消任务时本体报 task not found，视为已收尾: {e}");
+                        }
+                        Err(e) => {
+                            // 链路断了：这条取消没送到本体，狗会继续跑。登记进补发队列，
+                            // 链路重建后由 `body::finish_relink` 补（见 [`crate::body::orphan`]）。
+                            if self.body_link_lost() {
+                                crate::body::orphan::remember(&task_id).await;
+                                warn!("取消导航任务失败: {e}（已登记，链路恢复后补发 5002）");
+                            }
+                            return Err(e);
+                        }
+                    }
+                    *self.nav_task_id.lock().await = None;
+                }
+                Ok(())
+            }
+            Control::Pause => {
+                self.paused.store(true, Ordering::SeqCst);
+                if let Some(task_id) = self.current_nav_task().await {
+                    self.client
+                        .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
+                        .await?;
+                }
+                Ok(())
+            }
+            Control::Resume => {
+                self.paused.store(false, Ordering::SeqCst);
+                if let Some(task_id) = self.current_nav_task().await {
+                    self.client
+                        .call(T_TASK_RESUME, json!({ "task_id": task_id }))
+                        .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// 是否真的在执行中（`run()` 期间为 true）
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// 标记执行中 / 已收尾
+    ///
+    /// 正常由 [`RouteRunner::run`] 自己置位与复位；单独暴露是为了让业务侧的
+    /// 忙碌门禁在单元测试里能构造「跑着」和「跑完了」两种状态。
+    pub fn mark_running(&self, running: bool) {
+        self.running.store(running, Ordering::SeqCst);
+    }
+
+    /// 执行整条航线（巡检 `5000 kind=4`）
+    pub async fn run(&self) -> Result<ExecutionOutcome, String> {
+        // 不管从哪条分支返回（未准备 / 低电 / 超时 / 取消 / 终态失败）都必须复位，
+        // 否则「设备正在执行任务」会一直挂在那里，直到客户端重启。
+        self.mark_running(true);
+        let outcome = self.run_prepared().await;
+        self.mark_running(false);
+        outcome
+    }
+
+    pub(crate) async fn run_prepared(&self) -> Result<ExecutionOutcome, String> {
+        let plan = self
+            .plan
+            .lock()
+            .await
+            .clone()
+            .ok_or_else(|| "未准备执行计划".to_string())?;
+        let total = *self.total.lock().await;
+        if self.mode().await.is_navigation() {
+            return self.run_navigation(&plan, total).await;
+        }
+        self.run_patrol(&plan, total).await
+    }
+
+    /// 把当前导航段的参数写给 5009 pump（业务任务上下文还没建立时什么都不做）。
+    ///
+    /// `offset` 是**原始路线下标**的段起点（断点续跑已经含在里面），`final_segment`
+    /// 决定这段的终态是「这一段跑完了」还是「整个业务任务结束」。发新 `5000` 前先清掉
+    /// 旧的本体任务号：上一段终态帧可能还在 `recent_terminal_tasks` 里，留着会被当成
+    /// 当前段的状态。
+    pub(crate) async fn mark_active_nav(
+        &self,
+        plan: &FlightPlan,
+        offset: i64,
+        total: i64,
+        final_segment: bool,
+        return_trip: bool,
+    ) {
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        let Some(task) = guard.as_mut() else {
+            return;
+        };
+        if task.task_code != plan.task_code {
+            return;
+        }
+        task.nav_mode = true;
+        task.nav_offset = offset;
+        task.nav_total = total.max(1);
+        task.nav_final_segment = final_segment;
+        task.nav_return_trip = return_trip;
+        task.nav_task_id = None;
+        // 新一段开始：不再「停在航点上」（见 `ActiveTask::holding_point`）
+        task.holding_point = false;
+    }
+
+    /// 把新的本体任务号绑到业务任务上下文（5009 跟随的前提，见 `state::bind_nav_task`）。
+    pub(crate) async fn bind_active_nav_task(&self, plan: &FlightPlan, task_id: &str) {
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        if let Some(task) = guard.as_mut()
+            && task.task_code == plan.task_code
+        {
+            task.nav_task_id = Some(task_id.to_string());
+        }
+    }
+
+    /// 暂停时原地等（业务侧点「暂停」= 客户端作业暂停 + 5004 暂停本体任务）
+    pub(crate) async fn wait_while_paused(&self) {
+        while self.paused.load(Ordering::SeqCst) && !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    }
+
+    /// 分片 sleep：取消后尽快退出（不要睡满 300 s 的录像/停留）
+    pub(crate) async fn sleep_checked(&self, duration: Duration) {
+        let deadline = tokio::time::Instant::now() + duration;
+        while tokio::time::Instant::now() < deadline && !self.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    }
+}

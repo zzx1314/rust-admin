@@ -6,7 +6,7 @@
 ## 1. 结论：不是狗不听话，也不是指令发错
 
 - `endTaskMode = none`（原地待命）时，**最后一个航点就是停车位姿**——本体
-  `5000 kind=4` 的 `params.end_task = 0` 就是这个意思（`business/client/src/zhpro/route.rs::patrol_end_task`）。
+  `5000 kind=4` 的 `params.end_task = 0` 就是这个意思（`business/client/src/zhpro/route/payload.rs::patrol_end_task`）。
 - 本体规划器要求目标点在 free 栅格上、离障碍留出膨胀余量。目标被判成占据时它
   **正确地拒绝出轨迹**，报 `13377 无有效绕障轨迹，搜索失败，等待中`，常伴
   `13446 全局规划失败，目标被障碍物占据` + `13440 导航指令非法`
@@ -50,7 +50,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 
 ## 4. 客户端：卡在最后一点不再干等
 
-`business/client/src/zhpro/route.rs::final_point_stall_reason`
+`business/client/src/zhpro/route/stall.rs::final_point_stall_reason`
 
 判定条件（三个同时满足）：
 
@@ -75,7 +75,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 
 ### 4.1 客户端：中途点进不去也不再干等（2026-12）
 
-`business/client/src/zhpro/route.rs::waypoint_stall_reason`
+`business/client/src/zhpro/route/stall.rs::waypoint_stall_reason`
 
 现场反馈：「前往下一个航点一直报 `无有效绕障轨迹，机器人离障碍物太近，等待中`
 （code=13378, 级别=1），多半是设计的点位被占了；配了跳过执行就应该不抵达这个点、
@@ -94,7 +94,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
    （`PLANNING_FAULT_CODES`：`13377` / **`13378`** / `13440` / `13446`）。
 
 ⚠️ **这 90 s 是「已经开始要求它为这个点动」之后的时长，不是「上次动到现在」**
-（`route.rs::StallWatch`）。2026-12-04 现场就是踩在这上面：「有人挡了一下，几秒钟就跳到
+（`route/stall.rs::StallWatch`）。2026-12-04 现场就是踩在这上面：「有人挡了一下，几秒钟就跳到
 下一个航点」。航点停留（`dwell` + AI 识别 / 拍照 / 录像）本来就一动不动，段与段之间那
 几十秒会被算进「停住时长」，新一段刚下发就已经「停了 80 s」，行人一挡（`13378` 每 5 s
 重推一条，3 条只要 15 s）就够窗，客户端当场报「P{n} 进不去」，平台随即按「跳过继续」把
@@ -132,7 +132,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 
 - `goal_tolerance`（到点容差）**只有 `5000 kind=2` 导航任务有**（§2.5.1.4 字段表）；
 - `5000 kind=4` 巡检任务**没有字段表**（文档标注「暂不对外开放」，我们是从官方 App
-  抓的报文反推的，见 `route.rs::patrol_task_payload`）；
+  抓的报文反推的，见 `route/payload.rs::patrol_task_payload`）；
 - `4024 add_nav_path` 的路径点只有 `properties:{type, tasks}`（§2.2.3.7），
   **没有半径 / 容差字段**。
 

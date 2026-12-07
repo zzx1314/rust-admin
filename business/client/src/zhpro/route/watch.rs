@@ -1,0 +1,168 @@
+//! 执行期的几个计时器：暂停时钟、运动看门狗、起步看门狗、强制恢复手段。
+
+use super::code::*;
+use std::time::Duration;
+
+/// 「起步不动 / 拿不到完整控制权」时的强制恢复手段（现场口径 2026-12-03）。
+///
+/// 顺序就是强度：先 `1204`（必要时 `1302 cmd=62` 切导航模式）→ 再补一次
+/// 「暂停 → 继续」→ 还不动就重启 `.1` 的 `dog_task` 并重发本段。
+/// 配置见 `[body] force_control` / `[body] auto_restart`。
+pub struct Recovery {
+    /// 卡住时除了 `1204` 再补一发切导航模式（`1302 cmd=62`）
+    pub force_control: bool,
+    /// 还不动就重启算法服务并重发本段（`None` = 关掉 / 没配 ssh）
+    pub restart: Option<crate::body::body_restart::RestartJob>,
+    /// 重启后重载图用的 `map_root`（`plan.resolve_map_path` 要用）
+    pub map_root: String,
+    /// 重启后单次载图重定位等收敛的上限（计划级 `locateTimeoutSecs`）
+    pub locate_timeout: Duration,
+}
+
+impl Default for Recovery {
+    fn default() -> Self {
+        Self {
+            force_control: true,
+            restart: None,
+            map_root: String::new(),
+            locate_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+/// 导航段「这一段到底有没有往前走」的判据。
+///
+/// 只判**起步**（一次都没动），不判中途停一下（让行 / 绕障 / 等路径都可能是正常的）：
+/// 三个信号任一成立就算真的在走——
+/// 1. 5009 `progress` 涨够 [`NAV_MOVED_PROGRESS`] 点；
+/// 2. 1315 累计里程涨够 [`NAV_MOVED_METERS`] 米；
+/// 3. 5009 的到点下标前进到 **1 个以上**目标（`detail.last_arrived_goal.index >= 1`）。
+///
+/// 下标 0 不算：那是「第 1 个目标到达」，单目标段就是收尾那一刻；而且有的固件 /
+/// 假本体把 `last_arrived_goal.index` 一开始就填成 0，拿它当「走过了」会把卡住的段
+/// 直接放行。
+#[derive(Debug, Default)]
+pub(super) struct MotionWatch {
+    pub(super) baseline_progress: Option<f64>,
+    pub(super) baseline_odometer: Option<f64>,
+    pub(super) moved: bool,
+}
+
+impl MotionWatch {
+    /// 喂一帧信号，返回「现在能确认它真的在走吗」。
+    pub(super) fn observe(
+        &mut self,
+        progress: Option<f64>,
+        odometer: Option<f64>,
+        arrived_index: Option<i64>,
+    ) -> bool {
+        if self.moved {
+            return true;
+        }
+        if let Some(progress) = progress {
+            match self.baseline_progress {
+                None => self.baseline_progress = Some(progress),
+                Some(base) if progress >= base + NAV_MOVED_PROGRESS => self.moved = true,
+                _ => {}
+            }
+        }
+        if let Some(odometer) = odometer {
+            match self.baseline_odometer {
+                None => self.baseline_odometer = Some(odometer),
+                Some(base) if odometer >= base + NAV_MOVED_METERS => self.moved = true,
+                _ => {}
+            }
+        }
+        if arrived_index.is_some_and(|index| index >= 1) {
+            self.moved = true;
+        }
+        self.moved
+    }
+
+    pub(super) fn moved(&self) -> bool {
+        self.moved
+    }
+}
+
+/// 5009 跟随循环的「预算时钟」：**暂停期间不计时**。
+///
+/// 现场背景（2026-12-02 `TK-1127-21`）：巡检员 16:05:45 点「暂停」，本体也确实停在
+/// `navigation.paused`（5009 一路报「任务已暂停」），但导航段的 180 s 预算是纯墙钟
+/// （`Instant::now() + budget`），暂停满 180 s 照样判「导航任务超时」→ 客户端 `5002`
+/// 收尾并上报「异常」→ 平台把「已暂停 → 异常」当成一次普通失败，按航点异常策略
+/// 20 s 后自动重派，狗在巡检员按着暂停的情况下又跑了起来（16:09:05 那条 `5000`）。
+///
+/// 暂停是**人工意图**，不是「跑得慢」，所以暂停时长必须从预算里扣掉；配套地，
+/// 暂停期间也**不判**任何看门狗（起步卡住 / pending 排队 / 终点卡死 / 定位丢失），
+/// 否则「起步卡住」的 5004→5006 补救会替操作员把暂停解开。
+pub(super) struct PauseClock {
+    pub(super) budget: Duration,
+    pub(super) deadline: tokio::time::Instant,
+    pub(super) paused_at: Option<tokio::time::Instant>,
+    pub(super) paused_total: Duration,
+}
+
+/// 暂停期间收帧的轮询粒度：不判超时，但要定期醒来看一眼是否已恢复 / 取消。
+pub(super) const PAUSED_POLL: Duration = Duration::from_secs(2);
+
+impl PauseClock {
+    pub(super) fn new(budget: Duration) -> Self {
+        Self {
+            budget,
+            deadline: tokio::time::Instant::now() + budget,
+            paused_at: None,
+            paused_total: Duration::ZERO,
+        }
+    }
+
+    /// 每轮循环开头调一次。进入暂停开始计时；**恢复**时返回这一段的暂停时长，
+    /// 调用方拿它把自己的看门狗起点（`accepted_at` / `pending_since` …）一起后移。
+    pub(super) fn sync(&mut self, paused: bool) -> Option<Duration> {
+        match (paused, self.paused_at) {
+            (true, None) => {
+                self.paused_at = Some(tokio::time::Instant::now());
+                None
+            }
+            (false, Some(at)) => {
+                let paused_for = at.elapsed();
+                self.paused_at = None;
+                self.paused_total += paused_for;
+                self.deadline += paused_for;
+                Some(paused_for)
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    /// 本轮等 5009 的上限：暂停时换成短轮询窗口（**永不判超时**）。
+    pub(super) fn remaining(&self) -> Duration {
+        if self.is_paused() {
+            return PAUSED_POLL;
+        }
+        self.deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+    }
+
+    /// 预算是否真的用完：**暂停期间永远是 false**。
+    pub(super) fn expired(&self) -> bool {
+        !self.is_paused() && self.remaining().is_zero()
+    }
+}
+
+/// 等本体链路断开（`true` = control / bulkdata 已断，旧 client 的通道永久关闭）。
+///
+/// `watch` 的发送端被丢弃也算断（旧 `ZhProClient` 被回收，再也不会有人写推送）。
+pub(super) async fn wait_link_down(down: &mut tokio::sync::watch::Receiver<bool>) {
+    if *down.borrow() {
+        return;
+    }
+    while down.changed().await.is_ok() {
+        if *down.borrow() {
+            return;
+        }
+    }
+}

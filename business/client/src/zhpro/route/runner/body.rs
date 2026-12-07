@@ -1,0 +1,294 @@
+//! 本体侧查询与强制恢复：空闲判定 / 里程 / 控制权 / 重启算法服务 / 收尾清理。
+
+use super::super::cancel::*;
+use super::super::code::*;
+use super::super::failure::*;
+use super::super::plan::*;
+use super::super::timeout::*;
+use super::RouteRunner;
+use crate::zhpro::protocol::*;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tracing::{debug, info, warn};
+
+impl RouteRunner {
+    pub(crate) async fn outcome(
+        &self,
+        success: bool,
+        message: String,
+        total: usize,
+    ) -> ExecutionOutcome {
+        ExecutionOutcome {
+            success,
+            message,
+            completed_points: *self.completed.lock().await,
+            total_points: total,
+            skipped: *self.skipped.lock().await,
+        }
+    }
+
+    /// 本体现是不是空闲（有状态源时用最近一帧 5009 快照判）
+    ///
+    /// 与 `wait_body_idle` 同一判据（`task_state=idle` 且没有 current / pending），
+    /// 只差「不等下一帧」。快照超过 [`STATUS_FRESH`] 或没装状态源就返回 `false`，
+    /// 调用方退回等帧的老行为。
+    pub(crate) async fn body_idle_recent(&self) -> bool {
+        let state = self.state.lock().await.clone();
+        let Some(state) = state else {
+            return false;
+        };
+        let guard = state.lock().await;
+        let fresh = guard.status_fresh();
+        let idle = guard.body_idle;
+        drop(guard);
+        fresh && idle
+    }
+
+    /// 本体累计里程（1315 `mile_data`）：导航段「到底有没有往前走」的硬指标。
+    ///
+    /// 没装状态源 / 1315 超过 [`crate::task::state::BODY_STATUS_FRESH`] 没更新就返回
+    /// `None`（不判，绝不拿本地的 0 冒充「没动」）。
+    pub(crate) async fn body_odometer(&self) -> Option<f64> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            Some(guard.odometer)
+        } else {
+            None
+        };
+        drop(guard);
+        value
+    }
+
+    /// 本体「已经多久没动过」（1315 里程 / 速度刷新 `moved_at`，见 `RobotState::note_movement`）。
+    ///
+    /// 「前往某个航点却进不去」靠它：规划类故障 + **停在原地**才是「点到不了」，
+    /// 在绕路 / 一直在走不算（见 [`waypoint_stall_reason`]）。
+    ///
+    /// `None` = 不知道：没装状态源 / 1315 过期 / 上电后本体一次都没动过（`moved_at` 是
+    /// 拿第一帧做基准的）。一律**不判**，退回段预算与 [`final_point_stall_reason`] 的老行为。
+    ///
+    /// ⚠️ 不能只看 1315 `mile_data`：现场 `.246` 实测它恒为 0，`speed` 才是可靠的那个
+    /// （`RobotState::note_movement` 已经把两种信号合在 `moved_at` 里）。
+    pub(crate) async fn body_unmoved_for(&self) -> Option<Duration> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            guard.moved_for()
+        } else {
+            None
+        };
+        drop(guard);
+        value
+    }
+
+    /// 本体控制源（1315 `ctrl_source`）与机器模式（`mode`）。
+    ///
+    /// 本体自己在跑任务时报 `3`（见 `business/server/src/device/gateway/tasks.rs`），
+    /// `1` = APP / 平板、`0` = 未知：这两种就“控制权不在本体的任务里”，底盘不会执行
+    /// 算法指令（2026-12-03 `TK-1203-30` 第 10 点就是本体停在 `remote` + `ctrl_source=1`）。
+    pub(crate) async fn body_control(&self) -> (Option<i64>, Option<String>) {
+        let Some(state) = self.state.lock().await.clone() else {
+            return (None, None);
+        };
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            (guard.ctrl_source, guard.robot_mode.clone())
+        } else {
+            (None, None)
+        };
+        drop(guard);
+        value
+    }
+
+    /// 导航段下发前把控制权对齐一次。
+    ///
+    /// 本体在段与段之间会把控制权交回 APP（`ctrl_source` 3 → 1）：下一个 `5000` 会被
+    /// 受理，但如果本体没重新把控制权拿回算法手里，底盘就不执行 `cmd_vel`——任务会
+    /// 停在 `navigation.navigating` 一动不动（2026-12-03 `TK-1203-30`）。本地“持有
+    /// RoamerX”的标记是缓存：它认为还持有就不会重发 `1204`，所以这里只要看到
+    /// `ctrl_source` 不是「本体内部任务」就把标记作废，让 `ensure_control` 真的发一次。
+    pub(crate) async fn ensure_segment_control(&self) {
+        let (ctrl_source, robot_mode) = self.body_control().await;
+        if ctrl_source.is_some_and(|source| source != 3) {
+            warn!(
+                "本段下发前 {}，模式={:?}：控制权不在本体的任务里，作废本地标记并重发 1204",
+                describe_ctrl_source(ctrl_source),
+                robot_mode
+            );
+            self.client.invalidate_control().await;
+        }
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("本段下发前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+        }
+    }
+
+    /// 卡住时的**强制手段**（现场口径 2026-12-03）：重发 `1204` 拿 RoamerX 控制权，
+    /// 按配置再补一发 `1302 cmd=62` 切导航模式（与「远程接管 → 开导航」同一条路）。
+    ///
+    /// 为什么不能只发 `1204`：现场第一次 `1204` 本体回了 `1205`（`client_id=3`），
+    /// 但 1315 一直报 `ctrl_source=1` / `mode=remote`，nav2 的 `cmd_vel` 全被丢掉，
+    /// 狗 60 s 一厘米没动；同一条路再走一遍（并切一次导航模式）才真的拿到控制权。
+    /// 切模式的代价是定位上下文重置（要重新收敛 10~40 s），所以只在**已经卡住**时才做
+    /// （`[body] force_control`，默认开）。
+    pub(crate) async fn force_take_control(&self) {
+        let force = self.recovery.lock().await.force_control;
+        self.client.invalidate_control().await;
+        if force {
+            match crate::zhpro::teleop::enter_navigation_mode(&self.client).await {
+                Ok(_) => info!("强制恢复：已重发 1204 + 1302 cmd=62（切导航模式）"),
+                Err(e) => warn!("强制恢复：切导航模式失败（退回只重发 1204）: {e}"),
+            }
+            return;
+        }
+        if let Err(e) = self.client.ensure_control().await {
+            warn!("强制恢复：重发 1204 失败: {e}");
+        }
+    }
+
+    /// 强制手段都用完还不走：重启算法服务（`.1` 的 `dog_task`），再对齐定位。
+    ///
+    /// `robot-launch restart dog_task` 是「拿不到完整控制权」时的最后一步（不动
+    /// `motion_control`、腿不掉力、会一并清掉卡死的急停 / 残留任务）。
+    /// 重启完得看新节点的实际情况再发 `5000`：
+    /// - `loc=0/1`（新 `dog_task` 手里没图）→ **必须重新载图**，直接发导航任务只会拿到
+    ///   `localization not ready: not converged`（2026-12-03 18:17:43 就是这么挂的）；
+    /// - `loc=100`（重启的是 `.1` 的 `dog_task`，`.234` 的定位节点根本没被动过，图还在
+    ///   内存里、位姿还是收敛的）→ **不用再载图**，载一次就是一份 6.5~8.8 GB 的白花钱。
+    ///
+    /// 两种都交给 `ensure_localized` 判（它就是干这个的）。以前死等 `0/1`，于是「定位
+    /// 一直没丢」这种更常见的情况必然白等 90 s 超时，还把一次成功的恢复写成
+    /// 「自动重启算法服务也失败」，紧接着平台自动重发又多载一份图，把 `.234` 顶到 OOM
+    /// （2026-12-04 17:42 `TK-1204-31`）。
+    pub(crate) async fn restart_body_and_wait(&self, plan: &FlightPlan) -> Result<String, String> {
+        use crate::body::locate::{LOCATE_READY_SETTLE, LOCATE_READY_TIMEOUT};
+        let (job, map_root, locate_timeout) = {
+            let guard = self.recovery.lock().await;
+            (
+                guard.restart.clone(),
+                guard.map_root.clone(),
+                guard.locate_timeout,
+            )
+        };
+        let Some(job) = job else {
+            return Err("未启用自动重启（[body] auto_restart 关着或没配 ssh）".to_string());
+        };
+        info!(
+            "强制恢复：在 {} 执行 `{}`（只重启 dog_task，不动 motion_control）",
+            job.target(),
+            job.command()
+        );
+        let note = job.restart().await?;
+        info!("强制恢复：{note}");
+        // 等新节点起来：`0 Idle` / `1 Standby`（没载图，下面会载），或者 `100`（定位一直没丢）
+        let loc = crate::zhpro::mapping::wait_body_ready_after_restart(
+            &self.client,
+            LOCATE_READY_TIMEOUT,
+            LOCATE_READY_SETTLE,
+        )
+        .await
+        .map_err(|e| format!("重启后等本体就绪失败: {e}"))?;
+        if crate::zhpro::mapping::loc_status_ready(loc) {
+            info!(
+                "强制恢复：重启后定位仍然就绪（status={loc}，`.234` 的定位节点没被动过），\
+                 不重新载图（省一份 6.5~8.8 GB）"
+            );
+        } else {
+            info!("强制恢复：定位节点已就绪（status={loc}），重新载图");
+        }
+        let state = self.state.lock().await.clone();
+        let Some(state) = state else {
+            return Err("重启后无法重新载图（客户端没有接上本体状态）".to_string());
+        };
+        let map_path = plan.resolve_map_path(&map_root);
+        let (status, loaded) = crate::body::locate::ensure_localized(
+            &self.client,
+            &state,
+            &plan.map_id,
+            &map_path,
+            None,
+            locate_timeout,
+        )
+        .await?;
+        info!(
+            "强制恢复：定位已对齐（loc={status}，本次{}），准备重发本段",
+            if loaded {
+                "载图重定位"
+            } else {
+                "未载图"
+            }
+        );
+        Ok(note)
+    }
+
+    /// 等本体的导航能力回到 idle（`5009 robot.task_state`），最多 `max_wait`。
+    ///
+    /// 只发 5002 不够：固件受理后还要几百毫秒才把 `task_state` 改回 `idle`，
+    /// 这期间发下一条 `5000` 依旧被回 13897——这就是「逐点下发从第 2 个点开始全 busy」
+    /// 的直接原因。
+    pub(crate) async fn wait_body_idle(&self, max_wait: Duration) {
+        // 手上的 5009 已经说「本体空闲」就别再等下一帧（5000 前这一步每轮都要过）
+        if self.body_idle_recent().await {
+            debug!("本体已空闲（最近一帧 5009 快照），不必再等下一帧");
+            return;
+        }
+        if !wait_body_idle(&self.client, max_wait).await {
+            warn!("等待本体释放导航能力超时（{}s）", max_wait.as_secs());
+        }
+    }
+
+    /// 失败 / 取消后把当前导航任务收尾，并**等本体真的释放导航能力**再继续。
+    pub(crate) async fn abort_task(&self) {
+        let task_id = self.nav_task_id.lock().await.take();
+        let Some(task_id) = task_id else {
+            return;
+        };
+        match self
+            .client
+            .call(T_TASK_CANCEL, json!({ "task_id": task_id }))
+            .await
+        {
+            Ok(_) => info!("已 5002 取消导航任务 {task_id}，等本体释放导航能力"),
+            Err(e) if is_task_not_found(&e) => {
+                debug!("取消导航任务时本体报 task not found，视为已收尾: {e}");
+            }
+            Err(e) => {
+                // 链路断了（断链后重连换了新 client，本 runner 的通道永久关闭）：
+                // 这条 5002 没送到本体，狗会继续跑这条任务。只打 warn 就等于
+                // 「平台判异常、狗还在跑」（2026-11-27 `TK-1127-22`）。
+                // 登记下来，`body::finish_relink` 拿到新链路后补发（按任务号，误伤不了新任务）。
+                crate::body::orphan::remember(&task_id).await;
+                warn!("取消导航任务失败: {e}（已登记任务号，本体链路恢复后补发 5002）");
+            }
+        }
+        // 链路已断就不要再等 15s 的 idle（旧广播不会再有人写）
+        if !self.body_link_lost() {
+            self.wait_body_idle(IDLE_WAIT).await;
+        }
+    }
+
+    pub(crate) async fn apply_avoid_level(&self, level: u32) {
+        let reply = self
+            .client
+            .call(T_SET_AVOID_LEVEL, json!({ "level": level }))
+            .await;
+        match reply {
+            Ok(data) => {
+                let effective = data
+                    .get("effective_level")
+                    .and_then(Value::as_u64)
+                    .unwrap_or_default();
+                let reason = data
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if effective != u64::from(level) {
+                    warn!("避障等级未完全生效: 请求 {level}, 实际 {effective} ({reason})");
+                } else {
+                    info!("导航避障等级已设置: {effective}");
+                }
+            }
+            Err(e) => warn!("设置避障等级失败: {e}"),
+        }
+    }
+}

@@ -106,7 +106,7 @@ SmartSdk connect
    | `task_type` | `kind = 4` | patrol |
    | `map_id` | `params.map_id` | 本体**地图目录名**（不是业务地图编号） |
    | `path_id` | `params.path_id` | 本体上 `nav_paths/<名字>`；**航点与动作都在路径文件里，请求不带坐标** |
-   | `dwell_sec` / `points` | —（不在请求里） | 停留/作业由路径点 `properties.tasks` 决定：`0`=等待（固定 2 s）、`1`=拍照。**平台侧 `dwell` 秒数用重复 `0` 表达（`ceil(dwell/2)` 个），粒度 2 s，单点封顶 300 s**（`business/client/src/zhpro/route.rs` 的 `wait_task_count`） |
+   | `dwell_sec` / `points` | —（不在请求里） | 停留/作业由路径点 `properties.tasks` 决定：`0`=等待（固定 2 s）、`1`=拍照。**平台侧 `dwell` 秒数用重复 `0` 表达（`ceil(dwell/2)` 个），粒度 2 s，单点封顶 300 s**（`business/client/src/zhpro/route/stall.rs` 的 `wait_task_count`） |
    | `patrolSpeedVx` | `params.speed_limit.vx` | 实测 `0.5`（我们一直发 `1.2`） |
    | `minimum_battery` | `params.min_recharge_battery` | 浮点，实测 `25.0` |
    | `end_task` | `params.end_task` | **数字枚举**：`0`=none / `1`=return_to_start / `2`=return_to_charge（与记录里 `properties.end_task` 的字符串一一对应，已实测 0 和 1）。平台侧已提升为**任务属性**：`tasks.end_task` / 载荷 `endTaskMode`，不配则按 `loop_mode == "闭环"` 兜底返回起点（见 `../README.md`「跑完要不要返航」） |
@@ -182,7 +182,7 @@ SmartSdk connect
 
 ### 5.2 我方实现（2026-11-15 落地）
 
-`business/client/src/zhpro/route.rs`：
+`business/client/src/zhpro/route/code.rs` / `route/stall.rs`：
 
 ```rust
 pub const WAIT_TASK_SECONDS: i64 = 2;   // 本体每个「等待」动作的时长
@@ -224,7 +224,7 @@ fn wait_task_count(dwell: i64) -> usize // ceil(dwell / 2)，dwell<=0 → 0
 | 停不准 | `5009` 是 500 ms 周期快照 + 变化补帧；`point_arrived` → 客户端收到 → 发 `5004` → 本体减速收敛，量级 0.3~1 s+。等你停住，狗可能已离点 1 m，**停在半路** |
 | 语义未定义 | 文档只写「受理」，没写停在哪、恢复是否重算、**恢复后会不会对当前点重发 `patrol.point_arrived`**（会的话定时逻辑自我循环） |
 | 污染状态机 | 暂停期间 5009 `lifecycle=paused`（§2.6.5），客户端会把平台任务同步成「暂停」，看板/进度守卫/定时任务全部误判 |
-| 通道冲突 | 操作员在页面点「暂停」走的也是 `5004/5006`（`route.rs` 的 `Control::Pause/Resume`），内部定时暂停与人工暂停无法区分，谁恢复谁说不清 |
+| 通道冲突 | 操作员在页面点「暂停」走的也是 `5004/5006`（`route/plan.rs` 的 `Control::Pause/Resume`），内部定时暂停与人工暂停无法区分，谁恢复谁说不清 |
 | 能力占用 | 暂停时导航能力仍被占用；此时取消/断线会留下挂起任务 → `13897 capability busy`，现场恢复手段是重启本体 `dog_task`（见 `deploy/robodog-body.md` §10） |
 | 精度收益有限 | 真要「稳定 30 s 测温」还得读 `1401` 等底盘收敛、加超时与断线 watchdog，复杂度远超「重复 `0`」 |
 

@@ -826,7 +826,7 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 `manual_status_change_records_the_operator`）。
 
 **巡检的「超时 / 断链 / 重复下发 / 暂停」硬约束**（2026-11-27 `TK-1127-22` 现场复盘；
-`client/src/zhpro/route.rs`）：
+`client/src/zhpro/route/`（`timeout.rs` / `stall.rs` / `runner/`））：
 
 1. **总超时预算按航段几何算，`180 s/点` 只是下界**（`patrol_timeout_secs`）。
    现场一条 P1→P2 是 **181 m** 直线，2 个点只给 360 s，狗差 1 秒跑完却被判
