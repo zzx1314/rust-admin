@@ -74,6 +74,9 @@ pub struct RouteRunner {
     /// 「航点进不去」的判定窗（默认 [`WAYPOINT_STALL_WINDOW`]）。联调 / 回归用例可以缩短，
     /// 免得每个用例要干等 90 s × 2（见 [`StallWatch`]）。
     waypoint_stall_window: Mutex<Duration>,
+    /// 「5009 定位持续丢失」的判定窗（默认 [`LOCALIZATION_LOST_GRACE`]）。联调 / 回归用例
+    /// 可以缩短，免得每个用例要干等 30 s。
+    loc_lost_grace: Mutex<Duration>,
     /// 本体状态（心跳 / 5009 快照）：**可选**，只在 `handlers/task.rs` 里装上。
     ///
     /// 有了它，`wait_body_idle` 可以拿「最近一帧 5009 说本体 idle」当依据直接过，
@@ -108,6 +111,7 @@ impl RouteRunner {
             body_down,
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
             waypoint_stall_window: Mutex::new(WAYPOINT_STALL_WINDOW),
+            loc_lost_grace: Mutex::new(LOCALIZATION_LOST_GRACE),
             state: Mutex::new(None),
             dispatch_started: Mutex::new(None),
             recovery: Mutex::new(Recovery::default()),
@@ -190,6 +194,12 @@ impl RouteRunner {
     #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
     pub async fn set_waypoint_stall_window(&self, window: Duration) {
         *self.waypoint_stall_window.lock().await = window;
+    }
+
+    /// 改「5009 定位持续丢失」的判定窗（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_loc_lost_grace(&self, grace: Duration) {
+        *self.loc_lost_grace.lock().await = grace;
     }
 
     /// 本体链路是不是已经断了（断了就不要再等任何东西）

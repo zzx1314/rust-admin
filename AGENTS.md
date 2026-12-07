@@ -734,10 +734,18 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
   它有自己的预算，两套互斥——否则一次故障会放大成「N 次点重试 × M 次定位重试」）。人工下发 /
   拖回待执行 / 报「已完成」清零预算。
 客户端把失败打标：`task_progress.failureKind = "localization"`（`report::report_abnormal`），
-巡检途中 5009 持续 30s 报 `121/122/203/210` 会主动收尾并写「定位失效：…」（不再干等 180 s/点 的
-总超时，**但起步阶段 `pending` / `patrol.preparing|localizing|capturing_origin` 不算**——那几步
-本体本来就在载图重定位，一次全量重定位现场就是 30s 上下，拿它算「定位失效」等于在刚收敛的那一刻
-把任务判异常；回归 `client zhpro::route::tests::start_stages_do_not_count_as_localization_lost`），
+执行途中 5009 持续 30s 报 `121/122/203/210` 会主动收尾并写「定位失效：…」（不再干等 180 s/点 的
+总超时）。**两种执行形态都有这条判决**：巡检（`runner/patrol.rs`）与导航（`runner/nav.rs`，
+2026-12-02 起的默认形态）同一口径、同一窗口 `LOCALIZATION_LOST_GRACE`。不判的帧有三类：
+**起步阶段**（巡检 `pending` / `patrol.preparing|localizing|capturing_origin`，导航
+`pending` / `navigation.localizing`）——那几步本体本来就在载图重定位，一次全量重定位现场就是
+30s 上下，拿它算「定位失效」等于在刚收敛的那一刻把任务判异常；**停在航点上做作业**
+（`ai_patrol::is_point_stage`：`navigation.goal_arrived|settling|succeeded` 与
+`patrol.point_arrived|waiting|photographing|point_completed`）——狗本来就不该动；**暂停期间**
+（`PauseClock`，恢复时把起算点一起后移）。导航形态没有这条判决时的后果是：结论变成「导航任务
+超时」/「本段底盘未被驱动」，文案不含「定位」→ 平台按**航点异常策略**处理，配了「跳过继续」
+就把整点作业静默跳掉。回归 `client zhpro::route::tests::start_stages_do_not_count_as_localization_lost` /
+`navigation_segment_fails_fast_when_localization_is_lost`，
 终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
 「定位 / localiz」关键字兜底。
 ⚠️ **取消不算定位失败**（2026-12-02 现场 `TK-1127-21`）：遥控器抢 RoamerX 控制权

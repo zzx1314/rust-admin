@@ -1027,6 +1027,53 @@ async fn navigation_segment_reports_no_drive_instead_of_a_bare_timeout() {
     );
 }
 
+/// 导航形态（2026-12-02 起的**默认**形态）也要有「5009 定位持续丢失 → 定位失效」的判决。
+///
+/// 以前只有巡检形态有这条（`runner/patrol.rs`）：同样的现场在导航段只能等段预算到期，
+/// 结论是「导航任务超时」/「本段底盘未被驱动」——文案不含「定位」，平台按**航点异常
+/// 策略**处理（配了「跳过继续」就把整点作业静默跳掉），而不是按计划级「定位重试」
+/// 从断点重派。
+#[tokio::test]
+async fn navigation_segment_fails_fast_when_localization_is_lost() {
+    let (host, _events) = crate::body::mock_body::start_lost_localization_navigation(
+        0,
+        Duration::from_millis(100),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_state(robot_state_with(3, 12.4).await).await;
+    // 30s 的窗口缩到用例尺度（现场不需要动）
+    runner.set_loc_lost_grace(Duration::from_millis(200)).await;
+
+    let plan = plan("原地待命");
+    let entry = point("A", 0.0);
+    let target = point("B", 80.8);
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+    )
+    .await
+    .expect("定位持续丢失必须在段预算之前给结论")
+    .expect_err("5009 一直报 122，这一段必须判失败");
+    assert!(
+        error.contains("定位失效"),
+        "要能被 `is_localization_failure` 认成定位类失败（平台才会按定位重试重派）: {error}"
+    );
+    assert!(
+        error.contains("122") && error.contains("定位丢失"),
+        "文案要带本体给的定位状态，现场才能对上 5009: {error}"
+    );
+    assert!(
+        !error.contains("导航任务超时"),
+        "已经能判定定位掉了，不许再报成「超时」: {error}"
+    );
+}
+
 /// 目标点被障碍物占了：本体停在原地反复报 `13378 离障碍物太近，等待中`。
 ///
 /// 现场 2026-12（用户反馈）：狗在去下一个航点的路上一路刷这条（级别1），5009 停在

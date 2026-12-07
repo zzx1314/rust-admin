@@ -285,6 +285,37 @@ pub async fn start_blocked_navigation(
     .await
 }
 
+/// 起假本体：导航任务正常受理，但 5009 **一直报 `122 定位丢失`**、底盘不动。
+///
+/// 复刻长直道 / 周围特征重复的路段上「位姿已经漂了、本体却不报错」的现场：
+/// 5009 一路 `running / navigation.navigating` + `loc_state.status=122`。
+/// 用来回归导航形态的「5009 定位持续丢失 → 定位失效」判决（以前只有巡检形态有，
+/// 导航段只能等段预算报一句「导航任务超时」）。
+///
+/// `ctrl_source=3`（本体内部任务）：让「没驱动底盘」那条看门狗不要插手，
+/// 这样用例里唯一会开火的就是定位判决。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_lost_localization_navigation(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::Forever,
+            ctrl_source: Some(3),
+            initial_loc_status: Some(122),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// 起假本体：开头一次巡检 `5000 kind=4` 回 `13897 capability busy`，重试才受理。
 ///
 /// 用来回归「13897 重试时不许补 `1302 cmd=62`」（那会把刚收敛的定位重置掉）。

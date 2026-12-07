@@ -478,6 +478,9 @@ impl RouteRunner {
             ..Default::default()
         };
         let mut nudged = false;
+        // 5009 持续报「重定位中 / 定位丢失 / 定位失败」的起点（见 [`LOCALIZATION_LOST_GRACE`]）
+        let mut loc_lost_since: Option<tokio::time::Instant> = None;
+        let loc_lost_grace = *self.loc_lost_grace.lock().await;
         // 给「没驱动底盘」的结论留证据（超时那一刻已经拿不到 frame 了）
         let mut seen_lifecycle = String::new();
         let mut seen_stage = String::new();
@@ -495,6 +498,10 @@ impl RouteRunner {
                 accepted_at += paused_for;
                 // 暂停期间狗本来就不该动，别把这段算进「这个点进不去」（[`StallWatch`]）
                 stall.restart();
+                // 定位看门狗的起算点一起后移：暂停期间不算「定位失效」
+                if let Some(since) = loc_lost_since.as_mut() {
+                    *since += paused_for;
+                }
                 info!(
                     "导航段暂停 {}s（累计 {}s，本轮预算 {}s）不计入超时，恢复后继续跟 5009",
                     paused_for.as_secs(),
@@ -600,6 +607,39 @@ impl RouteRunner {
                     task.stage,
                     accepted_at.elapsed().as_millis()
                 );
+            }
+            // 定位丢失：本体在特征重复的长直道上经常不报错、只是挂着
+            // `navigation.navigating` 反复规划（位姿早就不对了）。与巡检（`patrol.rs`）
+            // 同一口径：持续 [`LOCALIZATION_LOST_GRACE`] 就主动收尾，平台按计划级
+            // 「定位重试」从断点重派。
+            //
+            // 以前只有巡检形态有这条判决（导航是 2026-12-02 起的**默认**形态）：同样的
+            // 现场在导航段只能等段预算到期，结论是「导航任务超时」/「本段底盘未被驱动」
+            // ——文案不含「定位」，平台按**航点异常策略**处理，配了「跳过继续」就把整点
+            // 作业静默跳掉，而巡检形态给的是「定位失效」+ 定位重试。
+            //
+            // 两种帧不判：
+            // ① 起步（`pending` / `navigation.localizing`）：本体正在载图重定位，`121` 是过程；
+            // ② 停在航点上做作业（`navigation.goal_arrived|settling|succeeded`）：狗本来就
+            //    不该动，这时抖一下不代表这一段跑不下去。
+            let at_point = crate::actions::ai_patrol::is_point_stage(&task.stage);
+            if loc_status_lost(frame.loc_status) && !starting && !at_point {
+                let since = *loc_lost_since.get_or_insert_with(tokio::time::Instant::now);
+                // 暂停期间不算「定位失效」：那时本体位姿不动，重新载图反而会重置它
+                if !clock.is_paused() && since.elapsed() > loc_lost_grace {
+                    return Err(format!(
+                        "定位失效：5009 定位状态 {}（{}）已持续 {}s，导航无法继续\
+                         （第 {} 点起，本轮预算 {}s）。长直道 / 周围特征重复的路段常见；\
+                         平台会按计划级「定位重试」从断点重新派单",
+                        frame.loc_status,
+                        crate::zhpro::mapping::describe_loc_status(frame.loc_status),
+                        since.elapsed().as_secs(),
+                        absolute_start + 1,
+                        budget.as_secs()
+                    ));
+                }
+            } else {
+                loc_lost_since = None;
             }
             // 「受理了、5009 也说在跑，但底盘不动」：现场 2026-12-03 `TK-1203-30`
             // 第 10 点，本体停在 remote 模式、`ctrl_source=1`（APP/平板），nav2 的
