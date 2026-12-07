@@ -48,15 +48,16 @@ base_url = "http://127.0.0.1:3007"
 # 与背包同网段。所以这里配 **浏览器可达的地址**（直连模式），由后端下发给页面，
 # REST/SSE 由浏览器直接调板端 Agent（板端已开 CORS），视频仍是浏览器 ⇄ mediamtx。
 #
-# 现场板子（.246）两个 IP：wifi 192.168.41.246、背包内网 eth0 192.168.234.200。
+# 现场板子：**2026-12-07 起主力是 .236**（wifi 192.168.41.236 / 背包内网 eth0
+# 192.168.234.200；.246 原主用、同址，切换机器时改这里的两条即可）。
 # 取操作员所在网段能访问的那个：
-#   ROBODOG_BACKPACK_BROWSER_URL=http://192.168.41.246:8000
+#   ROBODOG_BACKPACK_BROWSER_URL=http://192.168.41.236:8000
 # webrtc 基址默认按同主机 :8889 推导，端口不同才需要
-#   ROBODOG_BACKPACK_WEBRTC_URL=http://192.168.41.246:8889
+#   ROBODOG_BACKPACK_WEBRTC_URL=http://192.168.41.236:8889
 #
 # 若哪天把平台也部署到现场内网（业务服务能直接访问板端），改用代理模式即可：
 #   [backpack]
-#   base_url = "http://192.168.41.246:8000"
+#   base_url = "http://192.168.41.236:8000"
 #
 # 平台自己的 WebRTC 出口（/api/backpack/whep/* 反代到 mediamtx，只绑回环）。
 # 一般不用在这里写：install.sh 会往 robodog.env 里放 ROBODOG_MEDIAMTX_URL。
@@ -65,11 +66,11 @@ base_url = "http://127.0.0.1:3007"
 #   mediamtx_url = "http://127.0.0.1:8889"
 # 详细链路与取舍见 business/docs/backpack-video-integration.md
 [backpack]
-# browser_url = "http://192.168.41.246:8000"
+# browser_url = "http://192.168.41.236:8000"
 
 # 航点 AI 识别「谁去调板端 Agent」：auto（默认）/ client / server。
 # 本环境（平台在公网、Agent 在内网）必须是 client —— auto 在没配 base_url 时自动选它：
-# 设备客户端与 Agent 同机（.246），到点由客户端调 127.0.0.1:8000 并回传检出。
+# 设备客户端与 Agent 同机（主用 .236），到点由客户端调 127.0.0.1:8000 并回传检出。
 # 环境变量：ROBODOG_POINT_AI
 # point_ai = "auto"
 

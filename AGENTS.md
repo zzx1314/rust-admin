@@ -1818,8 +1818,11 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 背包机 `.246` 本身（8 个 unit、`/opt/backpack-relay`、`/opt/robodog/client`、
 `/opt/xjpt/backpack_dashboard`、mediamtx 的 7 条 path、`dispatcher.d` 路由脚本、
 `/etc/robodog/client.toml` 等）的位置与环境变量见 `deploy/backpack-246.md`。
-人不在现场同网段时，走它上面那条 frpc 反向隧道：`ssh -p 3006 root@39.107.55.13`
-（公网 frps `:8090` → `.246:22`，出网走 4G；仓库 `deploy/backpack-246-frpc/`）。
+**现场主力机 2026-12-07 起换成 `.236`（SN `0202222672400046`）**，`.246`（SN `…230`）降为备用；
+四台机器的服务目录 / 隧道端口 / 客户端版本台账见 `deploy/README.md`「按 SN 认机器」。
+人不在现场同网段时走 frpc 反向隧道：**主用 `.236` 是 `ssh -p 3002 root@39.107.55.13`**
+（仓库 `deploy/backpack-236-frpc/`），`.246` 是 `-p 3006`（`deploy/backpack-246-frpc/`，当前未建立）。
+隧道里**先读 SN 分区再动手**：`cat /dev/mmcblk0p5 | strings | head -1`，别装错机器。
 
 ## Important Notes
 

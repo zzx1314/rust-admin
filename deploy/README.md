@@ -1,12 +1,13 @@
 # 部署手册
 
-三套环境、两个部署目标（现场设备 2 台），全部走仓库里的脚本，不手工拷文件：
+三套环境、四个现场部署目标，全部走仓库里的脚本，不手工拷文件。
+**2026-12-07 起现场主力机换成 `.236`（SN `0202222672400046`）**，`.246` 降为备用：
 
 | 目标 | 机器 | 装什么 | 脚本 |
 | --- | --- | --- | --- |
 | 正式环境 | `root@39.107.55.13` · `/opt/hz/rust-admin` | 中台（`x-rust` + 前端）+ 业务平台（`robodog-ops-server` + 控制台） | `deploy/external-hz/push.sh` |
-| 现场设备 | `root@192.168.41.246` · `/opt/robodog/client` | 设备客户端 `robodog-device-client`（aarch64，systemd） | `business/client/deploy/build-aarch64.sh` + `scp` |
-| 现场设备（第二台） | `root@192.168.41.236` · `/opt/robodog/client` | 与上面同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3002` | 同上；`deploy/backpack-236-frpc/` |
+| 现场设备（**现主用**） | `root@192.168.41.236`（隧道 `ssh -p 3002`）· `/opt/robodog/client` | 设备客户端 `robodog-device-client`（aarch64，systemd）+ relay + Agent + 现场控制台 + frpc `:3002` | `business/client/deploy/build-aarch64.sh` + `scp`；`deploy/backpack-236-frpc/` |
+| 现场设备（原主用） | `root@192.168.41.246`（隧道 `ssh -p 3006`）· `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc `:3006` | 同上；[`backpack-246.md`](backpack-246.md) |
 | 现场设备（第三台） | `root@192.168.41.249` · `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3005` | 同上；部署记录 [`backpack-249.md`](backpack-249.md)、[`backpack-249-frpc/`](backpack-249-frpc/) |
 | 现场设备（第四台） | `root@192.168.40.170` · `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc 隧道 `:3002`（与 `.236` 同端口，见 README） | 同上；部署记录 [`backpack-170.md`](backpack-170.md)、[`backpack-170-frpc/`](backpack-170-frpc/) |
 | 开发机 | 本机（`192.168.41.227`） | 中台 3000 / 业务平台 3100 / 前端 5198 · 5273 | `backend/run.sh`、`cargo run`、`pnpm dev` |
@@ -70,8 +71,8 @@ Wi-Fi 却是好的），已按 `.246` 口径改成 `metric: 1000`；且**这台 
 
 | SN | 哪台 | 隧道 | 2026-12-07 实测 |
 | --- | --- | --- | --- |
-| `0202222672400230` | `.246`（现场主用） | `3006` | refused（隧道未建立） |
-| `0202222672400046` | `.236`（第二台） | `3002` | **在线，3002 现在占着的是这台** |
+| `0202222672400230` | `.246`（原主用，2026-12-07 起主力换到 `.236`） | `3006` | refused（隧道未建立） |
+| `0202222672400046` | `.236`（**现主用**） | `3002` | **在线，3002 现在占着的是这台** |
 | `0202222672400242` | `.249`（第三台） | `3005` | refused（隧道未建立） |
 | `0202222672400239` | `.170`（第四台） | `3002`（与 `.236` 抢端口） | 未在线（3002 上是 `.236`） |
 
@@ -82,6 +83,16 @@ ssh -o StrictHostKeyChecking=accept-new -p 3002 root@39.107.55.13   # 首次
 ssh -p 3002 root@39.107.55.13                                        # 之后
 scp -P 3002 <本地文件> root@39.107.55.13:/tmp/
 ```
+
+**客户端版本台账**（升级后按 `sha256sum /opt/robodog/client/robodog-device-client` 核对；
+发布包在中台 `<upload_dir>/releases/`，设备页「发布包 → `install-client`」即可下发）：
+
+| SN | 客户端 | 升级时间 / 状态 |
+| --- | --- | --- |
+| `0202222672400046`（`.236`，主用） | `4c7a7933…`（含「规划路径保活」的 `6626f9f7`） | 2026-12-07 16:14，已验收：unit active、`设备注册成功`、无 ERROR |
+| `0202222672400230`（`.246`） | 待发 | 隧道 `3006` 未建立；上线后用发布包 `robodog-device-client-aarch64-6626f9f7` 或隧道 scp |
+| `0202222672400242`（`.249`） | 待发 | 隧道 `3005` 未建立 |
+| `0202222672400239`（`.170`） | 待发 | 与 `.236` 抢 `3002`，当前未在线 |
 
 在 `.236` 上核到的事实（2026-12-07 09:10~09:25）：`/dev/mmcblk0p5` = `0202222672400046`、
 `eth0 192.168.234.200`、4G `enx020c29a39b6d 10.128.60.141`（到 `39.107.55.13` 走它，`frps` 不断流）、
@@ -172,7 +183,18 @@ ssh root@39.107.55.13 'ls -lt /opt/hz/rust-admin/zentai /opt/hz/rust-admin/robod
 
 ---
 
-## 二、现场设备客户端发布（192.168.41.246）
+## 二、现场设备客户端发布（主用 `.236`；`.246` 同流程）
+
+### 0. 目标机是哪台、怎么登（2026-12-07 起主力是 `.236`）
+
+```bash
+H="ssh -p 3002 root@39.107.55.13"      # 主用 .236（frpc 隧道 :3002）
+# H="ssh -p 3006 root@39.107.55.13"    # .246（原主用，隧道当前未建立）
+$H 'cat /dev/mmcblk0p5 | strings | head -1'   # 先对 SN，别装错机器
+```
+
+现场内网也可以直接 `ssh root@192.168.41.236` / `ssh root@192.168.41.246`。
+下面的命令统一用 `$H`（一次会话里先 `export H=...`，scp 用 `scp -P 3002` 那条链路）。
 
 ### 1. 交叉编译（本机）
 
@@ -196,16 +218,20 @@ BIN=business/client/target/aarch64-unknown-linux-gnu/release/robodog-device-clie
 STAMP=$(date +%Y%m%d-%H%M%S)
 
 # 先备份目标机上的在跑版本
-ssh root@192.168.41.246 "cp -a /opt/robodog/client/robodog-device-client \
+ssh $H "cp -a /opt/robodog/client/robodog-device-client \
   /opt/robodog/client/robodog-device-client.bak-$STAMP"
 
-# 注意：直接 scp 覆盖**正在运行**的二进制会 ETXTBSY（dest open: Failure），
-# 必须先传成 .new 再 mv（mv 换目录项，运行中的进程仍持有旧 inode）
-scp "$BIN" root@192.168.41.246:/opt/robodog/client/robodog-device-client.new
-ssh root@192.168.41.246 'chmod 755 /opt/robodog/client/robodog-device-client.new &&
+# 注意：直接覆盖**正在运行**的二进制会 ETXTBSY（dest open: Failure），
+# 必须先传成 .new 再 mv（mv 只换目录项，运行中的进程仍持有旧 inode）
+scp -P 3002 "$BIN" root@39.107.55.13:/tmp/robodog-device-client.new
+$H 'install -m 0755 /tmp/robodog-device-client.new /opt/robodog/client/robodog-device-client.new &&
   mv -f /opt/robodog/client/robodog-device-client.new /opt/robodog/client/robodog-device-client &&
-  systemctl restart robodog-device-client'
+  systemctl restart robodog-device-client && sleep 2 && systemctl is-active robodog-device-client'
 ```
+
+不想开 ssh 时也可以走中台：把二进制放进 `<upload_dir>/releases/`（例如
+`robodog-device-client-aarch64-6626f9f7`），设备页「发布包 → 动作 `install-client`」，
+中台生成 15 分钟签名链接让设备自己下载并安装，脚本先 `sha256sum -c` 再 `install`。
 
 > 也可以把整个 `business/client` 目录 rsync 到目标机再跑 `sudo ./deploy/install.sh
 > --skip-build`，但目标机没有 Rust，`install.sh` 的默认编译步骤要跳过；日常发布用上面的
@@ -215,20 +241,20 @@ ssh root@192.168.41.246 'chmod 755 /opt/robodog/client/robodog-device-client.new
 
 ```bash
 # 服务状态与启动日志
-ssh root@192.168.41.246 'systemctl is-active robodog-device-client'
-ssh root@192.168.41.246 'journalctl -u robodog-device-client -n 40 --no-pager'
+ssh $H 'systemctl is-active robodog-device-client'
+ssh $H 'journalctl -u robodog-device-client -n 40 --no-pager'
 
 # 客户端自带自检（端口 / health / 本体 10010+12000 / 一次注册探针）
-ssh root@192.168.41.246 'cd /opt/robodog/client && ./deploy/check.sh'
+ssh $H 'cd /opt/robodog/client && ./deploy/check.sh'
 ```
 
 日志里要看到这几行：
 
 ```text
-启动设备客户端: device_id=0202222672400230, 业务服务=ws://39.107.55.13:3008, 本体=192.168.234.234
+启动设备客户端: device_id=0202222672400046, 业务服务=ws://39.107.55.13:3008, 本体=192.168.234.234
 本体连接就绪: client_id=…, 型号=…
 握手成功 / bulkdata 绑定成功
-设备注册成功: 0202222672400230（园区 …）
+设备注册成功: 0202222672400046（园区 …）
 ```
 
 再到正式环境控制台 <http://39.107.55.13:3008> → 设备管理，确认该设备「在线待命」、
@@ -245,14 +271,14 @@ ssh root@192.168.41.246 'cd /opt/robodog/client && ./deploy/check.sh'
 核对生效配置（敏感字段已脱敏）：
 
 ```bash
-ssh root@192.168.41.246 '/opt/robodog/client/robodog-device-client \
+ssh $H '/opt/robodog/client/robodog-device-client \
   --config /etc/robodog/client.toml --print-config'
 ```
 
 ### 5. 回滚
 
 ```bash
-ssh root@192.168.41.246 'cd /opt/robodog/client &&
+ssh $H 'cd /opt/robodog/client &&
   cp -a robodog-device-client.bak-<时间戳> robodog-device-client &&
   systemctl restart robodog-device-client'
 ```
