@@ -153,64 +153,105 @@ function renewOnVisible() {
   if (document.visibilityState === "visible") void auth.renew();
 }
 
-/** 控制源监控：本体控制权跑出平台（1315 `ctrl_source=3`）时全局弹提示。
+/** 控制源监控：本体控制权跑出平台时全局弹提示。
  *
  * 现场最难受的一种状态：控制台显示「在线待命、电量正常」，摇杆推不动、任务也下发不了。
- * 服务端在 `ctrl_source` 变成 3 时落一条 `AL-CTRL-*` 告警（见
- * `business/server/src/device/gateway/`），这里轮询设备列表做两件事：
- * - 某台设备从非 3 变成 3 → 弹一条常驻警告（点一下跳到设备列表）；
- * - 它又回到 1/2 → 自动关掉那条警告，避免运维以为还被占着。
- * 首轮轮询也会提示「当前正处于 3」的设备：新开控制台就该知道谁占着控制权；
- * 之后只在跳变时提示，不会每 10s 刷一遍。
+ * 有两条互补的判据（都在服务端落 `AL-CTRL-*` 告警，这里轮询设备列表弹常驻提示）：
+ * 1. `ctrlOwner`：`1205` / `1523` 广播里的 RoamerX owner 是**别的 client_id**
+ *    （官方 App / 另一个平台）。它可能仍报 `ctrl_source=1`，而且任务执行期间也要弹
+ *    （那才是真抢占）；
+ * 2. `ctrlSource === 3`：物理遥控器 / 本体内部残留任务。本体跑**我们自己的**任务时
+ *    也会报 3，那段不弹；任务结束 / 暂停后仍报 3 就是真抢占——所以这里**按当前状态**
+ *    判，不按「变化」判（边沿判据会漏掉「一直是 3」的那一次）。
  *
  * 文案不写死「遥控器」：`3` 是「其他控制源」，本体内部残留任务占着导航能力时
  * 固件同样报 3（现场更常见，伴随 13897 capability busy）。
  */
-const ctrlSourceOf = new Map<number, number>();
-const ctrlNotices = new Map<number, NotificationHandle>();
+interface ControlNotice {
+  /** 当前展示的提示种类：种类不变就不重建通知（避免每 10s 刷一遍） */
+  key: string;
+  handle: NotificationHandle;
+}
+
+const ctrlNotices = new Map<number, ControlNotice>();
+/** 运维手动关掉的提示（key）：条件不变就不重新弹，否则每 10s 又跳回来 */
+const ctrlDismissed = new Map<number, string>();
+/** 每台设备当前应该展示哪一条提示（null = 不展示） */
+function desiredControlNotice(device: {
+  deviceId: string;
+  status: string;
+  ctrlSource: number;
+  ctrlOwner: number | null;
+}): { key: string; title: string; message: string } | null {
+  if (device.status === "离线") return null;
+  if (device.ctrlOwner && device.ctrlOwner > 0) {
+    return {
+      key: `owner:${device.ctrlOwner}`,
+      title: `控制权被其他客户端接管（RoamerX client_id=${device.ctrlOwner}）`,
+      message:
+        `设备 ${device.deviceId} 上报 1205/1523 控制权 owner=client_id=${device.ctrlOwner}：` +
+        "官方 App / 物理遥控器 / 另一个平台正在控制本体。平台的摇杆（1304）、载图定位（4030）" +
+        "与任务下发（5000）会被网关静默丢弃。请退出官方 App 或关闭遥控器电源；确认无人控制后" +
+        "可在设备抽屉「强制接管」（客户端会重新发 1204 抢回 owner）。点此查看设备。"
+    };
+  }
+  // 本体在跑我们下发的任务时也会报 ctrl_source=3（导航能力在本体手里），这不算抢占
+  if (device.status === "执行任务") return null;
+  if (device.ctrlSource === 3) {
+    return {
+      key: "source:3",
+      title: "控制权不在平台（ctrl_source=3）",
+      message:
+        `设备 ${device.deviceId} 上报 ctrl_source=3：可能是物理遥控器 / 第三方 App，` +
+        "也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。" +
+        "摇杆与任务下发已暂停：请关闭遥控器电源；残留任务在官方 App 取消，或到运控机 .1 执行 " +
+        "robot-launch restart dog_task（不动 motion_control，腿不掉力）。" +
+        "确认遥控器已断电可直接「强制接管」。点此查看设备。"
+    };
+  }
+  return null;
+}
 
 async function watchControlSource() {
   try {
     const devices = await deviceApi.list();
+    const seen = new Set<number>();
     for (const device of devices) {
-      const previous = ctrlSourceOf.get(device.id);
-      ctrlSourceOf.set(device.id, device.ctrlSource);
-      if (previous !== undefined && previous === device.ctrlSource) continue;
+      seen.add(device.id);
+      const desired = desiredControlNotice(device);
+      const dismissed = ctrlDismissed.get(device.id);
+      if (dismissed && dismissed !== desired?.key) ctrlDismissed.delete(device.id);
+      if (desired && dismissed === desired.key) continue;
+      const current = ctrlNotices.get(device.id);
+      if ((desired?.key ?? null) === (current?.key ?? null)) continue;
 
-      // 本体在跑我们下发的任务时也会报 ctrl_source=3（导航能力在本体手里），
-      // 这不算抢占：任务执行中不弹提示，避免每次下发任务都被吓一次。
-      if (device.status === "执行任务") {
-        ctrlNotices.get(device.id)?.close();
-        ctrlNotices.delete(device.id);
-        continue;
-      }
+      current?.handle.close();
+      ctrlNotices.delete(device.id);
+      if (!desired) continue;
 
-      if (device.ctrlSource === 3) {
-        ctrlNotices.get(device.id)?.close();
-        ctrlNotices.set(
-          device.id,
-          ElNotification({
-            title: "控制权不在平台（ctrl_source=3）",
-            message:
-              `设备 ${device.deviceId} 上报 ctrl_source=3：可能是物理遥控器 / 第三方 App，` +
-              "也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。" +
-              "摇杆与任务下发已暂停：请关闭遥控器电源；残留任务在官方 App 取消，或到运控机 .1 执行 " +
-              "robot-launch restart dog_task（不动 motion_control，腿不掉力）。" +
-              "确认遥控器已断电可直接「强制接管」。点此查看设备。",
-            type: "warning",
-            // 常驻：控制权收回时自动关闭，防止一闪而过被忽略
-            duration: 0,
-            position: "top-right",
-            onClick: () => {
-              ctrlNotices.get(device.id)?.close();
-              router.push({ path: "/devices", query: { q: device.deviceId } });
-            }
-          })
-        );
-      } else if (ctrlNotices.has(device.id)) {
-        ctrlNotices.get(device.id)?.close();
-        ctrlNotices.delete(device.id);
-      }
+      const handle = ElNotification({
+        title: desired.title,
+        message: desired.message,
+        type: "warning",
+        // 常驻：控制权收回时自动关闭，防止一闪而过被忽略
+        duration: 0,
+        position: "top-right",
+        onClick: () => {
+          current?.handle.close();
+          ctrlNotices.get(device.id)?.handle.close();
+          ctrlNotices.delete(device.id);
+          // 点一下就关掉，但条件（同一类抢占）还在：记住已被手动关掉，别 10s 后再跳回来
+          ctrlDismissed.set(device.id, desired.key);
+          router.push({ path: "/devices", query: { q: device.deviceId } });
+        }
+      });
+      ctrlNotices.set(device.id, { key: desired.key, handle });
+    }
+    // 设备被删 / 列表里消失了：别把提示留在屏幕上
+    for (const [id, notice] of ctrlNotices) {
+      if (seen.has(id)) continue;
+      notice.handle.close();
+      ctrlNotices.delete(id);
     }
   } catch {
     /* 轮询失败忽略：一次网络抖动不该弹提示 */
@@ -262,8 +303,9 @@ onBeforeUnmount(() => {
   window.clearInterval(renewTimer);
   window.clearTimeout(warmTimer);
   document.removeEventListener("visibilitychange", renewOnVisible);
-  for (const notice of ctrlNotices.values()) notice.close();
+  for (const notice of ctrlNotices.values()) notice.handle.close();
   ctrlNotices.clear();
+  ctrlDismissed.clear();
   document.removeEventListener("click", onDocumentClick);
   document.removeEventListener("keydown", onKeydown);
   window.removeEventListener("robodog:workorders-changed", refreshStatus);

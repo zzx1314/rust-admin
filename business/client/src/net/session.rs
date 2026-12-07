@@ -524,6 +524,17 @@ pub(crate) async fn run_client(
                 }
                 let mut hb = guard.heartbeat();
                 drop(guard);
+                // RoamerX 控制权归属：只有本体链路知道（`1205` / `1523` 广播）。
+                // 总是带上该字段（0 = 本端 / 无人持有），平台才能把上一次的
+                // 「被其他客户端接管」清掉；本体链路不在时不带（模拟模式）。
+                if let Some(client) = body.client.as_ref() {
+                    hb.control_owner = Some(
+                        client
+                            .external_control_owner()
+                            .await
+                            .map_or(0, i64::from),
+                    );
+                }
                 // 信号来自背包板子（`signal` 探针）：读不到就不带这两个字段，页面显示 `—`
                 let network = signal.signal();
                 hb.signal = network.map(|item| item.value);

@@ -1,6 +1,6 @@
 //! `ZhProClient` 的单元测试：故障日志 / 应答派发 / 地址推导 / 控制权通知。
 
-use super::control::{apply_control_owner, describe_control_failure};
+use super::control::{apply_control_owner, describe_control_failure, external_owner_of};
 use super::endpoint::endpoint_urls;
 use super::frames::handle_incoming;
 use super::*;
@@ -176,4 +176,46 @@ fn control_failure_carries_status_and_owner() {
 
     let no_notice = describe_control_failure(None);
     assert!(no_notice.contains("超时"), "{no_notice}");
+}
+
+/// 心跳里的 `controlOwner`（平台据此弹「控制权被其他客户端接管」）：
+/// 只有「另一个 client_id 在持有」才上报，本端持有 / 释放 / 老固件不带 owner 都是 0。
+#[test]
+fn external_control_owner_only_reports_someone_else() {
+    let mine = ControlNotice {
+        owned: true,
+        status_code: 0,
+        message: String::new(),
+        owner: Some(17),
+    };
+    assert_eq!(external_owner_of(Some(&mine), 17), None);
+
+    let other = ControlNotice {
+        owned: false,
+        status_code: 0,
+        message: String::new(),
+        owner: Some(18),
+    };
+    assert_eq!(external_owner_of(Some(&other), 17), Some(18));
+
+    let released = ControlNotice {
+        owned: false,
+        status_code: 0,
+        message: String::new(),
+        owner: Some(u32::MAX),
+    };
+    assert_eq!(external_owner_of(Some(&released), 17), None);
+
+    // 老固件不带 client_id：不冒充「别人拿走了」
+    let unknown = ControlNotice {
+        owned: false,
+        status_code: 0,
+        message: String::new(),
+        owner: None,
+    };
+    assert_eq!(external_owner_of(Some(&unknown), 17), None);
+    assert_eq!(external_owner_of(None, 17), None);
+
+    // 握手还没落地：不知道本端，先不上报，等下一次通知
+    assert_eq!(external_owner_of(Some(&other), 0), None);
 }

@@ -607,6 +607,11 @@ pub(crate) async fn handle_heartbeat(
     if let Some(source) = payload.ctrl_source {
         record_control_source_change(state, device_id, source, &timestamp).await;
     }
+    // RoamerX 控制权归属（1205 / 1523 广播里的 `client_id`）：只有客户端知道
+    // 「owner 是不是本端」，与 `ctrl_source` 互补。见 `record_external_control_owner`。
+    if let Some(owner) = payload.control_owner {
+        record_external_control_owner(state, device_id, owner, &timestamp).await;
+    }
     if let Some(motion) = payload
         .motion_status
         .as_deref()
@@ -818,13 +823,17 @@ pub(crate) async fn handle_heartbeat(
         if !online && payload.mode.as_deref() != Some("sim") {
             let _ = sqlx::query(
                 "UPDATE devices SET sdk_node_available = NULL, estop_software = NULL,
-                        motion_status = NULL, ctrl_source = 0, updated_at = ?1
+                        motion_status = NULL, ctrl_source = 0, ctrl_owner = NULL, updated_at = ?1
                   WHERE device_id = ?2",
             )
             .bind(&timestamp_clone)
             .bind(&device_id_clone)
             .execute(db)
             .await;
+            // 本体掉线 = 这一轮控制权信息不可信：把两类抢占告警一起结掉，
+            // 否则告警中心会一直挂着「控制权被接管」，而设备其实已经离线。
+            resolve_control_preempt_alert(db, device_id, &timestamp_clone).await;
+            resolve_control_owner_alert(db, device_id, &timestamp_clone).await;
         }
     }
     if let Some(robot_mode) = payload
@@ -945,13 +954,13 @@ pub(crate) async fn ctrl_preempt_guidance(db: &SqlitePool, device_id: &str) -> S
     }
 }
 
-/// 控制源（1315 `ctrl_source`）：写库 + **只在变化时**留痕。
+/// 控制源（1315 `ctrl_source`）：写库 + 只在变化时留痕。
 ///
-/// 心跳是 1Hz，每帧都写告警会把告警中心刷爆，所以先比旧值。
-/// `ctrl_source = 3`（其他控制源：遥控器 / 第三方 App / 本体内部任务）是现场最需要
-/// 立刻知道的一条：它一出现，平台摇杆、接管、任务下发全部失效，而设备看上去还是
-/// 「在线待命」。落库的这条告警会被业务控制台轮询到并弹窗提示
-/// （`web/src/layout/OpsLayout.vue`）。
+/// 心跳是 1Hz，每帧都写事件会把事件流刷爆，所以事件只记「进 3 / 出 3」。但**告警
+/// 判定不能只看变化**：本体在跑我们自己的导航任务时 `ctrl_source` 本来就是 3
+/// （导航能力在本体手里），任务结束 / 暂停后它仍然报 3——这时真有人拿遥控器接管，
+/// 「变成 3 才告警」的边沿判据永远看不到（2026-12 现场「有时候遥控器接管了平台不弹」）。
+/// 所以 `source == 3` 时每帧都重新判一次（`has_running_task` + 未处理告警去重）。
 pub(crate) async fn record_control_source_change(
     state: &crate::app::AppState,
     device_id: &str,
@@ -975,49 +984,118 @@ pub(crate) async fn record_control_source_change(
             .execute(db)
             .await;
 
-    if previous == Some(source) {
-        return;
+    if previous != Some(source) {
+        let from = previous.map_or_else(|| "未上报".to_string(), |value| value.to_string());
+        info!("设备 {device_id} 控制源变化: ctrl_source {from} → {source}");
+
+        // 只留痕「与遥控器有关」的跳变（进 3 或出 3）：
+        // 设备刚上线时 0 → 1 也是变化，但那一帧没有任何可行动信息。
+        if source == 3 || previous == Some(3) {
+            // 事件流：运维在日志/设备事件里能看到「什么时候被谁拿走」
+            let _ = sqlx::query(
+                "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+                 VALUES ('device_event', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3), NULL, ?4)",
+            )
+            .bind(if source == 3 {
+                "控制权被本体内部任务占用"
+            } else {
+                "控制权已收回"
+            })
+            .bind(format!(
+                "1315 ctrl_source: {from} → {source}\
+                 （0 未知 / 1 APP / 2 SDK / 3 其他：遥控器、第三方 App 或本体内部任务）"
+            ))
+            .bind(device_id)
+            .bind(timestamp)
+            .execute(db)
+            .await;
+        }
     }
-
-    let from = previous.map_or_else(|| "未上报".to_string(), |value| value.to_string());
-    info!("设备 {device_id} 控制源变化: ctrl_source {from} → {source}");
-
-    // 只留痕「与遥控器有关」的跳变（进 3 或出 3）：
-    // 设备刚上线时 0 → 1 也是变化，但那一帧没有任何可行动信息。
-    if source != 3 && previous != Some(3) {
-        return;
-    }
-
-    // 事件流：运维在日志/设备事件里能看到「什么时候被谁拿走」
-    let _ = sqlx::query(
-        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
-         VALUES ('device_event', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3), NULL, ?4)",
-    )
-    .bind(if source == 3 {
-        "控制权被本体内部任务占用"
-    } else {
-        "控制权已收回"
-    })
-    .bind(format!(
-        "1315 ctrl_source: {from} → {source}\
-         （0 未知 / 1 APP / 2 SDK / 3 其他：遥控器、第三方 App 或本体内部任务）"
-    ))
-    .bind(device_id)
-    .bind(timestamp)
-    .execute(db)
-    .await;
 
     if source == 3 {
         // 我们自己下发的任务在跑：本体报 3 是"导航能力在本体手里"，属正常，
         // 不落抢占告警（否则每次下发任务都弹一次「控制权不在平台」）。
+        // 任务结束 / 暂停后 `has_running_task` 不再成立，下一次心跳就会补上
+        // 这条被边沿判据漏掉的抢占。
         if has_running_task(db, device_id).await {
             debug!("设备 {device_id} ctrl_source=3 出现在任务执行期间，按正常情况处理");
         } else {
             open_control_preempt_alert(state, device_id, timestamp).await;
         }
-    } else {
+    } else if previous == Some(3) {
         resolve_control_preempt_alert(db, device_id, timestamp).await;
     }
+}
+
+/// RoamerX 控制权归属（`1205` / `1523` 广播的 `client_id`）：写库 + 变化时留痕。
+///
+/// 与 `ctrl_source` **互补**，两条都要：
+/// - 别人走 control 通道拿 `1204`（官方 App / 另一个平台）时，固件可能仍报
+///   `ctrl_source=1`（APP），按「进 3」判据完全看不到——这条能看到（owner 的 client_id）；
+/// - 物理遥控器是硬件通道，不走 1205，只能靠 `ctrl_source=3`。
+///
+/// `owner <= 0` = 本端持有 / 无人持有 / 还没收到过通知（客户端总是上报，用来清掉旧值）。
+pub(crate) async fn record_external_control_owner(
+    state: &crate::app::AppState,
+    device_id: &str,
+    owner: i64,
+    timestamp: &str,
+) {
+    let db = &state.db;
+    let owner = (owner > 0).then_some(owner);
+    let previous: Option<i64> =
+        sqlx::query_scalar("SELECT ctrl_owner FROM devices WHERE device_id = ?1")
+            .bind(device_id)
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
+
+    let _ =
+        sqlx::query("UPDATE devices SET ctrl_owner = ?1, updated_at = ?2 WHERE device_id = ?3")
+            .bind(owner)
+            .bind(timestamp)
+            .bind(device_id)
+            .execute(db)
+            .await;
+
+    if previous == owner {
+        return;
+    }
+    let Some(owner) = owner else {
+        // 控制权回到本端 / 被释放：结掉「其他客户端接管」那条告警
+        let _ = sqlx::query(
+            "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+             VALUES ('device_event', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3), NULL, ?4)",
+        )
+        .bind("控制权已回到平台（RoamerX）")
+        .bind(format!(
+            "1205/1523 控制权 owner {} → 本端 / 无人持有",
+            previous.map_or_else(|| "未上报".to_string(), |value| value.to_string())
+        ))
+        .bind(device_id)
+        .bind(timestamp)
+        .execute(db)
+        .await;
+        resolve_control_owner_alert(db, device_id, timestamp).await;
+        return;
+    };
+
+    info!("设备 {device_id} RoamerX 控制权被其他客户端接管: client_id={owner}");
+    let _ = sqlx::query(
+        "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+         VALUES ('device_event', ?1, ?2, (SELECT id FROM devices WHERE device_id = ?3), NULL, ?4)",
+    )
+    .bind("控制权被其他客户端接管（RoamerX）")
+    .bind(format!(
+        "1205/1523 控制权 owner {} → {owner}（本端已不是 owner，1304/4030/5000 会被网关丢弃）",
+        previous.map_or_else(|| "未上报".to_string(), |value| value.to_string())
+    ))
+    .bind(device_id)
+    .bind(timestamp)
+    .execute(db)
+    .await;
+    open_control_owner_alert(state, device_id, owner, timestamp).await;
 }
 
 /// 控制权被其他控制源接管（`ctrl_source = 3`）→ 一条「未处理」告警。
@@ -1030,29 +1108,75 @@ pub(crate) async fn open_control_preempt_alert(
     timestamp: &str,
 ) {
     let db = &state.db;
-    let pending: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM alerts
-          WHERE status = '未处理' AND alert_code LIKE 'AL-CTRL-%'
-            AND device_id = (SELECT id FROM devices WHERE device_id = ?1)
-          LIMIT 1",
+    // 已经是未处理就早退：下面两条查询（近 5 分钟 capability busy / 指引）
+    // 会随每帧心跳（10s）重复执行，没必要。
+    if control_alert_pending(db, device_id, &format!("ctrl:{device_id}")).await {
+        return;
+    }
+    let reason = ctrl_preempt_reason(db, device_id).await;
+    let guidance = ctrl_preempt_guidance(db, device_id).await;
+    insert_control_alert(
+        state,
+        device_id,
+        timestamp,
+        format!("ctrl:{device_id}"),
+        "",
+        format!(
+            "设备 {device_id} 上报 1315 ctrl_source=3（控制权不在平台）：{reason}。\
+             平台摇杆与任务下发已暂停。{guidance}"
+        ),
     )
-    .bind(device_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    if pending.is_some() {
+    .await;
+}
+
+/// RoamerX 控制权被**其他客户端**拿走（`1205` / `1523`）→ 一条「未处理」告警。
+///
+/// 与 [`open_control_preempt_alert`] 分开去重键（`ctrl:<设备>:owner`），两条判据
+/// 可能同时成立（遥控器 + 官方 App），但不能互相顶掉。
+pub(crate) async fn open_control_owner_alert(
+    state: &crate::app::AppState,
+    device_id: &str,
+    owner: i64,
+    timestamp: &str,
+) {
+    insert_control_alert(
+        state,
+        device_id,
+        timestamp,
+        format!("ctrl:{device_id}:owner"),
+        "owner",
+        format!(
+            "设备 {device_id} 的 RoamerX 控制权被其他客户端接管（client_id={owner}）：\
+             可能是官方 App、物理遥控器或另一个平台。平台摇杆与任务下发会被本体静默丢弃。\
+             处置：退出官方 App / 关闭遥控器电源；确认无人控制后可点「强制接管」\
+             （客户端会重新发 1204 抢回 owner）；本体里还有残留任务时到运控机 .1 执行 \
+             `robot-launch restart dog_task`（不动 motion_control，腿不掉力）"
+        ),
+    )
+    .await;
+}
+
+/// 插入一条控制权告警（按去重键限流：同一台设备同一类抢占只留一条未处理）。
+async fn insert_control_alert(
+    state: &crate::app::AppState,
+    device_id: &str,
+    timestamp: &str,
+    dedup_key: String,
+    suffix: &str,
+    content: String,
+) {
+    let db = &state.db;
+    if control_alert_pending(db, device_id, &dedup_key).await {
         return;
     }
 
     // alert_code 唯一：带上设备号 + 毫秒时间戳，避免同一秒内二次抢占互相覆盖
-    let alert_code = format!(
-        "AL-CTRL-{}-{}",
-        device_id,
-        chrono::Local::now().format("%Y%m%d%H%M%S%3f")
-    );
-    let reason = ctrl_preempt_reason(db, device_id).await;
-    let guidance = ctrl_preempt_guidance(db, device_id).await;
+    let stamp = chrono::Local::now().format("%Y%m%d%H%M%S%3f");
+    let alert_code = if suffix.is_empty() {
+        format!("AL-CTRL-{device_id}-{stamp}")
+    } else {
+        format!("AL-CTRL-{device_id}-{suffix}-{stamp}")
+    };
     let _ = sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
             occurred_at, created_at, dedup_key)
@@ -1062,14 +1186,10 @@ pub(crate) async fn open_control_preempt_alert(
             '未处理', ?4, ?4, ?5)",
     )
     .bind(&alert_code)
-    .bind(format!(
-        "设备 {device_id} 上报 1315 ctrl_source=3（控制权不在平台）：{reason}。\
-         平台摇杆与任务下发已暂停。{guidance}"
-    ))
+    .bind(content)
     .bind(device_id)
     .bind(timestamp)
-    // 同一台设备反复被抢占 = 同一个问题（源码里已按「未处理就跳过」限流）
-    .bind(Some(format!("ctrl:{device_id}")))
+    .bind(Some(dedup_key))
     .execute(db)
     .await;
     // 落库后走统一出口；`alert_flow::should_dispatch` 只在「执行计划期间」才建单 + 推群。
@@ -1077,19 +1197,58 @@ pub(crate) async fn open_control_preempt_alert(
     crate::alert::notify::alert_created(&state.notify(), &alert_code).await;
 }
 
-/// 控制权回到 APP / SDK：自动把抢占告警结掉，避免告警中心长期挂着已恢复的条目。
+/// 同一台设备、同一个去重键是否已经有一条未处理的抢占告警。
+async fn control_alert_pending(db: &SqlitePool, device_id: &str, dedup_key: &str) -> bool {
+    let pending: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM alerts
+          WHERE status = '未处理' AND alert_code LIKE 'AL-CTRL-%'
+            AND dedup_key = ?1
+            AND device_id = (SELECT id FROM devices WHERE device_id = ?2)
+          LIMIT 1",
+    )
+    .bind(dedup_key)
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    pending.is_some()
+}
+
+/// 控制权回到 APP / SDK：自动把 `ctrl_source=3` 那条抢占告警结掉，
+/// 避免告警中心长期挂着已恢复的条目。
 pub(crate) async fn resolve_control_preempt_alert(
     db: &SqlitePool,
     device_id: &str,
     timestamp: &str,
 ) {
+    resolve_control_alert(db, device_id, timestamp, &format!("ctrl:{device_id}")).await;
+}
+
+/// RoamerX 控制权回到本端 / 被释放：结掉「其他客户端接管」那条告警。
+pub(crate) async fn resolve_control_owner_alert(
+    db: &SqlitePool,
+    device_id: &str,
+    timestamp: &str,
+) {
+    resolve_control_alert(db, device_id, timestamp, &format!("ctrl:{device_id}:owner")).await;
+}
+
+async fn resolve_control_alert(
+    db: &SqlitePool,
+    device_id: &str,
+    timestamp: &str,
+    dedup_key: &str,
+) {
     let _ = sqlx::query(
         "UPDATE alerts SET status = '已处理', handled_at = ?1
           WHERE status = '未处理' AND alert_code LIKE 'AL-CTRL-%'
-            AND device_id = (SELECT id FROM devices WHERE device_id = ?2)",
+            AND device_id = (SELECT id FROM devices WHERE device_id = ?2)
+            AND dedup_key = ?3",
     )
     .bind(timestamp)
     .bind(device_id)
+    .bind(dedup_key)
     .execute(db)
     .await;
 }

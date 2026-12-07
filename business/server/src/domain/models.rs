@@ -184,6 +184,12 @@ pub struct Device {
     pub active_map_id: Option<String>,
     /// 控制源：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器）
     pub ctrl_source: i64,
+    /// RoamerX 控制权被**其他客户端**持有时的 `client_id`（智航 `1205` / `1523`），
+    /// NULL / 0 = 控制权在本端或无人持有。
+    ///
+    /// 与 `ctrl_source` 互补：别人走 control 通道拿 1204 时固件可能仍报
+    /// `ctrl_source=1`；我们自己的任务在跑时又会常驻 3，边沿判据看不出来。
+    pub ctrl_owner: Option<i64>,
     /// 运动状态：1315 `motion_status`（卧倒时摇杆不走）
     pub motion_status: Option<String>,
     /// 1315 `estop.software`：软件急停是否按下；true 时禁止遥控/任务

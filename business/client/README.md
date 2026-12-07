@@ -499,6 +499,13 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
 > 遥控器抢权后只清后者时，下一次推摇杆会因为 `engaged == true` 跳过 1204，1304 在没有 owner
 > 的情况下被网关静默丢弃——现场表现就是「平台显示已接管、摇杆按下不动，且没有任何报错」。
 
+**本端不是 owner 时要告诉平台**：`1205` / `1523` 是广播，`client_id` 是当前 owner。
+客户端不再只打日志：`ZhProClient::external_control_owner()` 把「别的 client_id 在持有」
+抛出来，随心跳 `controlOwner` 上报（0 = 本端 / 无人 / 还没收到通知），平台据此弹
+「控制权被其他客户端接管」。这补的是 `ctrl_source` 补不上的那个口子：官方 App 走
+control 通道抢权时固件可能仍报 `ctrl_source=1`，而物理遥控器硬件通道不走 1205，
+两条判据平台都收（见 `business/README.md`「控制权不在平台」）。
+
 摇杆被门禁拒绝时（`ctrl_source=3`、卧倒、急停等），客户端会按「原因变化或 30s」限频上报一条
 `warn` 事件（`摇杆被拒绝: <原因>`），落在设备事件流里，不再只是 `debug` 日志。
 

@@ -1,0 +1,12 @@
+-- RoamerX 控制权归属（智航 `1205` / `1523` 广播里的 `client_id`）：客户端随心跳
+-- `controlOwner` 上报，0 / NULL = 控制权在本端或无人持有，>0 = 被**其他客户端**拿走。
+--
+-- 为什么不能只看 `ctrl_source`（1315）：
+-- 1. 别人通过 control 通道拿 1204（官方 App / 另一个平台）时，固件可能仍报
+--    `ctrl_source=1`（APP），平台按「进 3」判据根本看不到；
+-- 2. 我们自己的导航任务在跑时 `ctrl_source` 本来就是 3，任务结束 / 暂停后它还是 3，
+--    「变成 3 才告警」的边沿判据永远不会再触发。
+--
+-- 控制台据此弹「控制权被其他客户端接管」的提示（`web/src/layout/OpsLayout.vue`），
+-- 与 `ctrl_source=3`（物理遥控器 / 本体内残留任务）那条判据互补。
+ALTER TABLE devices ADD COLUMN ctrl_owner INTEGER;

@@ -67,6 +67,14 @@ pub(crate) struct HeartbeatPayload {
     /// 平台据此判断「到底谁在控制」：拿到 1204 但 `ctrl_source=3` 说明遥控器还压着。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ctrl_source: Option<i64>,
+    /// RoamerX 控制权被**其他客户端**持有时的 `client_id`（`1205` / `1523` 广播）。
+    ///
+    /// `0` = 本端持有 / 无人持有 / 还没收到过通知。**与 `ctrl_source` 互补**：
+    /// 别人走 control 通道拿 1204 时固件可能仍报 `ctrl_source=1`（APP），平台按
+    /// 「进 3」判据看不到；而 `ctrl_source=3` 又会在我们自己的任务期间常驻，任务
+    /// 结束 / 暂停后不会被「变化」再触发一次。平台据此弹「控制权被其他客户端接管」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) control_owner: Option<i64>,
     /// 1315 `motion_status`（stand_up / lie_down / walk …）：卧倒时摇杆走不动
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) motion_status: Option<String>,

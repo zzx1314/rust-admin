@@ -595,6 +595,7 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
         map_id: None,
         maps: None,
         ctrl_source: None,
+        control_owner: None,
         motion_status: None,
         estop_software: None,
         sdk_node_available: None,

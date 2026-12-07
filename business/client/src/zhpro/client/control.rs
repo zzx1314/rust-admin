@@ -100,6 +100,36 @@ impl ZhProClient {
     pub async fn control_notice(&self) -> Option<ControlNotice> {
         self.last_control_notice.lock().await.clone()
     }
+
+    /// 当前 RoamerX 控制权是否在**其他客户端**手里，返回它的 `client_id`。
+    ///
+    /// 只看最近一条 `1205` / `1523` 通知：
+    /// - 本端持有（`owned`）/ 已释放（`u32::MAX`）/ 老固件不带 owner → `None`；
+    /// - 被别的客户端拿走 → `Some(owner)`（平台据此弹「控制权被其他客户端接管」）。
+    ///
+    /// 不能拿 `ctrl_source` 代替：别人走 control 通道拿 1204 时固件可能仍报
+    /// `ctrl_source=1`（APP），平台按「进 3」判据完全看不到。
+    pub async fn external_control_owner(&self) -> Option<u32> {
+        let notice = self.last_control_notice.lock().await.clone();
+        let me = self.session.lock().await.client_id;
+        external_owner_of(notice.as_ref(), me)
+    }
+}
+
+/// 最近一条控制权通知是否说明「RoamerX owner 在别的客户端手里」
+///
+/// 抽成纯函数是为了让单元测试能直接覆盖四种判定（本端 / 释放 / 未知 / 别人持有）。
+pub(super) fn external_owner_of(notice: Option<&ControlNotice>, me: u32) -> Option<u32> {
+    let notice = notice?;
+    if notice.owned {
+        return None;
+    }
+    let owner = notice.owner?;
+    if owner == u32::MAX {
+        return None;
+    }
+    // 属性未握手时不知道「本端」，宁可不上报（下一次通知就会补上）
+    (me != 0 && owner != me).then_some(owner)
 }
 
 /// 1204 没拿到控制权时的可读原因。

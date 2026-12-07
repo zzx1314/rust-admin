@@ -1822,6 +1822,23 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 `business/client/src/body/body_restart.rs`（askpass 转义 / 目标校验 / ssh 回执）、
 `business/server/src/handlers/teleop.rs::only_moving_bodies_need_a_safety_stop`。
 
+**「遥控器拿了控制权，平台没弹提示」有两条判据，缺一条就会漏**（2026-12 排查）：业务
+控制台的全局提示（`business/web/src/layout/OpsLayout.vue`）以前只看 1315 `ctrl_source`
+**从非 3 变成 3**。两个漏点：① 本体跑我们自己的导航任务时 `ctrl_source` 本来就是 3，任务
+结束 / 暂停后它仍报 3，边沿判据永远等不到「再变一次」；② 别人走 control 通道发 `1204`
+（官方 App / 另一个平台）时固件可能仍报 `ctrl_source=1`（APP），平台根本看不到 3。现在：
+- **`ctrl_source == 3` 改成按状态判**（`record_control_source_change` 每帧判，
+  `has_running_task` 期间照旧不报），任务结束后的下一帧心跳（10s）就会补上；
+- **RoamerX owner 单独上报**：客户端把 `1205` / `1523` 里「owner 不是本端」的 `client_id`
+  随心跳带成 `controlOwner`（`ZhProClient::external_control_owner`，0 = 本端 / 无人 / 未知），
+  服务端写 `devices.ctrl_owner`（迁移 047）并落 `ctrl:<设备>:owner` 的 `AL-CTRL-*`，
+  **任务执行期间也弹**（那才是真抢占）。控制权回到本端 / 释放 / 本体掉线时自动结案。
+  ⚠️ 心跳是 10s 一次：**短于 10s 的抢权仍可能错过**（物理遥控器硬件通道不走 1205，只能靠
+  `ctrl_source=3`）；设备列表徽标同时显示「控制权被接管（owner=client_id=N）」。
+回归：`business/server/tests/control_source.rs::ctrl_source_still_three_after_the_task_ends_still_alerts` /
+`external_roamerx_owner_alerts_even_during_a_task` / `body_offline_clears_the_external_owner`、
+`business/client/src/zhpro/client/tests.rs::external_control_owner_only_reports_someone_else`。
+
 部署与现场发布流程见 `deploy/README.md`。
 背包机 `.246` 本身（8 个 unit、`/opt/backpack-relay`、`/opt/robodog/client`、
 `/opt/xjpt/backpack_dashboard`、mediamtx 的 7 条 path、`dispatcher.d` 路由脚本、

@@ -1055,6 +1055,9 @@ impl RobotState {
             map_id: self.active_map.clone(),
             maps: self.body_maps.clone(),
             ctrl_source: self.ctrl_source,
+            // 由 `session` 从当前本体链路的 1205 / 1523 通知里填（`ZhProClient` 才知道
+            // 自己是不是 owner）：状态里没有这个字段，和 `signal` 一样在发送前补上
+            control_owner: None,
             motion_status: self.motion_status.clone(),
             estop_software: self.estop_software,
             sdk_node_available: self.sdk_node_available,

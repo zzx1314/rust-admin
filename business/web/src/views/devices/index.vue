@@ -493,6 +493,14 @@ onBeforeUnmount(() => {
                   <span class="badge danger"><i />控制权被占用</span>
                 </div>
                 <div
+                  v-if="device.status !== '离线' && device.ctrlOwner && device.ctrlSource !== 3"
+                  class="cell-sub"
+                  style="margin-top: 4px"
+                  :title="`1205/1523 RoamerX 控制权 owner=client_id=${device.ctrlOwner}：官方 App / 另一个平台正在控制本体，平台摇杆与任务下发会被网关丢弃`"
+                >
+                  <span class="badge danger"><i />控制权被接管</span>
+                </div>
+                <div
                   v-if="device.status !== '离线' && device.bodyOnline"
                   class="cell-sub"
                   style="display: flex; align-items: center; gap: 6px; margin-top: 4px"

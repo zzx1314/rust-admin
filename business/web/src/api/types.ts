@@ -96,6 +96,10 @@ export interface Device {
   activeMapId: string | null;
   /** 控制源：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器） */
   ctrlSource: number;
+  /** RoamerX 控制权被**其他客户端**持有时的 `client_id`（1205 / 1523）：
+   * null = 本端持有 / 无人持有 / 还没收到通知。与 `ctrlSource` 互补：
+   * 官方 App 走 control 通道抢权时固件可能仍报 1，平台按 ctrlSource=3 看不到。 */
+  ctrlOwner: number | null;
   /** 强制接管中：遥控器断电但本体仍报 ctrlSource=3，二次确认后跳过了这条门禁 */
   teleopForce: boolean;
   /** 运动状态：1315 `motion_status`（卧倒时摇杆走不动） */

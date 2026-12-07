@@ -91,6 +91,11 @@ pub struct HeartbeatPayload {
     pub maps: Option<Vec<String>>,
     /// 1315 `ctrl_source`：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器）
     pub ctrl_source: Option<i64>,
+    /// RoamerX 控制权被**其他客户端**持有时的 `client_id`（`1205` / `1523` 广播）
+    ///
+    /// `0` = 本端持有 / 无人持有 / 还没收到过通知；`>0` = 官方 App、另一个平台或
+    /// 遥控器通过 control 通道把控制权拿走了。老客户端不带该字段时平台保留原值。
+    pub control_owner: Option<i64>,
     /// 1315 `motion_status`：stand_up / lie_down / walk …（卧倒时走不动）
     pub motion_status: Option<String>,
     /// 1315 `estop.software`：软件急停是否按下

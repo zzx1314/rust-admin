@@ -211,20 +211,22 @@ async fn ctrl_source_of(state: &AppState) -> i64 {
         .expect("设备应在台账里")
 }
 
-/// 该设备的控制权抢占告警（`AL-CTRL-*`）：返回 (总数, 未处理数)
+/// 该设备的控制源抢占告警（`ctrl_source=3`，去重键 `ctrl:<设备>`）：返回 (总数, 未处理数)
 async fn preempt_alerts(state: &AppState) -> (i64, i64) {
     let total: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alerts WHERE alert_code LIKE 'AL-CTRL-%'
-           AND device_id = (SELECT id FROM devices WHERE device_id = ?1)",
+        "SELECT COUNT(*) FROM alerts WHERE dedup_key = ?1
+           AND device_id = (SELECT id FROM devices WHERE device_id = ?2)",
     )
+    .bind(format!("ctrl:{DEVICE_CODE}"))
     .bind(DEVICE_CODE)
     .fetch_one(&state.db)
     .await
     .unwrap();
     let pending: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM alerts WHERE alert_code LIKE 'AL-CTRL-%' AND status = '未处理'
-           AND device_id = (SELECT id FROM devices WHERE device_id = ?1)",
+        "SELECT COUNT(*) FROM alerts WHERE dedup_key = ?1 AND status = '未处理'
+           AND device_id = (SELECT id FROM devices WHERE device_id = ?2)",
     )
+    .bind(format!("ctrl:{DEVICE_CODE}"))
     .bind(DEVICE_CODE)
     .fetch_one(&state.db)
     .await
@@ -826,4 +828,181 @@ async fn restart_body_service_needs_force_while_a_task_runs() {
         body["msg"].as_str().unwrap_or_default().contains("未连接"),
         "{body}"
     );
+}
+
+async fn ctrl_owner_of(state: &AppState) -> Option<i64> {
+    sqlx::query_scalar("SELECT ctrl_owner FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("设备应在台账里")
+}
+
+/// RoamerX owner 告警（`dedup_key = ctrl:<设备>:owner`）：返回 (总数, 未处理数)
+async fn owner_alerts(state: &AppState) -> (i64, i64) {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alerts WHERE dedup_key = ?1
+           AND device_id = (SELECT id FROM devices WHERE device_id = ?2)",
+    )
+    .bind(format!("ctrl:{DEVICE_CODE}:owner"))
+    .bind(DEVICE_CODE)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM alerts WHERE dedup_key = ?1 AND status = '未处理'
+           AND device_id = (SELECT id FROM devices WHERE device_id = ?2)",
+    )
+    .bind(format!("ctrl:{DEVICE_CODE}:owner"))
+    .bind(DEVICE_CODE)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    (total, pending)
+}
+
+/// 2026-12 现场：本体跑我们自己的导航任务时 `ctrl_source` 本来就是 3，任务结束 /
+/// 暂停后它仍然报 3。以前只有「变成 3」才判抢占，这一次真被遥控器接管就永远
+/// 弹不出来（控制台看着「在线待命」，摇杆却不动）。现在 `source == 3` 每帧都判。
+#[tokio::test]
+async fn ctrl_source_still_three_after_the_task_ends_still_alerts() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    let pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("设备应在台账里");
+    sqlx::query(
+        "INSERT INTO tasks (task_code, task_name, device_id, task_status, progress,
+            created_at, updated_at)
+         VALUES ('TK-RUN-2', '任务执行中', ?1, '执行中', 10, '2026-12-05 00:00:00',
+            '2026-12-05 00:00:00')",
+    )
+    .bind(pk)
+    .execute(&state.db)
+    .await
+    .expect("插入执行中任务");
+
+    // 任务期间：3 是本体自己拿着导航能力，不告警
+    heartbeat(&mut ws, 3).await;
+    assert_eq!(preempt_alerts(&state).await, (0, 0));
+
+    // 任务结束（暂停 / 异常）后心跳仍然是 3：没有「0→3」的跳变，也要告警
+    sqlx::query("UPDATE tasks SET task_status = '已暂停' WHERE task_code = 'TK-RUN-2'")
+        .execute(&state.db)
+        .await
+        .unwrap();
+    heartbeat(&mut ws, 3).await;
+    assert_eq!(
+        preempt_alerts(&state).await,
+        (1, 1),
+        "任务结束后仍报 3 = 真抢占，边沿判据漏掉的那一次要补上"
+    );
+
+    // 下一帧还是 3：只保留一条未处理，不刷屏
+    heartbeat(&mut ws, 3).await;
+    assert_eq!(preempt_alerts(&state).await, (1, 1));
+}
+
+/// `1205` / `1523` 的 owner 变成别的 client_id：即使 `ctrl_source` 还是 1（官方 App），
+/// 也要能弹出「控制权被其他客户端接管」；而且**任务执行期间也要弹**——那才是真抢占。
+#[tokio::test]
+async fn external_roamerx_owner_alerts_even_during_a_task() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    let pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("设备应在台账里");
+    sqlx::query(
+        "INSERT INTO tasks (task_code, task_name, device_id, task_status, progress,
+            created_at, updated_at)
+         VALUES ('TK-RUN-3', '任务执行中', ?1, '执行中', 10, '2026-12-05 00:00:00',
+            '2026-12-05 00:00:00')",
+    )
+    .bind(pk)
+    .execute(&state.db)
+    .await
+    .expect("插入执行中任务");
+
+    // 我们的任务在跑（ctrl_source=3 正常），同时 1205 说 owner 是 client_id=18：
+    // 这不是「本体自己占着导航能力」，是别人把 RoamerX 控制权拿走了
+    heartbeat_with_payload(
+        &mut ws,
+        json!({
+            "battery": 80,
+            "bodyOnline": true,
+            "mode": "robot",
+            "ctrlSource": 3,
+            "controlOwner": 18,
+            "robotMode": "remote",
+            "motionStatus": "walk",
+        }),
+    )
+    .await;
+    assert_eq!(ctrl_owner_of(&state).await, Some(18));
+    assert_eq!(preempt_alerts(&state).await, (0, 0), "任务期间的 3 仍不误报");
+    assert_eq!(
+        owner_alerts(&state).await,
+        (1, 1),
+        "RoamerX owner 被别人拿走，任务执行期间也要弹"
+    );
+    let content: String =
+        sqlx::query_scalar("SELECT content FROM alerts WHERE dedup_key = ?1")
+            .bind(format!("ctrl:{DEVICE_CODE}:owner"))
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
+    assert!(
+        content.contains("client_id=18") && content.contains(DEVICE_CODE),
+        "要写清是谁抢走的: {content}"
+    );
+
+    // 我们重新发 1204 抢回来（客户端上报 controlOwner=0）→ 告警自动结案
+    heartbeat_with_payload(
+        &mut ws,
+        json!({
+            "battery": 80,
+            "bodyOnline": true,
+            "mode": "robot",
+            "ctrlSource": 3,
+            "controlOwner": 0,
+            "robotMode": "remote",
+            "motionStatus": "walk",
+        }),
+    )
+    .await;
+    assert_eq!(ctrl_owner_of(&state).await, None);
+    assert_eq!(
+        owner_alerts(&state).await,
+        (1, 0),
+        "控制权回到本端后告警要自动置为已处理"
+    );
+}
+
+/// 本体掉线时 `ctrl_owner` 也要清空，否则页面一直挂着「被其他客户端接管」。
+#[tokio::test]
+async fn body_offline_clears_the_external_owner() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+
+    heartbeat_with_payload(
+        &mut ws,
+        json!({ "battery": 80, "bodyOnline": true, "mode": "robot", "controlOwner": 18 }),
+    )
+    .await;
+    assert_eq!(ctrl_owner_of(&state).await, Some(18));
+
+    heartbeat_with_payload(
+        &mut ws,
+        json!({ "battery": 80, "bodyOnline": false, "mode": "robot" }),
+    )
+    .await;
+    assert_eq!(ctrl_owner_of(&state).await, None);
+    assert_eq!(owner_alerts(&state).await, (1, 0), "掉线后不该继续挂着接管告警");
 }
