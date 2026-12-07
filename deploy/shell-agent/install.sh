@@ -15,8 +15,9 @@
 # 幂等：重复执行只会更新二进制并重启服务；已存在的 /etc/robodog/shell-agent.env
 # 不会被覆盖（令牌换了就手工改那个文件再 restart）。
 #
-# ⛔ 本服务与 robodog-client **互相独立**：装完/重启它不会影响巡检，
-#    `systemctl restart robodog-client` 也不会把它断开。
+# ⛔ 本服务与设备客户端 **互相独立**：装完/重启它不会影响巡检，
+#    `systemctl restart robodog-device-client` 也不会把它断开。
+#    （unit 名以现场为准：`systemctl list-units --type=service | grep -Ei "robodog|backpack"`）
 
 set -Eeuo pipefail
 

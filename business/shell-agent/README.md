@@ -13,7 +13,9 @@
 
 设备客户端（`business/client`）是巡检主链路：升级、重启、崩溃都会重连，
 而这些恰恰是**需要用远程终端排查**的时刻。所以它是一个完全独立的二进制 +
-独立的 unit，`systemctl restart robodog-client` 不会影响它，它挂了也不影响巡检。
+独立的 unit，`systemctl restart robodog-device-client` 不会影响它，它挂了也不影响巡检。
+（unit 名以现场为准：`systemctl list-units --type=service | grep -Ei "robodog|backpack"`，
+现场有的板子叫 `robodog-client.service`，本仓库示例机是 `robodog-device-client.service`。）
 
 中台侧实现见 `backend/src/business/dog/device/shell/`（连接注册表、审计台账、
 WS 端点与设备页接口）。

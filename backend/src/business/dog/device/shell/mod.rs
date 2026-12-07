@@ -11,7 +11,9 @@
 //!
 //! 为什么不做进 `robodog-device-client`：客户端是巡检主链路，重启 / 升级 / 崩溃
 //! 都会让它重连；而远程终端正是**客户端本身出问题**时要用的排障手段。做成独立
-//! 进程 + 独立 unit 之后，`systemctl restart robodog-client` 不会把终端一起断掉。
+//! 进程 + 独立 unit 之后，`systemctl restart robodog-device-client` 不会把终端一起断掉
+//! （现场 unit 名以 `systemctl list-units | grep robodog` 为准，老机器上可能叫
+//! `robodog-client`）。
 //!
 //! 三层：
 //! - [`hub`]：进程内的连接注册表与实时输出缓冲（按设备编号路由）；

@@ -20,9 +20,11 @@ StandardError=journal
 # 软限制一下失控命令刷出来的输出（代理自己也有 maxBytes，这是第二道）
 LimitNOFILE=8192
 
-# ⛔ 本服务与 robodog-client **互相独立**：
+# ⛔ 本服务与设备客户端 **互相独立**：
 #   - 独立的二进制、独立的 unit、独立的连接；
-#   - `systemctl restart robodog-client` / 客户端升级 / 客户端崩溃都不会断开它；
+#   - `systemctl restart robodog-device-client` / 客户端升级 / 客户端崩溃都不会断开它；
+#     （现场 unit 名以 `systemctl list-units | grep robodog` 为准，老机器上可能叫
+#      `robodog-client`）
 #   - 反过来，把本服务停掉也不影响巡检。
 # 这也是为什么远程终端不能做进设备客户端：终端正是「客户端本身出问题」时要用的。
 
