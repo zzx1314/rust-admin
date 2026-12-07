@@ -66,9 +66,24 @@ ssh -p 3002 root@39.107.55.13 'hostname; ip -4 addr show wlp4s0 | grep inet'
 #   → ubuntu-arm64 + 192.168.41.236/22
 ```
 
-⚠️ **两台板子的 hostname 都叫 `ubuntu-arm64`**（厂商镜像原样），靠端口 + `wlp4s0` 的 IP
-区分：`3006` = `192.168.41.246`（现场那台），`3002` = `192.168.41.236`（这台）。
+⚠️ **所有背包机的 hostname 都叫 `ubuntu-arm64`**（厂商镜像原样），靠端口 + 网卡 IP 区分：
+`3006` = `192.168.41.246`（现场那台），`3002` = `192.168.41.236`（这台）。
 需要更好认就把这台改成 `backpack-236`（`hostnamectl set-hostname`），不影响任何服务。
+
+### 先确认自己登的是哪一台（2026-12-07）
+
+3002 是 **`.236` 与 `.170` 共用**的远端端口（两台同时在线只有先连上 frps 的那台占住，另一台
+`journalctl -u frpc` 里是 `port already used`），而所有背包机的 `hostname` / `client.toml` 都一样。
+登进去先读 SN 分区再动手：
+
+```bash
+sudo cat /dev/mmcblk0p5 | strings | head -1   # 0202222672400046 = .236
+ip -4 -o addr show | grep -v 127.0.0.1         # .236: eth0 192.168.234.200 + 4G enx…
+```
+
+SN 与端口对照表、2026-12-07 实测（3002 上当时是 `.236`；`.246`/`3006`、`.249`/`3005` 隧道均未建立）、
+以及登录命令（`ssh -p 3002 root@39.107.55.13`）见 [`../README.md`](../README.md) 的
+「按 SN 认机器 / 隧道实测」。SN 不对就别在上面改东西。
 
 ⚠️ 隧道里**只走 key 登录**（frps 没配 `auth.token`，别在隧道里传明文密码）。
 这台机器的 `/root/.ssh/authorized_keys` 已含开发机的 `id_ed25519.pub`。
