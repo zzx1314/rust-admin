@@ -1,0 +1,30 @@
+[Unit]
+Description=RoboDog remote shell agent (中台远程终端)
+Documentation=file:/opt/robodog/shell-agent-README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# 现场配置（设备编号 / 令牌 / 中台地址）。参考 deploy/shell-agent.env.example。
+EnvironmentFile=-/etc/robodog/shell-agent.env
+ExecStart=/opt/robodog/shell-agent
+Restart=always
+RestartSec=5s
+# 命令以 root 执行：排障要看 journalctl / systemctl / 内核日志。
+# 想降权就改这里（但很多排障命令会因此失效）。
+User=root
+WorkingDirectory=/
+StandardOutput=journal
+StandardError=journal
+# 软限制一下失控命令刷出来的输出（代理自己也有 maxBytes，这是第二道）
+LimitNOFILE=8192
+
+# ⛔ 本服务与 robodog-client **互相独立**：
+#   - 独立的二进制、独立的 unit、独立的连接；
+#   - `systemctl restart robodog-client` / 客户端升级 / 客户端崩溃都不会断开它；
+#   - 反过来，把本服务停掉也不影响巡检。
+# 这也是为什么远程终端不能做进设备客户端：终端正是「客户端本身出问题」时要用的。
+
+[Install]
+WantedBy=multi-user.target

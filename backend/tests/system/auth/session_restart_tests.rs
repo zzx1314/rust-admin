@@ -58,6 +58,10 @@ fn config(token_store: TokenStoreKind) -> AppConfig {
             upload_dir: None,
             business_api_url: None,
             business_api_token: None,
+            shell_token: None,
+            shell_admin_only: None,
+            shell_timeout_secs: None,
+            shell_max_output_bytes: None,
         },
     }
 }

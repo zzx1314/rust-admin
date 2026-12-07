@@ -11,6 +11,7 @@ use crate::api::middleware::{audit_log_middleware, require_auth};
 use crate::business::dog::config::handlers as dog_config_handlers;
 use crate::business::dog::device::control_ws;
 use crate::business::dog::device::handlers as dog_device_handlers;
+use crate::business::dog::device::shell::handlers as dog_shell_handlers;
 use crate::business::dog::internal as dog_internal;
 use crate::business::dog::map::handlers as dog_map_handlers;
 use crate::business::dog::media::handlers as dog_media_handlers;
@@ -281,6 +282,23 @@ pub fn dog_device_routes(state: AppState) -> Router<AppState> {
             "/dogDevice/{id}/mediaSyncStatus",
             get(dog_device_handlers::media_sync_status_handler),
         )
+        // 远程终端：中台直接跟现场独立的 shell 代理说话（不经过业务平台 / 设备客户端）
+        .route(
+            "/dogDevice/{id}/shell/exec",
+            post(dog_shell_handlers::shell_exec_handler),
+        )
+        .route(
+            "/dogDevice/{id}/shell/exec/{exec_id}",
+            get(dog_shell_handlers::shell_output_handler),
+        )
+        .route(
+            "/dogDevice/{id}/shell/exec/{exec_id}/cancel",
+            post(dog_shell_handlers::shell_cancel_handler),
+        )
+        .route(
+            "/dogDevice/{id}/shell/status",
+            get(dog_shell_handlers::shell_status_handler),
+        )
         .route(
             "/dogDevice",
             post(dog_device_handlers::create_device_handler),
@@ -461,6 +479,12 @@ pub fn dog_control_routes() -> Router<AppState> {
     )
 }
 
+/// 现场终端代理拨入的 WS 端点：与反向控制信道一样只校验共享服务令牌，
+/// 不经过 JWT 中间件（它不是浏览器 / 平台账号，而是机器）。
+pub fn dog_shell_routes() -> Router<AppState> {
+    Router::new().route("/dogDevice/shell/ws", get(dog_shell_handlers::shell_ws))
+}
+
 /// `/api/*` 未命中时的处理：返回与其它接口一致的 `{ code, msg, data }` 404。
 async fn api_not_found(method: axum::http::Method, uri: axum::extract::OriginalUri) -> AppError {
     // 用 `OriginalUri`：`Uri` 在嵌套路由里已经被剥掉了 `/api` 前缀。
@@ -482,6 +506,7 @@ pub fn create_router(state: AppState) -> Router {
         .merge(dog_map_routes(state.clone()))
         .merge(dog_device_routes(state.clone()))
         .merge(dog_control_routes())
+        .merge(dog_shell_routes())
         .merge(dog_internal::internal_routes())
         .merge(dog_media_routes(state.clone()))
         .merge(dog_model_routes(state.clone()))

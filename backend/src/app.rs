@@ -140,6 +140,21 @@ impl App {
             .map(str::trim)
             .filter(|token| !token.is_empty())
             .map(str::to_string);
+        state.shell_api.token = config
+            .dog
+            .shell_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+            .map(str::to_string);
+        state.shell_api.admin_only = config.dog.shell_admin_only.unwrap_or(true);
+        // 配置写小了（比如 1s）不能把接口打崩：至少留 5 秒
+        state.shell_api.max_timeout_secs = config
+            .dog
+            .shell_timeout_secs
+            .unwrap_or(crate::business::dog::device::shell::MAX_TIMEOUT_SECS)
+            .max(crate::business::dog::device::shell::domain::MIN_TIMEOUT_SECS);
+        state.shell_api.max_output_bytes = config.dog.shell_max_output_bytes.unwrap_or(256 * 1024);
         state
     }
 
@@ -245,6 +260,7 @@ impl App {
             business_api_token: None,
             business_http: business_http_client(),
             control_channel: crate::business::dog::device::control_channel::ControlChannel::new(),
+            shell_api: crate::business::dog::device::shell::ShellApi::new(conn),
         }
     }
 
@@ -323,6 +339,10 @@ mod tests {
                 upload_dir: upload_dir.map(str::to_string),
                 business_api_url: None,
                 business_api_token: None,
+                shell_token: None,
+                shell_admin_only: None,
+                shell_timeout_secs: None,
+                shell_max_output_bytes: None,
             },
         }
     }

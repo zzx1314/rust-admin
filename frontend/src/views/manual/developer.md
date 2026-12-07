@@ -244,6 +244,28 @@ Authorization: Bearer <access_token>
 
 ---
 
+### 4.6 远程终端 `/api/dogDevice/{id}/shell/*`
+
+中台设备页「更多 → 远程终端」用的接口。现场跑的是**独立**的 shell 代理
+（`/opt/robodog/shell-agent`，自己的 systemd unit），它出站连中台：
+**不经过业务平台、也不经过设备客户端** —— 客户端重启 / 升级 / 崩溃都不影响这条通道，
+因为终端正是「客户端本身出问题」时要用的。
+
+| 接口                                         | 方法 | 说明                                                                 |
+| -------------------------------------------- | ---- | -------------------------------------------------------------------- |
+| `/api/dogDevice/{id}/shell/status`           | GET  | `{enabled, allowed, online, agent{hostname,user,cwd,version,sinceSecs}, running[], recent[]}` |
+| `/api/dogDevice/{id}/shell/exec`             | POST | `{command, cwd?, timeoutSecs?}` → `{execId}`（异步，只回受理）        |
+| `/api/dogDevice/{id}/shell/exec/{execId}`    | GET  | `?afterSeq=` 增量输出；已回收的命令回 `replay=true` 的整段输出         |
+| `/api/dogDevice/{id}/shell/exec/{execId}/cancel` | POST | 取消（现场 `SIGKILL` 整个进程组）                                 |
+| `/api/dogDevice/shell/ws`                    | WS   | 现场代理拨入（`x-service-token`，不经过 JWT）                          |
+
+约定：命令由 `/bin/sh -lc` 执行、stdin 接 `/dev/null`、不提供交互式 PTY（`vim` / `top`
+请用 ssh）；输出超过上限只标 `truncated`；单条命令超时上限 `[dog] shell_timeout_secs`；
+同一设备最多 3 条并发；每条命令落 `dog_shell_exec`（操作人 / 设备 / 命令 / 退出码 /
+截断输出，保留 30 天）。中台没配 `APP_DOG__SHELL_TOKEN` 时 `enabled=false`，
+`exec` 直接 400；默认只允许管理员（`[dog] shell_admin_only`），设备可见性沿用
+`dog_user_device`。现场部署见 `business/shell-agent/README.md`。
+
 ## 5. 调用示例
 
 ```bash

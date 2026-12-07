@@ -87,7 +87,7 @@ component_of() {
     # 安装/构建脚本、客户端配置样例、文档：只进发布包，不重启任何服务
     deploy/external-hz/*) echo meta ;;
     # 现场板子 / 设备客户端：不在这一套发布里（背包 .246 现场单独发）
-    business/client/*|business/backpack_dashboard/*|deploy/backpack*/*)
+    business/client/*|business/shell-agent/*|business/backpack_dashboard/*|deploy/backpack*/*|deploy/shell-agent*)
       echo ignored ;;
     *) echo "" ;;
   esac

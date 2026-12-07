@@ -1,5 +1,6 @@
 use crate::business::dog::config::service::DogConfigService;
 use crate::business::dog::device::control_channel::ControlChannel;
+use crate::business::dog::device::shell::ShellApi;
 use crate::business::dog::device::service::DogDeviceService;
 use crate::business::dog::map::service::DogMapService;
 use crate::business::dog::media::service::DogMediaService;
@@ -48,4 +49,7 @@ pub struct AppState {
     pub business_http: reqwest::Client,
     /// 业务平台主动拨入的反向控制信道（内网部署时的唯一通路）。
     pub control_channel: ControlChannel,
+    /// 远程终端（现场 shell 代理拨入 + 设备页命令）。与设备客户端无关的一条
+    /// 独立通道，见 `business::dog::device::shell`。
+    pub shell_api: ShellApi,
 }

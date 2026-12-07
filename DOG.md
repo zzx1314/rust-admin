@@ -17,8 +17,10 @@
 | --- | --- |
 | 后端业务代码 | `backend/src/business/dog/{map,media,model,config,statistics,device}/` |
 | 后端路由 | `backend/src/api/routes.rs`（每个子域一个 `dog_*_routes`，统一挂 `require_auth`） |
+| 远程终端（中台侧） | `backend/src/business/dog/device/shell/`（连接注册表 `hub` / 台账 `store` / WS + HTTP `handlers`） |
+| 远程终端（现场代理） | `business/shell-agent/`（独立二进制 + 独立 systemd unit，见 `deploy/shell-agent.service`） |
 | 服务装配 | `backend/src/app.rs` → `App::build_state_with_token_store` |
-| 数据库迁移 | `.../7_create_dog_tables.sql`、`.../19_add_map_file_fields.sql`、`.../22_add_map_baseline_*.sql`、`.../23_add_map_dimensions.sql`、`.../24_drop_retired_dog_tables.sql`、`.../25_drop_command_services_tables.sql`、`.../26_add_map_park.sql`、`.../27_add_device_management.sql`（重建 `dog_device` / `dog_user_device`）、`.../29_add_map_device_code.sql`、`.../31_add_media_origin_fields.sql`（媒体来源字段 + 参数配置预置 `media_picture_dir` / `media_frames`）、`.../32_media_sha_plain_unique_index.sql` + `.../33_media_sha_index_repair.sql`（sha256 去重键用**普通**唯一索引：正式机 sqlite3 3.7 不认 partial index）、`.../34_add_media_capture_switch.sql`（预置 `media_capture_enabled=0`，航点自动采集默认关）、`.../35_add_map_share.sql`（`dog_map_share`：地图分享给其他设备，不用重新建图）、`.../37_add_map_markers.sql`（`dog_map_marker`：垃圾桶 / 消防栓 / 灭火器 / 其他标注，只存平台、不进地图包） |
+| 数据库迁移 | `.../7_create_dog_tables.sql`、`.../19_add_map_file_fields.sql`、`.../22_add_map_baseline_*.sql`、`.../23_add_map_dimensions.sql`、`.../24_drop_retired_dog_tables.sql`、`.../25_drop_command_services_tables.sql`、`.../26_add_map_park.sql`、`.../27_add_device_management.sql`（重建 `dog_device` / `dog_user_device`）、`.../29_add_map_device_code.sql`、`.../31_add_media_origin_fields.sql`（媒体来源字段 + 参数配置预置 `media_picture_dir` / `media_frames`）、`.../38_create_shell_exec.sql`（远程终端执行台账）、`.../32_media_sha_plain_unique_index.sql` + `.../33_media_sha_index_repair.sql`（sha256 去重键用**普通**唯一索引：正式机 sqlite3 3.7 不认 partial index）、`.../34_add_media_capture_switch.sql`（预置 `media_capture_enabled=0`，航点自动采集默认关）、`.../35_add_map_share.sql`（`dog_map_share`：地图分享给其他设备，不用重新建图）、`.../37_add_map_markers.sql`（`dog_map_marker`：垃圾桶 / 消防栓 / 灭火器 / 其他标注，只存平台、不进地图包） |
 | 菜单 | `backend/migrations/p_sys/9_add_dog_menus.sql`、`.../21_remove_retired_dog_menus.sql`、`.../22_remove_command_services_menus.sql`、`.../27_add_device_management_menu.sql` |
 | 前端页面 | `frontend/src/views/dog/{map,media,model,config,device}/` |
 | 前端请求封装 | `frontend/src/api/dog{Map,Media,Model,Config,Statistics,Device}.ts` |
@@ -42,6 +44,7 @@
 | `dog_device` | 设备台账（业务平台同步） | `device_id`(业务设备编号)、`device_name`、`model`、`status`、`firmware`、`device_ip`、`park_code`/`park_name`、`user_id`(创建者) |
 | `dog_user_device` | 设备-用户分配（多对多） | `user_id`、`device_id`(dog_device.id)、`is_deleted` |
 | `dog_command_audit` | 设备指令审计（中台控制面留痕） | `user_id`/`username`(操作人)、`device_code`、`action`、`request_id`(幂等键，唯一)、`params`、`status`(pending/succeeded/failed)、`result`、`message`、`latency_ms` |
+| `dog_shell_exec` | 远程终端执行台账（独立 shell 代理，**与设备指令分开**） | `exec_id`(唯一)、`device_code`、`user_id`/`username`(操作人)、`command`、`cwd`、`status`(running/succeeded/failed/timeout/cancelled/interrupted)、`exit_code`、`output_text`(截断后 64 KiB)、`output_bytes`、`truncated`、`duration_ms`、`error`；默认保留 30 天 |
 
 所有表都有 `id`（主键，创建时由服务端生成）、`create_time`、`update_time`、`is_deleted`（软删除标记），查询一律带 `is_deleted = 0`。
 
@@ -96,6 +99,13 @@ GET    /api/dogDevice/{id}/runtime  设备运行态只读视图（在线/任务/
 GET    /api/dogDevice/{id}/mediaSyncStatus  最近一次「同步媒体」的状态（pending / succeeded / failed + 进度文案 + `stale`）
 POST   /api/dogDevice/assignUsers   批量分配 { deviceIds, userIds, mode: append|replace }
 POST   /api/dogDevice/unassignUsers 批量解除分配 { deviceIds, userIds }
+
+# 远程终端：现场 **独立** 的 shell 代理（不走业务平台、不经过设备客户端）
+GET    /api/dogDevice/{id}/shell/status            代理在线状态 + 机器信息 + 正在跑的命令 + 最近历史
+POST   /api/dogDevice/{id}/shell/exec              下发一条命令（异步，只回 execId；`[dog] shell_token` 未配置 = 未启用）
+GET    /api/dogDevice/{id}/shell/exec/{execId}     增量读输出（`?afterSeq=`；已回收的命令回 `replay=true` 的整段输出）
+POST   /api/dogDevice/{id}/shell/exec/{execId}/cancel  取消（现场 SIGKILL 整个进程组）
+GET    /api/dogDevice/shell/ws                     现场 shell 代理拨入（WebSocket，共享服务令牌，不经过 JWT）
 
 # 业务平台专用（共享服务令牌 x-service-token，不走 JWT）
 GET    /api/dogInternal/devices/assignments  设备台账 + 分配关系（批量）

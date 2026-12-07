@@ -41,3 +41,17 @@ upload_dir = "data/device_uploads"
 #   export APP_DOG__BUSINESS_API_TOKEN="..."
 # 业务平台侧对应 ROBODOG_SERVICE_TOKEN，两边必须一致。
 business_api_url = "http://127.0.0.1:3100"
+
+# 远程终端：现场 **独立** 的 shell 代理（/opt/robodog/shell-agent）拨进来，
+# 中台设备页可以在那台机器上执行命令。与设备客户端无关，客户端重启不影响它。
+#
+# 令牌不写入本文件，用环境变量注入（为空 = 不启用，端点直接拒绝）：
+#   export APP_DOG__SHELL_TOKEN="$(openssl rand -hex 32)"
+# 现场代理的 SHELL_AGENT_TOKEN 必须与它一致。
+# shell_token = "…"
+#
+# 只允许管理员（默认 true）；想让设备分管用户也能用就改成 false。
+# shell_admin_only = true
+# 单条命令最长超时（秒，默认 3600）与下发给代理的输出上限（字节，默认 256 KiB）。
+# shell_timeout_secs = 3600
+# shell_max_output_bytes = 262144

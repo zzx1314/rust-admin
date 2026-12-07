@@ -6,6 +6,7 @@ import PureTable from "@pureadmin/table";
 import DogSearchForm from "@/components/DogUI/DogSearchForm.vue";
 import DogTableActions from "@/components/DogUI/DogTableActions.vue";
 import { DEVICE_COMMANDS, DEVICE_STATUS, useDogDevice } from "./hook";
+import ShellTerminal from "./ShellTerminal.vue";
 
 defineOptions({ name: "DogDevice" });
 
@@ -38,6 +39,8 @@ const {
   runtimeLoading,
   runtimeDevice,
   runtimeData,
+  shellVisible,
+  shellDevice,
   mediaSyncVisible,
   mediaSyncLoading,
   mediaSyncDevice,
@@ -149,6 +152,9 @@ const {
                       >
                       <el-dropdown-item command="runtime"
                         >运行态</el-dropdown-item
+                      >
+                      <el-dropdown-item command="shell"
+                        >远程终端</el-dropdown-item
                       >
                       <el-dropdown-item command="media"
                         >媒体同步状态</el-dropdown-item
@@ -429,6 +435,20 @@ const {
         </el-descriptions>
         <el-empty v-else-if="!runtimeLoading" description="暂无运行数据" />
       </div>
+    </el-drawer>
+
+    <!-- 远程终端：现场独立的 shell 代理（不经过设备客户端，客户端重启不影响） -->
+    <el-drawer
+      v-model="shellVisible"
+      size="72%"
+      :title="`远程终端 · ${shellDevice?.deviceName || shellDevice?.deviceId || ''}`"
+      destroy-on-close
+    >
+      <ShellTerminal
+        v-if="shellDevice"
+        :device-id="shellDevice.id"
+        :device-name="shellDevice.deviceName"
+      />
     </el-drawer>
 
     <!-- 长任务（「同步媒体」/「回传录像」/「同步地图」）进度 / 结论：下发只回

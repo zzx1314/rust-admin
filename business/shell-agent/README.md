@@ -1,0 +1,93 @@
+# robodog-shell-agent — 中台远程终端代理
+
+一个**独立**的小进程：出站连中台，收命令、在本机执行、把输出实时回传。
+
+```text
+   /opt/robodog/shell-agent（独立 systemd unit）
+        ──dial(出站 ws)──▶ 中台 GET /api/dogDevice/shell/ws
+        ◀── exec / cancel ───────────────┘
+        ──── output / result / pong ─────▶
+```
+
+## 为什么不做进设备客户端
+
+设备客户端（`business/client`）是巡检主链路：升级、重启、崩溃都会重连，
+而这些恰恰是**需要用远程终端排查**的时刻。所以它是一个完全独立的二进制 +
+独立的 unit，`systemctl restart robodog-client` 不会影响它，它挂了也不影响巡检。
+
+中台侧实现见 `backend/src/business/dog/device/shell/`（连接注册表、审计台账、
+WS 端点与设备页接口）。
+
+## 构建
+
+与设备客户端同一套交叉编译（部署目标是 aarch64）：
+
+```bash
+cd business/shell-agent
+cargo build --release --target aarch64-unknown-linux-musl
+# 产物：target/aarch64-unknown-linux-musl/release/robodog-shell-agent
+```
+
+x86_64 现场机器把 target 换成 `x86_64-unknown-linux-musl`。
+
+## 安装（现场机器，需要 root）
+
+```bash
+# 1) 二进制
+install -m 0755 robodog-shell-agent /opt/robodog/shell-agent
+
+# 2) 配置（令牌与中台 APP_DOG__SHELL_TOKEN 一致）
+install -d -m 0755 /etc/robodog
+install -m 0600 /dev/null /etc/robodog/shell-agent.env
+#   编辑 /etc/robodog/shell-agent.env（参考 deploy/shell-agent.env.example）
+#   SHELL_AGENT_ENABLED=1 / WS_URL / TOKEN / DEVICE_CODE 四项必填
+
+# 3) systemd
+install -m 0644 deploy/shell-agent.service /etc/systemd/system/robodog-shell-agent.service
+systemctl daemon-reload
+systemctl enable --now robodog-shell-agent
+
+# 4) 自检
+/opt/robodog/shell-agent --print-config    # 令牌打码，确认四项都非空
+journalctl -u robodog-shell-agent -n 30 --no-pager
+```
+
+日志里看到 `已连上中台`（同时中台日志里有「终端代理已接入中台」）就算通。
+设备页「更多 → 远程终端」的徽标应变成「代理在线」。
+
+## 中台侧开关
+
+```bash
+# 必填：不配就是「未启用」，WS 端点直接 400，设备页显示未启用
+export APP_DOG__SHELL_TOKEN="$(openssl rand -hex 32)"
+# 可选（默认值如下）
+export APP_DOG__SHELL_ADMIN_ONLY=true      # false = 设备分管用户也能用
+export APP_DOG__SHELL_TIMEOUT_SECS=3600    # 单条命令超时上限
+export APP_DOG__SHELL_MAX_OUTPUT_BYTES=262144
+```
+
+设备编号必须先在**中台台账**里（业务平台同步过来的 `dog_device.device_id`），
+否则握手会被拒绝：日志写「设备编号不在中台台账」。
+
+## 行为约定
+
+| 项 | 说明 |
+| --- | --- |
+| 执行方式 | `/bin/sh -lc "<命令>"`，工作目录 `SHELL_AGENT_CWD` 或命令自带 `cwd` |
+| 进程组 | 子进程自成一组，取消 / 超时 `SIGKILL` **整组**（连 `ping`、`tail -f` 一起） |
+| stdin | 接 `/dev/null`（`cat` / `read` 不会挂住） |
+| 超时 | 服务端按 `[dog] shell_timeout_secs` 夹紧，代理再按 `SHELL_AGENT_MAX_TIMEOUT` 夹一次 |
+| 输出上限 | 超过 `maxBytes` 只计数、标 `truncated`，不再转发（`yes` / `tail -f` 不会打爆 4G） |
+| 断链 | 中台连接一断，本机所有在跑的命令立即结束（没人要输出了） |
+| 并发 | 同一设备最多 3 条（服务端强制），再多返回「已有 N 条命令在执行」 |
+| 审计 | 每条命令落中台 `dog_shell_exec`：操作人 / 设备 / 命令 / 退出码 / 输出（截断） |
+| 不提供 | 交互式 PTY（`vim` / `top` 请用 ssh）、stdin 流、多用户会话 |
+
+## 安全边界
+
+- **默认不启用**：没有 `SHELL_AGENT_ENABLED=1` 拒绝启动；中台没有令牌直接拒绝连接；
+- 令牌只走 `x-service-token` 头，明文 `ws://` 与现有中台入口（`:3007`）一致；
+  走 `wss://` 时可用 `SHELL_AGENT_CA_FILE` **钉死**自签证书（不做「跳过校验」）；
+- 中台默认只允许**管理员**使用（`[dog] shell_admin_only`），设备可见性沿用
+  `dog_user_device` 数据权限；
+- 所有命令都留痕（`dog_shell_exec`，30 天），执行历史在设备页可见。

@@ -51,6 +51,23 @@ pub struct DogConfig {
     /// 建议通过 `APP_DOG__BUSINESS_API_TOKEN` 环境变量注入，不写入配置文件。
     #[serde(default)]
     pub business_api_token: Option<String>,
+    /// 远程终端（独立 shell 代理）的共享服务令牌。**为空 = 不启用**（端点直接拒绝）。
+    ///
+    /// 现场 `/opt/robodog/shell-agent` 的 `SHELL_AGENT_TOKEN` 必须与它一致。
+    /// 建议通过 `APP_DOG__SHELL_TOKEN` 环境变量注入，不写入配置文件。
+    #[serde(default)]
+    pub shell_token: Option<String>,
+    /// 远程终端是否只允许管理员（默认 true）。
+    ///
+    /// 打开后设备分管用户也能在设备页开终端；关闭时只认管理员。
+    #[serde(default)]
+    pub shell_admin_only: Option<bool>,
+    /// 远程终端单条命令允许的最长超时（秒，默认 3600）。
+    #[serde(default)]
+    pub shell_timeout_secs: Option<u64>,
+    /// 下发给代理的单条命令输出上限（字节，默认 256 KiB）。
+    #[serde(default)]
+    pub shell_max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

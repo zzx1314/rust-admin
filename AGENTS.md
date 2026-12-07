@@ -8,7 +8,8 @@ Monorepo containing a Rust backend API, a Vue 3 frontend admin panel and the sta
 ./
 ├── backend/          # Rust REST API (axum + sea-orm + SQLite)
 ├── business/         # Standalone robot-dog service: parks/devices/tasks/routes + console
-│   └── backpack_dashboard/  # Board-side backpack Agent (Python/FastAPI + RKNN + dashboard)
+│   ├── backpack_dashboard/  # Board-side backpack Agent (Python/FastAPI + RKNN + dashboard)
+│   └── shell-agent/         # Standalone remote shell agent for 中台 (own binary + systemd unit)
 └── frontend/         # Vue 3 admin panel (vue-pure-admin-max)
 ```
 
@@ -1644,6 +1645,34 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 ```
 
 ## Deployment
+
+### 远程终端 = 独立 shell 代理（不做进设备客户端，2026-12 起）
+
+中台设备页「更多 → 远程终端」能在现场机器上跑任意 shell 命令。**它必须是独立进程**：
+设备客户端是巡检主链路，升级 / 重启 / 崩溃都会重连，而终端恰恰是「客户端本身出问题」
+时要用的手段。所以：
+
+- 现场：`business/shell-agent`（`robodog-shell-agent`，装到 `/opt/robodog/shell-agent`，
+  自己的 unit `deploy/shell-agent.service` + `/etc/robodog/shell-agent.env`），出站连
+  中台 `GET /api/dogDevice/shell/ws`，与 `robodog-client` 的 unit / 连接完全无关；
+- 中台：`backend/src/business/dog/device/shell/`（`hub` 按设备编号路由、`store` 落
+  `dog_shell_exec`、`handlers` 是 WS 端点 + 设备页 HTTP 接口），**不经过业务平台**；
+- 台账：`dog_shell_exec`（操作人 / 设备 / 命令 / 退出码 / 截断输出，保留 30 天），
+  与设备指令的 `dog_command_audit` 分表。
+
+三条不能松：① **默认关闭**——中台没配 `APP_DOG__SHELL_TOKEN` 时 WS 端点直接拒绝，
+代理没有 `SHELL_AGENT_ENABLED=1` 拒绝启动（这是 root shell，装完不能自动对外）；
+② **握手校验设备编号在台账里**（`dog_device`），并按 `x-service-token` 鉴权、代理只
+认自己设备的命令（别的设备发来的 output / result 一律丢弃，避免串号把别人的命令结算成结束）；
+③ **命令总能收尾**：超时 / 取消 / 连接断开都在现场 `SIGKILL` 整个**进程组**（`process_group(0)`
++ `kill(-pid)`），中台把没等到结果的命令标成 `interrupted` 落库，页面不会一直显示「执行中」。
+
+行为约定：`/bin/sh -lc`、stdin 接 `/dev/null`、单条命令超时上限 3600s、输出超过
+`maxBytes` 只计数并标 `truncated`、同设备最多 3 条并发、不提供交互式 PTY（`vim` /
+`top` 用 ssh）。中台默认只允许管理员（`[dog] shell_admin_only`），设备可见性沿用
+`dog_user_device`。现场部署 / 构建见 `business/shell-agent/README.md`；
+回归 `cargo test --test dog_shell_tests`（含握手、增量输出、审计、取消、断线、跨设备丢弃）、
+`cargo test --lib shell::`、`cd business/shell-agent && cargo test`。
 
 ### 业务平台的登录态（会话只有一份、会自己续期）
 

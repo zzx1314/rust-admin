@@ -162,3 +162,41 @@ export const dogDeviceMediaSyncStatus = (
     `/api/dogDevice/${id}/mediaSyncStatus`,
     action && action !== "同步媒体" ? { action } : {}
   );
+
+/**
+ * 远程终端：现场独立的 shell 代理（与设备客户端无关的一条通道）。
+ *
+ * `status` 里带代理是否在线、机器信息、正在跑的命令与最近历史；没有配置
+ * `APP_DOG__SHELL_TOKEN` 时 `enabled=false`，页面上应当直接说明「未启用」。
+ */
+export const dogDeviceShellStatus = (id: string | number) =>
+  http.axiosGetRequest<Result>(`/api/dogDevice/${id}/shell/status`, {});
+
+/**
+ * 下发一条命令（异步）。
+ *
+ * 只回 `execId`：输出与结论用 `dogDeviceShellOutput` 轮询。命令可能跑几十秒，
+ * 不走同步返回是刻意的（网关会掐长连接，页面也会看起来卡死）。
+ */
+export const dogDeviceShellExec = (
+  id: string | number,
+  param: { command: string; cwd?: string; timeoutSecs?: number }
+) => http.axiosPostRequest<Result>(`/api/dogDevice/${id}/shell/exec`, param);
+
+/** 增量读取输出：`afterSeq` 之后的新片段；已回收的命令回 `replay=true` 的整段输出 */
+export const dogDeviceShellOutput = (
+  id: string | number,
+  execId: string,
+  afterSeq = 0
+) =>
+  http.axiosGetRequest<Result>(
+    `/api/dogDevice/${id}/shell/exec/${encodeURIComponent(execId)}`,
+    { afterSeq }
+  );
+
+/** 取消一条还在跑的命令（现场端会 SIGKILL 整个进程组） */
+export const dogDeviceShellCancel = (id: string | number, execId: string) =>
+  http.axiosPostRequest<Result>(
+    `/api/dogDevice/${id}/shell/exec/${encodeURIComponent(execId)}/cancel`,
+    {}
+  );

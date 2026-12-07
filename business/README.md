@@ -44,6 +44,7 @@ business/
 │   ├── src/actions/               # 航点 / 航段动作：灯光、播报、录像、拍照、AI 识别
 │   ├── src/maps/                  # 地图推送/回读、增量同步、中台上传（mod + mapupload）
 │   └── src/media/                 # 媒体同步、电话对讲、板端 Agent 隧道
+├── shell-agent/                   # 中台远程终端代理（独立二进制 + unit，不随本服务发布）
 └── web/                           # 独立 Vue 3 控制台
     ├── src/api/                   # 请求封装与类型
     ├── src/components/            # 图表、状态徽标、设备抽屉、园区态势图等
@@ -51,6 +52,11 @@ business/
     ├── src/views/                 # 9 个业务页面
     └── src/styles/                # 原型设计令牌与页面样式
 ```
+
+`shell-agent/` 是装在现场机器上的**中台远程终端**代理：出站连中台
+`/api/dogDevice/shell/ws`，由中台设备页下发 shell 命令。它**不是**业务平台的一部分
+（也不经过业务平台），做成独立进程就是为了客户端 / 业务平台重启时仍能上去排障；
+构建与安装见 `shell-agent/README.md`，中台侧见 `DOG.md` 与根 `AGENTS.md`。
 
 ## 快速启动
 

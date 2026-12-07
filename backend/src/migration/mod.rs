@@ -491,6 +491,7 @@ mod tests {
                 "add_map_share",
                 "publish_partial_maps",
                 "add_map_markers",
+                "create_shell_exec",
             ]
         );
         assert_eq!(migrations[0].name(), "p_sys_tables_from_file");

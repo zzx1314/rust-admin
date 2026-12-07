@@ -269,6 +269,10 @@ export function useDogDevice() {
   const mediaSyncAction = ref<string>(MEDIA_SYNC_COMMAND);
   let mediaSyncTimer: ReturnType<typeof setTimeout> | null = null;
 
+  /** 远程终端（现场独立 shell 代理，与设备客户端无关） */
+  const shellVisible = ref(false);
+  const shellDevice = ref<DogDevice | null>(null);
+
   async function onSearch() {
     loading.value = true;
     const page = { size: pagination.pageSize, current: pagination.currentPage };
@@ -615,6 +619,11 @@ export function useDogDevice() {
     void tick();
   }
 
+  function openShell(row: DogDevice) {
+    shellDevice.value = row;
+    shellVisible.value = true;
+  }
+
   async function openRuntime(row: DogDevice) {
     runtimeDevice.value = row;
     runtimeData.value = null;
@@ -657,6 +666,9 @@ export function useDogDevice() {
         break;
       case "runtime":
         openRuntime(row);
+        break;
+      case "shell":
+        openShell(row);
         break;
       case "media":
         openMediaSync(row);
@@ -721,6 +733,8 @@ export function useDogDevice() {
     runtimeLoading,
     runtimeDevice,
     runtimeData,
+    shellVisible,
+    shellDevice,
     mediaSyncVisible,
     mediaSyncLoading,
     mediaSyncDevice,
@@ -745,6 +759,7 @@ export function useDogDevice() {
     openDispatch,
     submitDispatch,
     openRuntime,
+    openShell,
     openMediaSync,
     fetchMediaSyncStatus,
     stopMediaSyncPolling,
