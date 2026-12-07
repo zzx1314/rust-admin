@@ -69,7 +69,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 与传感器类（`12672`/`13504`）故障码**故意不算**：那要修的是定位和传感器，
 报成「终点被占」会把现场带偏。
 
-故障码从哪来：`4021`（`T_FAULT_CODE`）在 `pump.rs` 里除了上报平台，还
+故障码从哪来：`4021`（`T_FAULT_CODE`）在 `task/pump/faults.rs` 里除了上报平台，还
 `client.note_fault(code)` 记进客户端本地日志（`ZhProClient::recent_fault_codes`，
 10 分钟 / 256 条封顶）。
 

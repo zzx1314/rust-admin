@@ -130,7 +130,7 @@ client（与 Agent 同机）  ActiveTask::light_at 一处收口
 | `business/server/src/device/dispatch.rs` + `gateway_types.rs` | 载荷 `lightNightOnly` / `lightFill` / `lightLed`（都总是下发） |
 | `business/client/src/task/state.rs` | `ActiveTask::light_at`（计划灯优先 → 航点动作 → 该点出发的航段）、`bind_nav_task`（巡检任务号绑定） |
 | `business/client/src/actions/lights.rs` | `LightScope`（航点 / 航段）/ 解析动作 / 航点灯到点开 / **航段灯到点只记账（`pending`）、起步（`leave_point`）才开** / `leave`（收灯 + 清待开记账）/ `keep_alive`（航段灯途中续命）/ 去重 / `start_task` / `finish_task`；`lightNightOnly` 与 `NightWindow`（`nightStart`/`nightEnd`）透传 |
-| `business/client/src/net/session.rs` / `pump.rs` / `handlers/task.rs` | 5009 到点、离开（`leave_point` + `keep_alive`）、终态、取消、本地收尾的挂钩 |
+| `business/client/src/net/session.rs` / `task/pump/` / `handlers/task.rs` | 5009 到点、离开（`leave_point` + `keep_alive`）、终态、取消、本地收尾的挂钩 |
 | `business/web/src/views/routes/index.vue` | 航点动作「到点开灯」+ 行进任务「航段开灯」两个复选框 + 动作卡片「灯光：到点开…/整段开…」+ 「计划优先」提示 |
 | `business/web/src/utils/constants.ts` | 动作库里的 `补光`（`kind: "both"`）：只开灯不干别的时用它，两侧都能挂 |
 | `business/web/src/views/tasks/index.vue` | 计划「自动开灯（补光灯 / LED）+ 仅夜间」；详情页摘要 `planLightSummary` |
