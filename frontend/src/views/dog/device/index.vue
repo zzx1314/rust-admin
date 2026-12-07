@@ -499,7 +499,7 @@ const {
               <code>{{ String(row.sha256 || "").slice(0, 12) }}…</code>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="200" fixed="right">
+          <el-table-column label="操作" width="300" fixed="right">
             <template #default="{ row }">
               <el-button
                 size="small"
@@ -517,6 +517,17 @@ const {
                 @click="runRelease(row.name, 'install-client')"
               >
                 升级客户端
+              </el-button>
+              <el-button
+                size="small"
+                type="warning"
+                :loading="
+                  releaseDispatching === `${row.name}:install-backpack-agent`
+                "
+                :disabled="!!releaseDispatching"
+                @click="runRelease(row.name, 'install-backpack-agent')"
+              >
+                升级背包 Agent
               </el-button>
             </template>
           </el-table-column>

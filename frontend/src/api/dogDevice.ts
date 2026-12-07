@@ -215,13 +215,19 @@ export const dogDeviceReleases = (id: string | number) =>
  *
  * `action`：`download`（默认，只拉不装）/ `install-client`（装到
  * `/opt/robodog/client/` 并重启 unit）/ `install-agent`（自升级，会断开几秒）/
- * `custom`（校验通过后执行 `postInstall`）。
+ * `install-backpack-agent`（覆盖 `/opt/xjpt/backpack_dashboard/backend` 并重启
+ * `backpack-agent`，先备份、保留运行数据）/ `custom`（校验通过后执行 `postInstall`）。
  */
 export const dogDeviceReleaseDispatch = (
   id: string | number,
   param: {
     name: string;
-    action?: "download" | "install-client" | "install-agent" | "custom";
+    action?:
+      | "download"
+      | "install-client"
+      | "install-agent"
+      | "install-backpack-agent"
+      | "custom";
     unit?: string;
     postInstall?: string;
   }

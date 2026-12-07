@@ -286,8 +286,11 @@ Authorization: Bearer <access_token>
 
 `action` 语义：`download`（默认，只拉到 `/tmp/release/` 并校验）、`install-client`
 （覆盖 `/opt/robodog/client/robodog-device-client` 并 `systemctl restart <unit>`）、
-`install-agent`（终端代理自升级，`setsid nohup` detach，连接会断开几秒）、`custom`
-（校验通过后执行 `postInstall`）。**校验永远在安装之前**（`set -e` + `sha256sum -c`），
+`install-agent`（终端代理自升级，`setsid nohup` detach，连接会断开几秒）、
+`install-backpack-agent`（背包 Agent：覆盖 `/opt/xjpt/backpack_dashboard/backend`，
+先打 `backend.bak-<时间>.tgz` 备份、保留 `cell_keys.json` / `*.jsonl` / `detect_jobs`，
+重启 `backpack-agent` 后验 `is-active` + `/api/temp`；包顶层 `backend/`，可选
+`frontend/`，**`rknn/` 模型不在里面**）、`custom`（校验通过后执行 `postInstall`）。**校验永远在安装之前**（`set -e` + `sha256sum -c`），
 签名覆盖文件名，链接不能跨目录。下载地址默认按请求 `Host` 拼，可用
 `[dog] release_base_url` 固定。
 

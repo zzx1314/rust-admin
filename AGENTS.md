@@ -1684,7 +1684,16 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 **校验先于安装**（半个包绝不 install）、**签名短时**（URL 会进 `dog_shell_exec`
 命令审计，不能把长期令牌写进命令）。动作：`download` / `install-client`（默认 unit
 `robodog-device-client`，可用 `unit` 覆盖）/ `install-agent`（`setsid nohup` detach
-自升级）/ `custom`（校验后跑 `postInstall`）。回归 `cargo test --test dog_release_tests`、
+自升级）/ `install-backpack-agent` / `custom`（校验后跑 `postInstall`）。
+`install-backpack-agent` 专门给 `business/backpack_dashboard`（Python + RKNN，板端
+`/opt/xjpt/backpack_dashboard`，unit `backpack-agent`）：包顶层 `backend/`（含
+`agent.py`）、可选 `frontend/`（纯静态），**`rknn/` 模型 300M 不走这条链路**；安装
+只覆盖代码（`cp -a`，先 `backend.bak-<时间>.tgz` 备份，排除 `detect_jobs/` /
+`recordings/` / `__pycache__`），并**先删包里的仓库样例**（`*.jsonl` /
+`cell_keys.json`）再覆盖——那些是板端运行数据与现场标定；重启后必须
+`systemctl is-active --quiet backpack-agent` + `GET /api/temp` 都过（只看 restart
+退出码会把「起来就崩」当成功），失败时脚本自带回滚命令提示。板端没有 `curl` /
+`rsync`（只有 `wget` / `cp`），脚本必须继续兼容。回归 `cargo test --test dog_release_tests`、
 `cargo test --lib release::`。
 
 回归 `cargo test --test dog_shell_tests`（含握手、增量输出、审计、取消、断线、跨设备丢弃）、

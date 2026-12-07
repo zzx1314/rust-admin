@@ -96,9 +96,17 @@ scp robodog-device-client-aarch64-20261207 /opt/hz/rust-admin/zentai/data/device
 #   POST /api/dogDevice/{id}/releases/dispatch {"name":"…","action":"install-client"}
 ```
 
-设备端执行的是：`curl -C - <签名 URL>` → `sha256sum -c -` → `install` → `systemctl restart`；
-**校验不过不会安装**。`action=install-agent` 用 `setsid nohup` detach 自升级（当前连接会
-断开几秒）。签名链接 15 分钟有效，过期就在设备页再点一次。
+设备端执行的是：`curl -C - <签名 URL>`（没有 curl 自动退回 `wget -c`）→
+`sha256sum -c -` → `install` → `systemctl restart`；**校验不过不会安装**。
+`action=install-agent` 用 `setsid nohup` detach 自升级（当前连接会断开几秒）。
+签名链接 15 分钟有效，过期就在设备页再点一次。
+
+背包 Agent（`backpack_dashboard`）也能发：把 `backend/`（含 `agent.py`，可选顶层
+`frontend/`）打成 tgz 放进同一个目录，设备页选「升级背包 Agent」即可（`action` =
+`install-backpack-agent`）。它会先备份 `/opt/xjpt/backpack_dashboard/backend`、只覆盖
+代码（保留 `cell_keys.json` / `*.jsonl` / `detect_jobs/`），重启后验
+`systemctl is-active backpack-agent` + `/api/temp`。`rknn/` 模型 300M 不走这条链路，
+换模型单独发。
 
 ## 行为约定
 

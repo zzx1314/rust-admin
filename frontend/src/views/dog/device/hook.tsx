@@ -658,7 +658,11 @@ export function useDogDevice() {
   /** 下发并直接打开「远程终端」看输出（下载 / 校验 / 重启都在那一条里） */
   async function runRelease(
     name: string,
-    action: "download" | "install-client" | "install-agent"
+    action:
+      | "download"
+      | "install-client"
+      | "install-agent"
+      | "install-backpack-agent"
   ) {
     const device = releaseDevice.value;
     const result = await dispatchRelease(name, action);
@@ -689,14 +693,20 @@ export function useDogDevice() {
    */
   async function dispatchRelease(
     name: string,
-    action: "download" | "install-client" | "install-agent"
+    action:
+      | "download"
+      | "install-client"
+      | "install-agent"
+      | "install-backpack-agent"
   ) {
     if (!releaseDevice.value) return null;
     if (action !== "download") {
       const hint =
         action === "install-client"
           ? "会覆盖 /opt/robodog/client/robodog-device-client 并重启客户端（sha256 校验通过才装）。确认下发？"
-          : "会覆盖 /opt/robodog/shell-agent 并重启终端代理，当前连接会断开几秒后自动重连。确认下发？";
+          : action === "install-backpack-agent"
+            ? "会覆盖 /opt/xjpt/backpack_dashboard/backend 并重启 backpack-agent（先备份，保留 cell_keys/运行数据；校验通过才装）。确认下发？"
+            : "会覆盖 /opt/robodog/shell-agent 并重启终端代理，当前连接会断开几秒后自动重连。确认下发？";
       try {
         await ElMessageBox.confirm(hint, "确认下发发布包", {
           type: "warning",

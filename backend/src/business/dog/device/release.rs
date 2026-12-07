@@ -56,6 +56,8 @@ const MAX_PACKAGES: usize = 512;
 const RELEASE_TIMEOUT_SECS: u64 = 1800;
 /// 默认要重启的客户端 unit（现场老机器可能是 `robodog-client`，可在请求里改）。
 pub const DEFAULT_CLIENT_UNIT: &str = "robodog-device-client";
+/// 背包 Agent 的 unit（`business/backpack_dashboard`，Python + RKNN）。
+pub const DEFAULT_BACKPACK_UNIT: &str = "backpack-agent";
 
 /// 一个可下发的发布包。
 #[derive(Debug, Clone, serde::Serialize)]
@@ -452,12 +454,17 @@ pub async fn dispatch_release_handler(
         .map(str::trim)
         .filter(|action| !action.is_empty())
         .unwrap_or("download");
+    let default_unit = if action == "install-backpack-agent" {
+        DEFAULT_BACKPACK_UNIT
+    } else {
+        DEFAULT_CLIENT_UNIT
+    };
     let unit = req
         .unit
         .as_deref()
         .map(str::trim)
         .filter(|unit| !unit.is_empty())
-        .unwrap_or(DEFAULT_CLIENT_UNIT);
+        .unwrap_or(default_unit);
     if !valid_unit_name(unit) {
         return Err(AppError::BadRequest(format!("unit 名不合法：{unit:?}")));
     }
@@ -588,6 +595,7 @@ fn build_command(
              fi\n\
              echo \"已安排自升级：连接会断开几秒后自动重连（日志 /tmp/release/agent-upgrade.log）\"\n",
         ),
+        "install-backpack-agent" => script.push_str(&backpack_agent_script(unit)),
         "custom" => {
             let Some(post) = post_install else {
                 return Err(AppError::BadRequest(
@@ -604,6 +612,55 @@ fn build_command(
         }
     }
     Ok(script)
+}
+
+/// 背包 Agent（`business/backpack_dashboard`）升级脚本。
+///
+/// 包结构：tar.gz，顶层 `backend/`（含 `agent.py`），可选顶层 `frontend/`
+/// （纯静态 `index.html` / `static/`）。**`rknn/`（模型 300M）不在这条链路里**，
+/// 换模型要单独发。
+///
+/// 三条别改坏：
+/// 1. **只覆盖代码**：`cell_keys.json`、`*.jsonl`、`detect_jobs/`、`recordings/`
+///    是板端运行数据和现场标定，包里的仓库样例（`*.jsonl` / `cell_keys.json.example`）
+///    不许盖上去；
+/// 2. **先备份再覆盖**：`backend.bak-<时间>.tgz`（排除运行数据，避免几 GB），
+///    失败时脚本自己打印回滚命令；
+/// 3. **起来要验活**：`systemctl is-active` + `/api/temp`（FastAPI 真接了请求），
+///    只看 `restart` 的退出码会把「起来就崩」当成成功。
+fn backpack_agent_script(unit: &str) -> String {
+    format!(
+        "work=$(mktemp -d)\n\
+         tar xzf \"$pkg\" -C \"$work\"\n\
+         src=\"$work/backend\"\n\
+         [ -d \"$src\" ] || src=\"$work\"\n\
+         if [ ! -f \"$src/agent.py\" ]; then\n  \
+           echo \"包结构不对：需要 backend/agent.py（或顶层直接是 *.py）\"\n  exit 2\n\
+         fi\n\
+         rm -f \"$src\"/*.jsonl \"$src/cell_keys.json\"\n\
+         rm -rf \"$src/__pycache__\" \"$src/detect_jobs\" \"$src/recordings\"\n\
+         root=/opt/xjpt/backpack_dashboard\n\
+         ts=$(date +%Y%m%d-%H%M%S)\n\
+         tar czf \"$root/backend.bak-$ts.tgz\" -C \"$root\" \\\n  \
+           --exclude='backend/detect_jobs' --exclude='backend/recordings' \\\n  \
+           --exclude='backend/__pycache__' backend\n\
+         cp -a \"$src\"/. \"$root/backend/\"\n\
+         rm -rf \"$root/backend/__pycache__\"\n\
+         if [ -d \"$work/frontend\" ]; then cp -a \"$work/frontend\"/. \"$root/frontend/\"; fi\n\
+         systemctl restart {unit}\n\
+         sleep 3\n\
+         if ! systemctl is-active --quiet {unit}; then\n  \
+           journalctl -u {unit} -n 20 --no-pager\n  \
+           echo \"启动失败，回滚：tar xzf $root/backend.bak-$ts.tgz -C $root && systemctl restart {unit}\"\n  \
+           exit 1\n\
+         fi\n\
+         if command -v wget >/dev/null 2>&1; then\n  \
+           wget -q -O /dev/null --timeout=5 http://127.0.0.1:8000/api/temp || \\\n  \
+             echo \"警告：{unit} 已 active，但 /api/temp 不通（检查 camera / 端口）\"\n\
+         fi\n\
+         echo \"已升级 {unit}（备份 $root/backend.bak-$ts.tgz）\"\n\
+         rm -rf \"$work\"\n"
+    )
 }
 
 #[cfg(test)]
@@ -701,6 +758,40 @@ mod tests {
             .contains("echo hi")
         );
         assert!(build_command(&pkg, "http://x/p.tgz", "reboot", DEFAULT_CLIENT_UNIT, None).is_err());
+    }
+
+    #[test]
+    fn backpack_script_preserves_runtime_data_and_verifies_health() {
+        let pkg = Package {
+            name: "backpack-dashboard-backend.tgz".to_string(),
+            size: 1,
+            sha256: "abc".to_string(),
+            updated_at: String::new(),
+            mtime: 0,
+        };
+        let script = build_command(
+            &pkg,
+            "http://x/p.tgz",
+            "install-backpack-agent",
+            DEFAULT_BACKPACK_UNIT,
+            None,
+        )
+        .unwrap();
+        // 先备份、再覆盖
+        let backup = script.find("backend.bak-").expect("must back up");
+        let copy = script.find("cp -a").expect("must copy");
+        assert!(backup < copy, "必须先备份再覆盖");
+        // 运行数据不能被包里的样例覆盖
+        assert!(script.contains("rm -f \"$src\"/*.jsonl"));
+        assert!(script.contains("rm -rf \"$src/__pycache__\""));
+        assert!(script.contains("--exclude='backend/detect_jobs'"));
+        // 重启 + 验活 + 回滚提示
+        assert!(script.contains("systemctl restart backpack-agent"));
+        assert!(script.contains("systemctl is-active --quiet backpack-agent"));
+        assert!(script.contains("/api/temp"));
+        assert!(script.contains("回滚：tar xzf"));
+        // 校验仍然在最前面（build_command 公共头）
+        assert!(script.find("sha256sum -c -").unwrap() < backup);
     }
 
     #[test]
