@@ -62,6 +62,8 @@ fn config(token_store: TokenStoreKind) -> AppConfig {
             shell_admin_only: None,
             shell_timeout_secs: None,
             shell_max_output_bytes: None,
+            release_dir: None,
+            release_base_url: None,
         },
     }
 }

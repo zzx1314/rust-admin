@@ -11,6 +11,7 @@ use crate::api::middleware::{audit_log_middleware, require_auth};
 use crate::business::dog::config::handlers as dog_config_handlers;
 use crate::business::dog::device::control_ws;
 use crate::business::dog::device::handlers as dog_device_handlers;
+use crate::business::dog::device::release as dog_release_handlers;
 use crate::business::dog::device::shell::handlers as dog_shell_handlers;
 use crate::business::dog::internal as dog_internal;
 use crate::business::dog::map::handlers as dog_map_handlers;
@@ -299,6 +300,15 @@ pub fn dog_device_routes(state: AppState) -> Router<AppState> {
             "/dogDevice/{id}/shell/status",
             get(dog_shell_handlers::shell_status_handler),
         )
+        // 发布包：列表 + 一键下发（下载/校验/安装都经终端通道执行）
+        .route(
+            "/dogDevice/{id}/releases",
+            get(dog_release_handlers::list_releases_handler),
+        )
+        .route(
+            "/dogDevice/{id}/releases/dispatch",
+            post(dog_release_handlers::dispatch_release_handler),
+        )
         .route(
             "/dogDevice",
             post(dog_device_handlers::create_device_handler),
@@ -482,7 +492,13 @@ pub fn dog_control_routes() -> Router<AppState> {
 /// 现场终端代理拨入的 WS 端点：与反向控制信道一样只校验共享服务令牌，
 /// 不经过 JWT 中间件（它不是浏览器 / 平台账号，而是机器）。
 pub fn dog_shell_routes() -> Router<AppState> {
-    Router::new().route("/dogDevice/shell/ws", get(dog_shell_handlers::shell_ws))
+    Router::new()
+        .route("/dogDevice/shell/ws", get(dog_shell_handlers::shell_ws))
+        // 设备用一次性签名 URL 拉发布包（不经过 JWT：设备没有平台账号）
+        .route(
+            "/dogDevice/release/{name}",
+            get(dog_release_handlers::download_handler),
+        )
 }
 
 /// `/api/*` 未命中时的处理：返回与其它接口一致的 `{ code, msg, data }` 404。

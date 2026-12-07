@@ -1,5 +1,6 @@
 use crate::business::dog::config::service::DogConfigService;
 use crate::business::dog::device::control_channel::ControlChannel;
+use crate::business::dog::device::release::ReleaseApi;
 use crate::business::dog::device::shell::ShellApi;
 use crate::business::dog::device::service::DogDeviceService;
 use crate::business::dog::map::service::DogMapService;
@@ -52,4 +53,6 @@ pub struct AppState {
     /// 远程终端（现场 shell 代理拨入 + 设备页命令）。与设备客户端无关的一条
     /// 独立通道，见 `business::dog::device::shell`。
     pub shell_api: ShellApi,
+    /// 发布包分发（签名 URL 下载 + 经终端通道下发安装命令）。
+    pub release: ReleaseApi,
 }

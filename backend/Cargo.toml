@@ -164,6 +164,10 @@ name = "dog_shell_tests"
 path = "tests/business/dog_shell_tests.rs"
 
 [[test]]
+name = "dog_release_tests"
+path = "tests/business/dog_release_tests.rs"
+
+[[test]]
 name = "dog_internal_tests"
 path = "tests/business/dog_internal_tests.rs"
 

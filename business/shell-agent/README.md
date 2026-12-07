@@ -82,6 +82,24 @@ export APP_DOG__SHELL_MAX_OUTPUT_BYTES=262144
 设备编号必须先在**中台台账**里（业务平台同步过来的 `dog_device.device_id`），
 否则握手会被拒绝：日志写「设备编号不在中台台账」。
 
+## 发布包（升级客户端 / 自己）
+
+通道不传字节（`exec` 是命令 + 文本输出），所以安装包放中台，设备用**签名链接**自己拉：
+
+```bash
+# 中台机器上（目录默认 <upload_dir>/releases，生产是
+# /opt/hz/rust-admin/zentai/data/device_uploads/releases/）
+scp robodog-device-client-aarch64-20261207 /opt/hz/rust-admin/zentai/data/device_uploads/releases/
+
+# 设备页「更多 → 发布包」→ 选包 →「下载」（只校验）或「升级客户端」
+# 等价接口：
+#   POST /api/dogDevice/{id}/releases/dispatch {"name":"…","action":"install-client"}
+```
+
+设备端执行的是：`curl -C - <签名 URL>` → `sha256sum -c -` → `install` → `systemctl restart`；
+**校验不过不会安装**。`action=install-agent` 用 `setsid nohup` detach 自升级（当前连接会
+断开几秒）。签名链接 15 分钟有效，过期就在设备页再点一次。
+
 ## 行为约定
 
 | 项 | 说明 |

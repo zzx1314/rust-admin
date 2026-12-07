@@ -266,6 +266,31 @@ Authorization: Bearer <access_token>
 `exec` 直接 400；默认只允许管理员（`[dog] shell_admin_only`），设备可见性沿用
 `dog_user_device`。现场部署见 `business/shell-agent/README.md`。
 
+### 4.6.1 发布包 `/api/dogDevice/{id}/releases/*`
+
+终端通道**不传字节**（`exec` 没有上传帧，输出还有 256 KiB 截断），所以安装包走
+「中台托管 + 设备自己下载」：
+
+```text
+运营 scp → <upload_dir>/releases/<pkg>（如 /opt/hz/rust-admin/zentai/data/device_uploads/releases/）
+设备页「发布包」→ POST /api/dogDevice/{id}/releases/dispatch
+  → 终端通道执行：curl -C - <签名 URL> && sha256sum -c - && install/restart
+  → GET /api/dogDevice/release/<pkg>?exp=&sig=   （设备出站拉包，15 分钟有效）
+```
+
+| 接口 | 方法 | 说明 |
+| --- | --- | --- |
+| `/api/dogDevice/{id}/releases` | GET | `{dir, packages:[{name,size,sha256,updatedAt}]}` |
+| `/api/dogDevice/{id}/releases/dispatch` | POST | `{name, action: download/install-client/install-agent/custom, unit?, postInstall?}` → `{execId, command, package, urlExpiresAt}` |
+| `/api/dogDevice/release/{name}?exp=&sig=` | GET | 设备下载（HMAC 签名 + 有效期；支持 `Range`，响应带 `X-Package-SHA256`） |
+
+`action` 语义：`download`（默认，只拉到 `/tmp/release/` 并校验）、`install-client`
+（覆盖 `/opt/robodog/client/robodog-device-client` 并 `systemctl restart <unit>`）、
+`install-agent`（终端代理自升级，`setsid nohup` detach，连接会断开几秒）、`custom`
+（校验通过后执行 `postInstall`）。**校验永远在安装之前**（`set -e` + `sha256sum -c`），
+签名覆盖文件名，链接不能跨目录。下载地址默认按请求 `Host` 拼，可用
+`[dog] release_base_url` 固定。
+
 ## 5. 调用示例
 
 ```bash

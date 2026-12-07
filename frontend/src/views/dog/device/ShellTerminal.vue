@@ -26,6 +26,8 @@ defineOptions({ name: "DogDeviceShellTerminal" });
 const props = defineProps<{
   deviceId: number;
   deviceName?: string | null;
+  /** 从「发布包」下发过来的命令：打开抽屉就接着轮询这条 execId 的输出 */
+  initialExec?: { execId: string; command: string } | null;
 }>();
 
 /** 轮询间隔：4G 上再快也只是把上行塞满，400ms 已经足够「实时」 */
@@ -338,6 +340,16 @@ function clearScreen() {
 
 onMounted(async () => {
   await refreshStatus();
+  const initial = props.initialExec;
+  if (initial?.execId) {
+    runningExecId.value = initial.execId;
+    runningCommand.value = initial.command;
+    runningStatus.value = "running";
+    startedAt.value = Date.now();
+    resetOutput();
+    appendLine(`$ ${initial.command}`);
+    startPollingOutput(initial.execId);
+  }
   statusTimer = setInterval(() => {
     // 有命令在跑时不刷状态（避免列表跳动），只刷在线态
     if (!runningExecId.value) void refreshStatus();

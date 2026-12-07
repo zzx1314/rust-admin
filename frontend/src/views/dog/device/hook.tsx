@@ -12,6 +12,8 @@ import { ElMessageBox } from "element-plus";
 import {
   dogDeviceAssign,
   dogDeviceCommand,
+  dogDeviceReleaseDispatch,
+  dogDeviceReleases,
   dogDeviceDelete,
   dogDeviceDispatchTask,
   dogDeviceMediaSyncStatus,
@@ -272,6 +274,17 @@ export function useDogDevice() {
   /** 远程终端（现场独立 shell 代理，与设备客户端无关） */
   const shellVisible = ref(false);
   const shellDevice = ref<DogDevice | null>(null);
+  /** 从「发布包」过来的命令：抽屉一打开就接着轮询这条 execId */
+  const shellInitialExec = ref<{ execId: string; command: string } | null>(
+    null
+  );
+
+  /** 发布包：列表 + 一键下发（下载/校验/安装都经终端通道执行） */
+  const releaseVisible = ref(false);
+  const releaseLoading = ref(false);
+  const releaseDevice = ref<DogDevice | null>(null);
+  const releasePackages = ref<Array<Record<string, any>>>([]);
+  const releaseDispatching = ref("");
 
   async function onSearch() {
     loading.value = true;
@@ -619,9 +632,101 @@ export function useDogDevice() {
     void tick();
   }
 
-  function openShell(row: DogDevice) {
+  /** 文件大小（发布包列表用） */
+  function formatBytes(bytes?: number | null) {
+    const value = Number(bytes ?? 0);
+    if (value >= 1024 * 1024) return `${(value / 1024 / 1024).toFixed(1)} MB`;
+    if (value >= 1024) return `${(value / 1024).toFixed(0)} KB`;
+    return `${value} B`;
+  }
+
+  function openShell(
+    row: DogDevice,
+    initialExec?: { execId: string; command: string } | null
+  ) {
     shellDevice.value = row;
+    shellInitialExec.value = initialExec ?? null;
     shellVisible.value = true;
+  }
+
+  async function openRelease(row: DogDevice) {
+    releaseDevice.value = row;
+    releaseVisible.value = true;
+    await loadReleases();
+  }
+
+  /** 下发并直接打开「远程终端」看输出（下载 / 校验 / 重启都在那一条里） */
+  async function runRelease(
+    name: string,
+    action: "download" | "install-client" | "install-agent"
+  ) {
+    const device = releaseDevice.value;
+    const result = await dispatchRelease(name, action);
+    if (result && device) {
+      openShell(device, result);
+    }
+    return result;
+  }
+
+  async function loadReleases() {
+    if (!releaseDevice.value) return;
+    releaseLoading.value = true;
+    try {
+      const res = await dogDeviceReleases(releaseDevice.value.id);
+      if (res.code === SUCCESS) {
+        releasePackages.value = res.data?.packages ?? [];
+      } else {
+        message(res.msg || "读取发布包列表失败", { type: "error" });
+      }
+    } finally {
+      releaseLoading.value = false;
+    }
+  }
+
+  /**
+   * 下发发布包动作：成功返回 `{execId, command}`，页面据此打开「远程终端」
+   * 接着看下载 / 校验 / 重启的实时输出。
+   */
+  async function dispatchRelease(
+    name: string,
+    action: "download" | "install-client" | "install-agent"
+  ) {
+    if (!releaseDevice.value) return null;
+    if (action !== "download") {
+      const hint =
+        action === "install-client"
+          ? "会覆盖 /opt/robodog/client/robodog-device-client 并重启客户端（sha256 校验通过才装）。确认下发？"
+          : "会覆盖 /opt/robodog/shell-agent 并重启终端代理，当前连接会断开几秒后自动重连。确认下发？";
+      try {
+        await ElMessageBox.confirm(hint, "确认下发发布包", {
+          type: "warning",
+          confirmButtonText: "下发",
+          cancelButtonText: "取消"
+        });
+      } catch {
+        return null;
+      }
+    }
+    releaseDispatching.value = `${name}:${action}`;
+    try {
+      const res = await dogDeviceReleaseDispatch(releaseDevice.value.id, {
+        name,
+        action
+      });
+      if (res.code !== SUCCESS) {
+        message(res.msg || "下发失败", { type: "error" });
+        return null;
+      }
+      releaseVisible.value = false;
+      const data = res.data ?? {};
+      message(`已下发：${name}（${action}）`, { type: "success" });
+      return {
+        execId: String(data.execId ?? ""),
+        command: String(data.command ?? "")
+      };
+    } finally {
+      releaseDispatching.value = "";
+    }
   }
 
   async function openRuntime(row: DogDevice) {
@@ -669,6 +774,9 @@ export function useDogDevice() {
         break;
       case "shell":
         openShell(row);
+        break;
+      case "release":
+        openRelease(row);
         break;
       case "media":
         openMediaSync(row);
@@ -735,6 +843,13 @@ export function useDogDevice() {
     runtimeData,
     shellVisible,
     shellDevice,
+    shellInitialExec,
+    releaseVisible,
+    releaseLoading,
+    releaseDevice,
+    releasePackages,
+    releaseDispatching,
+    formatBytes,
     mediaSyncVisible,
     mediaSyncLoading,
     mediaSyncDevice,
@@ -760,6 +875,10 @@ export function useDogDevice() {
     submitDispatch,
     openRuntime,
     openShell,
+    openRelease,
+    loadReleases,
+    dispatchRelease,
+    runRelease,
     openMediaSync,
     fetchMediaSyncStatus,
     stopMediaSyncPolling,

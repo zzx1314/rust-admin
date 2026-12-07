@@ -289,7 +289,10 @@ async fn handle_agent_frame(state: &AppState, device_code: &str, text: &str) -> 
 // HTTP：设备页
 // ---------------------------------------------------------------------------
 
-async fn ensure_allowed(state: &AppState, user: &RequestUser) -> Result<(), AppError> {
+pub(crate) async fn ensure_allowed(
+    state: &AppState,
+    user: &RequestUser,
+) -> Result<(), AppError> {
     if !state.shell_api.enabled() {
         return Err(AppError::BadRequest(
             "中台未启用远程终端（[dog] shell_token / APP_DOG__SHELL_TOKEN 未配置）".to_string(),
@@ -304,7 +307,7 @@ async fn ensure_allowed(state: &AppState, user: &RequestUser) -> Result<(), AppE
 }
 
 /// 设备必须存在且当前账号可见（与「下发指令」同一套数据权限）。
-async fn resolve_device(
+pub(crate) async fn resolve_device(
     state: &AppState,
     user: &RequestUser,
     id: i64,
@@ -312,20 +315,24 @@ async fn resolve_device(
     state.dog_device_service.get(id, &user.data_scope()).await
 }
 
-/// `POST /api/dogDevice/{id}/shell/exec` — 下发一条命令。
+/// 一次命令下发（HTTP 与「发布包」等内部调用共用）。
+pub(crate) struct ExecDispatch<'a> {
+    pub device_code: &'a str,
+    pub user: &'a RequestUser,
+    pub command: &'a str,
+    pub cwd: Option<&'a str>,
+    pub timeout_secs: Option<u64>,
+}
+
+/// 把一条命令登记成执行记录并推给代理，返回给调用方的 JSON（含 `execId`）。
 ///
-/// 异步语义：这里只回 `execId`，输出与结论靠 `GET .../shell/exec/{execId}` 轮询。
+/// 异步语义：只回 `execId`，输出与结论靠 `GET .../shell/exec/{execId}` 轮询。
 /// 不等待命令跑完是刻意的：`journalctl` / `df` / `tail` 都可能几十秒，占着 HTTP
 /// 连接既会被网关掐断，也会让页面看起来「卡死」。
-pub async fn shell_exec_handler(
-    State(state): State<AppState>,
-    Extension(user): Extension<RequestUser>,
-    Path(params): Path<IdParam>,
-    Json(req): Json<ShellExecRequest>,
-) -> Result<Json<ApiResponse<Value>>, AppError> {
-    ensure_allowed(&state, &user).await?;
-    let device = resolve_device(&state, &user, params.id).await?;
-
+pub(crate) async fn dispatch_exec(
+    state: &AppState,
+    req: ExecDispatch<'_>,
+) -> Result<Value, AppError> {
     let command = req.command.trim().to_string();
     if command.is_empty() {
         return Err(AppError::BadRequest("命令不能为空".to_string()));
@@ -361,15 +368,15 @@ pub async fn shell_exec_handler(
 
     let exec_id = format!("sh-{}", generate_id());
     let started_at = format_datetime(Utc::now());
-    let device_code = device.device_id.clone();
+    let device_code = req.device_code;
     state
         .shell_api
         .store
         .insert(NewShellExec {
             exec_id: &exec_id,
-            device_code: &device_code,
-            user_id: user.user_id,
-            username: &user.username,
+            device_code,
+            user_id: req.user.user_id,
+            username: &req.user.username,
             command: &command,
             cwd: cwd.as_deref(),
         })
@@ -380,7 +387,7 @@ pub async fn shell_exec_handler(
         .hub
         .start_exec(
             &exec_id,
-            &device_code,
+            device_code,
             &command,
             cwd.as_deref(),
             timeout_secs,
@@ -419,11 +426,11 @@ pub async fn shell_exec_handler(
     info!(
         device = %device_code,
         exec = %exec_id,
-        operator = %user.username,
+        operator = %req.user.username,
         "远程终端下发命令"
     );
 
-    Ok(Json(ApiResponse::ok(json!({
+    Ok(json!({
         "deviceId": device_code,
         "execId": exec_id,
         "command": command,
@@ -431,7 +438,30 @@ pub async fn shell_exec_handler(
         "status": "running",
         "timeoutSecs": timeout_secs,
         "startedAt": started_at,
-    }))))
+    }))
+}
+
+/// `POST /api/dogDevice/{id}/shell/exec` — 下发一条命令。
+pub async fn shell_exec_handler(
+    State(state): State<AppState>,
+    Extension(user): Extension<RequestUser>,
+    Path(params): Path<IdParam>,
+    Json(req): Json<ShellExecRequest>,
+) -> Result<Json<ApiResponse<Value>>, AppError> {
+    ensure_allowed(&state, &user).await?;
+    let device = resolve_device(&state, &user, params.id).await?;
+    let data = dispatch_exec(
+        &state,
+        ExecDispatch {
+            device_code: &device.device_id,
+            user: &user,
+            command: &req.command,
+            cwd: req.cwd.as_deref(),
+            timeout_secs: req.timeout_secs,
+        },
+    )
+    .await?;
+    Ok(Json(ApiResponse::ok(data)))
 }
 
 /// `GET /api/dogDevice/{id}/shell/exec/{exec_id}?afterSeq=` — 增量读取输出。

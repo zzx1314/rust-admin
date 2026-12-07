@@ -41,6 +41,15 @@ const {
   runtimeData,
   shellVisible,
   shellDevice,
+  shellInitialExec,
+  releaseVisible,
+  releaseLoading,
+  releaseDevice,
+  releasePackages,
+  releaseDispatching,
+  formatBytes,
+  loadReleases,
+  runRelease,
   mediaSyncVisible,
   mediaSyncLoading,
   mediaSyncDevice,
@@ -155,6 +164,9 @@ const {
                       >
                       <el-dropdown-item command="shell"
                         >远程终端</el-dropdown-item
+                      >
+                      <el-dropdown-item command="release"
+                        >发布包</el-dropdown-item
                       >
                       <el-dropdown-item command="media"
                         >媒体同步状态</el-dropdown-item
@@ -448,8 +460,75 @@ const {
         v-if="shellDevice"
         :device-id="shellDevice.id"
         :device-name="shellDevice.deviceName"
+        :initial-exec="shellInitialExec"
       />
     </el-drawer>
+
+    <!-- 发布包：中台托管安装包，设备用签名链接自己下载；终端通道只执行
+         「下载 → sha256 校验 → 安装」，校验不过绝不安装 -->
+    <el-dialog
+      v-model="releaseVisible"
+      width="760px"
+      :title="`发布包 · ${releaseDevice?.deviceName || releaseDevice?.deviceId || ''}`"
+    >
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="设备从中台下载安装包，通道只负责执行「下载 → 校验 → 安装」"
+        description="下载走 15 分钟有效的签名链接（支持断点续传），sha256 校验不通过不会安装；下发后会在「远程终端」里显示实时输出。包放在中台的 releases 目录里（scp 上去即可）。"
+      />
+      <div v-loading="releaseLoading" class="release-body">
+        <el-empty
+          v-if="!releasePackages.length && !releaseLoading"
+          description="还没有发布包（把安装包 scp 到中台 <upload_dir>/releases/ 即可）"
+        />
+        <el-table v-else :data="releasePackages" size="small" max-height="360">
+          <el-table-column
+            prop="name"
+            label="包名"
+            min-width="230"
+            show-overflow-tooltip
+          />
+          <el-table-column label="大小" width="90">
+            <template #default="{ row }">{{ formatBytes(row.size) }}</template>
+          </el-table-column>
+          <el-table-column prop="updatedAt" label="更新时间" width="160" />
+          <el-table-column label="sha256" width="120">
+            <template #default="{ row }">
+              <code>{{ String(row.sha256 || "").slice(0, 12) }}…</code>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="200" fixed="right">
+            <template #default="{ row }">
+              <el-button
+                size="small"
+                :loading="releaseDispatching === `${row.name}:download`"
+                :disabled="!!releaseDispatching"
+                @click="runRelease(row.name, 'download')"
+              >
+                下载
+              </el-button>
+              <el-button
+                size="small"
+                type="primary"
+                :loading="releaseDispatching === `${row.name}:install-client`"
+                :disabled="!!releaseDispatching"
+                @click="runRelease(row.name, 'install-client')"
+              >
+                升级客户端
+              </el-button>
+            </template>
+          </el-table-column>
+        </el-table>
+      </div>
+      <template #footer>
+        <el-button :loading="releaseLoading" @click="loadReleases"
+          >刷新</el-button
+        >
+        <el-button @click="releaseVisible = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 长任务（「同步媒体」/「回传录像」/「同步地图」）进度 / 结论：下发只回
          「已下发」，扫了多少、传了多少、哪张失败靠这里看 -->
@@ -565,6 +644,12 @@ const {
 </template>
 
 <style scoped lang="scss">
+/* 发布包列表：弹窗里留出高度，空态时不至于塌成一条 */
+.release-body {
+  margin-top: 12px;
+  min-height: 120px;
+}
+
 /* 次要文本：占位色 #a8abb2 只有 2.3:1，改用 --dog-text-muted（白底 5.33:1） */
 .text-muted {
   color: var(--dog-text-muted);

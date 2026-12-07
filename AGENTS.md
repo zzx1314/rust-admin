@@ -1673,6 +1673,20 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 `maxBytes` 只计数并标 `truncated`、同设备最多 3 条并发、不提供交互式 PTY（`vim` /
 `top` 用 ssh）。中台默认只允许管理员（`[dog] shell_admin_only`），设备可见性沿用
 `dog_user_device`。现场部署 / 构建见 `business/shell-agent/README.md`；
+**发布包不走通道传字节**（`exec` 没有 stdin/上传帧，输出还有 256 KiB 截断），改成
+「中台托管 + 设备自己下载」：包放 `<upload_dir>/releases/`（默认
+`/opt/hz/rust-admin/zentai/data/device_uploads/releases/`，scp 上去即可），
+`POST /api/dogDevice/{id}/releases/dispatch` 生成 **15 分钟有效的 HMAC 签名链接**，
+经终端通道执行 `curl -C - <url> && sha256sum -c - && install/restart`；
+`GET /api/dogDevice/release/{name}?exp=&sig=` 是设备侧下载口（不经过 JWT，支持
+`Range` 断点续传，响应带 `X-Package-SHA256`）。四条不能松：**签名覆盖文件名**
+（拿 A 的链接改路径必须 401）、**白名单文件名**（`-_.` 字母数字，挡 `..`/路径）、
+**校验先于安装**（半个包绝不 install）、**签名短时**（URL 会进 `dog_shell_exec`
+命令审计，不能把长期令牌写进命令）。动作：`download` / `install-client`（默认 unit
+`robodog-device-client`，可用 `unit` 覆盖）/ `install-agent`（`setsid nohup` detach
+自升级）/ `custom`（校验后跑 `postInstall`）。回归 `cargo test --test dog_release_tests`、
+`cargo test --lib release::`。
+
 回归 `cargo test --test dog_shell_tests`（含握手、增量输出、审计、取消、断线、跨设备丢弃）、
 `cargo test --lib shell::`、`cd business/shell-agent && cargo test`。
 

@@ -29,3 +29,5 @@ static_dir = "web"
 upload_dir = "data/device_uploads"
 # 业务平台与本服务同机部署，「同步地图」按钮走本机回环即可。
 business_api_url = "http://127.0.0.1:3008"
+# 发布包：设备按这个地址来拉包（不能是 127.0.0.1，设备在公网/4G 侧）。
+release_base_url = "http://39.107.55.13:3007"

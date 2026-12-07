@@ -68,6 +68,13 @@ pub struct DogConfig {
     /// 下发给代理的单条命令输出上限（字节，默认 256 KiB）。
     #[serde(default)]
     pub shell_max_output_bytes: Option<usize>,
+    /// 发布包目录（设备从这里下载安装包）。缺省 `<upload_dir>/releases`。
+    #[serde(default)]
+    pub release_dir: Option<String>,
+    /// 设备能访问到的中台地址（如 `http://39.107.55.13:3007`），用于拼发布包签名
+    /// 下载链接。缺省按请求 `Host` 拼（同网 / 反代场景够用）。
+    #[serde(default)]
+    pub release_base_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

@@ -55,3 +55,10 @@ business_api_url = "http://127.0.0.1:3100"
 # 单条命令最长超时（秒，默认 3600）与下发给代理的输出上限（字节，默认 256 KiB）。
 # shell_timeout_secs = 3600
 # shell_max_output_bytes = 262144
+
+# 发布包：中台托管的安装包目录（设备用签名链接自己下载；缺省 <upload_dir>/releases）。
+# 把包 scp 到这里即可，中台自动算 sha256 给设备校验。
+# release_dir = "data/device_uploads/releases"
+# 设备能访问到的中台地址（拼签名下载链接用）。不配就按请求 Host 拼，
+# 同网 / 反代场景一般够用；中台走内网域名而设备走公网时再显式配。
+# release_base_url = "http://39.107.55.13:3007"

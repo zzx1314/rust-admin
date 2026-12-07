@@ -200,3 +200,33 @@ export const dogDeviceShellCancel = (id: string | number, execId: string) =>
     `/api/dogDevice/${id}/shell/exec/${encodeURIComponent(execId)}/cancel`,
     {}
   );
+
+/**
+ * 发布包列表（中台托管的安装包，设备从这台中台下载）。
+ *
+ * 为什么不走终端通道传字节：`exec` 是「命令 + 文本输出」，没有上传帧，输出还有
+ * 256 KiB 截断。所以流程是「通道跑命令、设备自己用签名 URL 拉包」。
+ */
+export const dogDeviceReleases = (id: string | number) =>
+  http.axiosGetRequest<Result>(`/api/dogDevice/${id}/releases`, {});
+
+/**
+ * 下发一条「下载 + sha256 校验 + 安装」命令（异步，回 execId）。
+ *
+ * `action`：`download`（默认，只拉不装）/ `install-client`（装到
+ * `/opt/robodog/client/` 并重启 unit）/ `install-agent`（自升级，会断开几秒）/
+ * `custom`（校验通过后执行 `postInstall`）。
+ */
+export const dogDeviceReleaseDispatch = (
+  id: string | number,
+  param: {
+    name: string;
+    action?: "download" | "install-client" | "install-agent" | "custom";
+    unit?: string;
+    postInstall?: string;
+  }
+) =>
+  http.axiosPostRequest<Result>(
+    `/api/dogDevice/${id}/releases/dispatch`,
+    param
+  );

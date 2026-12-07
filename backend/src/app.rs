@@ -126,6 +126,22 @@ impl App {
             _ => self.upload_dir.clone(),
         };
         let mut state = self.build_state_full(token_store, &config.jwt_secret, upload_dir);
+        if let Some(dir) = config
+            .dog
+            .release_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|dir| !dir.is_empty())
+        {
+            state.release.dir = std::path::PathBuf::from(dir);
+        }
+        state.release.base_url = config
+            .dog
+            .release_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|base| !base.is_empty())
+            .map(str::to_string);
         state.business_api_url = config
             .dog
             .business_api_url
@@ -239,6 +255,7 @@ impl App {
             dog_config_repo,
         ));
 
+        let release_dir = upload_dir.join("releases");
         AppState {
             user_service,
             role_service,
@@ -261,6 +278,10 @@ impl App {
             business_http: business_http_client(),
             control_channel: crate::business::dog::device::control_channel::ControlChannel::new(),
             shell_api: crate::business::dog::device::shell::ShellApi::new(conn),
+            release: crate::business::dog::device::release::ReleaseApi::new(
+                release_dir,
+                jwt_secret.as_bytes().to_vec(),
+            ),
         }
     }
 
@@ -343,6 +364,8 @@ mod tests {
                 shell_admin_only: None,
                 shell_timeout_secs: None,
                 shell_max_output_bytes: None,
+                release_dir: None,
+                release_base_url: None,
             },
         }
     }
