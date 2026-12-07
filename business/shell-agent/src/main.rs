@@ -69,6 +69,7 @@ async fn main() -> anyhow::Result<()> {
         info!(config = key, value = %value);
     }
 
+    info!(url = %connect_url(&config.ws_url), "终端代理连接地址");
     let connector = tls::build(config.ca_file.as_deref()).map_err(anyhow::Error::msg)?;
     let mut backoff = MIN_BACKOFF;
     loop {
@@ -92,8 +93,7 @@ async fn main() -> anyhow::Result<()> {
 
 /// 建立一次连接并跑到断开为止。`Ok(())` 表示连上过（用于重置退避）。
 async fn connect_once(config: &Config, connector: Option<Connector>) -> Result<(), String> {
-    let mut request = config
-        .ws_url
+    let mut request = connect_url(&config.ws_url)
         .as_str()
         .into_client_request()
         .map_err(|error| format!("WS 地址不合法：{error}"))?;
@@ -280,6 +280,24 @@ async fn spawn_exec(
     });
 }
 
+/// 中台地址 → WS 端点。
+///
+/// 配置里写**中台根地址**（`ws://39.107.55.13:3007`，与业务平台
+/// `ROBODOG_ZENTAI_WS_URL` 同一个口径）时自动补上端点路径；已经带了路径
+/// （现场用 websocat 手连、或中台挂在反代子路径下）就原样使用。
+fn connect_url(base: &str) -> String {
+    let trimmed = base.trim().trim_end_matches('/');
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    if without_scheme.contains('/') {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}/api/dogDevice/shell/ws")
+    }
+}
+
 fn whoami() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
@@ -324,6 +342,23 @@ fn print_config() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_urls_get_the_shell_path() {
+        assert_eq!(
+            connect_url("ws://39.107.55.13:3007"),
+            "ws://39.107.55.13:3007/api/dogDevice/shell/ws"
+        );
+        assert_eq!(
+            connect_url("wss://example.com/"),
+            "wss://example.com/api/dogDevice/shell/ws"
+        );
+        // 已经带了路径：原样用（反代子路径 / 手连）
+        assert_eq!(
+            connect_url("wss://example.com/zentai/api/dogDevice/shell/ws"),
+            "wss://example.com/zentai/api/dogDevice/shell/ws"
+        );
+    }
 
     #[test]
     fn long_commands_are_truncated_in_logs() {

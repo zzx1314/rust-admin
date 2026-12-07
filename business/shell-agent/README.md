@@ -73,6 +73,7 @@ export APP_DOG__SHELL_MAX_OUTPUT_BYTES=262144
 
 | 项 | 说明 |
 | --- | --- |
+| 连接地址 | `SHELL_AGENT_WS_URL` 写**中台根地址**（`ws://39.107.55.13:3007`）即可，路径自动补 `/api/dogDevice/shell/ws`；带路径的完整 URL 原样使用（反代子路径 / 手连） |
 | 执行方式 | `/bin/sh -lc "<命令>"`，工作目录 `SHELL_AGENT_CWD` 或命令自带 `cwd` |
 | 进程组 | 子进程自成一组，取消 / 超时 `SIGKILL` **整组**（连 `ping`、`tail -f` 一起） |
 | stdin | 接 `/dev/null`（`cat` / `read` 不会挂住） |
