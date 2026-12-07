@@ -11,6 +11,10 @@
 //!   谁也画不出来；任务终态后不再发（平台侧也会清）；
 //! - **1Hz 节流 + 去重**：本体「规划更新」时会连着推好几帧，长直道上还会每帧重算，
 //!   原样转发等于每秒几十 KB 的 4G 流量换一条形状没变的线；
+//! - **保活重发**：协议里 1405 / 1407 只在「规划更新时」推送 —— 一条规划可能整段
+//!   都不变（全局规划只在「新目标 / 路径失效」时重算），而平台 60 s 没更新就当过期
+//!   （`server/src/device/body_path.rs::STALE_MS`）。不补发的话，地图上那条线会在
+//!   任务跑到一半时**凭空消失**（2026-12 现场「1405 轨迹有时候会丢」）；
 //! - **降采样**：全局路径能到上千个点，单帧压到 [`MAX_POINTS`] 以内（等间隔抽样，
 //!   末点必留），画出来看不出差别。
 //!
@@ -23,6 +27,14 @@ use serde_json::json;
 
 /// 同一条路径两次上报的最小间隔（毫秒）
 const PATH_MIN_INTERVAL_MS: i64 = 1000;
+/// 形状没变也要这么久重发一次（毫秒）
+///
+/// **比平台侧的 60 s 短一大截**（`server/src/device/body_path.rs::STALE_MS`）：
+/// 1405 / 1407 是「规划更新时」推送的事件，不是 1Hz 流；一条规划整段不变时
+/// （长直道 / 停着等作业 / 暂停）平台收不到任何新帧，就会把这条线当作过期数据不再
+/// 返回。这里定期补发一次，让平台那边 `at` 跟着刷新，直到任务终态
+/// （`已暂停` 也照发：暂停后还要继续跑）。
+const PATH_KEEPALIVE_MS: i64 = 20_000;
 /// 单帧最多带多少个路径点（超出按等间隔抽样）
 const MAX_POINTS: usize = 600;
 /// 位姿上报的最小间隔（毫秒）：心跳默认 10s 一次，地图上的狗会一跳一跳
@@ -59,11 +71,25 @@ struct Sent {
     sig: u64,
 }
 
+/// 最新解析到的一条路径（可能**还没发出去**）
+///
+/// 节流窗口里到达的帧以前是直接丢掉的 —— 如果那恰好是本体这一段的最后一条规划
+/// （到点停住 / 脱困结束），平台上就永远停在上一条形状。现在留一份最新值，由
+/// [`BodyPathReporter::tick`] 在窗口过了以后补发。
+#[derive(Debug, Clone)]
+struct Latest {
+    frame: String,
+    points: Vec<[f64; 2]>,
+    sig: u64,
+}
+
 /// 路径 / 位姿上报的节流与去重状态（每个客户端进程一份）
 #[derive(Debug, Default)]
 pub(crate) struct BodyPathReporter {
     /// 两条路径各自的「上次发送」
     last_path: [Option<Sent>; 2],
+    /// 两条路径各自的最新一条（未发送 / 已发送都留着，保活时重发）
+    latest: [Option<Latest>; 2],
     last_pose: Option<Sent>,
     /// 上一次上报的任务号：换了任务就清节流痕迹，新任务的第一帧必须发出去
     task_code: Option<String>,
@@ -91,25 +117,55 @@ impl BodyPathReporter {
         }
         let frame = frame_of(data);
         let sig = signature(&frame, &points);
-        let slot = kind.slot();
-        if let Some(last) = self.last_path[slot] {
-            // 形状没变就不发：`poses[]` 每帧重算，内容其实一模一样
-            if last.sig == sig {
-                return None;
-            }
-            if now - last.at_ms < PATH_MIN_INTERVAL_MS {
-                return None;
-            }
-        }
-        self.last_path[slot] = Some(Sent { at_ms: now, sig });
+        self.latest[kind.slot()] = Some(Latest { frame, points, sig });
+        self.due(kind, now, task)
+    }
 
-        Some(json!({
-            "taskCode": task.task_code,
-            "navTaskId": task.nav_task_id,
-            "kind": kind.as_str(),
-            "frame": frame,
-            "points": points,
-        }))
+    /// 定时节拍（1Hz，与 [`PATH_MIN_INTERVAL_MS`] 同量级）：把节流窗口里被压住的
+    /// 最新一条补发出去，把形状没变但已到保活周期的那条重发一次。
+    ///
+    /// 没有任务上下文就什么都不发（同 [`Self::on_path`] 第一条约束），并顺手把痕迹清掉：
+    /// **下一次下发的可能是同一条任务**（从断点继续 / 人工重新下发 / 异常自动重派），
+    /// `taskCode` 不变，`switch_task` 那道「换任务才清」的判断不会触发 —— 不清的话
+    /// 新一轮的第一帧会被「形状没变」压掉，而平台刚按任务终态清过缓存，地图上就一直
+    /// 是空的（直到路径形状变了或保活到点）。“任务结束 → 平台清缓存”必须与这里的
+    /// 痕迹同一个节拍收敛。
+    pub(crate) fn tick(&mut self, now: i64, task: Option<&ActiveTask>) -> Vec<Value> {
+        let Some(task) = task.filter(|task| !task.task_code.is_empty()) else {
+            self.reset();
+            return Vec::new();
+        };
+        self.switch_task(&task.task_code);
+        [PathKind::Global, PathKind::Local]
+            .into_iter()
+            .filter_map(|kind| self.due(kind, now, task))
+            .collect()
+    }
+
+    /// 这一条路径**现在**该不该发：形状变了且过了节流窗口 / 形状没变但到了保活周期。
+    fn due(&mut self, kind: PathKind, now: i64, task: &ActiveTask) -> Option<Value> {
+        let slot = kind.slot();
+        let (sig, payload) = {
+            let latest = self.latest[slot].as_ref()?;
+            let last = self.last_path[slot];
+            // 形状没变就不发：`poses[]` 每帧重算，内容其实一模一样
+            let unchanged = last.is_some_and(|sent| sent.sig == latest.sig);
+            let keepalive = last.is_some_and(|sent| now - sent.at_ms >= PATH_KEEPALIVE_MS);
+            if unchanged && !keepalive {
+                return None;
+            }
+            if let Some(sent) = last
+                && now - sent.at_ms < PATH_MIN_INTERVAL_MS
+            {
+                return None;
+            }
+            (
+                latest.sig,
+                payload_of(task, kind, &latest.frame, &latest.points),
+            )
+        };
+        self.last_path[slot] = Some(Sent { at_ms: now, sig });
+        Some(payload)
     }
 
     /// 1401 实时位姿 → `body_pose` 载荷；`None` = 这一帧不用发。
@@ -151,8 +207,28 @@ impl BodyPathReporter {
         }
         self.task_code = Some(task_code.to_string());
         self.last_path = [None, None];
+        self.latest = [None, None];
         self.last_pose = None;
     }
+
+    /// 彻底忘掉上一轮的节流 / 去重痕迹（任务上下文消失时用，见 [`Self::tick`]）
+    fn reset(&mut self) {
+        self.task_code = None;
+        self.last_path = [None, None];
+        self.latest = [None, None];
+        self.last_pose = None;
+    }
+}
+
+/// 一条路径 → 平台 `path` 消息的载荷（发帧与保活重发共用同一份口径）
+fn payload_of(task: &ActiveTask, kind: PathKind, frame: &str, points: &[[f64; 2]]) -> Value {
+    json!({
+        "taskCode": task.task_code,
+        "navTaskId": task.nav_task_id,
+        "kind": kind.as_str(),
+        "frame": frame,
+        "points": points,
+    })
 }
 
 /// `data.poses[]` → `[[x, y], …]`（地图米）。
@@ -303,6 +379,126 @@ mod tests {
             reporter
                 .on_path(PathKind::Global, &moved, 2_200, Some(&active))
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn an_unchanged_plan_is_kept_alive_so_the_platform_does_not_expire_it() {
+        // 1405 / 1407 只在「规划更新时」推送：一条规划整段不变时平台 60 s 收不到更新
+        // 就会把线丢掉（`server/src/device/body_path.rs::STALE_MS`）。
+        let mut reporter = BodyPathReporter::default();
+        let active = task("TK-1");
+        let frame = global_frame(&[(1.0, 2.0), (3.0, 4.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 1_000, Some(&active))
+                .is_some()
+        );
+        // 后面每一帧形状都一样（`poses[]` 每帧重算）：不重复发
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 2_000, Some(&active))
+                .is_none()
+        );
+        // 还没到保活周期：节拍什么都不发
+        assert!(reporter.tick(PATH_KEEPALIVE_MS, Some(&active)).is_empty());
+        // 到了保活周期：形状没变也要重发，平台那边的 `at` 才会往前挪
+        let payload = reporter.tick(PATH_KEEPALIVE_MS + 1_000, Some(&active));
+        assert_eq!(payload.len(), 1, "要重发一条: {payload:?}");
+        assert_eq!(payload[0]["kind"], "global");
+        assert_eq!(payload[0]["points"], json!([[1.0, 2.0], [3.0, 4.0]]));
+        // 刚发过，下一拍不再发
+        assert!(
+            reporter
+                .tick(PATH_KEEPALIVE_MS + 2_000, Some(&active))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn the_latest_frame_is_not_lost_when_it_lands_inside_the_throttle_window() {
+        let mut reporter = BodyPathReporter::default();
+        let active = task("TK-1");
+        let first = global_frame(&[(0.0, 0.0), (5.0, 0.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &first, 1_000, Some(&active))
+                .is_some()
+        );
+        // 1 s 内到达的最后一条规划（之后本体不再推了，比如刚停住）：当场不发……
+        let last = global_frame(&[(0.0, 0.0), (5.0, 0.0), (5.0, 2.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &last, 1_400, Some(&active))
+                .is_none()
+        );
+        // ……但节流窗口一过就补发，平台上不会永远停在上一条形状
+        assert!(
+            reporter.tick(1_900, Some(&active)).is_empty(),
+            "还没过节流窗口"
+        );
+        let payload = reporter.tick(2_000, Some(&active));
+        assert_eq!(payload.len(), 1, "要补发最新一条: {payload:?}");
+        assert_eq!(
+            payload[0]["points"],
+            json!([[0.0, 0.0], [5.0, 0.0], [5.0, 2.0]])
+        );
+    }
+
+    #[test]
+    fn a_new_task_never_reuses_the_previous_pending_path() {
+        let mut reporter = BodyPathReporter::default();
+        let first = task("TK-1");
+        let second = task("TK-2");
+        let frame = global_frame(&[(1.0, 2.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 1_000, Some(&first))
+                .is_some()
+        );
+        // 换任务后节拍即使到了也不许把上一轮的路径挂到新任务上
+        assert!(reporter.tick(2_000, Some(&second)).is_empty());
+        assert!(
+            reporter
+                .tick(PATH_KEEPALIVE_MS * 4, Some(&second))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn nothing_is_kept_alive_without_an_active_task() {
+        let mut reporter = BodyPathReporter::default();
+        let active = task("TK-1");
+        let frame = global_frame(&[(1.0, 2.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 1_000, Some(&active))
+                .is_some()
+        );
+        assert!(reporter.tick(PATH_KEEPALIVE_MS * 4, None).is_empty());
+    }
+
+    #[test]
+    fn the_same_task_redispatched_reports_its_path_again() {
+        // 任务终态（完成 / 异常 / 取消）时平台会清缓存；客户端这边的节流痕迹也要跟着清，
+        // 否则「从断点继续 / 人工重新下发」同一条任务（`taskCode` 不变、规划形状也一样）
+        // 的第一帧会被「形状没变」压掉，地图上一直是空的。
+        let mut reporter = BodyPathReporter::default();
+        let active = task("TK-1");
+        let frame = global_frame(&[(1.0, 2.0), (3.0, 4.0)]);
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 1_000, Some(&active))
+                .is_some()
+        );
+        // 任务结束：上下文没了，下一次节拍把痕迹清掉
+        assert!(reporter.tick(2_000, None).is_empty());
+        // 同一条任务重新下发：即使路径形状一模一样也要重新上报
+        assert!(
+            reporter
+                .on_path(PathKind::Global, &frame, 3_000, Some(&active))
+                .is_some(),
+            "重新下发必须重新报一次，否则平台刚清过的缓存一直是空的"
         );
     }
 

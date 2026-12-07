@@ -39,8 +39,8 @@
 
 | 位置 | 做了什么 |
 | --- | --- |
-| `client/src/task/body_path.rs` | 解析 `poses[]`、**1Hz 节流 + 形状去重**、降采样到 600 点；换任务时清节流痕迹 |
-| `client/src/task/pump.rs` | `T_GLOBAL_PATH` / `T_LOCAL_PATH` → `path` 消息；`T_CURRENT_POSE` → `body_pose`（1Hz） |
+| `client/src/task/body_path.rs` | 解析 `poses[]`、**1Hz 节流 + 形状去重 + 20 s 保活重发**、降采样到 600 点；换任务时清节流痕迹 |
+| `client/src/task/pump.rs` | `T_GLOBAL_PATH` / `T_LOCAL_PATH` → `path` 消息；`T_CURRENT_POSE` → `body_pose`（1Hz）；1 s 节拍把待发 / 需保活的那条补发（`keepalive_paths`） |
 | `server/src/device/body_path.rs` | 进程内缓存（按设备、按 `taskCode`）；60 s 没更新就不返回；10 min 没动过自动回收 |
 | `server/src/device/gateway/mod.rs` | `path` / `body_pose` 两条消息的路由（**不落库**）；设备断连时清缓存 |
 | `server/src/device/gateway/tasks.rs` | 任务终态（完成 / 异常 / 取消）清缓存（`已暂停` **不清**，暂停后还要继续跑） |
@@ -61,6 +61,21 @@
 4. **只有任务执行期间才上报**：客户端没有业务任务上下文就不发（平台认不出归属），
    任务终态 / 设备离线平台侧立刻清。老客户端不发这两条消息 → 接口返回空数组，
    页面退回「计划航点直连」，**不是 404 / 500**。
+5. **形状没变也要保活重发**（2026-12-04 现场「1405 轨迹有时候会丢」）：协议 §2.2.2.4
+   的 1405 / 1407 是**「规划更新时」推送**，不是 1Hz 流——全局规划只在「新目标 /
+   路径失效」时重算，长直道、到点停留（AI / 拍照 / 录像）、暂停期间可能几十秒甚至
+   整段都不变；局部规划在狗停住时也常是同一串点。而平台侧按 `STALE_MS`（60 s）
+   判过期，超过就不再返回，地图上那条线会在任务跑到一半时**凭空消失**。所以客户端
+   1 s 节拍（`Pump::run` 的 `PATH_TICK`）调 `BodyPathReporter::tick`：
+   - 形状没变、距上次发送满 `PATH_KEEPALIVE_MS`（20 s）→ 重发最后一条（平台的 `at`
+     跟着刷新，页面不会再把「有效」误当成「过期」）；
+   - 节流窗口（1 s）里到达的**最新一帧不再直接丢**，先记着，窗口一过由节拍补发
+     —— 否则那恰好是这一段最后一条规划时（刚到点 / 脱困结束 / 暂停），平台永远停在
+     上一条形状；
+   - 没有任务上下文不发；换任务清掉待发值（不能把上一轮的路径挂到新任务上）。
+   - **任务上下文消失时把节流痕迹一起清掉**：平台在任务终态时清缓存，而「从断点继续 /
+     人工重新下发 / 异常自动重派」的同一条任务 `taskCode` 不变、规划形状也可能一模一样，
+     不清的话新一轮的第一帧会被「形状没变」压掉，地图上一直是空的。
 
 ## 4. 现场怎么确认固件到底推不推
 
@@ -83,10 +98,13 @@ grep -c '"type":1405' /tmp/frames.jsonl
 ## 5. 回归
 
 ```bash
-cd business/client && cargo test body_path          # 解析 / 节流 / 去重 / 降采样 / 位姿
+cd business/client && cargo test body_path          # 解析 / 节流 / 去重 / 保活 / 降采样 / 位姿
 cd business/server && cargo test --test body_path   # 端到端：WS → 缓存 → 接口 → 清缓存
 cd business/web && npx vue-tsc --noEmit
 ```
 
+客户端保活两条用例：`an_unchanged_plan_is_kept_alive_so_the_platform_does_not_expire_it`
+（形状不变满 20 s 必重发）、`the_latest_frame_is_not_lost_when_it_lands_inside_the_throttle_window`
+（节流窗口里的最后一条由节拍补发）、`a_new_task_never_reuses_the_previous_pending_path`。
 服务端用例覆盖：全局路径 + 位姿能查到、任务号对不上返回空、任务终态清掉、设备断连清掉、
 不发路径的老客户端返回空数组。

@@ -39,16 +39,16 @@ use tokio::sync::mpsc;
 
 use crate::zhpro::protocol::*;
 use robodog_device_client::core::config::Config;
+use std::time::Duration;
 
 mod faults;
 mod map_saved;
 mod pose;
 mod robot_status;
-mod status_frame;
-mod task_status;
-
 #[cfg(test)]
 mod snapshot_record_tests;
+mod status_frame;
+mod task_status;
 #[cfg(test)]
 mod tests;
 
@@ -84,22 +84,37 @@ pub(crate) struct Pump {
     body_path: BodyPathReporter,
 }
 
+/// 规划路径的「补发 / 保活」节拍（1Hz，与客户端的节流窗口同量级）。
+///
+/// 1405 / 1407 是**事件驱动**推送（协议 §2.2.2.4：只在「规划更新时」发），一条规划
+/// 可能整段都不变；平台侧 60 s 没更新就不再返回，地图上那条线会凭空消失。
+/// 见 `task/body_path.rs::BodyPathReporter::tick`。
+const PATH_TICK: Duration = Duration::from_secs(1);
+
 impl Pump {
     /// 收帧 → 按帧类型分发。每个分支只碰自己那一类帧，没有交叉状态。
     async fn run(mut self) {
         let mut rx = self.client.subscribe();
-        while let Ok(env) = rx.recv().await {
-            match env.head.msg_type {
-                T_TASK_STATUS => self.on_task_status(&env).await,
-                T_ROBOT_STATUS => self.on_robot_status(&env).await,
-                T_MODULE_NOTIFY => self.on_module_notify(&env).await,
-                T_CURRENT_POSE => self.on_pose(&env).await,
-                T_GLOBAL_PATH | T_LOCAL_PATH => self.on_path(&env).await,
-                T_MAP_SAVED => self.on_map_saved(&env).await,
-                T_FAULT_CODE => self.on_faults(&env).await,
-                T_FAULT_STATUS => self.on_fault_status(&env).await,
-                T_CHARGE_RESULT => self.on_charge_result(&env).await,
-                _ => {}
+        let mut ticker = tokio::time::interval(PATH_TICK);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                received = rx.recv() => {
+                    let Ok(env) = received else { break };
+                    match env.head.msg_type {
+                        T_TASK_STATUS => self.on_task_status(&env).await,
+                        T_ROBOT_STATUS => self.on_robot_status(&env).await,
+                        T_MODULE_NOTIFY => self.on_module_notify(&env).await,
+                        T_CURRENT_POSE => self.on_pose(&env).await,
+                        T_GLOBAL_PATH | T_LOCAL_PATH => self.on_path(&env).await,
+                        T_MAP_SAVED => self.on_map_saved(&env).await,
+                        T_FAULT_CODE => self.on_faults(&env).await,
+                        T_FAULT_STATUS => self.on_fault_status(&env).await,
+                        T_CHARGE_RESULT => self.on_charge_result(&env).await,
+                        _ => {}
+                    }
+                }
+                _ = ticker.tick() => self.keepalive_paths().await,
             }
         }
     }

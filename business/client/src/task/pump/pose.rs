@@ -43,4 +43,24 @@ impl Pump {
             send(out_tx, "path", payload).await;
         }
     }
+
+    /// 1Hz 节拍：把「节流窗口里被压住的最新一条」补发出去、把「形状没变但到了
+    /// 保活周期」的再发一次。
+    ///
+    /// 为什么不能只靠 `on_path`：1405 / 1407 是**规划更新时**才推的事件
+    /// （协议 §2.2.2.4），全局规划在长直道 / 到点停留 / 暂停期间可能几十秒甚至整段
+    /// 都不重算，平台侧 60 s 收不到更新就会把那条线当过期（`device::body_path::STALE_MS`），
+    /// 现场看到的就是「跑到一半规划轨迹丢了」。
+    pub(super) async fn keepalive_paths(&mut self) {
+        let Pump {
+            out_tx,
+            active,
+            body_path,
+            ..
+        } = self;
+        let task = active.lock().await.clone();
+        for payload in body_path.tick(now_ms(), task.as_ref()) {
+            send(out_tx, "path", payload).await;
+        }
+    }
 }
