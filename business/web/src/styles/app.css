@@ -414,11 +414,8 @@
   fill: none;
 }
 
-.rt-tool.on {
-  border-color: var(--brand);
-  color: var(--brand);
-  background: var(--brand-soft);
-}
+/* `.rt-tool.on`（开关态）统一在 prototype.css 里定义，别在这儿再写一份：
+   app.css 后加载，重复定义会静默盖掉那边（历史上就是这么把「实心高亮」盖成浅底的）。 */
 
 .rt-tool.danger {
   color: var(--danger);

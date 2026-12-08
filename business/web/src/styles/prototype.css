@@ -524,18 +524,35 @@ button{cursor:pointer}
 .rt-del.blocked:hover{color:var(--muted);border-color:transparent;background:transparent}
 .rt-new{width:100%;border:1px dashed #b9d4e8;background:#f7fcff;color:var(--brand);border-radius:9px;height:34px;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:6px}
 .rt-new:hover{background:#eaf6ff}
-/* 工具条两行（绘制 / 视图 | 编辑 / 执行）：11 个按钮挤在一行会在 540px 的中间列上
-   折成 2~3 行、顺序还被折行打乱，分行后至少每组内部是有序的 */
-.rt-toolbar{display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line-2)}
-.rt-tool-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+/* 工具条：一行放得下「模式 + 图标工具 + 模拟执行 + 属性」。
+   以前是一排同权重的文字按钮，其中 4~5 个会同时变成实心蓝（模式 / 吸附 / 底图 / 标注），
+   看不出哪个是「当前状态」、哪个是「一个动作」，折行后还会前后错位。 */
+.rt-toolbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:7px 10px;border-bottom:1px solid var(--line-2)}
+.rt-toolbar .sep{flex:1;min-width:8px}
+/* 模式：分段控件。整条工具条里只有它用「白卡高亮」—— 当前在什么模式是唯一需要一眼看出的状态 */
+.rt-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:#f4f8fc}
+.rt-seg button{height:26px;padding:0 10px;border:0;background:transparent;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--text-2);display:inline-flex;align-items:center;gap:5px;transition:.15s}
+.rt-seg button .ic{width:13px;height:13px}
+.rt-seg button:hover{color:var(--text)}
+.rt-seg button.on{background:var(--brand);color:#fff;box-shadow:0 1px 4px rgba(2,132,199,.28)}
+.rt-seg button.on .ic{color:#fff}
 .rt-tool{height:29px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text-2);font-size:11.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;transition:.15s}
 .rt-tool .ic{width:13px;height:13px}
 .rt-tool:hover{background:#f5f9fd;border-color:#cbd5e1}
-.rt-tool.on{background:var(--brand);border-color:var(--brand);color:#fff}
-.rt-tool.on .ic{color:#fff}
 .rt-tool.danger:hover{color:#dc2626;border-color:#fecaca;background:#fef2f2}
+/* 开关型按钮的「开」= 浅底 + 蓝字；整条工具条上唯一用实心的是分段控件里的当前模式 */
+.rt-tool.on{background:var(--brand-soft);border-color:#cfe4f5;color:var(--brand)}
+.rt-tool.on .ic{color:var(--brand)}
+/* 图标工具：28px 方块 + 自绘悬停气泡（原生 title 要悬停 1 秒才出，操作员等不到） */
+.rt-tool.rt-ico{position:relative;width:28px;height:28px;padding:0;justify-content:center}
+.rt-tool.rt-ico .ic{width:14px;height:14px}
+.rt-tool.rt-ico::after{content:attr(data-tip);position:absolute;top:calc(100% + 7px);left:50%;transform:translateX(-50%);padding:4px 8px;border-radius:6px;background:#0f172a;color:#fff;font-size:10.5px;font-weight:500;line-height:1.25;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .1s ease .18s;z-index:30}
+.rt-tool.rt-ico:hover::after,.rt-tool.rt-ico:focus-visible::after{opacity:1}
+.rt-tool.rt-ico:disabled::after{content:none}
+.rt-toolbar>.rt-ico:last-child::after{left:auto;right:0;transform:none}
+/* 标注点位数：压在图标右上角的小角标，比「标注 3」四个字省一大截宽度 */
+.rt-badge{position:absolute;top:-5px;right:-5px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:#0284c7;color:#fff;font-size:9px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px #fff}
 .rt-tool-sep{width:1px;height:20px;background:var(--line);margin:0 3px}
-.rt-toolbar .sep{flex:1;min-width:8px}
 .rt-canvas{position:relative;background:#f7fafc;overflow:hidden}
 .rt-canvas > svg{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair}
 .rt-canvas > svg.select-mode{cursor:default}
