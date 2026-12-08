@@ -2741,97 +2741,106 @@ onBeforeUnmount(() => {
               </button>
             </div>
 
-            <div class="rt-tool-sep" />
+            <div class="rt-tool-group">
+              <div class="rt-tool-sep" />
 
-            <button class="rt-tool rt-ico" data-tip="撤销上一步" aria-label="撤销" @click="undo">
-              <AppIcon name="undo" />
-            </button>
-            <button
-              class="rt-tool rt-ico"
-              :class="{ on: snap }"
-              :data-tip="snap ? '道路吸附：开（点击关闭）' : '道路吸附：关（点击开启）'"
-              aria-label="道路吸附"
-              @click="snap = !snap"
-            >
-              <AppIcon name="magnet" />
-            </button>
-            <button
-              v-if="hasRaster"
-              class="rt-tool rt-ico"
-              :class="{ on: rasterVisible }"
-              :disabled="!raster"
-              data-tip="真实地图（ROS 栅格底图）"
-              aria-label="真实地图"
-              @click="rasterVisible = !rasterVisible"
-            >
-              <AppIcon name="layers" />
-            </button>
-            <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他）。
-                 按钮不藏在「真实地图」开关后面：标了点的图一进来就能看到有 N 个标注，
-                 点一下同时把底图打开（标注是画在底图上的，光有点没有图没意义）。 -->
-            <button
-              v-if="raster && mapMarkers.length"
-              class="rt-tool rt-ico"
-              :class="{ on: rasterVisible && markersVisible }"
-              :data-tip="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）：点击显示 / 隐藏，会同时打开真实地图`"
-              aria-label="中台标注点位"
-              @click="toggleMarkers"
-            >
-              <AppIcon name="pin" />
-              <span class="rt-badge">{{ mapMarkers.length }}</span>
-            </button>
+              <button class="rt-tool rt-ico" data-tip="撤销上一步" aria-label="撤销" @click="undo">
+                <AppIcon name="undo" />
+              </button>
+              <button
+                class="rt-tool rt-ico"
+                :class="{ on: snap }"
+                :data-tip="snap ? '道路吸附：开（点击关闭）' : '道路吸附：关（点击开启）'"
+                aria-label="道路吸附"
+                @click="snap = !snap"
+              >
+                <AppIcon name="magnet" />
+              </button>
+              <button
+                v-if="hasRaster"
+                class="rt-tool rt-ico"
+                :class="{ on: rasterVisible }"
+                :disabled="!raster"
+                data-tip="真实地图（ROS 栅格底图）"
+                aria-label="真实地图"
+                @click="rasterVisible = !rasterVisible"
+              >
+                <AppIcon name="layers" />
+              </button>
+              <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+                   按钮不藏在「真实地图」开关后面：标了点的图一进来就能看到有 N 个标注，
+                   点一下同时把底图打开（标注是画在底图上的，光有点没有图没意义）。 -->
+              <button
+                v-if="raster && mapMarkers.length"
+                class="rt-tool rt-ico"
+                :class="{ on: rasterVisible && markersVisible }"
+                :data-tip="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）：点击显示 / 隐藏，会同时打开真实地图`"
+                aria-label="中台标注点位"
+                @click="toggleMarkers"
+              >
+                <AppIcon name="pin" />
+                <span class="rt-badge">{{ mapMarkers.length }}</span>
+              </button>
 
-            <div class="rt-tool-sep" />
+              <div class="rt-tool-sep" />
 
-            <button
-              class="rt-tool rt-ico"
-              data-tip="顺序优化：按最近邻重排航点（可撤销）"
-              aria-label="顺序优化"
-              @click="optimizeRoute"
-            >
-              <AppIcon name="shuffle" />
-            </button>
-            <button
-              v-if="hasManualHeading"
-              class="rt-tool rt-ico"
-              :data-tip="`全部自动朝向：把 ${manualHeadingCount} 个手动角度的航点改成朝向下一个航点（可撤销）`"
-              aria-label="全部自动朝向"
-              @click="makeAllHeadingsAuto"
-            >
-              <AppIcon name="compass" />
-            </button>
-            <button
-              class="rt-tool rt-ico"
-              :disabled="selType !== 'leg' || isReturnLeg"
-              data-tip="中间插点：在选中航段中间插入一个途经航点（原段任务留在前半段）"
-              aria-label="中间插点"
-              @click="insertPointAtSelectedLegCenter"
-            >
-              <AppIcon name="waypoint" />
-            </button>
-            <button
-              class="rt-tool rt-ico danger"
-              data-tip="删除选中航点"
-              aria-label="删除航点"
-              @click="deletePoint"
-            >
-              <AppIcon name="trash" />
-            </button>
+              <button
+                class="rt-tool rt-ico"
+                data-tip="顺序优化：按最近邻重排航点（可撤销）"
+                aria-label="顺序优化"
+                @click="optimizeRoute"
+              >
+                <AppIcon name="shuffle" />
+              </button>
+              <button
+                v-if="hasManualHeading"
+                class="rt-tool rt-ico"
+                :data-tip="`全部自动朝向：把 ${manualHeadingCount} 个手动角度的航点改成朝向下一个航点（可撤销）`"
+                aria-label="全部自动朝向"
+                @click="makeAllHeadingsAuto"
+              >
+                <AppIcon name="compass" />
+              </button>
+              <button
+                class="rt-tool rt-ico"
+                :disabled="selType !== 'leg' || isReturnLeg"
+                data-tip="中间插点：在选中航段中间插入一个途经航点（原段任务留在前半段）"
+                aria-label="中间插点"
+                @click="insertPointAtSelectedLegCenter"
+              >
+                <AppIcon name="waypoint" />
+              </button>
+              <button
+                class="rt-tool rt-ico danger"
+                data-tip="删除选中航点"
+                aria-label="删除航点"
+                @click="deletePoint"
+              >
+                <AppIcon name="trash" />
+              </button>
+            </div>
 
-            <div class="sep" />
-
-            <button class="rt-tool" :class="{ on: simActive }" @click="startSimulation">
-              <AppIcon :name="simActive ? 'pause' : 'play'" />{{ simActive ? "停止模拟" : "模拟执行" }}
-            </button>
-            <button
-              class="rt-tool rt-ico"
-              :class="{ on: !propCollapsed }"
-              :data-tip="propCollapsed ? '展开右侧属性面板' : '收起右侧属性面板，把宽度让给地图'"
-              aria-label="属性面板"
-              @click="toggleProp"
-            >
-              <AppIcon name="settings" />
-            </button>
+            <div class="rt-toolbar-end">
+              <button
+                class="rt-tool"
+                :class="{ on: simActive }"
+                :data-tip="simActive ? '停止执行模拟' : '在地图上按顺序走一遍这条路线'"
+                :aria-label="simActive ? '停止模拟' : '模拟执行'"
+                @click="startSimulation"
+              >
+                <AppIcon :name="simActive ? 'pause' : 'play'" />
+                <span class="rt-btn-label">{{ simActive ? "停止模拟" : "模拟执行" }}</span>
+              </button>
+              <button
+                class="rt-tool rt-ico"
+                :class="{ on: !propCollapsed }"
+                :data-tip="propCollapsed ? '展开右侧属性面板' : '收起右侧属性面板，把宽度让给地图'"
+                aria-label="属性面板"
+                @click="toggleProp"
+              >
+                <AppIcon name="settings" />
+              </button>
+            </div>
           </div>
 
           <div class="rt-canvas">

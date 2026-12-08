@@ -527,8 +527,11 @@ button{cursor:pointer}
 /* 工具条：一行放得下「模式 + 图标工具 + 模拟执行 + 属性」。
    以前是一排同权重的文字按钮，其中 4~5 个会同时变成实心蓝（模式 / 吸附 / 底图 / 标注），
    看不出哪个是「当前状态」、哪个是「一个动作」，折行后还会前后错位。 */
-.rt-toolbar{display:flex;align-items:center;gap:5px;flex-wrap:wrap;padding:7px 10px;border-bottom:1px solid var(--line-2)}
-.rt-toolbar .sep{flex:1;min-width:8px}
+.rt-toolbar{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;padding:7px 10px;border-bottom:1px solid var(--line-2)}
+/* 只有中间那簇图标可以折行；右侧「模拟执行 / 属性」用 flex:none 钉在右上角 ——
+   以前它们排在最后，小屏溢出时最先被挤到第二行，变成右边一个孤零零的小岛。 */
+.rt-tool-group{display:flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;flex-wrap:wrap}
+.rt-toolbar-end{display:flex;align-items:center;gap:5px;flex:none;margin-left:auto}
 /* 模式：分段控件。整条工具条里只有它用「白卡高亮」—— 当前在什么模式是唯一需要一眼看出的状态 */
 .rt-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:#f4f8fc}
 .rt-seg button{height:26px;padding:0 10px;border:0;background:transparent;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--text-2);display:inline-flex;align-items:center;gap:5px;transition:.15s}
@@ -546,12 +549,29 @@ button{cursor:pointer}
 /* 图标工具：28px 方块 + 自绘悬停气泡（原生 title 要悬停 1 秒才出，操作员等不到） */
 .rt-tool.rt-ico{position:relative;width:28px;height:28px;padding:0;justify-content:center}
 .rt-tool.rt-ico .ic{width:14px;height:14px}
-.rt-tool.rt-ico::after{content:attr(data-tip);position:absolute;top:calc(100% + 7px);left:50%;transform:translateX(-50%);padding:4px 8px;border-radius:6px;background:#0f172a;color:#fff;font-size:10.5px;font-weight:500;line-height:1.25;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .1s ease .18s;z-index:30}
-.rt-tool.rt-ico:hover::after,.rt-tool.rt-ico:focus-visible::after{opacity:1}
-.rt-tool.rt-ico:disabled::after{content:none}
-.rt-toolbar>.rt-ico:last-child::after{left:auto;right:0;transform:none}
+/* 悬停气泡对工具条里所有带 data-tip 的按钮生效（含「模拟执行」在窄屏只剩图标时） */
+.rt-toolbar [data-tip]{position:relative}
+.rt-toolbar [data-tip]::after{content:attr(data-tip);position:absolute;top:calc(100% + 7px);left:50%;transform:translateX(-50%);padding:4px 8px;border-radius:6px;background:#0f172a;color:#fff;font-size:10.5px;font-weight:500;line-height:1.25;white-space:nowrap;opacity:0;pointer-events:none;transition:opacity .1s ease .18s;z-index:30}
+.rt-toolbar [data-tip]:hover::after,.rt-toolbar [data-tip]:focus-visible::after{opacity:1}
+.rt-toolbar [data-tip]:disabled::after{content:none}
+.rt-toolbar [data-tip]:last-child::after{left:auto;right:0;transform:none}
 /* 标注点位数：压在图标右上角的小角标，比「标注 3」四个字省一大截宽度 */
 .rt-badge{position:absolute;top:-5px;right:-5px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:#0284c7;color:#fff;font-size:9px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px #fff}
+/* 中间列窄到 560px 以下（1366 笔记本把左栏展开时正好 522px）：
+   模式保留文字（主操作，别藏），「模拟执行」只留图标，图标间距 / 尺寸收一档，整条仍然是一行。
+   用容器查询而不是媒体查询：决定空间的是**中间列**的宽度，不是整个视口
+   （左栏收起 / 属性栏收起都会让中间列变宽，而视口没变）。 */
+.rt-col-main{container-type:inline-size}
+@container (max-width:560px){
+  .rt-toolbar{padding:6px 8px;gap:5px}
+  .rt-tool-group{gap:4px}
+  .rt-tool.rt-ico{width:26px;height:26px}
+  .rt-toolbar-end .rt-tool{width:28px;height:28px;padding:0;justify-content:center}
+  .rt-toolbar-end .rt-btn-label{display:none}
+  /* 底栏同理：这块底图状态胶囊和工具条里的「真实地图」开关是同一个信息，窄了就让它让位给提示文案 */
+  .rt-canvas-foot{padding:6px 8px;gap:8px}
+  .rt-canvas-foot .cf-state{display:none}
+}
 .rt-tool-sep{width:1px;height:20px;background:var(--line);margin:0 3px}
 .rt-canvas{position:relative;background:#f7fafc;overflow:hidden}
 .rt-canvas > svg{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair}
