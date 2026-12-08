@@ -650,17 +650,18 @@ async function openDetail(task: Task) {
 }
 
 /** 拉取详情（任务行 + 事件流 + 录像 + 照片）；任务已被删除时关掉弹窗 */
-async function refreshDetail(taskId: number) {
+async function refreshDetail(taskId: number, silent = false) {
+  const options = silent ? { silent: true } : undefined;
   const [events, recordings, photos] = await Promise.all([
-    taskApi.events(taskId).catch(() => {
+    taskApi.events(taskId, options).catch(() => {
       // 事件流取不到不影响详情主体（例如旧任务没有事件记录）
       detailEvents.value = [];
     }),
-    recordingApi.list(taskId).catch(() => {
+    recordingApi.list(taskId, options).catch(() => {
       // 旧任务没有录像 / 服务端还没升级：当作没有，不打扰操作员
       detailRecordings.value = [];
     }),
-    photoApi.list(taskId).catch(() => {
+    photoApi.list(taskId, options).catch(() => {
       // 同上：没有照片 / 服务端还没升级都当作没有
       detailPhotos.value = [];
     })
@@ -1230,10 +1231,13 @@ async function refreshLive() {
   if (document.hidden || taskDialog.value || liveRefreshing.value) return;
   liveRefreshing.value = true;
   try {
+    // 5s 一轮的后台轮询：失败静默（页面自己有 `liveError` 留痕），
+    // 否则断网时 3 个并发请求每轮弹 3 条、一分钟刷几十个 toast
+    const silent = { silent: true };
     const [taskList, statsData, deviceList] = await Promise.all([
-      taskApi.list(),
-      taskApi.stats(),
-      deviceApi.list()
+      taskApi.list(undefined, silent),
+      taskApi.stats(silent),
+      deviceApi.list(undefined, silent)
     ]);
     tasks.value = taskList;
     stats.value = statsData;
@@ -1256,7 +1260,7 @@ async function refreshLive() {
         return;
       }
       detailTask.value = fresh;
-      await refreshDetail(fresh.id);
+      await refreshDetail(fresh.id, true);
     }
   } catch (error) {
     // 不弹窗刷屏，但要在页面上留痕：空列表 + 没有提示会被误判成「这里没有计划」
@@ -1286,7 +1290,7 @@ async function refreshPath() {
     return;
   }
   try {
-    livePath.value = await deviceApi.bodyPath(device.id, task.taskCode);
+    livePath.value = await deviceApi.bodyPath(device.id, task.taskCode, { silent: true });
   } catch {
     // 路径是页面上的「锦上添花」：拉不到就当没有，不要弹窗打断监控
     livePath.value = null;

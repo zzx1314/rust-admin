@@ -12,7 +12,9 @@ export const useAppStore = defineStore("app", () => {
 
   async function refreshPendingAlerts() {
     try {
-      const stats = await alertApi.stats();
+      // 15s 一轮的侧边栏轮询：失败只在下次再来，不弹 toast（断网 / 重启 / 唤醒时
+      // 每轮都弹会把屏幕刷满）
+      const stats = await alertApi.stats({ silent: true });
       pendingAlerts.value = stats.pending;
     } catch {
       pendingAlerts.value = 0;

@@ -1,4 +1,5 @@
 import { del, download, get, getBlob, post, put, upload } from "./http";
+import type { RequestOptions } from "./http";
 import type {
   AccountOption,
   Alert,
@@ -59,11 +60,12 @@ export const parkApi = {
 };
 
 export const mapApi = {
-  list: (params?: object) => get<MapVersion[]>("/map-versions", params),
+  list: (params?: object, options?: RequestOptions) =>
+    get<MapVersion[]>("/map-versions", params, options),
   byPark: (parkId: number) => get<MapVersion[]>(`/parks/${parkId}/maps`),
   get: (id: string) => get<MapVersion>(`/map-versions/${encodeURIComponent(id)}`),
-  raster: (id: string) =>
-    get<MapRaster>(`/map-versions/${encodeURIComponent(id)}/raster`),
+  raster: (id: string, options?: RequestOptions) =>
+    get<MapRaster>(`/map-versions/${encodeURIComponent(id)}/raster`, undefined, options),
   /** 中台「标注」点位（只读透传，不落业务库） */
   markers: (id: string) =>
     get<MapMarker[]>(`/map-versions/${encodeURIComponent(id)}/markers`),
@@ -92,14 +94,15 @@ export const zoneApi = {
 };
 
 export const deviceApi = {
-  list: (params?: object) => get<Device[]>("/devices", params),
-  stats: () =>
+  list: (params?: object, options?: RequestOptions) =>
+    get<Device[]>("/devices", params, options),
+  stats: (options?: RequestOptions) =>
     get<{
       total: number;
       online: number;
       unbound: number;
       counts: Record<string, number>;
-    }>("/devices/stats"),
+    }>("/devices/stats", undefined, options),
   get: (id: number) => get<Device>(`/devices/${id}`),
   /**
    * 本体自己规划的路径（`1405` 局部 / `1407` 全局）+ 执行期位姿。
@@ -107,8 +110,8 @@ export const deviceApi = {
    * `taskCode` 必须传当前任务：后端按任务号认领，对不上就返回空
    * （避免把上一轮巡检的路径画在新任务的地图上）。
    */
-  bodyPath: (id: number, taskCode?: string) =>
-    get<BodyPath>(`/devices/${id}/path`, taskCode ? { taskCode } : undefined),
+  bodyPath: (id: number, taskCode?: string, options?: RequestOptions) =>
+    get<BodyPath>(`/devices/${id}/path`, taskCode ? { taskCode } : undefined, options),
   create: (data: object) => post<Device>("/devices", data),
   update: (id: number, data: object) => put<Device>(`/devices/${id}`, data),
   remove: (id: number) => del<boolean>(`/devices/${id}`),
@@ -147,7 +150,7 @@ export const deviceApi = {
     }>(
       `/devices/${id}/command`,
       { command: "重启算法服务", params: { force } },
-      90000
+      { timeout: 90000 }
     ),
 
   /**
@@ -194,8 +197,12 @@ export const deviceApi = {
       `/devices/${id}/teleop/release`
     ),
   /** 保活，刷新接管超时 */
-  ping: (id: number) =>
-    post<{ deviceId: string; expiresInSec: number }>(`/devices/${id}/teleop/ping`),
+  ping: (id: number, options?: RequestOptions) =>
+    post<{ deviceId: string; expiresInSec: number }>(
+      `/devices/${id}/teleop/ping`,
+      undefined,
+      options
+    ),
   teleop: (id: number, axes: TeleopAxes) =>
     post<{ deviceId: string; stopped: boolean; wsDelivered: boolean }>(
       `/devices/${id}/teleop`,
@@ -216,13 +223,16 @@ export const deviceApi = {
 };
 
 export const taskApi = {
-  list: (params?: object) => get<Task[]>("/tasks", params),
-  stats: () =>
+  list: (params?: object, options?: RequestOptions) => get<Task[]>("/tasks", params, options),
+  stats: (options?: RequestOptions) =>
     get<{ total: number; counts: Record<string, number>; doneRate: number }>(
-      "/tasks/stats"
+      "/tasks/stats",
+      undefined,
+      options
     ),
   get: (id: number) => get<Task>(`/tasks/${id}`),
-  events: (id: number) => get<TaskEvent[]>(`/tasks/${id}/events`),
+  events: (id: number, options?: RequestOptions) =>
+    get<TaskEvent[]>(`/tasks/${id}/events`, undefined, options),
   create: (data: object) => post<Task>("/tasks", data),
   update: (id: number, data: object) => put<Task>(`/tasks/${id}`, data),
   remove: (id: number) => del<boolean>(`/tasks/${id}`),
@@ -265,7 +275,8 @@ export const taskApi = {
 
 /** 巡检录像：任务详情里回看「录像采集」（航点 / 航段） */
 export const recordingApi = {
-  list: (taskId: number) => get<TaskRecording[]>(`/tasks/${taskId}/recordings`),
+  list: (taskId: number, options?: RequestOptions) =>
+    get<TaskRecording[]>(`/tasks/${taskId}/recordings`, undefined, options),
   /**
    * 换一个**只对这一条**有效、10 分钟过期的播放令牌。
    *
@@ -279,7 +290,8 @@ export const recordingApi = {
 
 /** 航点照片：任务详情里看「可见光拍照」拍到的图 */
 export const photoApi = {
-  list: (taskId: number) => get<TaskPhoto[]>(`/tasks/${taskId}/photos`),
+  list: (taskId: number, options?: RequestOptions) =>
+    get<TaskPhoto[]>(`/tasks/${taskId}/photos`, undefined, options),
   /**
    * 取照片字节（带 Bearer，所以不能直接给 `<img src>` 用）。
    * 调用方拿到 Blob 后 `URL.createObjectURL` 显示 / 下载，用完记得 revoke。
@@ -305,9 +317,11 @@ export const alertApi = {
    * 告警表只增不减，不要再无条件全量拉取 —— 铃铛只取前几条，告警中心分页翻。
    */
   list: (params?: object) => get<Paged<Alert>>("/alerts", params),
-  stats: () =>
+  stats: (options?: RequestOptions) =>
     get<{ total: number; counts: Record<string, number>; pending: number }>(
-      "/alerts/stats"
+      "/alerts/stats",
+      undefined,
+      options
     ),
   get: (id: number) => get<Alert>(`/alerts/${id}`),
   create: (data: object) => post<Alert>("/alerts", data),
@@ -337,7 +351,8 @@ export const notifyApi = {
 };
 
 export const dashboardApi = {
-  summary: () => get<DashboardSummary>("/dashboard/summary")
+  summary: (options?: RequestOptions) =>
+    get<DashboardSummary>("/dashboard/summary", undefined, options)
 };
 
 /** 责任人库：排班与工单共用的处理人 */
@@ -392,7 +407,8 @@ export const workOrderApi = {
    * 看板每列只拉最近一页，列头数字 / 顶部统计走 `stats()`。
    */
   list: (params?: object) => get<Paged<WorkOrder>>("/workorders", params),
-  stats: (params?: object) => get<WorkOrderStats>("/workorders/stats", params),
+  stats: (params?: object, options?: RequestOptions) =>
+    get<WorkOrderStats>("/workorders/stats", params, options),
   get: (id: number) => get<WorkOrderDetail>(`/workorders/${id}`),
   create: (data: object) => post<WorkOrderDetail>("/workorders", data),
   update: (id: number, data: object) => put<WorkOrderDetail>(`/workorders/${id}`, data),

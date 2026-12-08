@@ -471,7 +471,9 @@ export const backpackApi = {
   devices: () => get<{ devices: BackpackDevice[] }>("/backpack/devices"),
   start: (body: BackpackStartBody, device?: string | null) =>
     // 板端要加载模型（最多 30s）+ 启动画框（8s 确认窗口），20s 默认超时不够
-    post<BackpackActionPayload>(withDevice("/backpack/detect/start", device), body, 60000),
+    post<BackpackActionPayload>(withDevice("/backpack/detect/start", device), body, {
+      timeout: 60000
+    }),
   stop: (device?: string | null) =>
     post<BackpackActionPayload>(withDevice("/backpack/detect/stop", device)),
   config: (body: Partial<BackpackStartBody>, device?: string | null) =>

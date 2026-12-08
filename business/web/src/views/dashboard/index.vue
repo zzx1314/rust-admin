@@ -228,10 +228,17 @@ watch(selectedMap, map => {
   void loadRaster(map);
 });
 
-async function load() {
-  summary.value = await dashboardApi.summary();
+/**
+ * 拉一次驾驶舱数据。
+ *
+ * `silent`：10s 一轮的自动刷新用，失败不弹 toast（断网 / 后端重启时一轮就是两条，
+ * 驾驶舱会自己停在上一次数据上）；首次进入页面的那次仍然要给提示。
+ */
+async function load(silent = false) {
+  const options = silent ? { silent: true } : undefined;
+  summary.value = await dashboardApi.summary(options);
   try {
-    maps.value = await mapApi.list();
+    maps.value = await mapApi.list(undefined, options);
   } catch {
     // 地图列表只是态势图底图，失败时保留上一次结果，不影响驾驶舱主数据
   }
@@ -275,8 +282,9 @@ async function fullscreen() {
 }
 
 onMounted(async () => {
-  await load();
-  timer = window.setInterval(load, 10000);
+  // 首屏要给人看到加载失败，自动刷新只管默默重试
+  await load().catch(() => {});
+  timer = window.setInterval(() => void load(true).catch(() => {}), 10000);
 });
 
 onBeforeUnmount(() => window.clearInterval(timer));

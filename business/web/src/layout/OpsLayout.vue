@@ -129,14 +129,15 @@ async function toggleBell() {
 async function refreshStatus() {
   await app.refreshPendingAlerts();
   try {
-    const stats = await deviceApi.stats();
+    // 后台轮询：失败静默（见 `api/http.ts` 的 `silent`），下一轮 15s 后再来
+    const stats = await deviceApi.stats({ silent: true });
     deviceTotal.value = stats.total;
     onlineDevices.value = stats.online;
   } catch {
     /* ignore transient polling errors */
   }
   try {
-    const stats = await workOrderApi.stats();
+    const stats = await workOrderApi.stats(undefined, { silent: true });
     openWorkOrders.value = stats.open;
   } catch {
     /* ignore transient polling errors */
@@ -214,7 +215,7 @@ function desiredControlNotice(device: {
 
 async function watchControlSource() {
   try {
-    const devices = await deviceApi.list();
+    const devices = await deviceApi.list(undefined, { silent: true });
     const seen = new Set<number>();
     for (const device of devices) {
       seen.add(device.id);

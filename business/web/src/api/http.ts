@@ -90,6 +90,40 @@ function handleUnauthorized() {
   window.location.href = "/login";
 }
 
+/**
+ * 单条请求的附加选项。
+ *
+ * `silent`：失败时**不弹** `ElMessage`。给后台轮询用 —— 任务 / 设备 / 驾驶舱
+ * 都是 5~15s 一轮，断网、切 Wi-Fi、笔记本睡眠唤醒、反向代理重启时这些请求会
+ * 一起失败，以前每一条都弹一次「网络异常，请稍后重试」，一分钟能刷几十个 toast，
+ * 把真正要看的操作结果全埋了。这类请求由页面自己留痕（如任务页的 `liveError`）。
+ */
+export interface RequestOptions {
+  silent?: boolean;
+  /** 单条请求的超时（毫秒），覆盖默认 20s */
+  timeout?: number;
+}
+
+declare module "axios" {
+  interface AxiosRequestConfig {
+    silent?: boolean;
+  }
+}
+
+/** 同一句错误在这么短时间内只弹一次（一次操作并行发 3 个请求时不该弹 3 条） */
+const TOAST_DEDUPE_MS = 5000;
+const recentToasts = new Map<string, number>();
+
+function showError(message: string) {
+  const now = Date.now();
+  for (const [key, at] of recentToasts) {
+    if (now - at > TOAST_DEDUPE_MS) recentToasts.delete(key);
+  }
+  if (recentToasts.has(message)) return;
+  recentToasts.set(message, now);
+  ElMessage.error(message);
+}
+
 const service = axios.create({
   // 默认同源 /api；「现场入口」模式下由 /runtime-config.js 覆盖成云端地址
   baseURL: apiBaseUrl(),
@@ -111,7 +145,7 @@ service.interceptors.response.use(
       if (body.code === 10200) {
         return body.data;
       }
-      ElMessage.error(body.msg || "请求失败");
+      if (!response.config.silent) showError(body.msg || "请求失败");
       return Promise.reject(new Error(body.msg || "请求失败"));
     }
     return response.data;
@@ -146,13 +180,13 @@ service.interceptors.response.use(
         : "") ||
       error.message ||
       "网络异常，请稍后重试";
-    ElMessage.error(message);
+    if (!error.config?.silent) showError(message);
     return Promise.reject(error);
   }
 );
 
-export function get<T>(url: string, params?: object) {
-  return service.get<unknown, T>(url, { params });
+export function get<T>(url: string, params?: object, options?: RequestOptions) {
+  return service.get<unknown, T>(url, { params, ...options });
 }
 
 /** 下载文件（导入模板 / 导出包）：后端直接回二进制，这里触发浏览器保存 */
@@ -187,16 +221,16 @@ export function upload<T>(url: string, form: FormData, timeoutMs?: number) {
   return service.post<unknown, T>(url, form, timeoutMs ? { timeout: timeoutMs } : undefined);
 }
 
-export function post<T>(url: string, data?: object, timeoutMs?: number) {
-  // `timeoutMs` 只给少数慢接口用（如背包 AI 启动：板端加载模型 + 画框自检，
+export function post<T>(url: string, data?: object, options?: RequestOptions) {
+  // `timeout` 只给少数慢接口用（如背包 AI 启动：板端加载模型 + 画框自检，
   // 默认 20s 会被 axios 提前掐断，页面显示成「请求失败」）
-  return service.post<unknown, T>(url, data, timeoutMs ? { timeout: timeoutMs } : undefined);
+  return service.post<unknown, T>(url, data, options);
 }
 
 export function put<T>(url: string, data?: object) {
   return service.put<unknown, T>(url, data);
 }
 
-export function del<T>(url: string) {
-  return service.delete<unknown, T>(url);
+export function del<T>(url: string, options?: RequestOptions) {
+  return service.delete<unknown, T>(url, options);
 }

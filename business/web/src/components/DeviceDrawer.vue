@@ -198,7 +198,7 @@ function startKeepalive() {
   const id = props.device.id;
   keepalive = window.setInterval(() => {
     if (!holding.value) return;
-    deviceApi.ping(id).catch(() => stopKeepalive());
+    deviceApi.ping(id, { silent: true }).catch(() => stopKeepalive());
   }, 45_000);
 }
 

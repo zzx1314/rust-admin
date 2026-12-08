@@ -137,7 +137,12 @@ async function load() {
  */
 async function refreshLive() {
   try {
-    const [deviceList, statsData] = await Promise.all([deviceApi.list(), deviceApi.stats()]);
+    // 10s 一轮的自动刷新：失败静默，别拿 toast 刷屏（断网时一轮就是 2 条）
+    const silent = { silent: true };
+    const [deviceList, statsData] = await Promise.all([
+      deviceApi.list(undefined, silent),
+      deviceApi.stats(silent)
+    ]);
     devices.value = deviceList;
     stats.value = statsData;
     // 抽屉开着时换成新对象，抽屉里的电量 / 信号跟着走
