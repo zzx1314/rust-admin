@@ -24,7 +24,9 @@ impl Pump {
         };
         {
             let mut guard = self.state.lock().await;
-            guard.loc_status = frame.loc_status;
+            // 定位状态走 `set_loc_status`：离开「就绪」会把手上那帧 1401 位姿一起作废
+            // （「返回起点」不能用载图 / 重定位期间推的 (0,0) 旧值，见 `state.rs::apply_pose`）
+            guard.set_loc_status(frame.loc_status);
             guard.loc_fresh = frame.loc_fresh;
         }
         // 同一 boot_id 内按 snapshot_seq 丢弃重复帧，revision 变化才意味着任务内容变化

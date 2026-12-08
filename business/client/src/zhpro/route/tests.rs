@@ -1624,12 +1624,17 @@ async fn navigation_return_trip_targets_the_departure_pose() {
 
     // 起步位姿：狗停在 (7.5, -2.5)，朝 45°（与路线 P1「A」在 0,0 差很远）
     let state = robot_state();
-    state.lock().await.apply_pose(&json!({
-        "pose": {
-            "position": { "x": 7.5, "y": -2.5, "z": 0.0 },
-            "orientation": { "x": 0.0, "y": 0.0, "z": 0.38268343, "w": 0.92387953 }
-        }
-    }));
+    {
+        let mut guard = state.lock().await;
+        // `1401` 只在定位就绪（`loc_status == 100`）时记账（载图 / 重定位期间的是 (0,0) 旧值）
+        guard.on_status_snapshot(true, "boot-1", 100, None);
+        guard.apply_pose(&json!({
+            "pose": {
+                "position": { "x": 7.5, "y": -2.5, "z": 0.0 },
+                "orientation": { "x": 0.0, "y": 0.0, "z": 0.38268343, "w": 0.92387953 }
+            }
+        }));
+    }
     runner.set_state(state).await;
 
     let mut p = plan("往返");

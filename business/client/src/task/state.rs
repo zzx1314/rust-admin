@@ -416,6 +416,10 @@ impl RobotState {
         if !boot_id.trim().is_empty() {
             self.body_boot_id = Some(boot_id.to_string());
         }
+        // 定位状态一并记账（离开就绪就作废位姿，见 [`Self::set_loc_status`]）。
+        // 5009 帧都会先经 `set_loc_status`，这里再兜一次：只走快照、不走 pump
+        // 的路径（回归用例 / 以后的调用方）也要有同一条口径。
+        self.set_loc_status(loc_status);
         self.seed_active_map(boot_id, loc_status)
     }
 
@@ -1043,6 +1047,12 @@ impl RobotState {
     ///
     /// 除了心跳要用的 `position` 字符串，还留一份**带偏航的完整位姿**给「返回起点」用
     /// （见 [`Self::standstill_pose`]）。
+    ///
+    /// ⚠️ **只在定位就绪（`loc_status == 100`）时记账**：载图 / 重定位期间
+    /// （`0/1/120/121/122`）本体推的 `1401` 还是 odom 系 / 上一张图的旧值，
+    /// 2026-12-08 17:53 现场就是拿这种帧（`x=0.00 y=0.00 yaw=-43°`，地图原点）
+    /// 当成了起步位姿，任务跑完「返回起点」直接往地图原点开（狗真正起步的位置在
+    /// P1 附近）。心跳用的 `position` 照旧更新——那只是展示。
     pub(crate) fn apply_pose(&mut self, data: &Value) {
         let Some(pose) = data.get("pose") else {
             return;
@@ -1060,12 +1070,29 @@ impl RobotState {
             .and_then(quaternion_of)
             .map(|q| q.yaw());
         self.position = format!("{:.2}, {:.2}", x.unwrap_or(0.0), y.unwrap_or(0.0));
+        if !crate::zhpro::mapping::loc_status_ready(self.loc_status) {
+            // 定位没就绪：这帧不可信，**连旧的也一起作废**（图可能正在换，
+            // 旧位姿属于上一段定位上下文）
+            self.forget_pose();
+            return;
+        }
         // 三个分量都齐才算一帧可用位姿：四元数全零（`Pose::unspecified` 那种写法）
         // 在协议里表示「还没有位姿」，拿它当目标点只会把狗开去地图原点。
         if let (Some(x), Some(y), Some(yaw)) = (x, y, yaw) {
             self.last_pose = Some(Pose::new(x, y, yaw));
             self.pose_at = Some(Instant::now());
         }
+    }
+
+    /// 记下 5009 的定位状态。
+    ///
+    /// **离开「就绪」就作废手上那帧位姿**：那时候本体正在载图 / 重定位，之前的
+    /// 坐标不再属于现在这份定位上下文（见 [`Self::apply_pose`]）。
+    pub(crate) fn set_loc_status(&mut self, status: i64) {
+        if status != self.loc_status && !crate::zhpro::mapping::loc_status_ready(status) {
+            self.forget_pose();
+        }
+        self.loc_status = status;
     }
 
     /// 本体**此刻站着**的位姿（地图系）：最近一帧 `1401`，且**之后它没再动过**。
@@ -1081,6 +1108,14 @@ impl RobotState {
     pub(crate) fn standstill_pose(&self) -> Option<(Pose, Duration)> {
         let pose = self.last_pose?;
         let at = self.pose_at?;
+        // 地图原点不是「起步点」：巡检 `end_task=1` 踩过「位姿成原点、返航跑回原点」，
+        // 导航模式的 1401 也会在载图 / 重定位刚结束时报 `(0,0)`（2026-12-08 17:53
+        // 现场：狗实际停在 P1 附近，记下来的却是 `x=0.00 y=0.00`，任务结束就往地图
+        // 原点开）。宁可退回路线 P1，也不拿原点当目标。
+        const ORIGIN_EPS: f64 = 0.05;
+        if pose.position.x.abs() < ORIGIN_EPS && pose.position.y.abs() < ORIGIN_EPS {
+            return None;
+        }
         if self.moved_at.is_some_and(|moved| moved > at) {
             return None;
         }
@@ -1783,6 +1818,7 @@ mod pose_snapshot_tests {
         let mut state = robot();
         assert!(state.standstill_pose().is_none(), "还没收到 1401");
 
+        state.on_status_snapshot(true, "boot-1", 100, None);
         state.apply_pose(&pose_frame(3.0, -4.0));
         let (pose, age) = state.standstill_pose().expect("这一帧应当可用");
         assert!((pose.position.x - 3.0).abs() < 1e-9);
@@ -1801,6 +1837,7 @@ mod pose_snapshot_tests {
     #[test]
     fn movement_after_the_pose_makes_it_unusable() {
         let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
         state.apply_pose(&pose_frame(1.0, 2.0));
         assert!(state.standstill_pose().is_some());
 
@@ -1815,6 +1852,7 @@ mod pose_snapshot_tests {
     #[test]
     fn a_zero_quaternion_pose_is_ignored() {
         let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
         state.apply_pose(&json!({
             "pose": {
                 "position": { "x": 5.0, "y": 6.0 },
@@ -1827,6 +1865,58 @@ mod pose_snapshot_tests {
         // 缺 orientation 也一样：没有可信位姿就不记
         state.apply_pose(&json!({ "pose": { "position": { "x": 1.0, "y": 1.0 } } }));
         assert!(state.standstill_pose().is_none());
+    }
+
+    /// 载图 / 重定位期间推的 `1401` 不是「起步点」：那时是 odom 系 / 上一张图的旧值。
+    ///
+    /// 2026-12-08 17:53 现场：重定位刚收敛，起步位姿被记成 `x=0.00 y=0.00 yaw=-43°`
+    /// （地图原点）；狗实际停在 P1 附近，任务跑完「返回起点」直接往地图原点开。
+    #[test]
+    fn a_pose_pushed_during_relocalization_is_not_a_departure_point() {
+        let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        state.apply_pose(&pose_frame(10.0, -139.0));
+        assert!(state.standstill_pose().is_some());
+
+        // 重新载图：旧位姿当场作废（它属于上一段定位上下文）
+        state.on_status_snapshot(true, "boot-1", 120, None);
+        assert!(
+            state.standstill_pose().is_none(),
+            "载图一开始就不能再拿旧位姿当「现在在哪」"
+        );
+
+        // 重定位中推的那帧（本体这里报的是原点 / odom 系）不能记
+        state.on_status_snapshot(true, "boot-1", 121, None);
+        state.apply_pose(&pose_frame(0.0, 0.0));
+        assert!(
+            state.standstill_pose().is_none(),
+            "定位未就绪时推的位姿不可信"
+        );
+
+        // 收敛那一刻还没有任何新帧：调用方（`departure_pose`）会等一帧，等不到退回 P1
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        assert!(state.standstill_pose().is_none(), "收敛那一刻不该凭空多一帧");
+
+        // 收敛后到达的真位姿才可用
+        state.apply_pose(&pose_frame(9.8, -139.2));
+        let (pose, _) = state.standstill_pose().expect("收敛后的真位姿应当可用");
+        assert!((pose.position.x - 9.8).abs() < 1e-9);
+        assert!((pose.position.y + 139.2).abs() < 1e-9);
+    }
+
+    /// 地图原点永远不是起步点（巡检 `end_task=1` 踩过「位姿成原点、返航跑回原点」）
+    #[test]
+    fn the_map_origin_is_never_a_departure_point() {
+        let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        state.apply_pose(&pose_frame(0.0, 0.0));
+        assert!(
+            state.standstill_pose().is_none(),
+            "(0,0) 是地图原点占位，不是可用的起步位姿"
+        );
+        // 只要离开原点就是可用位姿
+        state.apply_pose(&pose_frame(0.3, 0.0));
+        assert!(state.standstill_pose().is_some());
     }
 
     /// 算法节点重启过（5009 `boot_id` 变了）→ 旧位姿是上个节点的（可能还是别的图的），作废
@@ -1854,6 +1944,7 @@ mod pose_snapshot_tests {
     fn a_link_outage_forgets_the_pose() {
         let mut state = robot();
         state.body_status_at = Some(Instant::now());
+        state.on_status_snapshot(true, "boot-1", 100, None);
         state.apply_pose(&pose_frame(3.0, 4.0));
         assert!(state.standstill_pose().is_some());
 

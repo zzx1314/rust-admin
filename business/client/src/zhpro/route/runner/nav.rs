@@ -12,7 +12,13 @@ use crate::zhpro::client::ZhProClient;
 use crate::zhpro::protocol::*;
 use serde_json::{Value, json};
 use std::time::Duration;
+use std::time::Instant;
 use tracing::{debug, info, warn};
+
+/// 起步位姿最多等这么久（`1401` 现场约 2 Hz；刚重定位收敛时第一帧正常位姿 0~1 s 到）
+const DEPARTURE_POSE_WAIT: Duration = Duration::from_millis(1500);
+/// 等起步位姿的轮询间隔
+const DEPARTURE_POSE_POLL: Duration = Duration::from_millis(100);
 
 impl RouteRunner {
     /// 起步卡住时补一对 `5004` → `5006`：等价现场人工在平台上点「暂停 → 继续」。
@@ -298,26 +304,45 @@ impl RouteRunner {
 
     /// 起步位姿（地图系）：没有可信位姿 / 没接状态源 → `None`（退回路线 P1）。
     ///
-    /// 只读缓存快照（`1401` 推的那一帧，见 `RobotState::standstill_pose`），
-    /// **不为了等一帧空转**：派单链路每一处「等下一帧」都是 0~1 s 的白花
-    /// （见 `body::locate` 那几处），拿不到就退回 P1 了事。
+    /// 可信位姿 = 定位就绪（`loc_status == 100`）时收到的那一帧 `1401`，且之后本体
+    /// 没再动过（见 `RobotState::standstill_pose`）。
+    ///
+    /// **刚重定位收敛时可以短暂等一帧**（[`DEPARTURE_POSE_WAIT`]）：`1401` 现场约
+    /// 2 Hz，收敛后才到的第一帧正常位姿通常 0.5 s 内就到；直接拿缓存会把
+    /// 载图期间那帧 `(0,0)`（地图原点，2026-12-08 17:53 现场）当成起步点，
+    /// 任务跑完「返回起点」就往地图原点开。等不到才退回 P1（不再无限等：派单链路
+    /// 本来就在赶时间，且退回 P1 是可控的旧行为，日志会写明）。
     async fn departure_pose(&self) -> Option<Pose> {
         let state = {
             let guard = self.state.lock().await;
             guard.clone()
         }?;
-        let (pose, age) = {
-            let guard = state.lock().await;
-            guard.standstill_pose()
-        }?;
-        info!(
-            "记下起步位姿（{:.0}s 前的 1401）x={:.2} y={:.2} yaw={:.0}°：结束后「返回起点」用它",
-            age.as_secs_f64(),
-            pose.position.x,
-            pose.position.y,
-            pose.yaw().to_degrees()
-        );
-        Some(pose)
+        let deadline = Instant::now() + DEPARTURE_POSE_WAIT;
+        loop {
+            let pose = {
+                let guard = state.lock().await;
+                guard.standstill_pose()
+            };
+            if let Some((pose, age)) = pose {
+                info!(
+                    "记下起步位姿（{:.0}s 前的 1401）x={:.2} y={:.2} yaw={:.0}°：结束后「返回起点」用它",
+                    age.as_secs_f64(),
+                    pose.position.x,
+                    pose.position.y,
+                    pose.yaw().to_degrees()
+                );
+                return Some(pose);
+            }
+            if Instant::now() >= deadline {
+                warn!(
+                    "等 {}s 也没拿到可信的起步位姿（定位未收敛 / 载图期间推的 (0,0) 不算），\
+                     结束后「返回起点」退回路线 P1",
+                    DEPARTURE_POSE_WAIT.as_secs_f32()
+                );
+                return None;
+            }
+            tokio::time::sleep(DEPARTURE_POSE_POLL).await;
+        }
     }
 
     /// 返起点：再发一段单目标导航任务。

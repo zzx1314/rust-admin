@@ -1263,6 +1263,17 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 `ensure_localized()` 判「这条路线绑的图 + loc 100」，缺一项就自己 4030 重定位、不收敛再
 重试一次，不依赖人工点「重新定位」；`state.active_map` 只在定位真的成功后更新，不要按计划里
 的 `mapId` 乐观写入（否则守卫会误判「已载好」而跳过自动重定位）。
+⚠️ **导航模式的「起步位姿」只认定位就绪时收到的 `1401`**（2026-12-08 17:53 现场：`TK-1208-35`
+刚 4030 重定位完就派单，起步位姿被记成 `x=0.00 y=0.00 yaw=-43°`，狗实际停在 P1 附近；
+任务跑完「返回起点」直接往地图原点开，最后人工取消）。载图 / 重定位期间（`0/1/120/121/122`）
+本体推的 `1401` 是 odom 系 / 上一张图的旧值，所以
+`RobotState::apply_pose` **只在 `loc_status == 100` 时记账**，`set_loc_status` 一离开就绪
+就把缓存位姿作废；`standstill_pose` 另外拒绝地图原点（`|x|,|y| < 0.05 m`）；
+`RouteRunner::departure_pose` 拿不到可信位姿时最多等 `DEPARTURE_POSE_WAIT`(1.5s) 再退回
+路线 P1（日志写清是哪一种）。回归
+`state::pose_snapshot_tests::a_pose_pushed_during_relocalization_is_not_a_departure_point` /
+`the_map_origin_is_never_a_departure_point`、
+`zhpro::route::tests::navigation_return_trip_targets_the_departure_pose`。
 ⛔ **`1302 cmd=62`（切导航模式）只在真要载图重定位时发，且必须在 4030 之前**：切模式会重置已收敛的
 定位上下文。2026-12 现场「下发后 5s 内定位准确一次 → 1~2s 后位姿飘走 → 再过半分钟才重新收敛、
 狗才动」就是 `run_patrol` 在守卫之后又补了一发 cmd=62 造成的（那半分钟全是白花的全量重定位）。
