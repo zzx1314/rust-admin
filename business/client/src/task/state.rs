@@ -6,6 +6,7 @@ use crate::actions::lights::NightWindow;
 use crate::actions::lights::light_point_at;
 use crate::net::wire::HeartbeatPayload;
 use crate::task::body_map_state::ActiveMapRecord;
+use crate::zhpro::protocol::{Pose, Quaternion};
 use rand::Rng;
 use serde_json::Value;
 use std::path::PathBuf;
@@ -78,6 +79,14 @@ pub(crate) struct RobotState {
     pub(crate) battery_at: Option<Instant>,
     pub(crate) temperature: f64,
     pub(crate) position: String,
+    /// 最近一帧 `1401` 的完整位姿（地图系 x / y / yaw）
+    ///
+    /// 用途只有一个：导航模式的「返回起点」要回到本体**起步时站的那个点**
+    /// （巡检是本体自己 `capture_origin_pose` 采的，导航形态没有这一步）。
+    /// 见 [`Self::standstill_pose`]。
+    last_pose: Option<Pose>,
+    /// 上面那帧位姿收到的时刻：判「拍完之后本体有没有再动过」
+    pose_at: Option<Instant>,
     pub(crate) runtime_minutes: i64,
     pub(crate) odometer: f64,
     /// 上一次 1315 `mile_data`：判「本体在动」的基准（`None` = 还没有基准，第一帧不算动）
@@ -267,6 +276,8 @@ impl RobotState {
             battery: config.battery,
             temperature: 32.0,
             position: config.position.clone(),
+            last_pose: None,
+            pose_at: None,
             runtime_minutes: 0,
             odometer: 0.0,
             mile_last: None,
@@ -391,6 +402,16 @@ impl RobotState {
         }
         self.body_idle = idle;
         self.body_task = body_task;
+        // 算法节点重启过（`boot_id` 变了）：手上那帧位姿是上一个节点的（可能还是别的图的），
+        // 「返回起点」不能再拿它当目标点，作废。
+        if !boot_id.trim().is_empty()
+            && self
+                .body_boot_id
+                .as_deref()
+                .is_some_and(|old| old != boot_id)
+        {
+            self.forget_pose();
+        }
         // `boot_id` 是「载图留痕」能不能认的依据，空值不当真值写
         if !boot_id.trim().is_empty() {
             self.body_boot_id = Some(boot_id.to_string());
@@ -768,6 +789,14 @@ impl RobotState {
     /// `charging_pile_connect`、`mode`、`motion_status`、`speed{}`、`estop{}` 等。
     /// 电量 / 温度 / 里程 / 充电状态全部只从这里取，不做任何推断或随机漂移。
     pub(crate) fn apply_robot_status(&mut self, data: &Value) {
+        // 链路断过（超过新鲜窗口才回来）：那段时间本体可能被重启 / 被人开走了，
+        // 手上的位姿快照不再可信——「返回起点」拿它当目标点会把狗开去别的地方。
+        if self
+            .body_status_at
+            .is_some_and(|at| at.elapsed() > BODY_STATUS_FRESH)
+        {
+            self.forget_pose();
+        }
         self.body_status_at = Some(Instant::now());
 
         if let Some(battery) = data.get("battery") {
@@ -1011,6 +1040,9 @@ impl RobotState {
     }
 
     /// 处理 1401 实时位姿（bulkdata）
+    ///
+    /// 除了心跳要用的 `position` 字符串，还留一份**带偏航的完整位姿**给「返回起点」用
+    /// （见 [`Self::standstill_pose`]）。
     pub(crate) fn apply_pose(&mut self, data: &Value) {
         let Some(pose) = data.get("pose") else {
             return;
@@ -1018,14 +1050,47 @@ impl RobotState {
         let x = pose
             .get("position")
             .and_then(|p| p.get("x"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
+            .and_then(Value::as_f64);
         let y = pose
             .get("position")
             .and_then(|p| p.get("y"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0);
-        self.position = format!("{x:.2}, {y:.2}");
+            .and_then(Value::as_f64);
+        let yaw = pose
+            .get("orientation")
+            .and_then(quaternion_of)
+            .map(|q| q.yaw());
+        self.position = format!("{:.2}, {:.2}", x.unwrap_or(0.0), y.unwrap_or(0.0));
+        // 三个分量都齐才算一帧可用位姿：四元数全零（`Pose::unspecified` 那种写法）
+        // 在协议里表示「还没有位姿」，拿它当目标点只会把狗开去地图原点。
+        if let (Some(x), Some(y), Some(yaw)) = (x, y, yaw) {
+            self.last_pose = Some(Pose::new(x, y, yaw));
+            self.pose_at = Some(Instant::now());
+        }
+    }
+
+    /// 本体**此刻站着**的位姿（地图系）：最近一帧 `1401`，且**之后它没再动过**。
+    ///
+    /// 为什么判「之后没再动」而不是判「多久以前」：狗在停车位歇一小时，一小时前的位姿
+    /// 照样等于它现在站的位置；反过来，只要 `1315` 之后报过移动（[`Self::moved_at`]，
+    /// 1Hz，里程 5 cm / `speed` 0.05 m/s 就算），那帧位姿就可能已经过期了。
+    /// 拿不到就返回 `None`——调用方（导航模式「返回起点」）退回路线 P1，
+    /// **绝不**退回地图原点（巡检 `end_task=1` 踩过：位姿成原点，返航跑回原点）。
+    ///
+    /// 返回 `(位姿, 这一帧是多久以前收到的)`：后者只用于日志（现场能看出用的是
+    /// 「几秒前」还是「半小时前」的位姿）。
+    pub(crate) fn standstill_pose(&self) -> Option<(Pose, Duration)> {
+        let pose = self.last_pose?;
+        let at = self.pose_at?;
+        if self.moved_at.is_some_and(|moved| moved > at) {
+            return None;
+        }
+        Some((pose, at.elapsed()))
+    }
+
+    /// 位姿快照作废：本体重启过 / 链路断过之后，之前那一帧不再代表「现在在哪」
+    fn forget_pose(&mut self) {
+        self.last_pose = None;
+        self.pose_at = None;
     }
 
     /// 模拟模式下的状态漂移
@@ -1067,6 +1132,22 @@ impl RobotState {
             signal_source: None,
         }
     }
+}
+
+/// 1401 `pose.orientation` → 四元数；缺字段 / 非有限数 / **全零**（协议里表示
+/// 「这一帧没有位姿」）都返回 `None`，调用方据此不更新位姿快照。
+fn quaternion_of(orientation: &Value) -> Option<Quaternion> {
+    let read = |key: &str| orientation.get(key).and_then(Value::as_f64);
+    let quaternion = Quaternion {
+        x: read("x")?,
+        y: read("y")?,
+        z: read("z")?,
+        w: read("w")?,
+    };
+    let finite = [quaternion.x, quaternion.y, quaternion.z, quaternion.w]
+        .iter()
+        .all(|value| value.is_finite());
+    (finite && !quaternion.is_zero()).then_some(quaternion)
 }
 
 /// 从 1315 `battery{}` 里取出可信电量：`(展示值, 可用值)`；不可信时返回 `None`。
@@ -1658,6 +1739,127 @@ mod moved_tests {
             state.manual_drive_for().is_none(),
             "自己跑任务不该被当成被遥控过"
         );
+    }
+}
+
+/// 「返回起点」用的位姿快照：`1401` 的 x/y/四元数 → 地图系位姿。
+///
+/// 巡检的起点位姿是本体 `capture_origin_pose` 采的，导航形态（`5000 kind=2`）没有这一步，
+/// 所以客户端自己从 `1401` 记一份（见 `route::runner::nav::navigate_back_to_start`）。
+#[cfg(test)]
+mod pose_snapshot_tests {
+    use super::*;
+    use robodog_device_client::core::config::{CliArgs, EnvConfig, FileConfig};
+    use serde_json::json;
+
+    fn robot() -> RobotState {
+        let config = Config::resolve(
+            &FileConfig::default(),
+            &EnvConfig::default(),
+            &CliArgs {
+                device_id: Some("TEST-DEVICE".to_string()),
+                ..CliArgs::default()
+            },
+            None,
+        )
+        .expect("测试配置应能解析");
+        let mut state = RobotState::new(&config);
+        state.mode = "robot";
+        state
+    }
+
+    /// 45° 朝向的位姿帧（`z = sin(22.5°)` / `w = cos(22.5°)`）
+    fn pose_frame(x: f64, y: f64) -> serde_json::Value {
+        json!({
+            "pose": {
+                "position": { "x": x, "y": y, "z": 0.0 },
+                "orientation": { "x": 0.0, "y": 0.0, "z": 0.38268343, "w": 0.92387953 }
+            }
+        })
+    }
+
+    #[test]
+    fn the_last_pose_is_kept_for_return_to_start() {
+        let mut state = robot();
+        assert!(state.standstill_pose().is_none(), "还没收到 1401");
+
+        state.apply_pose(&pose_frame(3.0, -4.0));
+        let (pose, age) = state.standstill_pose().expect("这一帧应当可用");
+        assert!((pose.position.x - 3.0).abs() < 1e-9);
+        assert!((pose.position.y + 4.0).abs() < 1e-9);
+        assert!(
+            (pose.yaw() - std::f64::consts::FRAC_PI_4).abs() < 1e-6,
+            "朝向要跟着位姿走：{}",
+            pose.yaw()
+        );
+        assert!(age < Duration::from_secs(1));
+        // 心跳要用的字符串照旧
+        assert_eq!(state.position, "3.00, -4.00");
+    }
+
+    /// 拍完之后本体又动过 → 那帧位姿不再等于「现在在哪」，不能拿去返程
+    #[test]
+    fn movement_after_the_pose_makes_it_unusable() {
+        let mut state = robot();
+        state.apply_pose(&pose_frame(1.0, 2.0));
+        assert!(state.standstill_pose().is_some());
+
+        state.moved_at = Some(Instant::now() + Duration::from_millis(1));
+        assert!(
+            state.standstill_pose().is_none(),
+            "动过之后就得退回路线 P1，不能拿旧位姿当「现在在哪」"
+        );
+    }
+
+    /// 四元数全零 = 「这一帧没有位姿」（协议 §2.4.1）：拿它当目标点会把狗开去地图原点
+    #[test]
+    fn a_zero_quaternion_pose_is_ignored() {
+        let mut state = robot();
+        state.apply_pose(&json!({
+            "pose": {
+                "position": { "x": 5.0, "y": 6.0 },
+                "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0 }
+            }
+        }));
+        assert!(state.standstill_pose().is_none());
+        assert_eq!(state.position, "5.00, 6.00", "心跳里的位置照旧更新");
+
+        // 缺 orientation 也一样：没有可信位姿就不记
+        state.apply_pose(&json!({ "pose": { "position": { "x": 1.0, "y": 1.0 } } }));
+        assert!(state.standstill_pose().is_none());
+    }
+
+    /// 算法节点重启过（5009 `boot_id` 变了）→ 旧位姿是上个节点的（可能还是别的图的），作废
+    #[test]
+    fn a_body_restart_forgets_the_pose() {
+        let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        state.apply_pose(&pose_frame(3.0, 4.0));
+        assert!(state.standstill_pose().is_some());
+
+        // 同一个 boot_id：不动它
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        assert!(state.standstill_pose().is_some(), "没重启就不该作废");
+
+        // 换了 boot_id（`robot-launch restart dog_task`）：作废，退回路线 P1
+        state.on_status_snapshot(true, "boot-2", 0, None);
+        assert!(
+            state.standstill_pose().is_none(),
+            "重启过就不能拿旧位姿当「现在在哪」"
+        );
+    }
+
+    /// 链路断过一大段（1315 超新鲜窗口才回来）→ 那段时间本体可能被重启 / 开走了，作废
+    #[test]
+    fn a_link_outage_forgets_the_pose() {
+        let mut state = robot();
+        state.body_status_at = Some(Instant::now());
+        state.apply_pose(&pose_frame(3.0, 4.0));
+        assert!(state.standstill_pose().is_some());
+
+        state.body_status_at = Some(Instant::now() - BODY_STATUS_FRESH - Duration::from_secs(1));
+        state.apply_robot_status(&json!({ "mile_data": 0.0 }));
+        assert!(state.standstill_pose().is_none(), "断过之后旧位姿不可信");
     }
 }
 

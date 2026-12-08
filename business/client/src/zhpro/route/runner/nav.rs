@@ -114,6 +114,15 @@ impl RouteRunner {
         // （handler 里 `report_progress(已完成/异常)` + `finish_*` 收口）；
         // 只有返程段（`navigate_back_to_start`）才标 `final=true`。
         let return_to_start = ends_at_start(plan);
+        // 「返回起点」的目标：本体**起步时站的那个点**（与巡检 `end_task=1` 的
+        // `capture_origin_pose` 同一口径）。必须在发第一条 `5000` 之前采：
+        // 等整条路线跑完再读位姿，那时狗已经站在最后一个航点上了。
+        // 拿不到 = 退回路线 P1（`navigate_back_to_start` 里处理）。
+        let departure = if return_to_start {
+            self.departure_pose().await
+        } else {
+            None
+        };
         info!(
             "航线执行计划（导航模式 5000 kind=2）: {} 个航点 → {} 段导航任务\
              （本体同一时刻只允许一个导航任务）{}",
@@ -270,12 +279,12 @@ impl RouteRunner {
                 }
             }
             EndTask::ReturnToStart => {
-                self.navigate_back_to_start(plan, &plan.waypoints, total)
+                self.navigate_back_to_start(plan, &plan.waypoints, total, departure)
                     .await?;
             }
             // 闭环且没有显式结束动作：与巡检 `end_task=1` 的兑底一致，回起点。
             EndTask::None if return_to_start => {
-                self.navigate_back_to_start(plan, &plan.waypoints, total)
+                self.navigate_back_to_start(plan, &plan.waypoints, total, departure)
                     .await?;
             }
             EndTask::None => info!("航线结束（导航模式），原地待命"),
@@ -287,7 +296,37 @@ impl RouteRunner {
             .await)
     }
 
+    /// 起步位姿（地图系）：没有可信位姿 / 没接状态源 → `None`（退回路线 P1）。
+    ///
+    /// 只读缓存快照（`1401` 推的那一帧，见 `RobotState::standstill_pose`），
+    /// **不为了等一帧空转**：派单链路每一处「等下一帧」都是 0~1 s 的白花
+    /// （见 `body::locate` 那几处），拿不到就退回 P1 了事。
+    async fn departure_pose(&self) -> Option<Pose> {
+        let state = {
+            let guard = self.state.lock().await;
+            guard.clone()
+        }?;
+        let (pose, age) = {
+            let guard = state.lock().await;
+            guard.standstill_pose()
+        }?;
+        info!(
+            "记下起步位姿（{:.0}s 前的 1401）x={:.2} y={:.2} yaw={:.0}°：结束后「返回起点」用它",
+            age.as_secs_f64(),
+            pose.position.x,
+            pose.position.y,
+            pose.yaw().to_degrees()
+        );
+        Some(pose)
+    }
+
     /// 返起点：再发一段单目标导航任务。
+    ///
+    /// ⚠️ **「起点」= 本体起步时站的那个点**（`departure`，起步前从 `1401` 实测的位姿），
+    /// 与巡检 `end_task=1` 由本体 `capture_origin_pose` 采的起点位姿同一口径——
+    /// 不是路线 P1 的坐标，也不是地图原点：狗可能是在别处（停车位 / 建图原点 / 断点）
+    /// 起步的，回 P1 反而要多走一段。`departure` 拿不到（没推 `1401` / 拍完之后本体又
+    /// 动过）才退回路线 P1，日志里写明用的是哪一种。
     ///
     /// 进度/上报仍按「最后一个航点」算（`nav_total` 做分母），并打上 `nav_return_trip`：
     /// 位姿、里程都还在，但**不能再跑一遍起点航点的作业**（AI / 拍照 / 录像 / 播报 /
@@ -297,11 +336,24 @@ impl RouteRunner {
         plan: &FlightPlan,
         route_points: &[Waypoint],
         total: usize,
+        departure: Option<Pose>,
     ) -> Result<(), String> {
         let Some(first) = route_points.first().cloned() else {
             return Ok(());
         };
-        info!("航线结束（导航模式），返回起点 {}", first.name);
+        let target = return_start_goal(&first, departure);
+        match departure {
+            Some(_) => info!(
+                "航线结束（导航模式），返回起步点 x={:.2} y={:.2} yaw={:.0}°（目标「{}」，\
+                 路线 P1「{}」在 x={:.2} y={:.2}，去那边是过去的旧行为）",
+                target.x, target.y, target.heading, target.name, first.name, first.x, first.y
+            ),
+            None => info!(
+                "航线结束（导航模式），返回起点 {}（x={:.2} y={:.2}）：没收到可用的 1401 \
+                 位姿，退回路线 P1",
+                first.name, first.x, first.y
+            ),
+        }
         let last_index = (total.saturating_sub(1)) as i64;
         self.mark_active_nav(plan, last_index, total as i64, true, true)
             .await;
@@ -309,7 +361,7 @@ impl RouteRunner {
             .run_navigation_segment(
                 plan,
                 route_points.last(),
-                std::slice::from_ref(&first),
+                std::slice::from_ref(&target),
                 // 返程段按**最后一个航点**算起（不是 `offset`）：进度早就是 `total`，
                 // 回到起点再改一次没意义；更重要的是「航点 P{n} 进不去」那条判定
                 // （[`waypoint_stall_reason`]）不能在返程上开火：平台那边

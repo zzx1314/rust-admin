@@ -898,6 +898,13 @@ async fn run_control<S>(
         };
         if let Some(event) = recorded {
             let mut log = events.lock().await;
+            // `5000` 的 `params.goals` 单独记一条：回归用例要能断言「这一段要去哪」
+            // （导航模式「返回起点」回的是起步位姿，不是路线 P1）。
+            if req_type == T_TASK_CREATE
+                && let Some(goals) = env.data.pointer("/params/goals")
+            {
+                log.push(format!("goals:{goals}"));
+            }
             log.push(event);
             if log.len() > 256 {
                 log.remove(0);

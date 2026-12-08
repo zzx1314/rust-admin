@@ -356,6 +356,14 @@ impl Pose {
     pub fn distance_to(&self, other: &Pose) -> f64 {
         (self.position.x - other.position.x).hypot(self.position.y - other.position.y)
     }
+
+    /// 平面偏航角（弧度）：由 `orientation` 四元数取。
+    ///
+    /// 「返回起点」要把本体起步时那一帧 `1401` 位姿原样写成一个导航目标点
+    /// （见 `route::runner::nav::navigate_back_to_start`），这里就是 yaw 的取法。
+    pub fn yaw(&self) -> f64 {
+        self.orientation.yaw()
+    }
 }
 
 // ─── 信封 ─────────────────────────────────────────────────────

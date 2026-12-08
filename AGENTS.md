@@ -967,6 +967,16 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 `routeData.returnLeg` 只进画布显示与里程/耗时/耗电估算，改它不会改返航行为。
 没有 `endTaskMode` 时客户端按 `loop_mode == "闭环"` 兜底返回起点（老行为），
 所以新增 `endTaskMode` 时**不能**让服务端对所有任务默认下发 `none`，否则升级即全量停返航。
+**导航模式（默认形态）的「返回起点」由客户端自己再发一段单目标导航，目标是本体
+起步时站的那个点**（起步前从 `1401` 记一份位姿，`RobotState::standstill_pose`），
+与巡检 `end_task=1` 由本体 `capture_origin_pose` 采的起点位姿同一口径——
+**不是路线 P1 的坐标**（狗可能停在 P1 之外的停车位 / 建图原点 / 断点继续的位置，
+回 P1 等于白跑一段）。拿不到可用位姿（固件不推 `1401`、或拍完之后本体又动过）才退回 P1，
+日志会写明用的是哪种（`返回起步点 …` / `退回路线 P1`）；**绝不能**退到地图原点。
+返程段仍打 `nav_return_trip`（不重跑起点航点的作业），返程失败只记日志、不改任务结论。
+回归 `route::tests::navigation_return_trip_targets_the_departure_pose` /
+`return_start_goal_prefers_the_departure_pose`、
+`state::pose_snapshot_tests::*`。
 
 **航线下发形态是配置项（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`），两种都保留**：
 `navigation`（**默认**，`5000 kind=2`：按「到点有作业」切成若干段，每段一条带

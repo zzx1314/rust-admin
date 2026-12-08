@@ -1538,6 +1538,16 @@ async fn navigation_mode_runs_one_task_per_segment() {
     assert!(!task.nav_return_trip);
 }
 
+/// 假本体记下的最后一条 `5000` 目标点数组（`goals:<json>`，见 `mock_body`）
+fn last_goals(log: &[String]) -> Vec<serde_json::Value> {
+    let raw = log
+        .iter()
+        .rev()
+        .find_map(|event| event.strip_prefix("goals:"))
+        .expect("假本体没收到带 goals 的 5000");
+    serde_json::from_str(raw).expect("goals 不是合法 JSON")
+}
+
 /// 导航模式的「返回起点」：最后一段路线**不算**业务终态（active 留着），
 /// 返程另发一段单目标导航，并打上 `nav_return_trip`（不重跑起点作业）。
 #[tokio::test]
@@ -1581,6 +1591,99 @@ async fn navigation_mode_returns_to_start_as_a_separate_segment() {
     assert!(task.nav_return_trip, "返程段不能重跑起点航点的作业");
     assert!(task.nav_final_segment);
     assert_eq!(task.nav_offset, 2, "返程期间进度保持在最后一个航点");
+    drop(guard);
+
+    // 没装状态源（拿不到起步位姿）→ 退回路线 P1，而不是地图原点
+    let goals = last_goals(&log);
+    assert_eq!(goals.len(), 1, "返程只有目标一个点：{goals:?}");
+    let x = goals[0]["position"]["x"].as_f64().unwrap();
+    let y = goals[0]["position"]["y"].as_f64().unwrap();
+    assert!(
+        (x - 0.0).abs() < 1e-6 && (y - 0.0).abs() < 1e-6,
+        "没有起步位姿就退回路线 P1（A 在 0,0），不能跑回地图原点以外的其它点：{goals:?}"
+    );
+}
+
+/// 导航模式「返回起点」的目标是**本体起步时站的那个点**（与巡检 `capture_origin_pose`
+/// 同一口径），不是路线 P1：现场狗经常停在 P1 之外的停车位 / 建图原点 / 断点继续的位置。
+#[tokio::test]
+async fn navigation_return_trip_targets_the_departure_pose() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+        Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+            task_code: "TK-1".to_string(),
+            ..Default::default()
+        })));
+    runner.set_active(active.clone()).await;
+
+    // 起步位姿：狗停在 (7.5, -2.5)，朝 45°（与路线 P1「A」在 0,0 差很远）
+    let state = robot_state();
+    state.lock().await.apply_pose(&json!({
+        "pose": {
+            "position": { "x": 7.5, "y": -2.5, "z": 0.0 },
+            "orientation": { "x": 0.0, "y": 0.0, "z": 0.38268343, "w": 0.92387953 }
+        }
+    }));
+    runner.set_state(state).await;
+
+    let mut p = plan("往返");
+    p.end_task = "返回起点".to_string();
+    runner.prepare(p).await;
+    let out = runner.run().await.expect("导航模式应该能跑完");
+    assert!(out.success, "导航模式应该成功: {}", out.message);
+
+    let log = events.lock().await.clone();
+    assert_eq!(
+        log.iter().filter(|event| *event == "5000:2").count(),
+        2,
+        "整条路线一段 + 返程一段：{log:?}"
+    );
+    let goals = last_goals(&log);
+    assert_eq!(goals.len(), 1, "返程只有目标一个点：{goals:?}");
+    let position = &goals[0]["position"];
+    assert!(
+        (position["x"].as_f64().unwrap() - 7.5).abs() < 1e-6
+            && (position["y"].as_f64().unwrap() + 2.5).abs() < 1e-6,
+        "返程要回起步点 (7.5, -2.5)，不是路线 P1 (0,0)：{goals:?}"
+    );
+    let yaw = Quaternion {
+        x: goals[0]["orientation"]["x"].as_f64().unwrap(),
+        y: goals[0]["orientation"]["y"].as_f64().unwrap(),
+        z: goals[0]["orientation"]["z"].as_f64().unwrap(),
+        w: goals[0]["orientation"]["w"].as_f64().unwrap(),
+    }
+    .yaw();
+    assert!(
+        (yaw - std::f64::consts::FRAC_PI_4).abs() < 1e-2,
+        "返程目标要保留起步时的朝向：{yaw}"
+    );
+}
+
+/// 「返回起点」目标点的选取：起步位姿优先；拿不到 / 与 P1 重合时用路线 P1。
+#[test]
+fn return_start_goal_prefers_the_departure_pose() {
+    let first = point("A", 0.0);
+    let departure = Pose::new(12.0, -3.0, 0.5);
+
+    let goal = return_start_goal(&first, Some(departure));
+    assert_eq!(goal.name, "起步点");
+    assert!((goal.x - 12.0).abs() < 1e-9 && (goal.y + 3.0).abs() < 1e-9);
+    assert!((goal.pose().yaw() - 0.5).abs() < 1e-9, "朝向也要带上");
+    assert_eq!(goal.dwell, 0, "返程到点不做作业");
+    assert!(goal.actions.is_empty(), "返程不能重跑起点航点的作业");
+
+    // 没有起步位姿 → 路线 P1（绝不是地图原点 / 其它点）
+    assert_eq!(return_start_goal(&first, None).name, "A");
+
+    // 狗就是从 P1 起步（≤ 0.2 m）→ 仍用路线 P1，日志里不会冒出「起步点」
+    let same = Pose::new(0.1, 0.0, 0.0);
+    assert_eq!(return_start_goal(&first, Some(same)).name, "A");
 }
 
 /// 「本体没驱动底盘」这条结论要能被段循环识别出来（它决定要不要重启算法服务）。

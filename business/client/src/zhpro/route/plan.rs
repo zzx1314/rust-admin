@@ -53,6 +53,23 @@ impl Waypoint {
         Pose::new(self.x, self.y, self.heading.to_radians())
     }
 
+    /// 用一个**实测位姿**造一个「纯目标点」：坐标 / 朝向原样取位姿，不带任何到点作业。
+    ///
+    /// 导航模式的「返回起点」用它（见 `route::runner::nav::navigate_back_to_start`）：
+    /// 目标是本体**起步时站的那个点**（与巡检 `end_task=1` 由本体 `capture_origin_pose`
+    /// 采的起点位姿同一口径），不是路线 P1 的坐标——狗可能是在别处起步的。
+    /// `dwell = 0` / `actions` 为空：返程到达不跑任何航点作业（与巡检返程一致）。
+    pub fn at_pose(name: impl Into<String>, pose: &Pose) -> Self {
+        Self {
+            name: name.into(),
+            x: pose.position.x,
+            y: pose.position.y,
+            heading: pose.yaw().to_degrees(),
+            dwell: 0,
+            actions: Vec::new(),
+        }
+    }
+
     /// 这个点要录多久（秒）：取第一条录像动作的 `recordSeconds`，老数据从 `param` 文本里读
     pub fn record_seconds(&self) -> Option<u32> {
         self.actions
@@ -84,6 +101,22 @@ impl Waypoint {
     /// （见 [`plan_segments`]）。
     pub fn has_on_point_work(&self) -> bool {
         self.dwell > 0 || self.wants_photo() || !self.actions.is_empty()
+    }
+}
+
+/// 导航模式「返回起点」的目标点：**起步位姿优先**，拿不到才退回路线 P1。
+///
+/// 为什么不能直接用 P1：路线 P1 只是「计划的第一个航点」，狗未必从那里起步
+/// （停在停车位 / 建图原点 / 断点继续的当前位置）。巡检形态由本体
+/// `capture_origin_pose` 采起步位姿，导航形态没有这一步，所以客户端自己从 `1401`
+/// 记一份（`RobotState::standstill_pose`）带到这里。
+///
+/// 与 P1 重合（≤ 0.2 m，狗就是从 P1 起步）时仍用路线 P1：名字 / 朝向更贴近现场，
+/// 日志里也不会凭空冒一个「起步点」。
+pub(crate) fn return_start_goal(first: &Waypoint, departure: Option<Pose>) -> Waypoint {
+    match departure {
+        Some(pose) if pose.distance_to(&first.pose()) > 0.2 => Waypoint::at_pose("起步点", &pose),
+        _ => first.clone(),
     }
 }
 
