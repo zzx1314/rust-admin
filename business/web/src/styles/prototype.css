@@ -30,16 +30,22 @@ button{cursor:pointer}
    两种展开要分开：
    · 悬停展开 = 覆盖层：宿主仍占 74px，中间的地图 / 表格不会被推来推去；
    · 点顶栏按钮 = 固定展开（.pinned）：宿主跟着变宽，内容才让位。 */
-.sidebar-host{flex:none;width:74px;position:relative;z-index:30;transition:width .28s cubic-bezier(.4,0,.2,1)}
+/* z-index 50：要能压住 `.main` 里所有会逃出堆叠上下文的元素
+   （`.route-summary` 20、工具栏气泡 30、顶栏的下拉 40/45），
+   但仍低于全屏弹层（60/61）与 toast（90）——弹窗 / 抽屉该盖住侧栏。 */
+.sidebar-host{flex:none;width:74px;position:relative;z-index:50;transition:width .28s cubic-bezier(.4,0,.2,1)}
 .sidebar-host.pinned{width:238px}
 .sidebar{
-  width:74px;flex:none;position:sticky;top:0;height:100vh;z-index:30;overflow:hidden;
+  width:74px;flex:none;position:sticky;top:0;height:100vh;z-index:50;overflow:hidden;
   background:linear-gradient(170deg,var(--sidebar-a),var(--sidebar-b));
   color:#b9c8dc;display:flex;flex-direction:column;
   transition:width .28s cubic-bezier(.4,0,.2,1),box-shadow .28s ease;
   border-right:1px solid rgba(255,255,255,.05);
 }
-.sidebar.open{width:238px;box-shadow:16px 0 42px rgba(8,20,36,.30);outline:1px solid rgba(255,255,255,.06)}
+/* 不要大羽化阴影：42px 的高斯会在页面内容上压出一条几十像素宽的黑带，
+   隔着面板看就像「菜单右边那块被遮住了」。深色面板本身对比度够，
+   只留一条 1px 边线 + 很紧的淡阴影（hover 时也不能盖到内容上）。 */
+.sidebar.open{width:238px;box-shadow:2px 0 10px rgba(8,20,36,.12);outline:1px solid rgba(255,255,255,.06)}
 .sidebar.open.pinned{box-shadow:none}
 /* 收起态：文字 / 分组标题 / 状态卡一律「收宽度 + 淡出」，不是突然 display:none 掉
    （突然消失会让其余菜单项整体跳一下，看着很生硬） */
