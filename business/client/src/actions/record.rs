@@ -31,6 +31,7 @@
 //! 3. **录像失败不影响巡检**：Agent 404 / 磁盘不足 / ffmpeg 起不来都只打日志，
 //!    记为 `unsupported` 本轮不再重试，绝不往上抛错打断 5009 处理链路。
 
+use super::route_actions::{NodeScope, RouteActions, first_action};
 use crate::media::media_sync;
 use reqwest::multipart;
 use robodog_device_client::core::config::Config;
@@ -247,77 +248,43 @@ fn camera_list(cameras: &[String]) -> String {
 /// 不再有「整趟任务一条流」——那样一段没录上、相机配错都看不出来。
 pub fn parse_record_plan(route_data: &Value) -> RecordPlan {
     let mut plan = RecordPlan::default();
-    if let Some(points) = route_data.get("points").and_then(Value::as_array) {
-        for (index, point) in points.iter().enumerate() {
-            let Some(action) = record_action(point) else {
-                continue;
-            };
-            let name = point
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("航点")
-                .to_string();
-            plan.points.push(RecordPoint {
-                index: index as i64,
-                name,
+    for node in RouteActions::parse(route_data).nodes() {
+        let Some(action) = first_action(node.actions, is_record_action) else {
+            continue;
+        };
+        match node.scope {
+            NodeScope::Point => plan.points.push(RecordPoint {
+                index: node.index,
+                name: node.name.clone(),
                 seconds: point_seconds(action),
                 cameras: cameras_from_action(action),
-            });
-        }
-    }
-    let point_count = route_data
-        .get("points")
-        .and_then(Value::as_array)
-        .map(|points| points.len())
-        .unwrap_or(0);
-    if let Some(legs) = route_data.get("legs").and_then(Value::as_array) {
-        for (index, leg) in legs.iter().enumerate() {
-            let Some(action) = record_action(leg) else {
-                continue;
-            };
-            plan.legs.push(RecordLeg {
-                index: index as i64,
-                name: format!("航段 {}→{}", index + 1, index + 2),
-                segment_seconds: segment_seconds(action),
-                cameras: cameras_from_action(action),
-            });
-        }
-    }
-    // 返航段（闭环）算在最后一个点上：起录点 = 最后一个航点
-    if let Some(action) = route_data.get("returnLeg").and_then(record_action) {
-        let index = point_count.saturating_sub(1) as i64;
-        // 正常数据里 `legs` 只有 n-1 段（`legs[i]` 从 P{i+1} 出发），最后一个点的段
-        // 就是返航段，不会撞号。撞号只可能是脏数据（legs 比 points 还多）——
-        // 撞了就**出发段优先**（`leg_at` 取第一个），返航段那条忽略，但要留一行日志，
-        // 别让现场以为「返航段配了录像」生效了。
-        match plan.legs.iter().find(|leg| leg.index == index) {
-            Some(existing) => warn!(
-                "航点 {index} 既配了「从这里出发的航段录像」（{}）又配了返航段录像，\
-                 只认前者；返航段那条被忽略",
-                existing.name
-            ),
-            None => plan.legs.push(RecordLeg {
-                index,
-                name: "返航段".to_string(),
-                segment_seconds: segment_seconds(action),
-                cameras: cameras_from_action(action),
             }),
+            NodeScope::Leg => {
+                // 正常数据里 `legs` 只有 n-1 段（`legs[i]` 从 P{i+1} 出发），最后一个点的段
+                // 就是返航段，不会撞号。撞号只可能是脏数据（legs 比 points 还多）——
+                // 撞了就**出发段优先**（`leg_at` 取第一个），返航段那条忽略，但要留一行日志，
+                // 别让现场以为「返航段配了录像」生效了。
+                if node.yields_to_start_leg(|index| plan.legs.iter().any(|leg| leg.index == index))
+                {
+                    if let Some(existing) = plan.legs.iter().find(|leg| leg.index == node.index) {
+                        warn!(
+                            "航点 {} 既配了「从这里出发的航段录像」（{}）又配了返航段录像，\
+                             只认前者；返航段那条被忽略",
+                            node.index, existing.name
+                        );
+                    }
+                    continue;
+                }
+                plan.legs.push(RecordLeg {
+                    index: node.index,
+                    name: node.name.clone(),
+                    segment_seconds: segment_seconds(action),
+                    cameras: cameras_from_action(action),
+                });
+            }
         }
     }
     plan
-}
-
-/// 这个航点 / 航段上第一个录像动作（「录像采集」/「全程录像」/「摄像」都算）
-fn record_action(node: &Value) -> Option<&Value> {
-    node.get("actions")
-        .and_then(Value::as_array)?
-        .iter()
-        .find(|action| {
-            action
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_record_action)
-        })
 }
 
 /// `(scope, 下标)` 去重键：一段长路上 5009 每 500ms 一帧，起录失败只记一次。

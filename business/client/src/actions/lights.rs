@@ -30,6 +30,7 @@
 //! - 任务终态 / 取消 / 本地任务收尾；
 //! - 板端看门狗（`LIGHT_MAX_ON_SECS`，默认 15 分钟）：客户端掉线 / 被 kill 时兜底。
 
+use super::route_actions::{NodeScope, RouteActions};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -138,41 +139,18 @@ pub struct LightPoint {
 ///
 /// 同一个航点（航段）可能有多个动作（「AI 识别」一个、「补光」一个），按**或**合并：
 /// 任意一条动作要求开灯就算要开灯。
+///
+/// 三个来源的遍历 / 下标 / 返航段归属由 [`RouteActions`] 统一给出（一次遍历），这里只做
+/// 「认 `lightFill` / `lightLed` 并按或合并」——**返航段不按「出发段优先」让位**：
+/// 灯是按 `(scope, 下标)` 合并的，两条同时配了就是「要开」，没有冲突。
 pub fn parse_light_points(route_data: &Value) -> Vec<LightPoint> {
     let mut merged: BTreeMap<(LightScope, i64), LightPoint> = BTreeMap::new();
-    let points = route_data
-        .get("points")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for (index, point) in points.iter().enumerate() {
-        merge_lights(
-            &mut merged,
-            LightScope::Point,
-            index as i64,
-            point.get("actions"),
-        );
-    }
-    if let Some(legs) = route_data.get("legs").and_then(Value::as_array) {
-        for (index, leg) in legs.iter().enumerate() {
-            merge_lights(
-                &mut merged,
-                LightScope::Leg,
-                index as i64,
-                leg.get("actions"),
-            );
-        }
-    }
-    if let (Some(return_leg), Some(index)) = (
-        route_data.get("returnLeg"),
-        points.len().checked_sub(1).map(|index| index as i64),
-    ) {
-        merge_lights(
-            &mut merged,
-            LightScope::Leg,
-            index,
-            return_leg.get("actions"),
-        );
+    for node in RouteActions::parse(route_data).nodes() {
+        let scope = match node.scope {
+            NodeScope::Point => LightScope::Point,
+            NodeScope::Leg => LightScope::Leg,
+        };
+        merge_lights(&mut merged, scope, node.index, node.actions);
     }
     merged.into_values().collect()
 }
@@ -181,11 +159,8 @@ fn merge_lights(
     merged: &mut BTreeMap<(LightScope, i64), LightPoint>,
     scope: LightScope,
     index: i64,
-    actions: Option<&Value>,
+    actions: &[Value],
 ) {
-    let Some(actions) = actions.and_then(Value::as_array) else {
-        return;
-    };
     for action in actions {
         let fill = action
             .get("lightFill")

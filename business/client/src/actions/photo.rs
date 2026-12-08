@@ -29,6 +29,7 @@
 //! 3. **上传成功才删板端文件**：弱网重传是常态，失败的文件留在板端等下一轮
 //!    （任务终态 / 客户端启动都会触发一次回传）。
 
+use super::route_actions::{RouteActions, first_action};
 use crate::media::media_sync;
 use reqwest::multipart;
 use robodog_device_client::core::config::Config;
@@ -115,30 +116,17 @@ fn frames_of(action: &Value) -> u32 {
 }
 
 /// 解析 `routeData` 里所有「拍照」动作（同一个航点只认第一条）。
+///
+/// 遍历 / 下标 / 名字由 [`RouteActions`] 统一给出；拍照只挂航点（段级不拍照）。
 pub fn parse_photo_plan(route_data: &Value) -> PhotoPlan {
     let mut plan = PhotoPlan::default();
-    let Some(points) = route_data.get("points").and_then(Value::as_array) else {
-        return plan;
-    };
-    for (index, point) in points.iter().enumerate() {
-        let Some(actions) = point.get("actions").and_then(Value::as_array) else {
-            continue;
-        };
-        let Some(action) = actions.iter().find(|action| {
-            action
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_photo_action)
-        }) else {
+    for node in RouteActions::parse(route_data).points() {
+        let Some(action) = first_action(node.actions, is_photo_action) else {
             continue;
         };
         plan.points.push(PhotoPoint {
-            index: index as i64,
-            name: point
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("航点")
-                .to_string(),
+            index: node.index,
+            name: node.name.clone(),
             camera: camera_of(action),
             frames: frames_of(action),
         });

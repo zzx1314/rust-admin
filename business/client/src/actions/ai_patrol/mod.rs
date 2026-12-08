@@ -24,6 +24,7 @@
 //!   页手动开的识别只做热更新（`/api/detect/config`），窗口结束**不会**把它停掉；
 //! - Agent 连不上时只打 WARN 并跳过，巡检照常跑完（识别失败不影响任务）。
 
+use super::route_actions::{RouteActions, first_action};
 use crate::net::wire::{WsMessage, send};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -184,27 +185,19 @@ pub struct AiPoint {
 ///
 /// 没有 AI 动作的航点不进结果——到点时查不到就说明「这个点不用识别」。
 pub fn parse_ai_points(route_data: &Value) -> Vec<AiPoint> {
-    let Some(points) = route_data.get("points").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (index, point) in points.iter().enumerate() {
-        let Some(action) = point
-            .get("actions")
-            .and_then(Value::as_array)
-            .and_then(|actions| actions.iter().find(|action| is_ai_action(action)))
-        else {
-            continue;
-        };
-        out.push(ai_point_from_action(
-            index as i64,
-            AiScope::Point,
-            point.get("name").and_then(Value::as_str).unwrap_or("航点"),
-            point.get("dwell").and_then(Value::as_i64).unwrap_or(0),
-            action,
-        ));
-    }
-    out
+    RouteActions::parse(route_data)
+        .points()
+        .filter_map(|node| {
+            let action = first_action(node.actions, is_ai_kind)?;
+            Some(ai_point_from_action(
+                node.index,
+                AiScope::Point,
+                &node.name,
+                node.dwell,
+                action,
+            ))
+        })
+        .collect()
 }
 
 /// 解析 `routeData` 里所有带 AI 识别动作的**航段**。
@@ -216,45 +209,19 @@ pub fn parse_ai_points(route_data: &Value) -> Vec<AiPoint> {
 /// 到达下一个航点（这一段走完）/ 任务终态 / 取消时关**。
 /// 没有 AI 动作的航段不进结果。
 pub fn parse_ai_legs(route_data: &Value) -> Vec<AiPoint> {
-    let mut out = Vec::new();
-    let point_count = route_data
-        .get("points")
-        .and_then(Value::as_array)
-        .map(Vec::len)
-        .unwrap_or(0);
-    if let Some(legs) = route_data.get("legs").and_then(Value::as_array) {
-        for (index, leg) in legs.iter().enumerate() {
-            let Some(action) = leg
-                .get("actions")
-                .and_then(Value::as_array)
-                .and_then(|actions| actions.iter().find(|action| is_ai_action(action)))
-            else {
-                continue;
-            };
-            out.push(ai_point_from_action(
-                index as i64,
-                AiScope::Leg,
-                &format!("航段 {}→{}", index + 1, index + 2),
-                0,
-                action,
-            ));
+    let mut out: Vec<AiPoint> = Vec::new();
+    for node in RouteActions::parse(route_data).legs() {
+        let Some(action) = first_action(node.actions, is_ai_kind) else {
+            continue;
+        };
+        // 返航段与「从这里出发的段」撞了同一个起点（脏数据）：出发段优先
+        if node.yields_to_start_leg(|index| out.iter().any(|leg| leg.index == index)) {
+            continue;
         }
-    }
-    // 返航段算在最后一个航点上：正常数据里 `legs` 只有 n-1 段，不会撞号；撞号只可能是
-    // 脏数据，撞了就**出发段优先**（与 `record::parse_record_plan` 同一套规则）。
-    if let (Some(return_leg), Some(index)) = (
-        route_data.get("returnLeg"),
-        point_count.checked_sub(1).map(|index| index as i64),
-    ) && let Some(action) = return_leg
-        .get("actions")
-        .and_then(Value::as_array)
-        .and_then(|actions| actions.iter().find(|action| is_ai_action(action)))
-        && !out.iter().any(|leg| leg.index == index)
-    {
         out.push(ai_point_from_action(
-            index,
+            node.index,
             AiScope::Leg,
-            "返航段",
+            &node.name,
             0,
             action,
         ));
@@ -331,12 +298,17 @@ pub fn ai_leg_at(legs: &[AiPoint], index: i64) -> Option<&AiPoint> {
 
 /// 动作类型是不是「AI 识别」：与业务平台 `ai_patrol::is_ai_action` 同一规则
 /// （含 `AI` 或 `识别`；「红外测温」这类不受影响）。
+fn is_ai_kind(kind: &str) -> bool {
+    kind.to_ascii_uppercase().contains("AI") || kind.contains("识别")
+}
+
+/// 完整动作上的判定（带 `type` 字段的 `Value`）：测试用
+#[cfg(test)]
 fn is_ai_action(action: &Value) -> bool {
-    let kind = action
+    action
         .get("type")
         .and_then(Value::as_str)
-        .unwrap_or_default();
-    kind.to_ascii_uppercase().contains("AI") || kind.contains("识别")
+        .is_some_and(is_ai_kind)
 }
 
 /// 从 `ai_points` 里取指定下标的 AI 动作

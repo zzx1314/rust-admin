@@ -20,6 +20,7 @@
 //! 3. **告警阈值来自路线动作**（`thermalThreshold`，℃）：客户端只判 `over`，
 //!    落库 / 去重 / 推群在业务平台（`event_type = "thermal"`）。
 
+use super::route_actions::{RouteActions, first_action};
 use crate::net::wire::DeviceEventPayload;
 use crate::net::wire::WsMessage;
 use crate::net::wire::send;
@@ -128,30 +129,17 @@ fn region_of(action: &Value) -> Option<i64> {
 }
 
 /// 解析 `routeData` 里所有「红外测温」动作（同一个航点只认第一条）。
+///
+/// 遍历 / 下标 / 名字由 [`RouteActions`] 统一给出；测温只挂航点（段级不测温）。
 pub fn parse_thermal_plan(route_data: &Value) -> ThermalPlan {
     let mut plan = ThermalPlan::default();
-    let Some(points) = route_data.get("points").and_then(Value::as_array) else {
-        return plan;
-    };
-    for (index, point) in points.iter().enumerate() {
-        let Some(actions) = point.get("actions").and_then(Value::as_array) else {
-            continue;
-        };
-        let Some(action) = actions.iter().find(|action| {
-            action
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_thermal_action)
-        }) else {
+    for node in RouteActions::parse(route_data).points() {
+        let Some(action) = first_action(node.actions, is_thermal_action) else {
             continue;
         };
         plan.points.push(ThermalPoint {
-            index: index as i64,
-            name: point
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("航点")
-                .to_string(),
+            index: node.index,
+            name: node.name.clone(),
             threshold: threshold_of(action),
             region: region_of(action),
         });

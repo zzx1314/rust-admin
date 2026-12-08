@@ -39,6 +39,7 @@
 //! 不能有空格，只认中文汉字 + 中文标点 + 数字，中文 ≤30 字、总长 ≤40。
 //! 路线编辑器按同一份规则校验；客户端再净化一次，保证「配歪了也只是不播，不报错」。
 
+use super::route_actions::{NodeScope, RouteActions, first_action};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -199,70 +200,36 @@ fn action_seconds(action: &Value, default_seconds: u32) -> u32 {
 /// - `returnLeg.actions` 的播报算在最后一个航点上（闭环返航从那里出发）。
 pub fn parse_speak_plan(route_data: &Value) -> SpeakPlan {
     let mut plan = SpeakPlan::default();
-    let points = route_data
-        .get("points")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    for (index, point) in points.iter().enumerate() {
-        let Some(actions) = point.get("actions").and_then(Value::as_array) else {
-            continue;
-        };
-        let Some(action) = actions.iter().find(|action| {
-            action
-                .get("type")
-                .and_then(Value::as_str)
-                .is_some_and(is_speak_action)
-        }) else {
+    for node in RouteActions::parse(route_data).nodes() {
+        let Some(action) = first_action(node.actions, is_speak_action) else {
             continue;
         };
         let Some(text) = action_text(action) else {
             continue;
         };
-        plan.points.push(SpeakPoint {
-            index: index as i64,
-            name: point
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("航点")
-                .to_string(),
-            text,
-            // 航点动作默认只在到点播一次；要循环就把 speakSeconds 配上
-            seconds: action_seconds(action, 0),
-        });
-    }
-    if let Some(legs) = route_data.get("legs").and_then(Value::as_array) {
-        for (index, leg) in legs.iter().enumerate() {
-            if let Some(speak) = leg_speak(leg, index as i64) {
-                plan.legs.push(speak);
+        match node.scope {
+            NodeScope::Point => plan.points.push(SpeakPoint {
+                index: node.index,
+                name: node.name.clone(),
+                text,
+                // 航点动作默认只在到点播一次；要循环就把 speakSeconds 配上
+                seconds: action_seconds(action, 0),
+            }),
+            // 航段任务本来就是「行进中持续执行」，没配时长就按默认循环
+            NodeScope::Leg => {
+                if node.yields_to_start_leg(|index| plan.legs.iter().any(|leg| leg.index == index))
+                {
+                    continue;
+                }
+                plan.legs.push(SpeakLeg {
+                    index: node.index,
+                    text,
+                    seconds: action_seconds(action, DEFAULT_LEG_SECS),
+                });
             }
         }
     }
-    if let (Some(return_leg), Some(index)) = (
-        route_data.get("returnLeg"),
-        points.len().checked_sub(1).map(|index| index as i64),
-    ) && let Some(speak) = leg_speak(return_leg, index)
-    {
-        plan.legs.push(speak);
-    }
     plan
-}
-
-fn leg_speak(leg: &Value, index: i64) -> Option<SpeakLeg> {
-    let actions = leg.get("actions").and_then(Value::as_array)?;
-    let action = actions.iter().find(|action| {
-        action
-            .get("type")
-            .and_then(Value::as_str)
-            .is_some_and(is_speak_action)
-    })?;
-    let text = action_text(action)?;
-    Some(SpeakLeg {
-        index,
-        text,
-        // 航段任务本来就是「行进中持续执行」，没配时长就按默认循环
-        seconds: action_seconds(action, DEFAULT_LEG_SECS),
-    })
 }
 
 /// 播报挂在哪儿：决定**什么时候起**、**什么时候收**（与灯光 / 录像同一套语义）。
