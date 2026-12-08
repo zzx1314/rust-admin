@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { parkApi, mapApi, routeApi, zoneApi } from "@/api/ops";
@@ -164,6 +164,43 @@ function writeLayoutFlag(key: string, on: boolean) {
 }
 
 const listRail = ref(readLayoutFlag(RAIL_STORE, window.innerWidth < NARROW_LAYOUT));
+/**
+ * 工具条密度（0 完整 / 1 收「模拟执行」 / 2 再收模式文字）。
+ *
+ * 为什么不写 CSS 容器查询：企业微信内置浏览器 / 老 Chrome 没有 `@container`，那种环境下
+ * 窄屏就是「按钮被挤 + 图标折行」（现场两次反馈都是这个）。这里改成量出来的：
+ * 中间列一窄就按 0→1→2 逐档收紧，**只要不折行就停**，屏幕上不出现半个像素的挤压。
+ *
+ * 判据用「图标是不是落在同一行」（`getBoundingClientRect().top`），**不能用 scrollWidth**：
+ * 悬停气泡是绝对定位的 `::after`，会把子元素的 scrollWidth 撑到比可见宽度大几十像素。
+ */
+const toolbarRef = ref<HTMLElement>();
+const toolbarDensity = ref(0);
+let toolbarObserver: ResizeObserver | null = null;
+/** 上一次量到的宽度：密度变化会改高度但不改宽度，用它挡掉自身触发的重算 */
+let toolbarSeenWidth = -1;
+
+function toolbarWrapped() {
+  const group = toolbarRef.value?.querySelector(".rt-tool-group");
+  if (!group) return false;
+  const tops = [...group.querySelectorAll<HTMLElement>(".rt-tool")].map(el =>
+    Math.round(el.getBoundingClientRect().top)
+  );
+  return new Set(tops).size > 1;
+}
+
+async function syncToolbarDensity(force = false) {
+  const el = toolbarRef.value;
+  if (!el) return;
+  const width = el.clientWidth;
+  if (!force && width === toolbarSeenWidth) return;
+  toolbarSeenWidth = width;
+  for (let level = 0; level <= 2; level += 1) {
+    toolbarDensity.value = level;
+    await nextTick();
+    if (!toolbarWrapped()) return;
+  }
+}
 const propCollapsed = ref(readLayoutFlag(PROP_STORE, false));
 const timelineOpen = ref(readLayoutFlag(TIMELINE_STORE, true));
 
@@ -2504,6 +2541,36 @@ watch(
   }
 );
 
+/* 工具条只在有 draft 时才渲染，而 draft 是异步加载的 —— onMounted 那一刻 toolbarRef 还是
+   null，挂不上观察器（第一版就踩在这儿：窄屏下 dense 一直是 0，图标照样折行）。
+   所以盯模板 ref：它一出现就挂 ResizeObserver 并立刻量一次；收起属性栏 / 展开左栏
+   会改中间列宽度，观察器负责重量。 */
+watch(
+  toolbarRef,
+  el => {
+    toolbarObserver?.disconnect();
+    toolbarObserver = null;
+    toolbarSeenWidth = -1;
+    if (!el || typeof ResizeObserver === "undefined") return;
+    toolbarObserver = new ResizeObserver(() => {
+      void syncToolbarDensity();
+    });
+    toolbarObserver.observe(el);
+    void syncToolbarDensity(true);
+  },
+  { flush: "post" }
+);
+
+/* 工具条上的按钮是「按数据出现」的（真实地图 / 标注 N / 全部自动朝向）：
+   它们一出现就可能把图标挤到第二行，而工具条宽度不变、ResizeObserver 不会触发，
+   所以这一组信号的任何变化都强制重量一次。 */
+watch(
+  () => [hasRaster.value, Boolean(raster.value), mapMarkers.value.length, hasManualHeading.value],
+  () => {
+    void syncToolbarDensity(true);
+  }
+);
+
 onMounted(() => {
   const routeId = Number(vueRoute.query.routeId);
   if (routeId) currentId.value = routeId;
@@ -2516,6 +2583,8 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  toolbarObserver?.disconnect();
+  toolbarObserver = null;
   window.clearInterval(simTimer);
   window.clearTimeout(skeletonTimer);
   window.clearTimeout(nudgeTimer);
@@ -2717,27 +2786,34 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="rt-col-main">
+      <!-- 密度是**累加**的：dense-2 也要带 dense-1 的规则（收「模拟执行」、图标 26px），
+           只挂 dense-2 会把这些全丢掉 —— 那样第二档反而比第一档更挤。 -->
+      <div
+        class="rt-col-main"
+        :class="{ 'dense-1': toolbarDensity >= 1, 'dense-2': toolbarDensity >= 2 }"
+      >
         <div class="rp">
           <!-- 工具条：模式（分段控件）+ 图标工具 + 右侧「模拟执行 / 属性」。
                以前是一排同权重的文字按钮，其中 4~5 个会同时变实心蓝（模式、吸附、底图、标注），
                一眼看过去不知道哪个是「当前状态」、哪个是「一个动作」；折行后还会前后错位。
                现在只有「模式」是实心的，开关型图标用浅底蓝字，动作类全是图标 + 悬停气泡。 -->
-          <div class="rt-toolbar">
+          <div ref="toolbarRef" class="rt-toolbar">
             <div class="rt-seg" role="group" aria-label="编辑模式">
               <button
                 :class="{ on: mode === 'add' }"
-                title="点空白追加航点 · 点航段中间插点 · 拖拽航点移动"
+                data-tip="添加航点：点空白追加 · 点航段中间插点 · 拖拽移动"
+                aria-label="添加航点"
                 @click="mode = 'add'"
               >
-                <AppIcon name="plus" />添加航点
+                <AppIcon name="plus" /><span class="rt-btn-label">添加航点</span>
               </button>
               <button
                 :class="{ on: mode === 'select' }"
-                title="点航点 / 航段编辑属性 · 拖空白平移"
+                data-tip="选择：点航点 / 航段编辑属性 · 拖空白平移"
+                aria-label="选择"
                 @click="mode = 'select'"
               >
-                <AppIcon name="eye" />选择
+                <AppIcon name="eye" /><span class="rt-btn-label">选择</span>
               </button>
             </div>
 

@@ -533,8 +533,11 @@ button{cursor:pointer}
 .rt-tool-group{display:flex;align-items:center;gap:5px;flex:1 1 auto;min-width:0;flex-wrap:wrap}
 .rt-toolbar-end{display:flex;align-items:center;gap:5px;flex:none;margin-left:auto}
 /* 模式：分段控件。整条工具条里只有它用「白卡高亮」—— 当前在什么模式是唯一需要一眼看出的状态 */
-.rt-seg{display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:#f4f8fc}
-.rt-seg button{height:26px;padding:0 10px;border:0;background:transparent;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--text-2);display:inline-flex;align-items:center;gap:5px;transition:.15s}
+/* flex:none + white-space:nowrap：模式控件**绝不压缩、绝不折字**。
+   以前它是 flex:0 1 auto，工具条 nowrap 时总宽度溢出会按比例压缩它 ——
+   现场看到的就是「添加航点 / 选择」被挤成两行，同时后面的图标被挤到第二行。 */
+.rt-seg{flex:none;display:inline-flex;align-items:center;gap:2px;padding:2px;border:1px solid var(--line);border-radius:9px;background:#f4f8fc}
+.rt-seg button{flex:none;height:26px;padding:0 10px;border:0;background:transparent;border-radius:7px;font-size:11.5px;font-weight:600;color:var(--text-2);white-space:nowrap;display:inline-flex;align-items:center;gap:5px;transition:.15s}
 .rt-seg button .ic{width:13px;height:13px}
 .rt-seg button:hover{color:var(--text)}
 .rt-seg button.on{background:var(--brand);color:#fff;box-shadow:0 1px 4px rgba(2,132,199,.28)}
@@ -557,21 +560,20 @@ button{cursor:pointer}
 .rt-toolbar [data-tip]:last-child::after{left:auto;right:0;transform:none}
 /* 标注点位数：压在图标右上角的小角标，比「标注 3」四个字省一大截宽度 */
 .rt-badge{position:absolute;top:-5px;right:-5px;min-width:14px;height:14px;padding:0 3px;border-radius:7px;background:#0284c7;color:#fff;font-size:9px;font-weight:700;line-height:14px;text-align:center;box-shadow:0 0 0 1.5px #fff}
-/* 中间列窄到 560px 以下（1366 笔记本把左栏展开时正好 522px）：
-   模式保留文字（主操作，别藏），「模拟执行」只留图标，图标间距 / 尺寸收一档，整条仍然是一行。
-   用容器查询而不是媒体查询：决定空间的是**中间列**的宽度，不是整个视口
-   （左栏收起 / 属性栏收起都会让中间列变宽，而视口没变）。 */
-.rt-col-main{container-type:inline-size}
-@container (max-width:560px){
-  .rt-toolbar{padding:6px 8px;gap:5px}
-  .rt-tool-group{gap:4px}
-  .rt-tool.rt-ico{width:26px;height:26px}
-  .rt-toolbar-end .rt-tool{width:28px;height:28px;padding:0;justify-content:center}
-  .rt-toolbar-end .rt-btn-label{display:none}
-  /* 底栏同理：这块底图状态胶囊和工具条里的「真实地图」开关是同一个信息，窄了就让它让位给提示文案 */
-  .rt-canvas-foot{padding:6px 8px;gap:8px}
-  .rt-canvas-foot .cf-state{display:none}
-}
+/* 工具条密度：由 index.vue 的 syncToolbarDensity() 量出来挂 `dense-1` / `dense-2`，
+   0 = 完整；1 = 「模拟执行」只留图标、图标 28→26、底栏的底图状态胶囊让位；
+   2 = 模式（添加航点 / 选择）也收成 ＋ / 眼睛。
+   **不用 CSS 容器查询**：企业微信内置浏览器 / 老 Chrome 没有 `@container`，那种环境下窄屏
+   就是「按钮被挤 + 图标折行」（现场两次反馈都是它）。窄屏只允许「少内容」，不许挤压 / 折行。 */
+.rt-col-main.dense-1 .rt-toolbar{padding:6px 8px;gap:5px}
+.rt-col-main.dense-1 .rt-tool-group{gap:4px}
+.rt-col-main.dense-1 .rt-tool.rt-ico{width:26px;height:26px}
+.rt-col-main.dense-1 .rt-toolbar-end .rt-tool{width:28px;height:28px;padding:0;justify-content:center}
+.rt-col-main.dense-1 .rt-toolbar-end .rt-btn-label{display:none}
+.rt-col-main.dense-1 .rt-canvas-foot{padding:6px 8px;gap:8px}
+.rt-col-main.dense-1 .rt-canvas-foot .cf-state{display:none}
+.rt-col-main.dense-2 .rt-seg button{width:28px;padding:0;justify-content:center}
+.rt-col-main.dense-2 .rt-seg .rt-btn-label{display:none}
 .rt-tool-sep{width:1px;height:20px;background:var(--line);margin:0 3px}
 .rt-canvas{position:relative;background:#f7fafc;overflow:hidden}
 .rt-canvas > svg{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair}
