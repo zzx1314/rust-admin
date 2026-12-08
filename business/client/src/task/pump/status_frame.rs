@@ -148,6 +148,7 @@ pub(crate) async fn handle_status_frame(
         nav_final_segment,
         nav_return_trip,
         nav_total,
+        nav_offset,
         index,
         arrived,
         leg_from,
@@ -201,6 +202,7 @@ pub(crate) async fn handle_status_frame(
                     active_task.nav_final_segment,
                     active_task.nav_return_trip,
                     active_task.nav_total,
+                    active_task.nav_offset,
                     index,
                     arrived,
                     leg_from,
@@ -214,6 +216,7 @@ pub(crate) async fn handle_status_frame(
                 false,
                 true,
                 false,
+                0,
                 0,
                 task.detail_index,
                 task.detail_index,
@@ -263,6 +266,16 @@ pub(crate) async fn handle_status_frame(
     let progress = match (arrived, task.detail_total) {
         (Some(absolute), _) if nav_mode && nav_total > 0 => {
             ((absolute + 1) * 100 / nav_total).clamp(0, 100)
+        }
+        // 导航模式**段首**（`detail_index` 还是空）：本体 5009 的 `progress` 是这一条
+        // **独立导航任务**的百分比（每段一条 5000，段内目标数才是分母），不是整条路线。
+        // 拿它当业务进度，平台就会在「起点 → P1」这段路上把整条路线按段内进度
+        // 一路填满（`TaskLiveMap` 的 `doneCount = progress × 航点数`，看起来就是每个
+        // 航点依次完成），到点后 `arrived` 变成 `Some(0)`、进度按 (0+1)/N 掉回 1/N，
+        // 又全变回「未完成」（2026-12 现场）。这里只用「本段起点之前的点都跑完了」：
+        // `nav_offset` 就是本段**第一个目标**的原始下标。
+        (None, _) if nav_mode && nav_total > 0 => {
+            (nav_offset.clamp(0, nav_total) * 100 / nav_total).clamp(0, 100)
         }
         (Some(absolute), Some(round_total)) if !nav_mode && start_index > 0 && round_total > 0 => {
             let total = round_total + start_index;

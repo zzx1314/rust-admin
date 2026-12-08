@@ -531,6 +531,54 @@ async fn navigation_leg_start_reports_the_departure_point_not_the_target() {
     );
 }
 
+/// 导航模式**段首**不能拿本段导航任务的 `progress` 当整条路线的进度。
+///
+/// 2026-12 现场：起点 → P1 这段路上，平台把整条路线一个点一个点涂成「已完成」
+/// （`TaskLiveMap` 的 `doneCount = progress × 航点数`），快走到 P1 时又全部变回
+/// 「未完成」。根因是导航模式段首 `detail_index` 还是空、`arrived` 为 `None`，
+/// 进度退回了 5009 的 `progress` —— 那是**本段这条独立导航任务**的百分比（分母是
+/// 段内目标数），按段内进度把整条路线填满了；到点后 `arrived = Some(0)`、进度按
+/// `(0+1)/N` 掉回 1/N，于是又全变回未完成。
+#[tokio::test]
+async fn navigation_leg_start_does_not_use_the_segment_progress_for_the_route() {
+    let mut task = active_task("TK-1", Some("nav-1"));
+    task.nav_mode = true;
+    task.nav_offset = 0;
+    task.nav_total = 10;
+    task.nav_final_segment = false;
+    let mut h = Harness::new(task);
+
+    // 起点 → P1 途中：本体按本段进度一路上涨（0 → 45 → 90）
+    for segment_progress in [0.0, 45.0, 90.0] {
+        let mut value = nav_frame("nav-1", None);
+        value["progress"] = json!(segment_progress);
+        h.feed(&frame(value, Value::Null, json!([]))).await;
+        // 内容不变时会被去重（这正是对的：整条路线的进度一个点都没动），
+        // 所以只校验真的发出去的那些。
+        for sent in h.drain_progress() {
+            assert_eq!(
+                sent["progress"],
+                json!(0),
+                "一个点都还没到，进度不能跟着本段进度涨（本体报 {segment_progress}%）: {sent}"
+            );
+        }
+    }
+
+    // 到 P1（段内下标 0 = 路线 P1）：1/10，中间不能出现「整条路线跑完」的 100%
+    let mut arrived = nav_frame("nav-1", Some(0));
+    arrived["stage"] = json!("navigation.goal_arrived");
+    arrived["progress"] = json!(100.0);
+    h.feed(&frame(arrived, Value::Null, json!([]))).await;
+    let sent = h.drain_progress();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert_eq!(
+        sent[0]["progress"],
+        json!(10),
+        "到 P1 = 1/10，本体段内的 100% 不能顶成整条路线完成: {}",
+        sent[0]
+    );
+}
+
 /// 导航模式（`5000 kind=2`）的中间段终态只是「这一段跑完了」：
 /// 要上报「执行中」、保留业务上下文、把阶段报成「停在段尾航点」让平台保留 AI 窗口。
 /// 当成业务终态会让后面几段根本没人跟（5009 不再跟随），平台也会提前通知「已完成」。

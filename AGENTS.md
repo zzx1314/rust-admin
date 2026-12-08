@@ -759,6 +759,15 @@ task_recordings / task_photos）——那是历史与审计数据，不能跟着
 `tests/task_resume.rs`、`gateway::tests::resume_point::*`、
 `client pump::tests::resumed_run_reports_the_original_waypoint_index`、
 `client dispatch::tests::start_index_is_parsed_for_breakpoint_resume`。
+⚠️ **导航模式段首的 `progress` 也不能拿本体那一份**（2026-12 现场：起点 → P1 路上
+平台把整条路线一个点一个点涂成「已完成」，快走到 P1 又全变回「未完成」）：5009 的
+`progress` 是**本段这条独立导航任务**的百分比（分母是段内目标数），上面那条
+「段首 `arrived` 改成出发航点 / `None`」之后它会落进 pump 的 `task.progress` 兜底，
+于是按段内进度把整条路线填满（`TaskLiveMap` 的 `doneCount = progress × 航点数`），
+到点后 `arrived` 变成 `Some(0)`、进度按 `(0+1)/N` 掉回 1/N。现在段首用
+`nav_offset`（本段第一个目标的原始下标）算「前面的点都跑完了」：第一段 = 0%、
+续跑从 P4 = 30%；巡检（`kind=4`，整条路线一条任务）仍用本体 `progress`。回归
+`client pump::tests::navigation_leg_start_does_not_use_the_segment_progress_for_the_route`。
 
 **计划级定位容错（迁移 040：`tasks.locate_retries` / `locate_timeout_secs` / `locate_retry_count`）**：
 长直道、广场、走廊这类**周围特征重复**的路段上，SLAM 跑着跑着就漂了；在那种路段**起步**也常
