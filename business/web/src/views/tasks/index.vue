@@ -599,12 +599,13 @@ async function saveTask() {
 
 // ---------------- 详情分区折叠 ----------------
 //
-// 详情里 7 块内容（地图/视频、任务信息、呼叫、航点序列、录像、照片、事件）叠在一起
+// 详情里 7 块内容（地图/视频、任务信息、呼叫、航点序列、事件、录像、照片）叠在一起
 // 太长，一开详情就要滚半天。每块标题可点折叠（`components/FoldSection.vue`），
 // 顶部再给一个「全部折叠 / 全部展开」。
 //
 // 版面按「地图优先」排：第一块就是实时地图（视频缩在它右上角画中画），后面才是文字。
-// 默认只展开「地图/视频 + 呼叫 + 事件」：「任务信息」虽然已改成多列网格（不再一屏），
+// 默认只展开「地图/视频 + 呼叫 + 事件」（事件紧跟在航点序列后面，录像 / 照片在其下）：
+// 「任务信息」虽然已改成多列网格（不再一屏），
 // 但它是静态快照（执行状态 / 进度在地图的 chip 里也有），序列 / 录像 / 照片是翻旧账时
 // 才看的 —— 都默认收起。条数写在标题里（「任务照片（12）」），收起也不会把
 // 「有没有东西」藏起来。
@@ -2241,6 +2242,38 @@ onBeforeUnmount(() => {
         </FoldSection>
 
         <FoldSection
+          v-model:open="foldOpen.events"
+          :title="`任务事件（${detailEvents.length}）`"
+          icon="clock"
+        >
+        <!--
+          事件流会一直堆（每轮下发 / 告警 / 呼叫留痕都写一条），撑开后把下面的
+          操作按钮推到很远，点一次要滚半天。这里限高 + 内部滚动，标题里显示条数。
+        -->
+        <div v-if="detailEvents.length" class="event-scroll">
+          <div class="act-kv" style="font-size: 11.5px; gap: 7px">
+            <div v-for="event in detailEvents" :key="event.id">
+              <b class="mono muted">{{ event.createdAt.slice(5, 16) }}</b> · {{ event.title }}
+              <!--
+                操作人：`系统` = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的。
+                以前事件流不记这个，现场只能上服务器翻日志猜「谁把它拖回待执行的」。
+              -->
+              <span
+                v-if="event.actor"
+                class="tag"
+                :class="event.actor === '系统' ? 'actor-system' : 'actor-human'"
+                style="margin-left: 6px; transform: translateY(-1px)"
+              >{{ event.actor }}</span>
+              <div v-if="event.description" style="margin-top: 2px; line-height: 1.6">
+                {{ event.description }}
+              </div>
+            </div>
+          </div>
+        </div>
+        <div v-else class="empty-box" style="padding: 16px 0">暂无事件记录</div>
+        </FoldSection>
+
+        <FoldSection
           v-model:open="foldOpen.recordings"
           :title="`任务录像（${detailRecordings.length}）`"
           icon="video"
@@ -2348,38 +2381,6 @@ onBeforeUnmount(() => {
           暂无照片。路线里给航点配「可见光拍照」，任务跑到该点（或任务结束后）会出现在这里。
         </div>
 
-        </FoldSection>
-
-        <FoldSection
-          v-model:open="foldOpen.events"
-          :title="`任务事件（${detailEvents.length}）`"
-          icon="clock"
-        >
-        <!--
-          事件流会一直堆（每轮下发 / 告警 / 呼叫留痕都写一条），撑开后把下面的
-          操作按钮推到很远，点一次要滚半天。这里限高 + 内部滚动，标题里显示条数。
-        -->
-        <div v-if="detailEvents.length" class="event-scroll">
-          <div class="act-kv" style="font-size: 11.5px; gap: 7px">
-            <div v-for="event in detailEvents" :key="event.id">
-              <b class="mono muted">{{ event.createdAt.slice(5, 16) }}</b> · {{ event.title }}
-              <!--
-                操作人：`系统` = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的。
-                以前事件流不记这个，现场只能上服务器翻日志猜「谁把它拖回待执行的」。
-              -->
-              <span
-                v-if="event.actor"
-                class="tag"
-                :class="event.actor === '系统' ? 'actor-system' : 'actor-human'"
-                style="margin-left: 6px; transform: translateY(-1px)"
-              >{{ event.actor }}</span>
-              <div v-if="event.description" style="margin-top: 2px; line-height: 1.6">
-                {{ event.description }}
-              </div>
-            </div>
-          </div>
-        </div>
-        <div v-else class="empty-box" style="padding: 16px 0">暂无事件记录</div>
         </FoldSection>
 
         <!--
