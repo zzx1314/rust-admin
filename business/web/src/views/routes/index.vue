@@ -3024,15 +3024,6 @@ onBeforeUnmount(() => {
                 </g>
               </g>
             </svg>
-            <div class="rt-canvas-tag">
-              <AppIcon name="info" />
-              {{
-                mode === "add"
-                  ? "点画布=末尾追加航点 · 点航段=中间插入· 拖拽航点调整位置"
-                  : "点选航点或航段编辑属性"
-              }}
-              · {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
-            </div>
             <div v-if="draft && !coordReady" class="rt-canvas-warn">
               <AppIcon name="warn" />
               示意坐标系（该地图没有真实 ROS 地图包）：可编排但不能下发，请先发布真实地图基线
@@ -3059,6 +3050,22 @@ onBeforeUnmount(() => {
                 <AppIcon name="pin" />定位
               </button>
             </div>
+          </div>
+
+          <!-- 操作提示放在画布外面：原来那块白底浮层压在画布左上角，地图一打开就盖住
+               航点（添加模式还常常正好盖住要点的位置），现在挪成画布下面的一行说明。 -->
+          <div class="rt-canvas-foot">
+            <span class="cf-hint">
+              <AppIcon name="info" />
+              <template v-if="mode === 'add'">
+                点空白追加航点 · 点航段中间插点 · 拖拽航点移动
+              </template>
+              <template v-else>点航点 / 航段编辑属性 · 双击航点放大定位 · 拖空白平移</template>
+            </span>
+            <span class="cf-gesture">滚轮缩放 · 中键 / Shift 拖拽平移</span>
+            <span class="cf-state" :class="{ raster: rasterVisible && raster }">
+              {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
+            </span>
           </div>
 
           <div v-if="metrics" class="rt-metrics">

@@ -449,12 +449,14 @@
   color: #111827;
 }
 
-/* 「保存」是这页最容易漏的一步：给它一块实心主色，别混在一排白按钮里被划过去 */
+/* 「保存」是这页最容易漏的一步：给它一块实心主色，别混在一排白按钮里被划过去。
+   配色与页头「新建路线」（`.btn.primary`）保持一致：同一个蓝→青渐变 + 同样的投影，
+   否则两个「主操作」一深一浅，看着像两种重要程度。 */
 .rt-tool.save {
-  background: var(--brand);
-  border-color: var(--brand);
+  background: linear-gradient(135deg, #0284c7, #06b6d4);
+  border-color: transparent;
   color: #fff;
-  box-shadow: 0 2px 6px rgba(2, 132, 199, 0.28);
+  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.22);
 }
 
 .rt-tool.save .ic {
@@ -462,9 +464,10 @@
 }
 
 .rt-tool.save:hover {
-  background: #0369a1;
-  border-color: #0369a1;
+  background: linear-gradient(135deg, #0284c7, #06b6d4);
+  border-color: transparent;
   color: #fff;
+  filter: brightness(1.07);
 }
 
 /* 「已保存 09:24:31」：自动保存成功后刷新，让人知道动作改动已经落库 */
