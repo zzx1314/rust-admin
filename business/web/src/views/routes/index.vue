@@ -2574,16 +2574,20 @@ onBeforeUnmount(() => {
 
     <div class="route-layout">
       <div>
-        <div class="rp">
+        <!-- 路线模板：搜索 + 「新建」按钮固定在面板上下，中间那条列表自己滚动
+             （列表一长整页都被撑高，下面的地图和时间线要被顶出去很远） -->
+        <div class="rp rt-list-panel">
           <div class="rp-head">
             <b><AppIcon name="route" />路线模板</b>
             <span class="tag blue">{{ routes.length }} 条</span>
           </div>
-          <div class="rp-body">
+          <div class="rp-tools">
             <div class="rt-search">
               <AppIcon name="search" />
               <input v-model="routeQuery" class="input" placeholder="搜索路线 / 园区" />
             </div>
+          </div>
+          <div class="rp-body">
             <div
               v-for="route in filteredRoutes"
               :key="route.id"
@@ -2622,6 +2626,8 @@ onBeforeUnmount(() => {
             <div v-if="!filteredRoutes.length" class="empty-box" style="padding: 24px 0">
               未找到路线
             </div>
+          </div>
+          <div class="rp-foot">
             <button class="rt-new" @click="openNewRoute">
               <AppIcon name="plus" />新建路线模板
             </button>
@@ -3022,11 +3028,10 @@ onBeforeUnmount(() => {
               <AppIcon name="info" />
               {{
                 mode === "add"
-                  ? "点画布=末尾追加航点 · 点航段=中间插入（Alt+点=按点击位置插入）· 拖拽航点调整位置"
+                  ? "点画布=末尾追加航点 · 点航段=中间插入· 拖拽航点调整位置"
                   : "点选航点或航段编辑属性"
               }}
               · {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
-              · 航点存地图米制坐标
             </div>
             <div v-if="draft && !coordReady" class="rt-canvas-warn">
               <AppIcon name="warn" />

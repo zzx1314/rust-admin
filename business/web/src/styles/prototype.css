@@ -467,6 +467,27 @@ button{cursor:pointer}
 .rp-head b{font-size:12.5px;display:flex;align-items:center;gap:7px}
 .rp-head .ic{width:15px;height:15px;color:var(--brand)}
 .rp-body{padding:13px}
+/* 路线模板 / 属性配置：两个侧栏各自滚动，页面往下滚时停在概要栏下面
+   （中间地图列按地图比例可能很高，属性里的动作卡片也可能很长：不做内部滚动就既看不出
+   地图上选中的是哪个点，列表一长还会把整页撑高、把地图和时间线顶到很下面） */
+.rt-list-panel,.rt-prop-panel{
+  position:sticky;top:150px;               /* 顶栏 64 + 吸附的概要栏 ≈ 64 + 间距 */
+  display:flex;flex-direction:column;min-height:0;
+  max-height:calc(100vh - 166px);
+}
+.rt-list-panel .rp-tools{flex:none;padding:13px 13px 0}
+.rt-list-panel .rp-tools .rt-search{margin-bottom:0}
+.rt-list-panel .rp-body{
+  flex:1;min-height:0;overflow-y:auto;
+  overscroll-behavior:contain;scrollbar-gutter:stable;
+  scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent;
+}
+.rt-list-panel .rp-foot{flex:none;padding:0 13px 13px}
+/* 细一点的滑块：全局 8px 贴边不好点，这里留一道白边把手柄从边框上分开，悬停才加深 */
+.rt-list-panel .rp-body::-webkit-scrollbar,.rt-prop::-webkit-scrollbar{width:9px}
+.rt-list-panel .rp-body::-webkit-scrollbar-thumb,.rt-prop::-webkit-scrollbar-thumb{background:#cbd5e1;border:2px solid #fff;border-radius:9px}
+.rt-list-panel .rp-body::-webkit-scrollbar-thumb:hover,.rt-prop::-webkit-scrollbar-thumb:hover{background:#94a3b8}
+.rt-list-panel .rp-body::-webkit-scrollbar-track,.rt-prop::-webkit-scrollbar-track{background:transparent}
 .rt-search{position:relative;margin-bottom:11px}
 .rt-search .ic{position:absolute;left:10px;top:9px;color:var(--muted);width:14px;height:14px}
 .rt-search .input{padding-left:31px;height:32px;font-size:12px}
@@ -533,7 +554,7 @@ button{cursor:pointer}
 .rt-tab{flex:1;height:32px;border:0;background:transparent;border-radius:8px 8px 0 0;font-size:12px;font-weight:600;color:var(--muted);border-bottom:2px solid transparent;display:flex;align-items:center;justify-content:center;gap:6px}
 .rt-tab .ic{width:13px;height:13px}
 .rt-tab.on{color:var(--brand);border-bottom-color:var(--brand);background:#f5fbff}
-.rt-prop{padding:14px;max-height:620px;overflow-y:auto}
+.rt-prop{padding:14px;flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;scrollbar-gutter:stable;scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
 .rt-field{display:flex;align-items:center;gap:10px;margin-bottom:10px}
 .rt-field label{width:74px;flex:none;font-size:11.5px;color:var(--text-2);font-weight:600}
 .rt-field .input,.rt-field .select{height:31px;font-size:12px;flex:1;min-width:0;padding:0 9px}
@@ -607,9 +628,9 @@ button{cursor:pointer}
 
 /* 响应式 */
 @media(max-width:1400px){.route-layout{grid-template-columns:220px minmax(0,1fr) 300px}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr) 300px}}
-@media(max-width:1180px){.route-layout{grid-template-columns:220px minmax(0,1fr)}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr)}.rt-prop-panel{grid-column:1/-1}.rt-metrics{grid-template-columns:repeat(3,1fr)}}
+@media(max-width:1180px){.route-layout{grid-template-columns:220px minmax(0,1fr)}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr)}.rt-prop-panel{grid-column:1/-1;position:static;max-height:none}.rt-prop-panel .rt-prop{flex:none;max-height:620px}.rt-metrics{grid-template-columns:repeat(3,1fr)}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.route-layout{grid-template-columns:1fr}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar{width:74px}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
+@media(max-width:900px){.route-layout{grid-template-columns:1fr}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar{width:74px}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}
 /* 实时刷新提示（任务看板 / 详情弹窗）：任务进度由设备 5s 上报，页面同步轮询 */
 .live-hint{display:inline-flex;align-items:center;gap:6px;font-size:11px}
