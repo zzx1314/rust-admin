@@ -26,19 +26,38 @@ button{cursor:pointer}
 
 /* ============ 布局骨架 ============ */
 .app{display:flex;min-height:100vh}
+/* 侧栏在「图标轨 74px」与「完整栏 238px」之间滑动。
+   两种展开要分开：
+   · 悬停展开 = 覆盖层：宿主仍占 74px，中间的地图 / 表格不会被推来推去；
+   · 点顶栏按钮 = 固定展开（.pinned）：宿主跟着变宽，内容才让位。 */
+.sidebar-host{flex:none;width:74px;position:relative;z-index:30;transition:width .28s cubic-bezier(.4,0,.2,1)}
+.sidebar-host.pinned{width:238px}
 .sidebar{
-  width:238px;flex:none;position:sticky;top:0;height:100vh;z-index:30;
+  width:74px;flex:none;position:sticky;top:0;height:100vh;z-index:30;overflow:hidden;
   background:linear-gradient(170deg,var(--sidebar-a),var(--sidebar-b));
-  color:#b9c8dc;display:flex;flex-direction:column;transition:width .25s ease;
+  color:#b9c8dc;display:flex;flex-direction:column;
+  transition:width .28s cubic-bezier(.4,0,.2,1),box-shadow .28s ease;
   border-right:1px solid rgba(255,255,255,.05);
 }
-.sidebar.collapsed{width:74px}
-.sidebar.collapsed .hide-c{display:none}
-.sidebar.collapsed .brand-text,.sidebar.collapsed .nav-group-title,.sidebar.collapsed .sb-status{display:none}
-.sidebar.collapsed .nav-item{justify-content:center;padding:11px 0}
-.sidebar.collapsed .brand{padding:0 0 0 0;justify-content:center}
-.sidebar.collapsed .nav-item .ic{width:20px;height:20px}
-.brand{height:70px;display:flex;align-items:center;gap:11px;padding:0 20px;border-bottom:1px solid rgba(255,255,255,.07);flex:none}
+.sidebar.open{width:238px;box-shadow:16px 0 42px rgba(8,20,36,.30);outline:1px solid rgba(255,255,255,.06)}
+.sidebar.open.pinned{box-shadow:none}
+/* 收起态：文字 / 分组标题 / 状态卡一律「收宽度 + 淡出」，不是突然 display:none 掉
+   （突然消失会让其余菜单项整体跳一下，看着很生硬） */
+.sidebar:not(.open) .hide-c{max-width:0;opacity:0;transition-delay:0s,0s}
+.sidebar:not(.open) .nav-badge{display:none}
+.sidebar:not(.open) .nav-item{gap:0;padding:10px 16px}
+.sidebar:not(.open) .nav-item .ic{width:20px;height:20px}
+.sidebar:not(.open) .brand{gap:0;padding:0 19px}
+.sidebar:not(.open) .brand-text{max-width:0;opacity:0}
+.sidebar:not(.open) .nav-group-title{max-height:0;opacity:0;padding-top:0;padding-bottom:0}
+.sidebar:not(.open) .sb-status{max-height:0;opacity:0;margin-top:0;margin-bottom:0;padding-top:0;padding-bottom:0;border-width:0}
+.brand{
+  height:70px;display:flex;align-items:center;gap:11px;padding:0 20px;flex:none;
+  border-bottom:1px solid rgba(255,255,255,.07);
+  transition:padding .28s cubic-bezier(.4,0,.2,1),gap .28s cubic-bezier(.4,0,.2,1);
+}
+.brand-text{max-width:190px;opacity:1;overflow:hidden;transition:max-width .28s cubic-bezier(.4,0,.2,1),opacity .2s ease .06s}
+.brand-text b,.brand-text span{white-space:nowrap}
 .brand-logo{
   width:36px;height:36px;border-radius:11px;flex:none;display:grid;place-items:center;
   background:linear-gradient(135deg,#0284c7,#22d3ee);color:#fff;box-shadow:0 6px 18px rgba(6,182,212,.35);
@@ -47,13 +66,19 @@ button{cursor:pointer}
 .brand-text b{display:block;color:#fff;font-size:15px;letter-spacing:.5px;line-height:1.25}
 .brand-text span{display:block;font-size:10.5px;color:#64809e;letter-spacing:1.6px;margin-top:2px}
 .sb-scroll{flex:1;overflow-y:auto;padding:16px 12px}
-.nav-group-title{font-size:10.5px;letter-spacing:1.4px;color:#5c7797;padding:14px 12px 8px;font-weight:600}
+.nav-group-title{
+  font-size:10.5px;letter-spacing:1.4px;color:#5c7797;padding:14px 12px 8px;font-weight:600;
+  max-height:60px;overflow:hidden;white-space:nowrap;
+  transition:max-height .26s ease,opacity .18s ease,padding .26s ease;
+}
+/* 菜单文字：收起时收宽度 + 淡出，展开时淡入稍晚一点，跟着栏宽一起「长出来」 */
+.hide-c{max-width:180px;opacity:1;overflow:hidden;white-space:nowrap;transition:max-width .26s cubic-bezier(.4,0,.2,1),opacity .2s ease .06s}
 .nav-item{
   display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:9px;margin-bottom:3px;
   font-size:13.5px;font-weight:500;color:#a9bdd4;cursor:pointer;position:relative;transition:.18s;
   border:1px solid transparent;user-select:none;
 }
-.nav-item .ic{opacity:.85}
+.nav-item .ic{opacity:.85;transition:width .24s ease,height .24s ease}
 .nav-item:hover{background:rgba(255,255,255,.06);color:#fff}
 .nav-item.active{
   background:linear-gradient(90deg,rgba(6,182,212,.20),rgba(6,182,212,.04));
@@ -62,10 +87,12 @@ button{cursor:pointer}
 .nav-item.active::before{content:"";position:absolute;left:-12px;top:9px;bottom:9px;width:3px;border-radius:0 3px 3px 0;background:#22d3ee}
 .nav-item.active .ic{opacity:1;color:#38dcf0}
 .nav-badge{margin-left:auto;background:#ef4444;color:#fff;font-size:10px;min-width:18px;height:18px;border-radius:9px;display:grid;place-items:center;padding:0 5px;font-weight:700}
-.sidebar.collapsed .nav-badge{display:none}
+
 .sb-status{
   margin:10px 12px 16px;padding:13px;border-radius:11px;background:rgba(255,255,255,.045);
   border:1px solid rgba(255,255,255,.07);font-size:11.5px;color:#8ba6c2;
+  max-height:240px;overflow:hidden;
+  transition:max-height .28s ease,opacity .18s ease,margin .26s ease,padding .26s ease;
 }
 .sb-status .st-row{display:flex;align-items:center;gap:8px;color:#c8dcf0;font-weight:600;font-size:12px;margin-bottom:7px}
 .breath{width:7px;height:7px;border-radius:50%;background:#34d399;box-shadow:0 0 0 0 rgba(52,211,153,.6);animation:breath 2s infinite}
@@ -707,7 +734,7 @@ button{cursor:pointer}
 /* 再窄就放不下「指标 + 编辑基础信息」同一行了：让它们各占一行，别把概要栏顶成三层 */
 @media(max-width:1080px){.rs-side{width:100%;justify-content:space-between}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.route-layout{grid-template-columns:1fr}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar{width:74px}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
+@media(max-width:900px){.route-layout{grid-template-columns:1fr}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}
 /* 实时刷新提示（任务看板 / 详情弹窗）：任务进度由设备 5s 上报，页面同步轮询 */
 .live-hint{display:inline-flex;align-items:center;gap:6px;font-size:11px}

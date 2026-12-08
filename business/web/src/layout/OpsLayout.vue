@@ -36,6 +36,46 @@ let renewTimer = 0;
 const RENEW_CHECK_MS = 10 * 60 * 1000;
 
 const currentTitle = computed(() => (route.meta.title as string) || "总览驾驶舱");
+
+/** 悬停展开侧栏。
+ *
+ * 侧栏默认是 74px 图标轨，指针移进去就展开成完整栏、移出去再收起（有 120ms 收尾延时，
+ * 手抖划出去又回来不会闪一下）。展开的是**覆盖层**：`.sidebar-host` 始终只占 74px，
+ * 中间的地图 / 表格不会被推来推去；顶栏按钮才是「固定展开」，那时宿主变宽、内容让位
+ * （两份宽度都写在 `prototype.css` 的 `.sidebar-host` / `.sidebar` 上）。
+ */
+const hoverOpen = ref(false);
+const sidebarOpen = computed(() => !app.sidebarCollapsed || hoverOpen.value);
+let hoverTimer = 0;
+/** 收起的收尾延时：给「手抖划出去又划回来」留一点容忍 */
+const HOVER_OUT_MS = 120;
+
+/** 窄屏 / 触屏没有 hover 语义：只认顶栏按钮，否则点一下会把侧栏弹成覆盖层挡在半边屏上 */
+function canHoverExpand() {
+  return window.innerWidth > 900 && window.matchMedia("(hover: hover)").matches;
+}
+
+function onSidebarEnter() {
+  window.clearTimeout(hoverTimer);
+  if (app.sidebarCollapsed && canHoverExpand()) hoverOpen.value = true;
+}
+
+function onSidebarLeave() {
+  window.clearTimeout(hoverTimer);
+  // 固定展开（按钮切过）时移出不收起：那时用户已经明确要它一直开着
+  if (!app.sidebarCollapsed) return;
+  hoverTimer = window.setTimeout(() => {
+    hoverOpen.value = false;
+  }, HOVER_OUT_MS);
+}
+
+// 按钮把侧栏切回收起态时，顺手把悬停痕迹清掉，否则看起来「点了没反应」
+watch(
+  () => app.sidebarCollapsed,
+  (collapsed) => {
+    if (collapsed) hoverOpen.value = false;
+  }
+);
 const displayName = computed(() => auth.user?.displayName || "管理员");
 /** 构建时间（vite `define` 注入）：确认页面是不是最新产物 */
 const buildTime = __APP_BUILD__;
@@ -303,6 +343,7 @@ onBeforeUnmount(() => {
   window.clearInterval(controlTimer);
   window.clearInterval(renewTimer);
   window.clearTimeout(warmTimer);
+  window.clearTimeout(hoverTimer);
   document.removeEventListener("visibilitychange", renewOnVisible);
   for (const notice of ctrlNotices.values()) notice.handle.close();
   ctrlNotices.clear();
@@ -323,53 +364,60 @@ watch(
 
 <template>
   <div class="app">
-    <aside class="sidebar" :class="{ collapsed: app.sidebarCollapsed }">
-      <div class="brand">
-        <div class="brand-logo"><AppIcon name="dog" :size="23" /></div>
-        <div class="brand-text">
-          <b>机器狗巡检业务平台</b>
-          <span>ROBODOG OPS</span>
-        </div>
-      </div>
-      <div class="sb-scroll">
-        <template v-for="group in navGroups" :key="group.title">
-          <div class="nav-group-title">{{ group.title }}</div>
-          <div
-            v-for="item in group.items"
-            :key="item.path"
-            class="nav-item"
-            :class="{ active: route.path === item.path }"
-            @click="go(item.path)"
-            @mouseenter="prefetch(item.path)"
-            @focus="prefetch(item.path)"
-          >
-            <AppIcon :name="item.icon" />
-            <span class="hide-c">{{ item.label }}</span>
-            <span
-              v-if="item.path === '/alerts' && app.pendingAlerts > 0"
-              class="nav-badge hide-c"
-            >
-              {{ app.pendingAlerts }}
-            </span>
-            <span
-              v-else-if="item.path === '/workorders' && openWorkOrders > 0"
-              class="nav-badge hide-c"
-            >
-              {{ openWorkOrders }}
-            </span>
+    <div class="sidebar-host" :class="{ pinned: !app.sidebarCollapsed }">
+      <aside
+        class="sidebar"
+        :class="{ open: sidebarOpen, pinned: !app.sidebarCollapsed }"
+        @mouseenter="onSidebarEnter"
+        @mouseleave="onSidebarLeave"
+      >
+        <div class="brand">
+          <div class="brand-logo"><AppIcon name="dog" :size="23" /></div>
+          <div class="brand-text">
+            <b>机器狗巡检业务平台</b>
+            <span>ROBODOG OPS</span>
           </div>
-        </template>
-      </div>
-      <div class="sb-status">
-        <div class="st-row"><i class="breath" />系统运行正常</div>
-        <p>已接入设备 {{ deviceTotal }} 台 · 在线 {{ onlineDevices }} 台</p>
-        <p>数据同步于 <span>{{ syncTime }}</span></p>
-      </div>
-    </aside>
+        </div>
+        <div class="sb-scroll">
+          <template v-for="group in navGroups" :key="group.title">
+            <div class="nav-group-title">{{ group.title }}</div>
+            <div
+              v-for="item in group.items"
+              :key="item.path"
+              class="nav-item"
+              :class="{ active: route.path === item.path }"
+              @click="go(item.path)"
+              @mouseenter="prefetch(item.path)"
+              @focus="prefetch(item.path)"
+            >
+              <AppIcon :name="item.icon" />
+              <span class="hide-c">{{ item.label }}</span>
+              <span
+                v-if="item.path === '/alerts' && app.pendingAlerts > 0"
+                class="nav-badge hide-c"
+              >
+                {{ app.pendingAlerts }}
+              </span>
+              <span
+                v-else-if="item.path === '/workorders' && openWorkOrders > 0"
+                class="nav-badge hide-c"
+              >
+                {{ openWorkOrders }}
+              </span>
+            </div>
+          </template>
+        </div>
+        <div class="sb-status">
+          <div class="st-row"><i class="breath" />系统运行正常</div>
+          <p>已接入设备 {{ deviceTotal }} 台 · 在线 {{ onlineDevices }} 台</p>
+          <p>数据同步于 <span>{{ syncTime }}</span></p>
+        </div>
+      </aside>
+    </div>
 
     <div class="main">
       <header class="topbar">
-        <button class="tb-toggle" title="收起/展开侧栏" @click="app.toggleSidebar()">
+        <button class="tb-toggle" title="固定展开 / 收起为图标栏" @click="app.toggleSidebar()">
           <AppIcon name="menu" />
         </button>
         <div class="crumb">
