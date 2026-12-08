@@ -133,6 +133,55 @@ let autoSaveChain: Promise<unknown> = Promise.resolve();
 /** 程序自己写 draft 时先置上：那种改动不需要再存一趟（见 [`withoutAutoSave`]） */
 let autoSaveSuppressed = false;
 
+/* ---------------- 工作区布局（笔记本上把宽度让给地图） ----------------
+ * 中间地图列的高度被 800:460 的画布比例按住 —— 「少一列就高一截」，所以左右两块都能收：
+ * - 左「路线模板」：选一次路线要干半天活，宽屏以下默认收成 58px 图标轨；
+ * - 右「属性配置」：只在地图上点航点 / 航段时用，默认展开、一键收起；
+ * - 「执行时序」：与右侧属性面板信息重叠，默认展开、可折叠。
+ * 三项都只影响本机显示：默认值按屏宽给，之后记住操作员自己的选择。
+ */
+const RAIL_STORE = "robodog.route.listRail";
+const PROP_STORE = "robodog.route.propCollapsed";
+const TIMELINE_STORE = "robodog.route.timelineOpen";
+/** 这个宽度以下（1366 / 1440 / 1512 / 1600 笔记本都在里面）左栏默认收起 */
+const NARROW_LAYOUT = 1700;
+
+function readLayoutFlag(key: string, fallback: boolean) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw === null ? fallback : raw === "1";
+  } catch {
+    return fallback;
+  }
+}
+
+function writeLayoutFlag(key: string, on: boolean) {
+  try {
+    localStorage.setItem(key, on ? "1" : "0");
+  } catch {
+    /* 隐私模式 / 存储被禁用：只影响下次进页面，不影响本次操作 */
+  }
+}
+
+const listRail = ref(readLayoutFlag(RAIL_STORE, window.innerWidth < NARROW_LAYOUT));
+const propCollapsed = ref(readLayoutFlag(PROP_STORE, false));
+const timelineOpen = ref(readLayoutFlag(TIMELINE_STORE, true));
+
+function toggleRail(collapse: boolean) {
+  listRail.value = collapse;
+  writeLayoutFlag(RAIL_STORE, collapse);
+}
+
+function toggleProp() {
+  propCollapsed.value = !propCollapsed.value;
+  writeLayoutFlag(PROP_STORE, propCollapsed.value);
+}
+
+function toggleTimeline() {
+  timelineOpen.value = !timelineOpen.value;
+  writeLayoutFlag(TIMELINE_STORE, timelineOpen.value);
+}
+
 const routeDialog = ref(false);
 const baseDialog = ref(false);
 const baselineDialog = ref(false);
@@ -2492,8 +2541,19 @@ onBeforeUnmount(() => {
           <AppIcon name="layers" />地图基线
         </button>
         <button class="btn" :disabled="!draft" @click="validateRoute"><AppIcon name="shield" />校验路线</button>
+        <!-- 保存放页头：它是整页动作（和校验 / 发布同一类），不占概要栏和工具条的横向空间；
+             自动保存仍然在跑，这里只是「立刻写库」的显式入口 -->
+        <button
+          class="btn primary"
+          :disabled="!draft"
+          title="保存任务规划（动作 / 属性的改动都会自动保存）"
+          @click="saveRoute"
+        >
+          <AppIcon name="check" />保存
+        </button>
         <button class="btn" :disabled="!draft" @click="publishRoute"><AppIcon name="send" />发布路线</button>
-        <button class="btn primary" @click="openNewRoute"><AppIcon name="plus" />新建路线</button>
+        <button class="btn" @click="openNewRoute"><AppIcon name="plus" />新建路线</button>
+        <span v-if="lastSavedAt" class="rs-save-hint">已保存 {{ lastSavedAt }}</span>
       </template>
     </PageHeader>
 
@@ -2555,31 +2615,53 @@ onBeforeUnmount(() => {
               :fallback="draft.mapStatus"
             />
           </span>
-          <span v-if="draftMap" class="mono muted" style="font-size: 11px">
+          <span v-if="draftMap" class="mono muted rs-map-name" style="font-size: 11px">
             {{ draftMap.mapName }}{{ draftMap.sourceId ? ` · 中台 #${draftMap.sourceId}` : "" }}
           </span>
         </div>
       </div>
       <div class="rs-side">
+        <!-- 指标一律放在概要栏：原来地图下面还有一条 5 格的指标条，那 58px 竖高直接从画布上刮，
+             而且和这里的三个数字重复。 -->
         <div v-if="metrics" class="rs-metrics">
           <span><b>{{ metrics.pointCount }}</b> 航点</span>
           <span><b>{{ (metrics.distanceM / 1000).toFixed(2) }}</b> km</span>
           <span><b>{{ Math.ceil(metrics.durationS / 60) }}</b> min</span>
+          <span><b>{{ metrics.actionCount }}</b> 动作</span>
+          <span><b>{{ metrics.batteryPct }}</b> % 电量</span>
         </div>
+        <span v-if="lastSavedAt" class="rs-save-hint">已保存 {{ lastSavedAt }}</span>
         <button class="btn sm" @click="openBaseDialog">
           <AppIcon name="edit" />编辑基础信息
         </button>
       </div>
     </div>
 
-    <div class="route-layout">
-      <div>
+    <div class="route-layout" :class="{ rail: listRail, 'no-prop': propCollapsed }">
+      <div class="rt-col-list">
         <!-- 路线模板：搜索 + 「新建」按钮固定在面板上下，中间那条列表自己滚动
-             （列表一长整页都被撑高，下面的地图和时间线要被顶出去很远） -->
-        <div class="rp rt-list-panel">
+             （列表一长整页都被撑高，下面的地图和时间线要被顶出去很远）。
+             笔记本上默认收成 58px 图标轨：选一次路线要干半天活，没必要常驻吃掉 246px，
+             省下来的宽度全归中间地图（画布锁 800:460 比例，宽度多出来会 1:1 换成高度）。 -->
+        <div v-if="listRail" class="rp rt-rail">
+          <button class="rt-rail-btn" title="展开路线模板列表" @click="toggleRail(false)">
+            <AppIcon name="list" />
+          </button>
+          <span class="rt-rail-count" title="路线模板数量">{{ routes.length }}</span>
+          <span v-if="draft" class="rt-rail-name" :title="draft.routeName">{{ draft.routeName }}</span>
+          <button class="rt-rail-btn" title="新建路线模板" @click="openNewRoute">
+            <AppIcon name="plus" />
+          </button>
+        </div>
+        <div v-else class="rp rt-list-panel">
           <div class="rp-head">
             <b><AppIcon name="route" />路线模板</b>
-            <span class="tag blue">{{ routes.length }} 条</span>
+            <div class="rp-head-actions">
+              <span class="tag blue">{{ routes.length }} 条</span>
+              <button class="rt-rail-btn" title="收起列表，把宽度让给地图" @click="toggleRail(true)">
+                <AppIcon name="chevron-left" />
+              </button>
+            </div>
           </div>
           <div class="rp-tools">
             <div class="rt-search">
@@ -2635,81 +2717,89 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div>
+      <div class="rt-col-main">
         <div class="rp">
+          <!-- 工具条分两行：11 个按钮挤在 540px 宽的中间列上会折成 2~3 行、顺序还被
+               折行打乱（「保存」常常落到第二行中间）。分行后第一行是「绘制 / 视图」、
+               第二行是「编辑 / 执行」，各自成组，窄屏只在组内折行。 -->
           <div class="rt-toolbar">
-            <button
-              class="rt-tool ink"
-              :class="{ on: mode === 'add' }"
-              @click="mode = 'add'"
-            >
-              <AppIcon name="plus" />添加航点
-            </button>
-            <button class="rt-tool" :class="{ on: mode === 'select' }" @click="mode = 'select'">
-              <AppIcon name="eye" />选择
-            </button>
-            <button
-              class="rt-tool ink"
-              :class="{ on: snap }"
-              title="吸附到园区道路"
-              @click="snap = !snap"
-            >
-              <AppIcon name="magnet" />道路吸附
-            </button>
-            <button
-              v-if="hasRaster"
-              class="rt-tool ink"
-              :class="{ on: rasterVisible }"
-              :disabled="!raster"
-              title="显示 ROS model.pgm 栅格底图"
-              @click="rasterVisible = !rasterVisible"
-            >
-              <AppIcon name="layers" />真实地图
-            </button>
-            <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他）。
-                 按钮不藏在「真实地图」开关后面：标了点的图一进来就能看到有 N 个标注，
-                 点一下同时把底图打开（标注是画在底图上的，光有点没有图没意义）。 -->
-            <button
-              v-if="raster && mapMarkers.length"
-              class="rt-tool ink"
-              :class="{ on: rasterVisible && markersVisible }"
-              :title="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）：点击显示 / 隐藏，会同时打开真实地图`"
-              @click="toggleMarkers"
-            >
-              <AppIcon name="pin" />标注 {{ mapMarkers.length }}
-            </button>
-            <div class="rt-tool-sep" />
-            <button class="rt-tool" @click="undo"><AppIcon name="undo" />撤销</button>
-            <button class="rt-tool" @click="optimizeRoute"><AppIcon name="shuffle" />顺序优化</button>
-            <button
-              v-if="hasManualHeading"
-              class="rt-tool ink"
-              :title="`把 ${manualHeadingCount} 个仍在用手动角度的航点改成「朝向下一个航点」自动计算（整条路线，可撤销）`"
-              @click="makeAllHeadingsAuto"
-            >
-              <AppIcon name="compass" />全部自动朝向
-            </button>
-            <button class="rt-tool danger" @click="deletePoint"><AppIcon name="trash" />删除航点</button>
-            <button
-              class="rt-tool"
-              :disabled="selType !== 'leg' || isReturnLeg"
-              title="在选中航段的中间插入一个途经航点（原航段的段任务不动，可在右侧复制到后半段）"
-              @click="insertPointAtSelectedLegCenter"
-            >
-              <AppIcon name="waypoint" />中间插点
-            </button>
-            <button
-              class="rt-tool save"
-              title="保存任务规划（动作 / 属性的改动都会自动保存）"
-              @click="saveRoute"
-            >
-              <AppIcon name="check" />保存
-            </button>
-            <span v-if="lastSavedAt" class="rt-save-hint">已保存 {{ lastSavedAt }}</span>
-            <div class="sep" />
-            <button class="rt-tool" :class="{ on: simActive }" @click="startSimulation">
-              <AppIcon :name="simActive ? 'pause' : 'play'" />{{ simActive ? "停止模拟" : "模拟执行" }}
-            </button>
+            <div class="rt-tool-row">
+              <button
+                class="rt-tool ink"
+                :class="{ on: mode === 'add' }"
+                @click="mode = 'add'"
+              >
+                <AppIcon name="plus" />添加航点
+              </button>
+              <button class="rt-tool" :class="{ on: mode === 'select' }" @click="mode = 'select'">
+                <AppIcon name="eye" />选择
+              </button>
+              <div class="rt-tool-sep" />
+              <button class="rt-tool" @click="undo"><AppIcon name="undo" />撤销</button>
+              <button
+                class="rt-tool ink"
+                :class="{ on: snap }"
+                title="吸附到园区道路"
+                @click="snap = !snap"
+              >
+                <AppIcon name="magnet" />道路吸附
+              </button>
+              <button
+                v-if="hasRaster"
+                class="rt-tool ink"
+                :class="{ on: rasterVisible }"
+                :disabled="!raster"
+                title="显示 ROS model.pgm 栅格底图"
+                @click="rasterVisible = !rasterVisible"
+              >
+                <AppIcon name="layers" />真实地图
+              </button>
+              <!-- 中台「标注」点位：只读展示（垃圾桶 / 消防栓 / 灭火器 / 其他）。
+                   按钮不藏在「真实地图」开关后面：标了点的图一进来就能看到有 N 个标注，
+                   点一下同时把底图打开（标注是画在底图上的，光有点没有图没意义）。 -->
+              <button
+                v-if="raster && mapMarkers.length"
+                class="rt-tool ink"
+                :class="{ on: rasterVisible && markersVisible }"
+                :title="`中台标注点位 ${mapMarkers.length} 个（垃圾桶 / 消防栓 / 灭火器 / 其他）：点击显示 / 隐藏，会同时打开真实地图`"
+                @click="toggleMarkers"
+              >
+                <AppIcon name="pin" />标注 {{ mapMarkers.length }}
+              </button>
+              <div class="sep" />
+              <button
+                class="rt-tool"
+                :class="{ on: !propCollapsed }"
+                :title="propCollapsed ? '展开右侧属性面板' : '收起右侧属性面板，把宽度让给地图'"
+                @click="toggleProp"
+              >
+                <AppIcon name="settings" />属性
+              </button>
+            </div>
+            <div class="rt-tool-row">
+              <button class="rt-tool" @click="optimizeRoute"><AppIcon name="shuffle" />顺序优化</button>
+              <button
+                v-if="hasManualHeading"
+                class="rt-tool ink"
+                :title="`把 ${manualHeadingCount} 个仍在用手动角度的航点改成「朝向下一个航点」自动计算（整条路线，可撤销）`"
+                @click="makeAllHeadingsAuto"
+              >
+                <AppIcon name="compass" />全部自动朝向
+              </button>
+              <button
+                class="rt-tool"
+                :disabled="selType !== 'leg' || isReturnLeg"
+                title="在选中航段的中间插入一个途经航点（原航段的段任务不动，可在右侧复制到后半段）"
+                @click="insertPointAtSelectedLegCenter"
+              >
+                <AppIcon name="waypoint" />中间插点
+              </button>
+              <button class="rt-tool danger" @click="deletePoint"><AppIcon name="trash" />删除航点</button>
+              <div class="sep" />
+              <button class="rt-tool" :class="{ on: simActive }" @click="startSimulation">
+                <AppIcon :name="simActive ? 'pause' : 'play'" />{{ simActive ? "停止模拟" : "模拟执行" }}
+              </button>
+            </div>
           </div>
 
           <div class="rt-canvas">
@@ -3024,56 +3114,62 @@ onBeforeUnmount(() => {
                 </g>
               </g>
             </svg>
+            <!-- 画布上只留「坐标不可用」这条警告：图例 / 缩放原来压在地图右上、右下角，
+                 那正是航点常落的位置（添加模式下直接盖住要点的点）。图例收进底栏的悬停
+                 气泡，缩放条也搬到底栏，画布四角彻底干净。 -->
             <div v-if="draft && !coordReady" class="rt-canvas-warn">
               <AppIcon name="warn" />
               示意坐标系（该地图没有真实 ROS 地图包）：可编排但不能下发，请先发布真实地图基线
             </div>
-            <div class="rt-legend">
-              <span><i style="background: #0d9488" />起点</span>
-              <span><i style="background: #0284c7" />途经航点</span>
-              <span><i style="background: #0f172a" />终点</span>
-              <span><i style="background: #f59e0b" />当前选中</span>
-            </div>
-            <div class="rt-zoom">
-              <button title="缩小" :disabled="zoom <= ZOOM_MIN" @click="zoomBy(0.8)">−</button>
-              <span class="lv">{{ zoomPct }}%</span>
-              <button title="放大" :disabled="zoom >= ZOOM_MAX" @click="zoomBy(1.25)">+</button>
-              <button class="fit" title="恢复 100% 并居中" @click="resetView">
-                <AppIcon name="maximize" />适配
-              </button>
-              <button
-                class="fit"
-                :disabled="selType !== 'point'"
-                title="放大到选中的航点（也可双击航点）"
-                @click="focusSelected"
-              >
-                <AppIcon name="pin" />定位
-              </button>
-            </div>
           </div>
 
           <!-- 操作提示放在画布外面：原来那块白底浮层压在画布左上角，地图一打开就盖住
-               航点（添加模式还常常正好盖住要点的位置），现在挪成画布下面的一行说明。 -->
+               航点（添加模式还常常正好盖住要点的位置），现在挪成画布下面的一行说明。
+               一行三块：提示（可省略号截断）· 缩放 · 底图状态 + 图例气泡。 -->
           <div class="rt-canvas-foot">
             <span class="cf-hint">
               <AppIcon name="info" />
-              <template v-if="mode === 'add'">
-                点空白追加航点 · 点航段中间插点 · 拖拽航点移动
-              </template>
-              <template v-else>点航点 / 航段编辑属性 · 双击航点放大定位 · 拖空白平移</template>
+              <span class="cf-hint-text">
+                <template v-if="mode === 'add'">
+                  点空白追加航点 · 点航段中间插点 · 拖拽航点移动 · 滚轮缩放 · 拖空白平移
+                </template>
+                <template v-else>
+                  点航点 / 航段编辑属性 · 双击航点放大定位 · 滚轮缩放 · 拖空白平移
+                </template>
+              </span>
             </span>
-            <span class="cf-gesture">滚轮缩放 · 中键 / Shift 拖拽平移</span>
-            <span class="cf-state" :class="{ raster: rasterVisible && raster }">
-              {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
-            </span>
-          </div>
-
-          <div v-if="metrics" class="rt-metrics">
-            <div class="rt-metric"><span>航点数量</span><b>{{ metrics.pointCount }} <small>个</small></b></div>
-            <div class="rt-metric"><span>预计里程</span><b>{{ (metrics.distanceM / 1000).toFixed(2) }} <small>km</small></b></div>
-            <div class="rt-metric"><span>预计耗时</span><b>{{ Math.ceil(metrics.durationS / 60) }} <small>min</small></b></div>
-            <div class="rt-metric"><span>动作总数</span><b>{{ metrics.actionCount }} <small>项</small></b></div>
-            <div class="rt-metric"><span>预估耗电</span><b>{{ metrics.batteryPct }} <small>%</small></b></div>
+            <div class="cf-tools">
+              <div class="rt-zoom">
+                <button title="缩小" :disabled="zoom <= ZOOM_MIN" @click="zoomBy(0.8)">−</button>
+                <span class="lv">{{ zoomPct }}%</span>
+                <button title="放大" :disabled="zoom >= ZOOM_MAX" @click="zoomBy(1.25)">+</button>
+                <button class="fit" title="恢复 100% 并居中" @click="resetView">
+                  <AppIcon name="maximize" />适配
+                </button>
+                <button
+                  class="fit"
+                  :disabled="selType !== 'point'"
+                  title="放大到选中的航点（也可双击航点）"
+                  @click="focusSelected"
+                >
+                  <AppIcon name="pin" />定位
+                </button>
+              </div>
+              <span class="cf-state" :class="{ raster: rasterVisible && raster }">
+                {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }}
+              </span>
+              <div class="cf-legend">
+                <button class="cf-legend-btn" title="图例：起点 / 途经航点 / 终点 / 当前选中">
+                  <AppIcon name="info" />图例
+                </button>
+                <div class="cf-legend-pop">
+                  <span><i style="background: #0d9488" />起点</span>
+                  <span><i style="background: #0284c7" />途经航点</span>
+                  <span><i style="background: #0f172a" />终点</span>
+                  <span><i style="background: #f59e0b" />当前选中</span>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -3081,8 +3177,15 @@ onBeforeUnmount(() => {
           <div class="rp-head">
             <b><AppIcon name="activity" />执行时序</b>
             <span class="card-sub">到达航点 → 执行点动作 → 行进段持续任务 → 下一航点</span>
+            <button
+              class="rt-card-toggle"
+              :title="timelineOpen ? '收起执行时序' : '展开执行时序'"
+              @click="toggleTimeline"
+            >
+              <AppIcon :name="timelineOpen ? 'chevron-down' : 'chevron-right'" />
+            </button>
           </div>
-          <div class="rt-timeline">
+          <div v-show="timelineOpen" class="rt-timeline">
             <div
               v-for="step in timelineSteps()"
               :key="step.index"
@@ -3113,7 +3216,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div>
+      <div class="rt-col-prop">
         <div class="rp rt-prop-panel">
           <div class="rp-head">
             <b><AppIcon name="settings" />属性配置</b>

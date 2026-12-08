@@ -436,7 +436,13 @@ button{cursor:pointer}
 .empty .ic{width:28px;height:28px;display:block;margin:0 auto 10px;opacity:.5}
 
 /* ============ 巡检路线规划模块 ============ */
-.route-layout{display:grid;grid-template-columns:246px minmax(0,1fr) 332px;gap:16px;align-items:start}
+/* 三列工作区：左「路线模板」/ 中「地图」/ 右「属性配置」。
+   笔记本上两列都占地方，所以两列都可收（`.rail` / `.no-prop`）——画布锁 800:460
+   比例，宽度多给的 222px 会 1:1 换成高度（540 → 762 px ≈ 画布 310 → 438 px）。 */
+.route-layout{--rail-w:246px;--prop-w:332px;display:grid;grid-template-columns:var(--rail-w) minmax(0,1fr) var(--prop-w);gap:16px;align-items:start}
+.route-layout.rail{--rail-w:58px}
+.route-layout.no-prop{grid-template-columns:var(--rail-w) minmax(0,1fr)}
+.route-layout.no-prop>.rt-col-prop{display:none}
 .route-skeleton{opacity:0;transition:opacity .15s ease}
 .route-skeleton.visible{opacity:1}
 .route-skeleton-bar{height:62px;border-radius:var(--r);margin-bottom:14px}
@@ -459,11 +465,15 @@ button{cursor:pointer}
 .rs-meta span{display:inline-flex;align-items:center;gap:5px}
 .rs-meta .ic{width:13px;height:13px;color:var(--muted)}
 .rs-map{margin-left:2px}
-.rs-side{display:flex;align-items:center;gap:16px;flex-wrap:wrap}
-.rs-metrics{display:flex;gap:16px;font-size:11px;color:var(--muted)}
+.rs-side{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.rs-metrics{display:flex;gap:14px;font-size:11px;color:var(--muted)}
+/* 地图包名是这里最长的一项：窄屏上 MapChip 已经说明了用哪张图，把全长图名藏起来，
+   概要栏才能保持单行（它是 sticky 的，多一行就是永久少一行地图） */
+.rs-map-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rs-metrics b{font-size:14px;color:var(--text);margin-right:2px;font-variant-numeric:tabular-nums}
 .rp{background:#fff;border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--shadow);overflow:hidden}
 .rp-head{padding:13px 15px;border-bottom:1px solid var(--line-2);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.rp-head-actions{display:flex;align-items:center;gap:6px}
 .rp-head b{font-size:12.5px;display:flex;align-items:center;gap:7px}
 .rp-head .ic{width:15px;height:15px;color:var(--brand)}
 .rp-body{padding:13px}
@@ -475,6 +485,13 @@ button{cursor:pointer}
   display:flex;flex-direction:column;min-height:0;
   max-height:calc(100vh - 166px);
 }
+/* 收起后的左栏：只留「展开 / 新建 / 当前路线名」三样，其它全让给地图 */
+.rt-rail{position:sticky;top:150px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:9px 0}
+.rt-rail-btn{width:30px;height:30px;flex:none;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text-2);display:inline-flex;align-items:center;justify-content:center;transition:.15s}
+.rt-rail-btn:hover{background:#f1f7fc;border-color:#bcd9ed;color:var(--brand)}
+.rt-rail-btn .ic{width:15px;height:15px}
+.rt-rail-count{font-size:10.5px;font-weight:700;color:var(--muted);font-variant-numeric:tabular-nums}
+.rt-rail-name{writing-mode:vertical-rl;text-orientation:mixed;max-height:190px;overflow:hidden;margin:2px 0;font-size:11px;font-weight:600;letter-spacing:.4px;color:var(--text-2)}
 .rt-list-panel .rp-tools{flex:none;padding:13px 13px 0}
 .rt-list-panel .rp-tools .rt-search{margin-bottom:0}
 .rt-list-panel .rp-body{
@@ -507,7 +524,10 @@ button{cursor:pointer}
 .rt-del.blocked:hover{color:var(--muted);border-color:transparent;background:transparent}
 .rt-new{width:100%;border:1px dashed #b9d4e8;background:#f7fcff;color:var(--brand);border-radius:9px;height:34px;font-size:12px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:6px}
 .rt-new:hover{background:#eaf6ff}
-.rt-toolbar{display:flex;align-items:center;gap:6px;padding:9px 12px;border-bottom:1px solid var(--line-2);flex-wrap:wrap}
+/* 工具条两行（绘制 / 视图 | 编辑 / 执行）：11 个按钮挤在一行会在 540px 的中间列上
+   折成 2~3 行、顺序还被折行打乱，分行后至少每组内部是有序的 */
+.rt-toolbar{display:flex;flex-direction:column;gap:6px;padding:8px 12px;border-bottom:1px solid var(--line-2)}
+.rt-tool-row{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
 .rt-tool{height:29px;padding:0 10px;border-radius:8px;border:1px solid var(--line);background:#fff;color:var(--text-2);font-size:11.5px;font-weight:600;display:inline-flex;align-items:center;gap:6px;transition:.15s}
 .rt-tool .ic{width:13px;height:13px}
 .rt-tool:hover{background:#f5f9fd;border-color:#cbd5e1}
@@ -515,7 +535,7 @@ button{cursor:pointer}
 .rt-tool.on .ic{color:#fff}
 .rt-tool.danger:hover{color:#dc2626;border-color:#fecaca;background:#fef2f2}
 .rt-tool-sep{width:1px;height:20px;background:var(--line);margin:0 3px}
-.rt-toolbar .sep{flex:1}
+.rt-toolbar .sep{flex:1;min-width:8px}
 .rt-canvas{position:relative;background:#f7fafc;overflow:hidden}
 .rt-canvas > svg{display:block;width:100%;height:auto;touch-action:none;cursor:crosshair}
 .rt-canvas > svg.select-mode{cursor:default}
@@ -523,33 +543,39 @@ button{cursor:pointer}
 .wp-hit:active{cursor:grabbing}
 .leg-hit{cursor:pointer;stroke:transparent;stroke-width:20;fill:none}
 .leg-hit:hover{stroke:rgba(2,132,199,.09)}
-/* 画布操作提示：放在画布**下面**而不是画布左上角的浮层 —— 那块白底加阴影的浮层正好压在
-   地图左上角，航点一多 / 添加模式下正好就是要点的位置，一打开就挡事儿。
-   现在挪成一条很轻的说明行（不上浮、不带阴影），右侧带一个底图状态胶囊。 */
-.rt-canvas-foot{display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:7px 12px;border-top:1px solid var(--line-2);background:#fcfdff;font-size:10.5px;line-height:1.5;color:var(--muted)}
-.rt-canvas-foot .cf-hint{display:inline-flex;align-items:center;gap:6px;min-width:0;color:var(--text-2)}
+/* 画布底栏：提示 · 缩放 · 底图状态 · 图例气泡。
+   提示**放在画布外**（一条很轻的说明行，不上浮、不带阴影）而不是左上角浮层 —— 那块白底加
+   阴影的浮层正好压在地图左上角，航点一多 / 添加模式下就是要点点的位置。图例与缩放也从
+   画布角落搬到这里：四角留给航点。 */
+.rt-canvas-foot{display:flex;align-items:center;gap:10px;padding:6px 12px;border-top:1px solid var(--line-2);background:#fcfdff;font-size:10.5px;line-height:1.5;color:var(--muted)}
+.rt-canvas-foot .cf-hint{display:flex;align-items:center;gap:6px;flex:1;min-width:0;color:var(--text-2)}
 .rt-canvas-foot .cf-hint .ic{width:12px;height:12px;flex:none;color:var(--brand);opacity:.75}
-.rt-canvas-foot .cf-gesture{white-space:nowrap}
-.rt-canvas-foot .cf-state{margin-left:auto;white-space:nowrap;padding:2px 8px;border-radius:999px;border:1px solid var(--line);background:#fff;color:var(--text-2)}
+.rt-canvas-foot .cf-hint-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rt-canvas-foot .cf-tools{display:flex;align-items:center;gap:8px;flex:none;margin-left:auto}
+.rt-canvas-foot .cf-state{padding:3px 8px;border-radius:999px;border:1px solid var(--line);background:#fff;color:var(--text-2);white-space:nowrap}
 .rt-canvas-foot .cf-state.raster{border-color:#c7e4f6;background:#f0f9ff;color:#0c6f9c}
+.cf-legend{position:relative}
+.cf-legend-btn{height:24px;padding:0 8px;border:1px solid var(--line);background:#fff;border-radius:8px;font-size:10.5px;font-weight:600;color:var(--text-2);display:inline-flex;align-items:center;gap:5px}
+.cf-legend-btn .ic{width:12px;height:12px}
+.cf-legend-btn:hover{background:#f1f7fc;color:var(--brand)}
+/* 悬停 / 键盘聚焦出图例气泡（向上弹，底栏在卡片最下面）：不占常驻面积，也不需要点空白收起 */
+.cf-legend-pop{position:absolute;right:0;bottom:calc(100% + 6px);z-index:12;display:none;gap:6px;padding:8px 11px;background:#fff;border:1px solid var(--line);border-radius:9px;box-shadow:var(--shadow-lg);font-size:10.5px;color:var(--text-2)}
+.cf-legend:hover .cf-legend-pop,.cf-legend:focus-within .cf-legend-pop{display:grid}
+.cf-legend-pop span{display:flex;align-items:center;gap:6px;white-space:nowrap}
+.cf-legend-pop i{width:9px;height:9px;border-radius:50%}
 .rt-canvas-warn{position:absolute;left:12px;bottom:12px;display:flex;align-items:center;gap:6px;max-width:62%;background:rgba(255,247,237,.96);border:1px solid #fed7aa;border-radius:8px;padding:7px 10px;font-size:10.5px;line-height:1.5;color:#b45309;box-shadow:var(--shadow)}
-.rt-legend{position:absolute;right:12px;bottom:12px;background:rgba(255,255,255,.93);border:1px solid var(--line);border-radius:8px;padding:8px 11px;display:grid;gap:5px;font-size:10.5px;color:var(--text-2)}
-.rt-legend span{display:flex;align-items:center;gap:6px}
-.rt-legend i{width:9px;height:9px;border-radius:50%}
-/* 画布缩放：航点密集的巡检路线要能放大到米级再落点，缩回来看整条航线 */
-.rt-zoom{position:absolute;right:12px;top:12px;display:flex;align-items:center;gap:2px;background:rgba(255,255,255,.95);border:1px solid var(--line);border-radius:8px;padding:3px;box-shadow:var(--shadow)}
+/* 缩放条：原来浮在画布右上角（正好是航点密集区），现在安静地待在底栏里 */
+.rt-zoom{display:flex;align-items:center;gap:2px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:2px}
 .rt-zoom button{min-width:26px;height:24px;padding:0 4px;border:none;background:none;border-radius:6px;font-size:15px;font-weight:700;line-height:1;color:var(--text-2);display:inline-flex;align-items:center;justify-content:center;gap:4px;cursor:pointer;transition:.15s}
 .rt-zoom button:hover:not(:disabled){background:#f1f7fc;color:var(--brand)}
 .rt-zoom button:disabled{opacity:.35;cursor:not-allowed}
 .rt-zoom .lv{min-width:40px;text-align:center;font-size:11px;font-weight:700;color:var(--text-2);font-variant-numeric:tabular-nums}
 .rt-zoom .fit{font-size:11px;font-weight:600;padding:0 7px;margin-left:2px;border-left:1px solid var(--line);border-radius:0 6px 6px 0}
 .rt-zoom .fit .ic{width:12px;height:12px}
-.rt-metrics{display:grid;grid-template-columns:repeat(5,1fr);border-top:1px solid var(--line-2);background:#fbfcfe}
-.rt-metric{padding:11px 14px;border-right:1px solid var(--line-2)}
-.rt-metric:last-child{border-right:none}
-.rt-metric span{font-size:10.5px;color:var(--muted)}
-.rt-metric b{display:block;font-size:16px;margin-top:3px;letter-spacing:-.3px}
-.rt-metric b small{font-size:10px;color:var(--muted);font-weight:500}
+.rt-card-toggle{width:24px;height:24px;flex:none;border:1px solid var(--line);background:#fff;border-radius:7px;color:var(--text-2);display:inline-flex;align-items:center;justify-content:center}
+.rt-card-toggle:hover{background:#f1f7fc;color:var(--brand)}
+.rt-card-toggle .ic{width:13px;height:13px}
+.rs-save-hint{font-size:10.5px;color:var(--muted);white-space:nowrap}
 .rt-timeline{display:flex;overflow-x:auto;padding:14px 16px 16px}
 .rt-step{flex:1;min-width:112px;position:relative;padding-right:12px}
 .rt-step::after{content:"";position:absolute;right:2px;top:11px;width:14px;height:1.5px;background:#cbd5e1}
@@ -635,8 +661,12 @@ button{cursor:pointer}
 .policy-step p{margin:5px 0 0;font-size:11.5px;line-height:1.65;color:var(--text-2)}
 
 /* 响应式 */
-@media(max-width:1400px){.route-layout{grid-template-columns:220px minmax(0,1fr) 300px}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr) 300px}.rt-canvas-foot .cf-gesture{display:none}}
-@media(max-width:1180px){.route-layout{grid-template-columns:220px minmax(0,1fr)}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr)}.rt-prop-panel{grid-column:1/-1;position:static;max-height:none}.rt-prop-panel .rt-prop{flex:none;max-height:620px}.rt-metrics{grid-template-columns:repeat(3,1fr)}}
+/* 响应式：<=1400 只把两块侧栏收窄（地图列自己撑）；<=1180 属性面板掉到地图下面 */
+@media(max-width:1400px){.route-layout{--rail-w:220px;--prop-w:300px}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr) 300px}}
+@media(max-width:1320px){.rs-meta .rs-map-name{display:none}}
+@media(max-width:1180px){.route-layout{grid-template-columns:var(--rail-w) minmax(0,1fr)}.route-skeleton-grid{grid-template-columns:220px minmax(0,1fr)}.rt-col-prop{grid-column:1/-1}.rt-prop-panel{position:static;max-height:none}.rt-prop-panel .rt-prop{flex:none;max-height:620px}}
+/* 再窄就放不下「指标 + 编辑基础信息」同一行了：让它们各占一行，别把概要栏顶成三层 */
+@media(max-width:1080px){.rs-side{width:100%;justify-content:space-between}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:900px){.route-layout{grid-template-columns:1fr}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar{width:74px}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}

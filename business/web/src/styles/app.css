@@ -452,30 +452,8 @@
 /* 「保存」是这页最容易漏的一步：给它一块实心主色，别混在一排白按钮里被划过去。
    配色与页头「新建路线」（`.btn.primary`）保持一致：同一个蓝→青渐变 + 同样的投影，
    否则两个「主操作」一深一浅，看着像两种重要程度。 */
-.rt-tool.save {
-  background: linear-gradient(135deg, #0284c7, #06b6d4);
-  border-color: transparent;
-  color: #fff;
-  box-shadow: 0 4px 14px rgba(2, 132, 199, 0.22);
-}
-
-.rt-tool.save .ic {
-  color: #fff;
-}
-
-.rt-tool.save:hover {
-  background: linear-gradient(135deg, #0284c7, #06b6d4);
-  border-color: transparent;
-  color: #fff;
-  filter: brightness(1.07);
-}
-
-/* 「已保存 09:24:31」：自动保存成功后刷新，让人知道动作改动已经落库 */
-.rt-save-hint {
-  font-size: 11px;
-  color: var(--muted);
-  margin-left: 2px;
-}
+/* 工具条上的「保存」与「已保存 xx」已挪到页头 / 概要栏（见 prototype.css 的 .rs-save-hint）：
+   中间地图列太窄时它们会被挤到第二行，把画布再压矮一截。 */
 
 .rt-step.active {
   border-color: var(--brand);

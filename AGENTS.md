@@ -304,6 +304,19 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 `python3 business/backpack_dashboard/backend/tools/record_selftest.py`、
 `client record::tests`、`cargo test --test recordings`。
 
+**路线编辑器的工作区布局（笔记本上中间地图老是「挤」的根因）**：画布是 `viewBox="0 0 800 460"`
++ `height:auto`，**高度完全由宽度乘出来**（1.74:1），而三列 `--rail-w / 1fr / --prop-w` 把宽度
+先分给了左右两栏——1440×900 的笔记本上中间只剩 540px ≈ 画布只有 310px 高，同一列里还压着
+工具条 / 提示条 / 指标条 / 时间线。所以布局按「少一列就高一截」来做（`prototype.css` 的
+`.route-layout`，`index.vue` 的 `listRail` / `propCollapsed` / `timelineOpen`）：
+左「路线模板」在 <1700px 默认收成 58px 图标轨（`.rail`）、右「属性配置」可一键收起（`.no-prop`）、
+执行时序可折叠，三项都落 localStorage。⚠️ 别再往中间列加常驻横条：① 指标只剩概要栏一处
+（原来地图下面那条 5 格 `.rt-metrics` 已删，把它加回去就是拿 58px 画布换重复信息）；
+② 缩放 / 图例也不再浮在画布角落（右上 / 右下正是航点最容易落的位置），都在底栏
+`.rt-canvas-foot`；③ 工具条是两行分组（`.rt-tool-row`），不是靠 `flex-wrap` 随机折行。
+想真正「铺满视口」（不锁 1.74:1）要改动态 viewBox 和 `coords.ts` 里的 `CANVAS_WIDTH/HEIGHT`
+夹取，那是另一件事，别顺手改——改之前先量一遍 1440/1366 上 `.rt-canvas` 的实际尺寸。
+
 **路线编辑器「航段中间插点」**（`business/web/src/views/routes/index.vue`）：添加模式下
 **点航段 = 在那条段中间插入一个途经航点**（点空白处仍是末尾追加），判定按**屏幕像素**
 （±12 px，`legAt`）——别改用 `.leg-hit` 的 `stroke-width: 18`，那是内容像素，800% 放大下
