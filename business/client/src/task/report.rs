@@ -83,6 +83,15 @@ pub(crate) struct ProgressReporter {
 }
 
 impl ProgressReporter {
+    /// 清掉去重窗口：下一次哪怕内容一模一样也要发出去。
+    ///
+    /// 业务连接重连（平台发版 / 4G 抖动）后必须调它：新连接上平台对这条任务已经
+    /// 「120s 没收到进度」了，还按 30s 去重等下去就会收到一条迟到的异常通知
+    /// （2026-12-08 `TK-1208-35` 就是这么被看门狗判成异常的）。
+    pub(crate) fn reset(&mut self) {
+        self.last = None;
+    }
+
     pub(crate) async fn report(
         &mut self,
         out_tx: &mpsc::Sender<WsMessage>,
@@ -281,6 +290,32 @@ mod progress_reporter_tests {
         // 窗口只比对「紧邻的上一份」：内容换回去也得发，不能把某个状态永久封死
         let back = rx.try_recv().expect("内容变化必须立刻上报");
         assert_eq!(back.payload["status"], "执行中");
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// 业务连接重连后必须**立刻**补一条进度。
+    ///
+    /// 回归 2026-12-08 `TK-1208-35`：平台发版 → 设备 WS 断开 → 原地重连。新连接上
+    /// 平台已经「120s 没收到进度」，如果还按 30s 去重窗口压着，重连后的第一条进度
+    /// 也要等满了才发，看门狗照样判异常（现场就是这么把跑完的任务判成 25% 异常的）。
+    #[tokio::test]
+    async fn reconnect_forces_a_resend_of_the_same_payload() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let mut reporter = ProgressReporter::default();
+        reporter
+            .report(&tx, &payload("执行中", "navigation.navigating"), "测试")
+            .await;
+        assert!(rx.try_recv().is_ok());
+
+        // 断线期间什么都没发；重连时清掉窗口
+        reporter.reset();
+        reporter
+            .report(&tx, &payload("执行中", "navigation.navigating"), "测试")
+            .await;
+        let resent = rx
+            .try_recv()
+            .expect("重连后必须立刻再发一条，不能被去重窗口压住");
+        assert_eq!(resent.msg_type, "task_progress");
         assert!(rx.try_recv().is_err());
     }
 }

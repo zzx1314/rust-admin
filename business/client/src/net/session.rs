@@ -1,11 +1,5 @@
 //! 业务连接主循环：注册、心跳/进度/事件定时器与本体链路的 select 调度。
 
-use crate::actions::ai_patrol::AiPatrol;
-use crate::actions::lights::PointLights;
-use crate::actions::photo::Photographer;
-use crate::actions::record::Recorder;
-use crate::actions::speak::Speaker;
-use crate::actions::thermal::Thermal;
 use crate::body::link::BodyContext;
 use crate::body::link::BodyLink;
 use crate::body::link::finish_relink;
@@ -19,31 +13,21 @@ use crate::net::wire::DeviceEventPayload;
 use crate::net::wire::TaskProgressPayload;
 use crate::net::wire::WsMessage;
 use crate::net::wire::send;
-use crate::task::report::ProgressReporter;
+use crate::runtime::Runtime;
 use crate::task::report::progress_pct;
-use crate::task::state::ActiveTask;
-use crate::task::state::RobotState;
-use crate::task::state::Shared;
 use crate::task::state::clear_active_task;
 use crate::zhpro::client::ZhProClient;
-use crate::zhpro::mapping::MappingSession;
-use crate::zhpro::route::RouteRunner;
-use crate::zhpro::status::TaskMonitor;
 use crate::zhpro::teleop;
-use crate::zhpro::teleop::SharedTeleop;
-use crate::zhpro::teleop::TeleopState;
 use rand::Rng;
-use robodog_device_client::core::signal::SignalProbe;
 use serde_json::json;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::time::interval;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::*;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 
 /// 下一次重连退避：翻倍并封顶（1s → 2s → 4s → 8s → 10s…）
 /// 一次连接「活过这么久」就认为平台侧是好的（重启 / 发布 / 抖动），
@@ -121,14 +105,26 @@ async fn connect_with_timeout(
 pub(crate) async fn run_client(
     config: &Config,
     zhpro: Option<Arc<ZhProClient>>,
+    runtime: &Runtime,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ws_url = format!("{}/ws/device", config.server_url.trim_end_matches('/'));
     info!("正在连接业务服务: {ws_url}");
     // 平台只开 https 入口时是 `wss://`：`server.tls_ca` 钉了自签证书就把连接器交下去，
     // 没配就是 tungstenite 默认（webpki 公共根，公网 CA 证书不用配）
     let (ws_stream, _) = connect_with_timeout(&ws_url, WS_CONNECT_TIMEOUT).await?;
-    let (mut write, mut read) = ws_stream.split();
-    let (out_tx, mut out_rx) = mpsc::channel::<WsMessage>(128);
+    let (write, mut read) = ws_stream.split();
+    // 把这个连接的写半边装进**常驻发件箱**：任务运行时（runner / 5009 pump / AI / 录像 …）
+    // 拿的是 `runtime.outbox.sender()` 那一端，跨连接有效，重连后自动落到新连接上。
+    // 装完再往下走：`register` 必须排在新连接的第一条。
+    runtime.outbox.install(Box::new(write)).await;
+    let out_tx = runtime.outbox.sender().clone();
+    let dropped = runtime.outbox.take_dropped();
+    if dropped > 0 {
+        info!("断线期间缓冲溢出丢弃的上报 {dropped} 条（连接已恢复，正在跑的任务不再受影响）");
+    }
+    // 重连后**立刻**补一条进度：平台看门狗按 `tasks.updated_at` 判 120s 静默，断线期间
+    // 它一条上报也收不到；这里清掉去重窗口，下面的第一次 tick 也不再吃掉。
+    runtime.reset_progress().await;
 
     // 板端 Agent 隧道：平台/浏览器都可能不在背包网段，页面要的模型目录、运行态、
     // AI 启停与检出框都借这条设备 WS 回到平台（见 `agent_relay` 模块）
@@ -161,15 +157,7 @@ pub(crate) async fn run_client(
         );
     }
 
-    // 单写循环：所有发送集中在一处，避免并发写锁
-    let writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
-            let text = serde_json::to_string(&msg).unwrap_or_default();
-            if write.send(Message::Text(text)).await.is_err() {
-                break;
-            }
-        }
-    });
+    // 单写循环在 `net::outbox` 里（进程级、跟随连接更换写半边）。
 
     // 1) 注册：一并上报本体型号与固件版本，服务端落库后同步中台台账
     //    型号：本体 1201 `type` 优先，取不到用 `robot.model` / `--model` 兜底
@@ -192,24 +180,25 @@ pub(crate) async fn run_client(
     )
     .await;
 
-    let state = {
-        let mut initial = RobotState::new(config);
-        initial.model = model;
-        initial.mode = if zhpro.is_some() { "robot" } else { "sim" };
-        Arc::new(Mutex::new(initial))
-    };
-    let active: Shared<Option<ActiveTask>> = Arc::new(Mutex::new(None));
-    let monitor = Arc::new(Mutex::new(TaskMonitor::default()));
-    let local_mapping: Shared<Option<Arc<MappingSession>>> = Arc::new(Mutex::new(None));
-    let teleop: SharedTeleop = Arc::new(Mutex::new(TeleopState::default()));
+    // 任务上下文全部来自进程级运行时：重连**不能**重建它们，否则后台正在跑的
+    // `RouteRunner` 就成了「平台看不见、狗还在跑」的孤儿
+    // （2026-12-08 `TK-1208-35` 现场事故，见 `runtime` 模块注释）。
+    let state = runtime.state.clone();
+    let active = runtime.active.clone();
+    let monitor = runtime.monitor.clone();
+    let local_runner = runtime.local_runner.clone();
+    let local_mapping = runtime.local_mapping.clone();
+    let teleop = runtime.teleop.clone();
+    // 型号随注册上报，同时写进运行时快照（只影响页面展示）
+    state.lock().await.model = model;
 
     // 2) 本体推送任务（5009/1315/4001 等）与摇杆重发在 [`BodyLink::attach`] 里挂上，
     //    重连时用同一套句柄重新挂 —— 所以这里不再直接 spawn。
 
     // 3) 定时器
     let mut heartbeat_timer = interval(Duration::from_secs(config.heartbeat_interval.max(1)));
+    // 不吃第一次 tick：启动 / 重连后立刻补一条进度（配合 `runtime.reset_progress()`）。
     let mut progress_timer = interval(Duration::from_secs(5));
-    progress_timer.tick().await;
     let mut event_timer = interval(Duration::from_secs(120));
     // 摇杆看门狗：250ms 检查一次，超过阈值无新帧自动停车
     let mut teleop_timer = interval(Duration::from_millis(250));
@@ -233,148 +222,19 @@ pub(crate) async fn run_client(
     // 上一次还没回来就跳过：本体慢 / 刚重连时不要堆一堆 4013
     let body_map_probe_running = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-    let local_runner: Shared<Option<Arc<RouteRunner>>> = Arc::new(Mutex::new(None));
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
 
-    // 航点 AI 识别：板端 Agent 与客户端同机（127.0.0.1 一定通），
-    // 业务平台在公网够不到板端，所以由客户端本地代调 Agent（见 `ai_patrol` 模块）
-    let ai = Arc::new(
-        AiPatrol::with_jobs_dir(
-            config.ai_agent_url.clone(),
-            config.ai_enabled,
-            config.ai_jobs_dir.clone(),
-        )
-        .with_keep_evidence(config.ai_keep_evidence),
-    );
-    if config.ai_enabled {
-        info!(
-            "航点 AI 识别已启用：板端 Agent = {}（到点且有「AI 识别」动作时本地开识别）",
-            ai.agent()
-        );
-        if config.ai_keep_evidence {
-            info!(
-                "板端 AI 存证保留已开启（[ai] keep_evidence / ROBODOG_AI_KEEP_EVIDENCE=1）：\
-                 推完图、任务结束都不删 detect_jobs，排查完记得手动清理"
-            );
-        }
-    } else {
-        info!("航点 AI 识别已关闭（--no-ai / ROBODOG_AI_ENABLED=0）");
-    }
-
-    // 航点 / 航段灯光（补光灯 / LED）：与 AI 同一个板端 Agent、同一个总开关（`--no-ai`）。
-    // 到点由 5009 `detail_index` 查路线动作：航点灯到点开、离开关；航段灯到点只记账、
-    // 起步（离开航点）才开，走完这一段（下一个航点到点）关；
-    // 夜间判定在板端。
-    let lights = Arc::new(PointLights::new(
-        config.ai_agent_url.clone(),
-        config.ai_enabled,
-    ));
-    if config.ai_enabled {
-        info!(
-            "灯光已启用：板端 Agent = {}（计划自动开灯 lightFill/lightLed 优先，没配才按航点 / 航段动作；夜间 lightNightOnly）",
-            lights.agent()
-        );
-    }
-
-    // 航点 / 航段录像：起停都在 5009 状态机上（`record` 模块），这里只建运行态。
-    // 与 AI / 灯光共用同一个板端 Agent 地址，但开关独立（`--no-record`）。
-    let recorder = Arc::new(Recorder::new(
-        Arc::new(config.clone()),
-        config.record_enabled,
-    ));
-    if config.record_enabled {
-        info!(
-            "航点 / 航段录像已启用：板端 Agent = {}（到点按路线动作起 ffmpeg，录像留在板端，等平台下发「回传录像」再传）",
-            recorder.agent()
-        );
-    } else {
-        info!("航点 / 航段录像已关闭（--no-record / ROBODOG_RECORD_ENABLED=0）");
-    }
-
-    // 航点拍照：到点抓一张（`photo` 模块），任务收尾回传平台。
-    // 与 AI / 录像 / 播报共用板端 Agent，但开关独立（`--no-photo`）。
-    let photographer = Arc::new(Photographer::new(
-        Arc::new(config.clone()),
-        config.photo_enabled,
-    ));
-    if config.photo_enabled {
-        info!(
-            "航点拍照已启用：板端 Agent = {}（到点抓 JPEG，任务终态回传平台）",
-            photographer.agent()
-        );
-        // 上次没传完的照片（断网 / 客户端重启）：连上平台之后由这里补传
-        photographer.sync_pending();
-    } else {
-        info!("航点拍照已关闭（--no-photo / ROBODOG_PHOTO_ENABLED=0）");
-    }
-
-    // 航点红外测温：到点读热成像模组（`thermal` 模块），超阈值上报平台告警。
-    // 与 AI / 录像 / 播报 / 拍照共用板端 Agent，但开关独立（`--no-thermal`）。
-    let thermal = Arc::new(Thermal::new(config, config.thermal_enabled));
-    if config.thermal_enabled {
-        info!(
-            "航点红外测温已启用：板端 Agent = {}（到点读热成像模组的区域温度，超阈值上报告警）",
-            thermal.agent()
-        );
-    } else {
-        info!("航点红外测温已关闭（--no-thermal / ROBODOG_THERMAL_ENABLED=0）");
-    }
-
-    // 航点 / 航段语音播报：起停同样在 5009 状态机上（`speak` 模块），
-    // 与 AI / 录像共用板端 Agent，但开关独立（`--no-speak`）。
-    let speaker = Arc::new(Speaker::new(
-        config.ai_agent_url.clone(),
-        config.speak_enabled,
-    ));
-    if config.speak_enabled {
-        info!(
-            "航点 / 航段语音播报已启用：板端 Agent = {}（航点播报：到点播、离开该点收；航段播报：起步播、到下一个航点 / 终态收）",
-            speaker.agent()
-        );
-    } else {
-        info!("航点 / 航段语音播报已关闭（--no-speak / ROBODOG_SPEAK_ENABLED=0）");
-    }
-
-    // 网页对讲中继：平台把浏览器的音频丢上来，这里转成板端 UDP（见 `phone_relay`）。
-    // 与 AI / 播报共用 `[ai] agent_url`；总开关也跟 `--no-ai` 走（都靠板端 Agent）。
-    let phone_relay = Arc::new(crate::media::phone_relay::PhoneRelay::new(
-        config.ai_agent_url.clone(),
-        out_tx.clone(),
-    ));
-    if config.ai_enabled {
-        info!(
-            "网页对讲已启用：板端 Agent = {}（浏览器 ⇄ 板端音频经本进程当 UDP 对端）",
-            phone_relay.agent()
-        );
-    } else {
-        info!("网页对讲已关闭（--no-ai / ROBODOG_AI_ENABLED=0）");
-    }
-
-    // 板端联网信号：客户端与 Agent 同机，信号强弱只有板子自己知道（本体 1315 没有
-    // rssi）。板端 `/api/network` 已把「WiFi 优先、没连 WiFi 退 4G CSQ」统一好，
-    // 这里起一个 30s 轮询，随心跳 `signal` / `signalSource` 上报，业务平台「设备管理」展示。
-    // 与 AI 共用一个开关（`--no-ai` = 不要板端 Agent 代调）。
-    let signal = SignalProbe::new(config.ai_agent_url.clone());
-    if config.ai_enabled {
-        signal.spawn();
-        info!(
-            "联网信号上报已启用：板端 Agent = {}（读 /api/network，WiFi 优先、未连 WiFi 退 4G）",
-            signal.agent()
-        );
-    } else {
-        info!("联网信号上报已关闭（--no-ai / ROBODOG_AI_ENABLED=0）");
-    }
-
-    // 启动时兜一把残留：`detect_jobs` 下的计划目录本该在任务结束时删（`finish_plan`），
-    // 但客户端被 kill / 断电时收尾没跑到，那些目录就永远留在板子上。这里只清「早就
-    // 该走了」的（`STALE_PLAN_AGE`），不碰正在跑的和刚跑完的。
-    {
-        let ai = ai.clone();
-        tokio::spawn(async move {
-            ai.sweep_stale_plans().await;
-        });
-    }
+    // 航点动作运行态（AI / 灯光 / 录像 / 拍照 / 测温 / 播报 / 对讲）全部跨连接存活：
+    // 它们是在 runner / pump 里被调用的，重连时重建就等于把正在跑的任务的作业掐掉。
+    let ai = runtime.ai.clone();
+    let lights = runtime.lights.clone();
+    let recorder = runtime.recorder.clone();
+    let photographer = runtime.photographer.clone();
+    let thermal = runtime.thermal.clone();
+    let speaker = runtime.speaker.clone();
+    let phone_relay = runtime.phone_relay.clone();
+    let signal = runtime.signal.clone();
 
     // 本体链路（可变）：断连后原地重建，业务 WebSocket 不受影响
     let body_ctx = BodyContext {
@@ -403,12 +263,11 @@ pub(crate) async fn run_client(
     let (relink_tx, mut relink_rx) = mpsc::channel::<Result<Arc<ZhProClient>, String>>(1);
     let mut relinking = false;
 
-    // 进度上报：内容没变就降到 [`PROGRESS_DEDUP_WINDOW`] 一次（服务端还会按「标题 + 描述」
-    // 去重落事件）。**不能彻底停发**：服务端任务看门狗按 `tasks.updated_at` 判超时
-    // （默认 120s），超时会直接把跑着的任务翻成「异常」。反过来，进度一直不动也会
-    // 被「进度停滞」判据（`task_stuck_secs`）判异常，所以卡住时上报真实原因比刷
-    // 「执行中」更有用。
-    let mut progress_reporter = ProgressReporter::default();
+    // 进度上报器在 `runtime` 里（跨连接）：内容没变就降到 `PROGRESS_DEDUP_WINDOW` 一次
+    // （服务端还会按「标题 + 描述」去重落事件）。**不能彻底停发**：服务端任务看门狗按
+    // `tasks.updated_at` 判超时（默认 120s），超时会直接把跑着的任务翻成「异常」。
+    // 反过来，进度一直不动也会被「进度停滞」判据（`task_stuck_secs`）判异常，
+    // 所以卡住时上报真实原因比刷「执行中」更有用。
 
     // 连接断开的原因：`None` = 主动退出（Ctrl-C）；`Some` = 平台侧断开 / 网络抖动，
     // 交给 `main` 的重连循环**原地重连**，不再让进程退出等 systemd 拉起
@@ -576,7 +435,7 @@ pub(crate) async fn run_client(
                                 total_points: None,
                                 failure_kind: None,
                             };
-                            progress_reporter.report(&out_tx, &payload, "下发中").await;
+                            runtime.progress.lock().await.report(&out_tx, &payload, "下发中").await;
                             continue;
                         }
                         NoContext::Orphan => {
@@ -626,7 +485,7 @@ pub(crate) async fn run_client(
                 }
                 // 内容未变时降频，不再往事件流里刷重复进度（以前 5s 一条，暂停一小时几千条）；
                 // 每次真正发出去都会把整份 payload 打到日志，方便对着平台上的读数排查
-                progress_reporter.report(&out_tx, &payload, "定时").await;
+                runtime.progress.lock().await.report(&out_tx, &payload, "定时").await;
             }
 
             _ = teleop_timer.tick() => {
@@ -728,7 +587,10 @@ pub(crate) async fn run_client(
         }
     }
 
-    writer.abort();
+    // 连接没了：发件箱停止写（`RouteRunner` / AI 这些还在跑的后台上报先攒进缓冲，
+    // 重连 `install` 上新写半边后按序补发）。channel 本身**不销毁**——那正是
+    // 2026-12-08「任务判异常、狗还在跑」的根因。
+    runtime.outbox.clear();
     if let Some(task) = relay_task {
         task.abort();
     }

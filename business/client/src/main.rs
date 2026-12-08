@@ -57,6 +57,8 @@ mod body;
 mod zhpro;
 // 任务运行时
 mod task;
+// 进程级运行态（跨业务连接存活，见 `runtime.rs`）
+mod runtime;
 // 航点动作
 mod actions;
 // 地图
@@ -67,6 +69,7 @@ mod media;
 
 use crate::body::link::{connect_body, run_mapping_once};
 use crate::net::session::{next_retry, run_client};
+use crate::runtime::Runtime;
 use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, print_help};
 use std::time::Duration;
 use tracing::{debug, error, info, warn};
@@ -153,20 +156,27 @@ async fn main() {
     }
 
     let mut retry = 0_u64;
+    // 进程级运行态：任务上下文（`active` / `local_runner` / `RobotState`）、航点动作
+    // 运行态与常驻发件箱都在这里，**跨业务连接存活**。重连只重建连接与本体链路，
+    // 正在跑的任务不会因此变成平台看不见的孤儿（见 `runtime` 模块的注释）。
+    let runtime = Runtime::new(&config, zhpro.is_some());
     loop {
         let started = std::time::Instant::now();
-        match run_client(&config, zhpro.clone()).await {
+        match run_client(&config, zhpro.clone(), &runtime).await {
             Ok(()) => {
                 info!("收到中断信号，连接正常关闭，进程退出");
                 break;
             }
             Err(e) => {
                 // 平台重启 / 发布 / 网络抖动：进程不退，原地按 1s → 30s 退避重连。
-                // 注意 `active` / `local_runner` 是 `run_client` 内的局部状态，
-                // 重连后任务上下文会重建（服务端会把断连期间的任务判异常）。
+                // 注意任务上下文（`runtime`）不跟着重建：`RouteRunner` 还在后台驱动
+                // 本体，重连后由同一个 `active` / `local_runner` 继续上报进度，
+                // 不要再让它变成平台看不见的孤儿。
                 retry = next_retry(retry, started.elapsed());
                 let delay = retry.min(30);
-                warn!("业务连接断开 ({e})，{delay}s 后原地重连（第 {retry} 次）");
+                warn!(
+                    "业务连接断开 ({e})，{delay}s 后原地重连（第 {retry} 次）；任务上下文保留，重连后补报进度"
+                );
                 tokio::time::sleep(Duration::from_secs(delay)).await;
             }
         }

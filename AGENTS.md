@@ -938,6 +938,37 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 而且看门狗判异常**只改库 + 推群**，不给狗下发任何指令——所以「平台判失败、狗还在跑」
 这条只能靠上面第 1~3 条在客户端收口。
 
+**业务 WS 断线重连不许丢任务上下文**（2026-12-08 `TK-1208-35` 现场：任务判异常、狗还在跑）：
+17:26 业务平台发版重启（那次**只发了控制台前端 `robodog-web`**，但 `install.sh` 的
+`NEED_ROBODOG` 会把整个 `robodog-ops-server` 停+重启）→ 设备 WS 断开 → 客户端
+「原地重连」→ 新 session 的 `active` / `local_runner` 都是新建的 `None`，而旧 session 抛在
+后台的 `RouteRunner` 还拿着旧 `active` / `out_tx` 继续驱动本体。结果：平台 17:28 就按
+「超过 120s 未收到进度上报」判了异常（设备状态还被刷回「在线待命」，看着像没在跑），
+狗把 16/16 航点跑完并返航，17:37 那条「已完成」发进已经没人读的旧 channel（`send()` 不
+报错、静默丢弃），任务永远停在 25% 异常；这 10 分钟里 P5–P16 的 AI / 播报 / 测温 / 拍照
+与航段 3–14 的录像**全没执行**（平台没有进度就不会下发 `ai_start`）。现在两条一起修：
+
+1. **进程级运行时**（`client/src/runtime.rs`）：`state`（含 5009/1315 快照、`active_map` /
+   `locate_target` 留痕）、`active`、`local_runner`、`monitor`、`local_mapping`、`teleop`、
+   5s 进度上报器与航点动作运行态（AI / 灯光 / 录像 / 拍照 / 测温 / 播报 / 对讲）全部提到
+   `main`，`run_client` 只借用。重连只重建连接与 `BodyLink`，runner 与它的上报链路原样留着
+   ——否则「平台看到的」和「狗正在干的」就是两个世界。
+2. **常驻发件箱**（`client/src/net/outbox.rs`）：`out_tx` 在进程启动时建一次**不再重建**，
+   常驻 writer 往「当前连接」的写半边写；断开时 `clear()`（消息进 64 条缓冲，按序补发）、
+   重连 `install()` 换新写半边。197 处 `send(&out_tx, …)` 调用点一行都不用改。
+
+配套：`run_client` 一开始就 `runtime.reset_progress()` 并**不再吃掉第一次 5s tick**，
+新连接上 1s 内必有一条 `task_progress`（否则被 30s 去重窗口压住，看门狗照样判异常）；
+重连成功时把「缓冲溢出丢了几条」打成一行 `info`，现场排查「上报去哪了」有据可查。
+⛔ 别把 `active` / `local_runner` / `state` 挪回 `run_client` 的局部变量，也别把 channel
+建在 session 里——这正是本次事故的成因。回归：
+`client net::outbox::tests::a_stale_sender_still_reaches_the_new_connection` /
+`messages_between_connections_are_buffered_and_delivered` /
+`overflow_keeps_the_newest_and_counts_the_drops`、
+`task::report::progress_reporter_tests::reconnect_forces_a_resend_of_the_same_payload`。
+⚠️ 运维口径：**任务执行期间不要发版**。业务平台前端（`robodog-web`）单独发布也会重启
+后端、踢掉全部设备连接；真要在跑任务时发，先等它跑完（或接受这一轮作业缺口）。
+
 **「`5002` 回了 `5003`」不等于本体把任务收掉了**（2026-12-08 `TK-1208-34` 现场）：暂停中的
 任务常常只回回执、任务照旧挂在 `.1` 的 `dog_task` 里（`task_state=paused`）。以前客户端
 `abort_task` / `flush_cancels` 拿到 `Ok` 就当收掉（只 warn 一句），登记簿里的任务号出了队 ——

@@ -64,6 +64,17 @@ mkdir -p "$ZENTAI"/{config,migrations,web,data/device_uploads} "$ROBODOG"/{migra
 # ---------------------------------------------------------------- 停旧服务
 # 只停要替换文件的服务：运行中的可执行文件不能直接覆盖（ETXTBSY），
 # 但没改动的服务不必跟着断（mediamtx 一停，现场所有视频流都要重连）。
+#
+# ⚠️ 业务平台一重启，**所有设备的 WS 全部要重连**（客户端有能力原地重连并补报进度，
+# 但断线那一段的 AI / 录像 / 播报 作业可能跑丢）。任务执行中发版要先打个招呼：
+# 2026-12-08 `TK-1208-35` 就是发控制台前端时把正在跑的巡检踢成「异常」的。
+if $NEED_ROBODOG && command -v sqlite3 >/dev/null 2>&1; then
+  RUNNING="$(sqlite3 "$ROBODOG/data/robodog.db" \
+      "select count(*) from tasks where task_status='执行中'" 2>/dev/null || echo 0)"
+  if [[ "${RUNNING:-0}" != "0" ]]; then
+    warn "有 ${RUNNING} 条任务正在执行：本次重启会踢掉全部设备连接（作业可能中断，跑完再发更稳）"
+  fi
+fi
 if $NEED_ZENTAI; then systemctl stop rust-admin-zentai 2>/dev/null || true; fi
 if $NEED_ROBODOG; then systemctl stop rust-admin-robodog 2>/dev/null || true; fi
 if $NEED_MEDIAMTX; then systemctl stop mediamtx 2>/dev/null || true; fi
