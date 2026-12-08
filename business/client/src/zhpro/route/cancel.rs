@@ -47,6 +47,8 @@ pub(super) async fn flush_cancels(
         return 0;
     }
     let mut sent = 0_usize;
+    // 本体回了 `5003` 的那几条：**先别当收掉了**，后面要看 5009 是否真的回到 idle
+    let mut sent_ids: Vec<String> = Vec::new();
     for task_id in &pending {
         match client
             .call(T_TASK_CANCEL, json!({ "task_id": task_id }))
@@ -54,6 +56,7 @@ pub(super) async fn flush_cancels(
         {
             Ok(_) => {
                 sent += 1;
+                sent_ids.push(task_id.clone());
                 info!("{tag} 5002 取消本体任务 {task_id}");
             }
             Err(e) if is_task_not_found(&e) => {
@@ -66,9 +69,19 @@ pub(super) async fn flush_cancels(
         }
     }
     if sent > 0 && !wait_body_idle(client, wait).await {
+        // ⚠️ `5003` 只代表「请求收下了」，不代表本体把任务收了：暂停中的任务常常只回
+        // 回执、任务照旧挂在 `dog_task` 里（2026-12-08 `TK-1208-34`：暂停态任务挂了 8 分钟，
+        // 平台每次下发都被拒成「本体正在执行上一轮任务」）。以前这里只 warn 一句就
+        // 把登记丢了，于是那条残留任务再也没人补发 —— 这次按 idle 判：没回到 idle 就
+        // 全部重新登记，下一拍（60s）继续补。
+        for task_id in &sent_ids {
+            crate::body::orphan::remember(task_id).await;
+        }
         warn!(
-            "补发 5002 后 {}s 内本体仍未回到 idle：下一条 5000 可能被 13897 拒",
-            wait.as_secs()
+            "补发 5002 后 {}s 内本体仍未回到 idle：{} 条任务号保留登记，下一拍再补\
+             （长时间不释放需要重启算法服务 dog_task 或在官方 App 里取消那条任务）",
+            wait.as_secs(),
+            sent_ids.len()
         );
     }
     sent

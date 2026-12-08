@@ -129,6 +129,16 @@ pub async fn len() -> usize {
     pending().lock().await.len()
 }
 
+/// 某个任务号是不是还等着补发（回归用例用：只查不取，不干扰并发跑的用例）
+#[cfg(test)]
+pub(crate) async fn is_remembered(task_id: &str) -> bool {
+    pending()
+        .lock()
+        .await
+        .iter()
+        .any(|entry| entry.task_id == task_id)
+}
+
 /// 起一个定时补发的后台循环（每条本体链路一个，随链路一起 abort）
 ///
 /// 为什么必须有它：链路**通着**的时候也会丢 5002（本体对暂停中的任务不回 `5003`，
@@ -229,5 +239,55 @@ mod tests {
         reset().await;
         remember("   ").await;
         assert_eq!(len().await, 0);
+    }
+
+    /// `5002` 回了 `5003` 但本体没回到 idle：任务号必须留在登记簿里继续补。
+    ///
+    /// 2026-12-08 `TK-1208-34` 现场就是这个形状：暂停态任务只回回执、任务照旧挂在
+    /// `dog_task` 里，以前「`Ok` 就出队」让这条残留任务再也没人补发 —— 之后每次下发都
+    /// 被门禁拒成「本体正在执行上一轮任务」，狗一厘米没动。
+    #[tokio::test]
+    async fn a_cancel_the_body_did_not_act_on_stays_in_the_registry() {
+        let _guard = test_lock().lock().await;
+        reset().await;
+        let host = crate::body::mock_body::start(0, Duration::from_millis(50), vec![], true)
+            .await
+            .expect("假本体启动失败");
+        let client = crate::zhpro::client::ZhProClient::connect(&host)
+            .await
+            .expect("连接假本体失败");
+        remember("body-task-stuck").await;
+        // `wait = ZERO` = 立刻判定「本体还没回到 idle」（复刻暂停任务只回 5003 不释放）
+        let sent = crate::zhpro::route::flush_pending_cancels(&client, Duration::ZERO).await;
+        assert_eq!(sent, 1, "5002 还是要发出去");
+        assert!(
+            is_remembered("body-task-stuck").await,
+            "本体没回到 idle 就不能出队，否则这条残留任务再也没人补发"
+        );
+        reset().await;
+    }
+
+    /// 对照：本体真的收掉了（5009 回到 idle）就不该再挂着 —— 否则每一条补发都会
+    /// 变成永久的 60s 噪声。
+    #[tokio::test]
+    async fn a_cancel_the_body_acted_on_leaves_the_registry() {
+        let _guard = test_lock().lock().await;
+        reset().await;
+        let host = crate::body::mock_body::start(0, Duration::from_millis(50), vec![], true)
+            .await
+            .expect("假本体启动失败");
+        let client = crate::zhpro::client::ZhProClient::connect(&host)
+            .await
+            .expect("连接假本体失败");
+        remember("body-task-gone").await;
+        let sent =
+            crate::zhpro::route::flush_pending_cancels(&client, crate::zhpro::route::IDLE_WAIT)
+                .await;
+        assert_eq!(sent, 1);
+        assert!(
+            !is_remembered("body-task-gone").await,
+            "本体已经 idle，再补发就是白噪声"
+        );
+        reset().await;
     }
 }

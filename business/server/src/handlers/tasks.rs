@@ -1460,6 +1460,8 @@ async fn push_task_control(state: &AppState, task: &Task, action: &str, reason: 
         task_code: task.task_code.clone(),
         action: action.to_string(),
         reason: reason.map(str::to_string),
+        // 取消时客户端拿它兜底（本地没有 runner 时唯一的收尾手段），见结构体注释
+        robot_task_id: task.robot_task_id.clone(),
     };
     let sent =
         gateway::send_task_control_to_device(&state.device_connections, &device_code, &control)

@@ -888,7 +888,10 @@ async fn run_control<S>(
                 .get("kind")
                 .and_then(Value::as_u64)
                 .map(|kind| format!("5000:{kind}")),
-            T_TASK_CANCEL => Some("5002".to_string()),
+            T_TASK_CANCEL => Some(match env.data.get("task_id").and_then(Value::as_str) {
+                Some(task_id) => format!("5002:{task_id}"),
+                None => "5002".to_string(),
+            }),
             T_TASK_PAUSE => Some("5004".to_string()),
             T_TASK_RESUME => Some("5006".to_string()),
             _ => None,

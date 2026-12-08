@@ -938,6 +938,29 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 而且看门狗判异常**只改库 + 推群**，不给狗下发任何指令——所以「平台判失败、狗还在跑」
 这条只能靠上面第 1~3 条在客户端收口。
 
+**「`5002` 回了 `5003`」不等于本体把任务收掉了**（2026-12-08 `TK-1208-34` 现场）：暂停中的
+任务常常只回回执、任务照旧挂在 `.1` 的 `dog_task` 里（`task_state=paused`）。以前客户端
+`abort_task` / `flush_cancels` 拿到 `Ok` 就当收掉（只 warn 一句），登记簿里的任务号出了队 ——
+那条残留任务再也没人补发，之后每次下发都被门禁拒成「本体正在执行上一轮任务」（
+`BUSY_MARKER`），狗一厘米不动；平台的「取消任务」也救不回来：被拒的下发**不会建 runner**，
+而 `handlers/control.rs` 的 cancel 以前只经 `local_runner`，落到空处。现在三条口径：
+
+1. **以 5009 回到 idle 为准**：`abort_task`（`zhpro/route/runner/body.rs`）与
+   `flush_cancels`（`zhpro/route/cancel.rs`）在 `5002` 收下后仍等 idle，没回到就把任务号
+   **重新登记**，由 60s 节拍继续补（`body/orphan.rs`）；
+2. **`task_control` 带 `robotTaskId`**（= 平台台账 `tasks.robot_task_id`）：客户端本地
+   没有本体任务号（没 runner / 导航模式段与段之间 `mark_active_nav` 把号清空）时，
+   `handlers/control.rs::cancel_body_task` 直接拿它 `5002`，同样按 idle 判收没收掉；
+   老平台不带这个字段时退回原行为（**不要**拿 5009 里的任务号去猜，那是别人的任务）；
+3. 长时间不释放（本体一直回 `5003` 却不动）只能人工：设备抽屉「重启算法服务」
+   （`.1` 上 `robot-launch restart dog_task`）或在官方 App 里取消那条任务。
+
+回归：`client body::orphan::tests::a_cancel_the_body_did_not_act_on_stays_in_the_registry` /
+`a_cancel_the_body_acted_on_leaves_the_registry`、
+`client handlers::control::tests::the_platform_body_task_id_is_sent_as_a_cancel_frame` /
+`only_a_cancel_with_a_platform_body_task_id_is_used`、
+`server tests/task_device_busy.rs::cancel_carries_the_body_task_id_so_a_stale_task_can_be_cleared`。
+
 「跑完要不要返航」是**任务属性**（`tasks.end_task` → 载荷 `endTaskMode`，
 `none` / `return_to_start` / `return_to_charge`，不配 = 跟随路线），不是路线属性：
 巡检 `5000 kind=4` 只把原始 `points` 写成本体路径，返程由本体按 `end_task` 自己规划。

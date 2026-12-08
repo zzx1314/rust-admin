@@ -243,6 +243,10 @@ impl RouteRunner {
         let Some(task_id) = task_id else {
             return;
         };
+        // `send_failed` = 这条 5002 没送到（链路断了）：别等 idle，已经登记过了
+        // `task_gone` = 本体说任务不存在（13896）：后面的 idle 只当礼节，不用再登记它
+        let mut send_failed = false;
+        let mut task_gone = false;
         match self
             .client
             .call(T_TASK_CANCEL, json!({ "task_id": task_id }))
@@ -250,9 +254,11 @@ impl RouteRunner {
         {
             Ok(_) => info!("已 5002 取消导航任务 {task_id}，等本体释放导航能力"),
             Err(e) if is_task_not_found(&e) => {
+                task_gone = true;
                 debug!("取消导航任务时本体报 task not found，视为已收尾: {e}");
             }
             Err(e) => {
+                send_failed = true;
                 // 链路断了（断链后重连换了新 client，本 runner 的通道永久关闭）：
                 // 这条 5002 没送到本体，狗会继续跑这条任务。只打 warn 就等于
                 // 「平台判异常、狗还在跑」（2026-11-27 `TK-1127-22`）。
@@ -262,8 +268,20 @@ impl RouteRunner {
             }
         }
         // 链路已断就不要再等 15s 的 idle（旧广播不会再有人写）
-        if !self.body_link_lost() {
-            self.wait_body_idle(IDLE_WAIT).await;
+        if self.body_link_lost() || send_failed {
+            return;
+        }
+        if !wait_body_idle(&self.client, IDLE_WAIT).await && !task_gone {
+            // ⚠️ `5003` 只代表「请求收下了」，不代表本体把任务收了：暂停中的任务常常
+            // 只回回执、任务照旧挂在 `dog_task` 里（2026-12-08 `TK-1208-34`：暂停态任务
+            // 占着导航能力，之后每次下发都被拒成「本体正在执行上一轮任务」，狗一厘米没动）。
+            // 以前这里只 warn 一句，那条残留任务就再也没人补发了。
+            crate::body::orphan::remember(&task_id).await;
+            warn!(
+                "5002 取消 {task_id} 后 {}s 内本体仍未回到 idle：任务号保留在登记簿，\
+                 按 60s 节拍继续补发（长时间不释放需要重启算法服务 dog_task 或在官方 App 里取消）",
+                IDLE_WAIT.as_secs()
+            );
         }
     }
 

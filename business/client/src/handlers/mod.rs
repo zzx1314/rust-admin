@@ -291,6 +291,7 @@ pub(crate) async fn handle_server_message(
                 active,
                 local_runner,
                 local_mapping,
+                zhpro,
                 ai,
                 lights,
                 recorder,

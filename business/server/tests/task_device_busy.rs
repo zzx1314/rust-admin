@@ -278,6 +278,19 @@ async fn task_status(state: &AppState, id: i64) -> String {
         .expect("任务应存在")
 }
 
+/// 设备按真实协议上报一帧进度：用来把「本体任务号」写进平台台账
+/// （`tasks.robot_task_id` = 5009 `current.id`，取消时要原样带给客户端）
+async fn report(ws: &mut DeviceWs, payload: Value) {
+    ws.send(Message::Text(
+        json!({ "msgType": "task_progress", "payload": payload }).to_string(),
+    ))
+    .await
+    .expect("发送进度帧失败");
+    next_msg(ws, "task_progress_ack", Duration::from_secs(5))
+        .await
+        .expect("进度上报没有 ack");
+}
+
 async fn login(port: u16) -> String {
     let client = reqwest::Client::new();
     let response = client
@@ -553,4 +566,63 @@ async fn two_simultaneous_dispatches_only_one_wins() {
     .await
     .unwrap();
     assert_eq!(running, 1, "设备上只能有一条执行中的任务");
+}
+
+/// 取消要把**本体任务号**一起带给客户端。
+///
+/// 2026-12-08 `TK-1208-34` 现场：任务停在 `paused`，平台点「异常」推下去的 cancel 只有
+/// `taskCode`（客户端 `handlers/control.rs` 的取消只经 `local_runner`）。而被下发门禁拒掉
+/// 的那一轮**根本不会建 runner**，客户端手上一个本体任务号都没有 —— 那发取消只能落到
+/// 空处：本体上的任务一直占着导航能力，之后每次下发都被拒成「本体正在执行上一轮任务」，
+/// 狗一厘米都不动（时间线里那一串「已下发 → 本体正在执行上一轮任务」就是这个循环）。
+///
+/// 所以 `task_control` 必须带上平台台账里的 `tasks.robot_task_id`（客户端上报 5009 时写进去的
+/// 那条），有了它客户端才能在没有执行上下文时直接 `5002` 把那條残留任务收掉。
+#[tokio::test]
+async fn cancel_carries_the_body_task_id_so_a_stale_task_can_be_cleared() {
+    let (state, _db) = test_state().await;
+    let id = insert_task(&state, "TK-BUSY-TID", "广场巡检", "已暂停").await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+
+    // 客户端跑过这条计划，上报了本体任务号（5009 `current.id`）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": "TK-BUSY-TID", "status": "执行中", "progress": 40,
+            "robotTaskId": "body-task-c0d62915",
+        }),
+    )
+    .await;
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT robot_task_id FROM tasks WHERE id = ?1")
+            .bind(id)
+            .fetch_one(&state.db)
+            .await
+            .expect("查任务失败");
+    assert_eq!(
+        stored.as_deref(),
+        Some("body-task-c0d62915"),
+        "平台台账要记住本体任务号，否则取消时没有任何东西可以发给客户端"
+    );
+
+    let response = reqwest::Client::new()
+        .put(format!("http://127.0.0.1:{port}/api/tasks/{id}/status"))
+        .bearer_auth(&token)
+        .json(&json!({"taskStatus": "异常", "progress": 40}))
+        .send()
+        .await
+        .expect("改状态请求失败");
+    assert_eq!(response.status().as_u16(), 200);
+
+    let cancel = next_msg(&mut ws, "task_control", Duration::from_secs(5))
+        .await
+        .expect("改异常没有推取消：本体上的暂停任务会一直挂着，后续下发全被拒");
+    assert_eq!(cancel["payload"]["action"], "cancel");
+    assert_eq!(cancel["payload"]["taskCode"], "TK-BUSY-TID");
+    assert_eq!(
+        cancel["payload"]["robotTaskId"], "body-task-c0d62915",
+        "取消必须带本体任务号（客户端没有执行上下文时唯一的收尾手段）：{cancel}"
+    );
 }

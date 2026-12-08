@@ -13,13 +13,16 @@ use crate::task::state::RobotState;
 use crate::task::state::Shared;
 use crate::task::state::clear_active_task;
 use crate::task::state::clear_active_task_if;
+use crate::zhpro::client::ZhProClient;
 use crate::zhpro::mapping::MappingSession;
+use crate::zhpro::protocol::T_TASK_CANCEL;
 use crate::zhpro::route::Control;
 use crate::zhpro::route::RouteRunner;
 use lights::PointLights;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tracing::debug;
 use tracing::info;
 use tracing::warn;
 
@@ -31,6 +34,7 @@ pub(crate) async fn apply(
     active: &Shared<Option<ActiveTask>>,
     local_runner: &Shared<Option<Arc<RouteRunner>>>,
     local_mapping: &Shared<Option<Arc<MappingSession>>>,
+    zhpro: &Option<Arc<ZhProClient>>,
     ai: &Arc<AiPatrol>,
     lights: &Arc<PointLights>,
     recorder: &Arc<Recorder>,
@@ -90,10 +94,29 @@ pub(crate) async fn apply(
             return;
         }
     }
-    if let Some(runner) = local_runner.lock().await.clone()
-        && let Err(e) = runner.control(control).await
+    // 取消：本地有 runner 就由它带走（它用自己手上的本体任务号发 `5002`）；
+    // **runner 手上没有本体任务号**时退回平台带下来的那个号（见 [`cancel_body_task`]）：
+    //  ① 下发被门禁拒掉时根本不会建 runner；
+    //  ② 导航模式在「段与段之间」会 `mark_active_nav` 把 `nav_task_id` 清空，
+    //     那一下取消就发不出去了。
+    // 两种情况本体上都可能真的挂着一条任务，不补发就没人收得了它。
+    let mut runner_nav_task: Option<String> = None;
+    if let Some(runner) = local_runner.lock().await.clone() {
+        runner_nav_task = runner.current_nav_task().await;
+        if let Err(e) = runner.control(control).await {
+            warn!("任务控制失败: {e}");
+        }
+    }
+    if control == Control::Cancel
+        && runner_nav_task.is_none()
+        && local_mapping.lock().await.is_none()
+        && let Some(body_task_id) = cancel_body_task_id(&msg.payload)
+        && let Some(client) = zhpro.clone()
     {
-        warn!("任务控制失败: {e}");
+        info!("任务 {task_code}：本地没有执行上下文，按平台下发的本体任务号 {body_task_id} 取消");
+        let code = task_code.to_string();
+        // 收尾要等 5009 回到 idle（最多 `IDLE_WAIT`），不能堵在业务 WS 的主读循环里。
+        tokio::spawn(async move { cancel_body_task(&client, &code, &body_task_id).await });
     }
     // 下发是**后台任务**（`handlers::dispatch_gate`）：那一段里 `local_runner` 还是上一轮的
     // 甚至还没有，上面那条 `Control::Cancel` 会落到别人头上。这里记一笔，由下发流程在
@@ -157,4 +180,108 @@ pub(crate) async fn apply(
         None,
     )
     .await;
+}
+
+/// 平台在 `task_control` 里带下来的本体任务号（`robotTaskId` = `tasks.robot_task_id`）。
+///
+/// 老平台没有这个字段 → `None`，退回原行为（只有本地 runner 能发 `5002`）。
+fn cancel_body_task_id(payload: &serde_json::Value) -> Option<String> {
+    payload["robotTaskId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string)
+}
+
+/// 本地手上没有本体任务号时（没 runner / runner 在段与段之间把号清空了），
+/// 按平台带下来的本体任务号直接 `5002` 收尾。
+///
+/// 2026-12-08 `TK-1208-34` 现场：任务停在 `paused`，平台点「异常」推来的 cancel 只经
+/// `local_runner`，而被门禁拒掉的下发**根本不会建 runner**（`handlers/task/gates.rs`）——
+/// 那发取消落到空处，本体上的任务一直占着导航能力，之后每次下发都被拒成
+/// 「本体正在执行上一轮任务」，狗一厘米不动；登记簿里也没有它（`5002` 回了 `5003`，
+/// 客户端以为收掉了）。
+///
+/// 所以两件事缺一不可：**发 5002**，并且**以 5009 回到 idle 为准**——回执收下不等于
+/// 本体把任务收了（暂停中的任务常常只回 `5003`、任务照旧挂着）。没回到 idle 就登记进
+/// [`crate::body::orphan`]，由 60s 节拍继续补发。
+async fn cancel_body_task(client: &ZhProClient, task_code: &str, body_task_id: &str) {
+    match client
+        .call(
+            T_TASK_CANCEL,
+            serde_json::json!({ "task_id": body_task_id }),
+        )
+        .await
+    {
+        Ok(_) => info!(
+            "任务 {task_code}：已按平台下发的本体任务号取消 {body_task_id}，等本体释放导航能力"
+        ),
+        Err(e) if crate::zhpro::route::is_task_not_found(&e) => {
+            debug!("任务 {task_code}：本体上已经没有 {body_task_id}（13896），视为已收尾");
+            return;
+        }
+        Err(e) => {
+            warn!("任务 {task_code}：取消本体任务 {body_task_id} 失败: {e}（已登记，60s 后补发）");
+            crate::body::orphan::remember(body_task_id).await;
+            return;
+        }
+    }
+    if !crate::zhpro::route::wait_body_idle(client, crate::zhpro::route::IDLE_WAIT).await {
+        warn!(
+            "任务 {task_code}：5002 已发出但本体还没回到 idle（{body_task_id} 仍挂在 \
+             dog_task 里）：已登记，按 60s 节拍继续补发；长时间不释放需要重启算法服务 \
+             （robot-launch restart dog_task）或在官方 App 里取消那条任务"
+        );
+        crate::body::orphan::remember(body_task_id).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 只有「取消 + 本地没有执行上下文 + 平台带了本体任务号」才走直发 5002。
+    #[test]
+    fn only_a_cancel_with_a_platform_body_task_id_is_used() {
+        let payload = serde_json::json!({
+            "taskCode": "TK-1",
+            "action": "cancel",
+            "robotTaskId": " body-task-1 ",
+        });
+        assert_eq!(
+            cancel_body_task_id(&payload).as_deref(),
+            Some("body-task-1")
+        );
+
+        // 老平台没有这个字段 / 空串：不发（否则会拿一个空 id 去撞本体）
+        assert!(cancel_body_task_id(&serde_json::json!({ "action": "cancel" })).is_none());
+        assert!(
+            cancel_body_task_id(&serde_json::json!({ "robotTaskId": "   " })).is_none(),
+            "空白任务号不能当任务号用"
+        );
+    }
+
+    /// 平台带下来的本体任务号真的会变成一帧 `5002`（不是只打日志）。
+    #[tokio::test]
+    async fn the_platform_body_task_id_is_sent_as_a_cancel_frame() {
+        let (host, log) =
+            crate::body::mock_body::start_with_log(0, Duration::from_millis(50), vec![], true)
+                .await
+                .expect("假本体启动失败");
+        let client = ZhProClient::connect(&host).await.expect("连接假本体失败");
+
+        cancel_body_task(&client, "TK-1", "body-task-from-platform").await;
+
+        let events = log.lock().await.clone();
+        assert!(
+            events
+                .iter()
+                .any(|event| event == "5002:body-task-from-platform"),
+            "必须把平台给的本体任务号原样发出去: {events:?}"
+        );
+        assert!(
+            !crate::body::orphan::is_remembered("body-task-from-platform").await,
+            "本体已经 idle，不该留下补发登记"
+        );
+    }
 }

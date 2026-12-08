@@ -584,6 +584,16 @@ pub struct TaskControlPayload {
     pub task_code: String,
     pub action: String, // "pause" | "resume" | "cancel"
     pub reason: Option<String>,
+    /// 这条计划最近一次执行时的**本体任务号**（`tasks.robot_task_id`，= 5009 `current.id`）。
+    ///
+    /// `cancel` 时它是客户端唯一的兜底手段：本地没有执行上下文（下发被门禁拒过 /
+    /// 客户端重启过 / 上一轮已收尾）时，客户端手上一个任务号都没有，那发取消就只能
+    /// 落到空处 —— 本体上的残留任务谁都收不掉，之后每次下发都被拒成
+    /// 「本体正在执行上一轮任务」（2026-12-08 `TK-1208-34`：暂停态任务挂着，狗一厘米没动）。
+    ///
+    /// 本体任务号是 UUID、不会复用，拿它发 `5002` 最多拿到 `13896 task not found`，
+    /// 误伤不了新一轮的任务。
+    pub robot_task_id: Option<String>,
 }
 
 /// 服务端 → 客户端：远程指令
