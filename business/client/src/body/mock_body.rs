@@ -177,6 +177,13 @@ pub struct MockOptions {
     /// 不重载地图」，这条用来回归「真被重置了仍然要回去载图」（不能退回
     /// 「本体受理了任务却不动底盘」）。
     pub mode_switch_resets_loc: bool,
+    /// 本体**还没载图 / 没定位**时收到的 `1302 cmd=62` 会被固件丢掉（`mode` 保持
+    /// `remote`）；`4030` 收敛到 `100` 之后才真正生效。
+    ///
+    /// 2026-12-09 `TK-1209-36` 现场：派单前刚被人工驾驶过（`loc=0`、`mode=remote`），
+    /// 载图前那发 `1302 cmd=62` 没生效；`4030` 收敛后本体仍停在 `remote`，nav2 的
+    /// `cmd_vel` 全被丢，狗 4 分钟没动。用来回归「载图收敛后必须复核 / 补发导航模式」。
+    pub mode_switch_requires_localization: bool,
     /// 假本体一上来就报这个定位状态（`None` = 原来的 `100`），而且**永远不变**。
     ///
     /// 用 `Some(120)` 复刻「`robot-launch` 重启定位节点后节点自己在按 `prior_pose` 载图」：
@@ -363,6 +370,34 @@ pub async fn start_mode_switch_resets_loc(
     .await
 }
 
+/// 起假本体：**载图前切导航模式不生效**（`1302 cmd=62` 被丢掉，`mode` 保持 `remote`），
+/// `4030` 收敛之后才认。
+///
+/// 复刻 2026-12-09 `TK-1209-36` 现场：派单前刚被人工驾驶过、`loc=0`，客户端走全量载图；
+/// 载图前那发 `1302` 被固件丢掉，载完仍停在 `remote`，nav2 的 `cmd_vel` 被运控丢弃，
+/// 狗受理了任务却一直不动。用来回归「载图收敛后补发 1302 cmd=62」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_mode_switch_requires_map(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            initial_loc_status: Some(0),
+            ctrl_source: Some(1),
+            mode_switch_requires_localization: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// 起假本体：一上来就报 **`120 加载地图中`** 且永远不收敛。
 ///
 /// 复刻「`robot-launch` 重启定位节点后节点自己按 `prior_pose` 再载一遍」——那次载图
@@ -528,6 +563,9 @@ struct MockState {
     busy_patrol_left: u32,
     /// 切导航模式后是否把定位状态清掉（见 [`MockOptions::mode_switch_resets_loc`]）。
     mode_switch_resets_loc: bool,
+    /// 载图 / 定位收敛前收到的 `1302 cmd=62` 是否被丢弃
+    /// （见 [`MockOptions::mode_switch_requires_localization`]）。
+    mode_switch_requires_localization: bool,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -561,6 +599,7 @@ impl MockState {
             stall_navigation: options.stall_navigation,
             busy_patrol_left: options.busy_patrol_creates,
             mode_switch_resets_loc: options.mode_switch_resets_loc,
+            mode_switch_requires_localization: options.mode_switch_requires_localization,
         }
     }
 
@@ -950,12 +989,23 @@ async fn run_control<S>(
                 // （客户端的 1302 走 send，不等人，所以这条只是日志价值）
                 let cmd = env.data.get("cmd").and_then(Value::as_u64).unwrap_or(0);
                 if cmd == 62 {
-                    guard.mode = "remote".to_string();
-                    if guard.mode_switch_resets_loc {
-                        // 固定固件行为：切模式把已收敛的定位上下文清掉
-                        // （见 `MockOptions::mode_switch_resets_loc`）
-                        guard.loc_status = 0;
-                        guard.loc_pending = 0;
+                    // 有些固件在「还没载图 / 没定位」时会把切模式直接丢掉
+                    // （见 `MockOptions::mode_switch_requires_localization`）。
+                    let ignored =
+                        guard.mode_switch_requires_localization && guard.loc_status != 100;
+                    if ignored {
+                        debug!(
+                            "假本体: 1302 cmd=62 在定位就绪前被忽略（mode 保持 {:?}）",
+                            guard.mode
+                        );
+                    } else {
+                        guard.mode = "navigation".to_string();
+                        if guard.mode_switch_resets_loc {
+                            // 固定固件行为：切模式把已收敛的定位上下文清掉
+                            // （见 `MockOptions::mode_switch_resets_loc`）
+                            guard.loc_status = 0;
+                            guard.loc_pending = 0;
+                        }
                     }
                 }
                 let _ = tx
