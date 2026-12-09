@@ -139,6 +139,14 @@ const detailTask = ref<Task | null>(null);
 /** 任务事件流：定位未就绪、下发失败等可读原因都在这里 */
 const detailEvents = ref<TaskEvent[]>([]);
 /**
+ * 右侧「任务事件」常驻栏。
+ *
+ * 以前事件是正文里的一块（夹在航点序列和录像之间）：盯地图的时候它在下面好几屏外，
+ * 出了告警要滚下去看一眼、再滚回来看狗走到哪了。现在它单独占右侧一栏（正文滚动时
+ * 跟着 sticky 不动），地图旁边就能一直看到；嫌占地方可以一键收起，地图回到整宽。
+ */
+const eventsRail = ref(true);
+/**
  * 任务录像（航点 / 航段「录像采集」）。
  *
  * 板端录完 → 客户端回传 → 这里列出来回看。录像比图大得多，按需播放：
@@ -599,17 +607,17 @@ async function saveTask() {
 
 // ---------------- 详情分区折叠 ----------------
 //
-// 详情里 7 块内容（地图/视频、任务信息、呼叫、航点序列、事件、录像、照片）叠在一起
+// 详情里 6 块内容（地图/视频、任务信息、呼叫、航点序列、录像、照片）叠在一起
 // 太长，一开详情就要滚半天。每块标题可点折叠（`components/FoldSection.vue`），
 // 顶部再给一个「全部折叠 / 全部展开」。
 //
 // 版面按「地图优先」排：第一块就是实时地图（视频缩在它右上角画中画），后面才是文字。
-// 默认只展开「地图/视频 + 呼叫 + 事件」（事件紧跟在航点序列后面，录像 / 照片在其下）：
-// 「任务信息」虽然已改成多列网格（不再一屏），
-// 但它是静态快照（执行状态 / 进度在地图的 chip 里也有），序列 / 录像 / 照片是翻旧账时
-// 才看的 —— 都默认收起。条数写在标题里（「任务照片（12）」），收起也不会把
+// 「任务事件」不在这 6 块里 —— 它是正文右侧的常驻栏（`eventsRail`），看地图时不用
+// 滚下去找。默认只展开「地图/视频 + 呼叫」：「任务信息」虽然已改成多列网格（不再
+// 一屏），但它是静态快照（执行状态 / 进度在地图的 chip 里也有），序列 / 录像 / 照片
+// 是翻旧账时才看的 —— 都默认收起。条数写在标题里（「任务照片（12）」），收起也不会把
 // 「有没有东西」藏起来。
-const FOLD_KEYS = ["live", "info", "call", "sequence", "recordings", "photos", "events"] as const;
+const FOLD_KEYS = ["live", "info", "call", "sequence", "recordings", "photos"] as const;
 type FoldKey = (typeof FOLD_KEYS)[number];
 const foldOpen = reactive<Record<FoldKey, boolean>>({
   live: true,
@@ -617,8 +625,7 @@ const foldOpen = reactive<Record<FoldKey, boolean>>({
   call: true,
   sequence: false,
   recordings: false,
-  photos: false,
-  events: true
+  photos: false
 });
 /** 全部收起时，顶部按钮换成「全部展开」 */
 const allFolded = computed(() => FOLD_KEYS.every(key => !foldOpen[key]));
@@ -1979,7 +1986,7 @@ onBeforeUnmount(() => {
       v-model="detailVisible"
       class="task-live-dialog task-detail-dialog"
       title="任务详情"
-      width="min(1020px, 95vw)"
+      width="min(1320px, 96vw)"
       top="4vh"
       destroy-on-close
       @closed="onDetailClosed"
@@ -2016,14 +2023,35 @@ onBeforeUnmount(() => {
             <i class="live-dot" />详情实时更新（每 {{ REFRESH_MS / 1000 }}s）
             <template v-if="lastRefreshed"> · 上次 {{ lastRefreshed }}</template>
           </div>
-          <button
-            class="btn sm ghost"
-            :title="allFolded ? '展开全部内容' : '收起全部内容，一屏看完执行状态'"
-            @click="toggleAllFolds"
-          >
-            <AppIcon name="layers" />{{ allFolded ? "全部展开" : "全部折叠" }}
-          </button>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap">
+            <button
+              class="btn sm ghost"
+              :title="
+                eventsRail
+                  ? '收起右侧任务事件栏，地图回到整宽'
+                  : `展开右侧任务事件栏（${detailEvents.length} 条）：看地图时也能看到事件`
+              "
+              @click="eventsRail = !eventsRail"
+            >
+              <AppIcon name="clock" />任务事件（{{ detailEvents.length }}）
+            </button>
+            <button
+              class="btn sm ghost"
+              :title="allFolded ? '展开全部内容' : '收起全部内容，一屏看完执行状态'"
+              @click="toggleAllFolds"
+            >
+              <AppIcon name="layers" />{{ allFolded ? "全部展开" : "全部折叠" }}
+            </button>
+          </div>
         </div>
+
+        <!--
+          正文左栏（地图 / 信息 / 录像…）+ 右栏「任务事件」常驻。
+          事件跟着正文一起滚会跑到下面几屏外，所以它单独成栏、`position: sticky`；
+          窄屏（弹窗本身就窄）自动变回上下两栏，事件紧跟在正文后面。
+        -->
+        <div class="detail-body" :class="{ 'no-rail': !eventsRail }">
+        <div class="detail-main">
 
         <!-- 地图是这一步的主体（狗在哪 / 下一站去哪），视频缩在它右上角 -->
         <FoldSection v-model:open="foldOpen.live" title="实时地图 / 前置视频" icon="video">
@@ -2246,38 +2274,6 @@ onBeforeUnmount(() => {
         </FoldSection>
 
         <FoldSection
-          v-model:open="foldOpen.events"
-          :title="`任务事件（${detailEvents.length}）`"
-          icon="clock"
-        >
-        <!--
-          事件流会一直堆（每轮下发 / 告警 / 呼叫留痕都写一条），撑开后把下面的
-          操作按钮推到很远，点一次要滚半天。这里限高 + 内部滚动，标题里显示条数。
-        -->
-        <div v-if="detailEvents.length" class="event-scroll">
-          <div class="act-kv" style="font-size: 11.5px; gap: 7px">
-            <div v-for="event in detailEvents" :key="event.id">
-              <b class="mono muted">{{ event.createdAt.slice(5, 16) }}</b> · {{ event.title }}
-              <!--
-                操作人：`系统` = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的。
-                以前事件流不记这个，现场只能上服务器翻日志猜「谁把它拖回待执行的」。
-              -->
-              <span
-                v-if="event.actor"
-                class="tag"
-                :class="event.actor === '系统' ? 'actor-system' : 'actor-human'"
-                style="margin-left: 6px; transform: translateY(-1px)"
-              >{{ event.actor }}</span>
-              <div v-if="event.description" style="margin-top: 2px; line-height: 1.6">
-                {{ event.description }}
-              </div>
-            </div>
-          </div>
-        </div>
-        <div v-else class="empty-box" style="padding: 16px 0">暂无事件记录</div>
-        </FoldSection>
-
-        <FoldSection
           v-model:open="foldOpen.recordings"
           :title="`任务录像（${detailRecordings.length}）`"
           icon="video"
@@ -2386,6 +2382,45 @@ onBeforeUnmount(() => {
         </div>
 
         </FoldSection>
+
+        </div>
+        <!-- /detail-main -->
+
+        <!--
+          任务事件：右侧常驻栏（正文滚动时 sticky 不动）—— 看地图 / 看录像时不用
+          再滚下去找事件。
+          事件流会一直堆（每轮下发 / 告警 / 呼叫留痕都写一条，接口默认回最新 40 条、
+          新的在上），所以列自己滚动。
+        -->
+        <aside v-if="eventsRail" class="detail-events-rail">
+          <div class="rail-head">
+            <span class="rail-title"><AppIcon name="clock" />任务事件（{{ detailEvents.length }}）</span>
+            <button class="rail-hide" title="收起事件栏，地图回到整宽" @click="eventsRail = false">
+              <AppIcon name="chevron-right" />
+            </button>
+          </div>
+          <div v-if="detailEvents.length" class="rail-list">
+            <div v-for="event in detailEvents" :key="event.id" class="rail-item">
+              <div class="rail-item-top">
+                <b class="mono muted">{{ event.createdAt.slice(5, 16) }}</b>
+                <!--
+                  操作人：`系统` = 自动重试 / 看门狗 / 到点下发；账号名 = 人在控制台点的。
+                  以前事件流不记这个，现场只能上服务器翻日志猜「谁把它拖回待执行的」。
+                -->
+                <span
+                  v-if="event.actor"
+                  class="tag"
+                  :class="event.actor === '系统' ? 'actor-system' : 'actor-human'"
+                >{{ event.actor }}</span>
+              </div>
+              <div class="rail-item-title">{{ event.title }}</div>
+              <div v-if="event.description" class="rail-item-desc">{{ event.description }}</div>
+            </div>
+          </div>
+          <div v-else class="empty-box" style="padding: 16px 0">暂无事件记录</div>
+        </aside>
+        </div>
+        <!-- /detail-body -->
 
         <!--
           操作栏贴着弹窗底部（详情很高，按钮在末尾时要先滚到底才能点；
@@ -2788,15 +2823,142 @@ onBeforeUnmount(() => {
   cursor: not-allowed;
 }
 
-/* 任务事件：限高 + 内部滚动（否则一轮巡检几十条，把下面的操作按钮推到屏幕外） */
-.event-scroll {
-  max-height: 220px;
+/* 详情正文：左「地图 / 信息 / 录像…」+ 右「任务事件」常驻栏。
+   以前事件是正文里的一块（夹在序列与录像之间），盯地图时它在下面好几屏外，
+   出了告警要滚下去看一眼再滚回来。现在地图旁边就一直能看到。 */
+.detail-body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 296px;
+  gap: 4px 14px;
+  align-items: start;
+}
+
+/* 收起事件栏：正文回到整宽（地图能看大一点） */
+.detail-body.no-rail {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.detail-main {
+  min-width: 0;
+}
+
+/* 事件栏跟着正文滚但自己不动。
+   ⚠ `.el-dialog` 带 `overflow: hidden`，它就是一个（永远不会滚的）滚动容器，
+   里面所有 `position: sticky` 都会退化成静止——而它是 Element Plus 自己的样式、
+   拿不到本组件的 `data-v` 属性（`class` 传进组件后没带上去，现有的
+   `.task-detail-dialog :deep(.el-dialog__body)` 就是这么失效的），所以只能用
+   `:global()` 改它。 */
+:global(.task-detail-dialog.el-dialog) {
+  overflow: visible;
+}
+
+.detail-events-rail {
+  position: sticky;
+  top: 12px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 72vh;
+  padding: 8px 10px 10px;
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 10px;
+  background: var(--bg-1, #fff);
+}
+
+.rail-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line-2, #eef2f7);
+}
+
+.rail-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text, #0f172a);
+  white-space: nowrap;
+}
+
+.rail-title .ic {
+  width: 13px;
+  height: 13px;
+  color: var(--brand, #0284c7);
+}
+
+.rail-hide {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted, #64748b);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.rail-hide:hover {
+  background: #f1f5f9;
+  color: var(--brand, #0284c7);
+}
+
+/* 事件流会一直堆（每轮下发 / 告警 / 呼叫留痕都写一条）：列自己滚动、新记录在上 */
+.rail-list {
+  flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 8px 10px;
-  border: 1px solid var(--line, #e2e8f0);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-right: 2px;
+}
+
+.rail-item {
+  padding: 6px 8px;
+  border: 1px solid var(--line-2, #eef2f7);
   border-radius: 8px;
-  background: var(--bg-1, #fff);
+  background: #fcfdff;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.rail-item-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.rail-item-title {
+  margin-top: 1px;
+  color: var(--text, #0f172a);
+  word-break: break-word;
+}
+
+.rail-item-desc {
+  margin-top: 2px;
+  color: var(--text-2, #475569);
+  word-break: break-word;
+}
+
+/* 弹窗窄到放不下两栏（企业微信内置浏览器 / 笔记本半屏 / 平板）：
+   回上下两栏，事件栏紧跟在正文后面，不抽掉内容 */
+@media (max-width: 1000px) {
+  .detail-body {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .detail-events-rail {
+    position: static;
+    max-height: 280px;
+  }
 }
 
 /* 远程呼叫：输入框 + 时长下拉 + 呼叫 / 停止，窄屏自动换行 */
