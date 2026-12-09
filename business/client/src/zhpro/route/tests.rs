@@ -1756,3 +1756,68 @@ fn only_a_no_drive_failure_restarts_the_body_once() {
     assert!(!should_restart_body(BODY_LINK_LOST, false, true));
     assert!(!should_restart_body("定位失效：not converged", false, true));
 }
+
+/// 段首 `1204` 回了 1205，但 1315 的 `ctrl_source` 仍是 1（控制权没真回到本体任务）：
+/// 必须当场补 `1302 cmd=62`，不能等 60s 起步看门狗。
+///
+/// 2026-12-09 `TK-1209-36` P16 → P17 现场：停留 10s 之后又原地等了 60s 才走，
+/// 用户看到的是「设置 10s、实际停了 30 多秒」。根因就是这里只发了 `1204`。
+#[tokio::test]
+async fn a_segment_control_that_did_not_take_is_retried_with_the_navigation_mode() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    // 1315 说控制权还在 APP / 平板手里（现场 `TK-1209-36` 段首都报这个）
+    runner.set_state(robot_state_with(1, 12.4).await).await;
+
+    runner.ensure_segment_control().await;
+
+    // `send()` 是异步的：给假本体一点时间把 `1302` 读进来（生产里也是同一套 fire-and-forget）
+    for _ in 0..50 {
+        if events.lock().await.iter().any(|event| event == "1302:62") {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let log = events.lock().await.clone();
+    let take = log
+        .iter()
+        .position(|event| event == "1204")
+        .unwrap_or_else(|| panic!("段首必须先把控制权拿回来（1204）：{log:?}"));
+    let mode = log
+        .iter()
+        .position(|event| event == "1302:62")
+        .unwrap_or_else(|| panic!("1204 没把 ctrl_source 拉回 3，必须补 1302 cmd=62：{log:?}"));
+    assert!(take < mode, "顺序必须是先 1204、再补 1302：{log:?}");
+}
+
+/// 段首 `1204` 已经生效（`ctrl_source=3`）：不许再补 `1302`。
+///
+/// 有些固件切模式会重置已收敛的定位；能不动就不动。
+#[tokio::test]
+async fn a_segment_control_that_took_is_not_switched_again() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_state(robot_state_with(3, 12.4).await).await;
+
+    let started = std::time::Instant::now();
+    runner.ensure_segment_control().await;
+    assert!(
+        started.elapsed() < Duration::from_millis(800),
+        "控制权本来就在本体任务里时不该白等确认窗口：{:?}",
+        started.elapsed()
+    );
+
+    let log = events.lock().await.clone();
+    assert!(
+        !log.iter().any(|event| event == "1302:62"),
+        "1204 已经生效时不该再切模式（会重置定位）：{log:?}"
+    );
+}

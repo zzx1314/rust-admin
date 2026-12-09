@@ -11,6 +11,14 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tracing::{debug, info, warn};
 
+/// 段首 `1204` 之后确认 `ctrl_source` 变 3 的窗口。
+///
+/// `5009` 是 500ms 周期；现场有 0.2s 就变 3 的，也有一直不动的（2026-12-09
+/// `TK-1209-36` P16 → P17，60s 内都是 1）。1.2s 覆盖两帧，失败就补 `1302`。
+const SEGMENT_CONTROL_SETTLE: Duration = Duration::from_millis(1200);
+/// 上面那个窗口里的轮询间隔（与 5009 的周期对齐，省一点空转）
+const SEGMENT_CONTROL_POLL: Duration = Duration::from_millis(200);
+
 impl RouteRunner {
     pub(crate) async fn outcome(
         &self,
@@ -110,7 +118,8 @@ impl RouteRunner {
     /// `ctrl_source` 不是「本体内部任务」就把标记作废，让 `ensure_control` 真的发一次。
     pub(crate) async fn ensure_segment_control(&self) {
         let (ctrl_source, robot_mode) = self.body_control().await;
-        if ctrl_source.is_some_and(|source| source != 3) {
+        let needs_control = ctrl_source.is_some_and(|source| source != 3);
+        if needs_control {
             warn!(
                 "本段下发前 {}，模式={:?}：控制权不在本体的任务里，作废本地标记并重发 1204",
                 describe_ctrl_source(ctrl_source),
@@ -120,6 +129,66 @@ impl RouteRunner {
         }
         if let Err(e) = self.client.ensure_control().await {
             warn!("本段下发前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
+            return;
+        }
+        if !needs_control {
+            return;
+        }
+        // ⚠️ `1204` 回了 `1205 ok` **不等于** 1315 的 `ctrl_source` 会变 3：现场
+        // 2026-12-09 `TK-1209-36` 15:17:21（P16 → P17 这一段）就是 1204 拿到了 owner，
+        // 但 1315 一直报 `ctrl_source=1` / `mode=remote`，nav2 的 `cmd_vel` 全被丢，
+        // 狗在 P16 停满 dwell 之后又原地等了 60s，直到起步看门狗补 `1302 cmd=62` 才走
+        // （用户看到的是「10s 停留变成 30 多秒」）。这里先给 1204 一个 5009 周期的确认窗，
+        // 没拉回 3 就当场补 `1302`，不再等 60s 看门狗。
+        if self.wait_ctrl_source_three(SEGMENT_CONTROL_SETTLE).await {
+            return;
+        }
+        let force = self.recovery.lock().await.force_control;
+        if !force {
+            warn!(
+                "本段下发前 1204 没把控制权拉回 3（仍 {}，模式={:?}）：`force_control` 已关，                 不补 1302（底盘可能不动到起步看门狗）",
+                describe_ctrl_source(ctrl_source),
+                robot_mode
+            );
+            return;
+        }
+        warn!(
+            "本段下发前 1204 没把控制权拉回 3（仍 {}，模式={:?}）：补发 1302 cmd=62 \
+             （与起步看门狗同一条路，避免白等 60s）",
+            describe_ctrl_source(ctrl_source),
+            robot_mode
+        );
+        match crate::zhpro::teleop::enter_navigation_mode(&self.client).await {
+            Ok(_) => info!("本段下发前已补发 1302 cmd=62（切导航模式）"),
+            Err(e) => warn!("本段下发前补发 1302 cmd=62 失败（5000 仍可能不驱动底盘）: {e}"),
+        }
+    }
+
+    /// 等 1315 的 `ctrl_source` 变成 3（本体内部任务）最多 `grace`。
+    ///
+    /// `true` = 已经拉回 / 没有可信状态可判（没装状态源、1315 过期）；`false` =
+    /// 状态一直说「控制权不在本体任务里」，调用方要补 `1302 cmd=62`。
+    async fn wait_ctrl_source_three(&self, grace: Duration) -> bool {
+        let Some(state) = self.state.lock().await.clone() else {
+            return true;
+        };
+        let deadline = std::time::Instant::now() + grace;
+        loop {
+            let (fresh, source) = {
+                let guard = state.lock().await;
+                (guard.body_status_fresh(), guard.ctrl_source)
+            };
+            if !fresh {
+                // 1315 过期：不知道现在是谁的控制权，宁可不动（补 1302 可能打断真在跑的任务）
+                return true;
+            }
+            if source == Some(3) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(SEGMENT_CONTROL_POLL).await;
         }
     }
 

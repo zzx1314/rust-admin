@@ -1000,6 +1000,10 @@ async fn run_control<S>(
                         );
                     } else {
                         guard.mode = "navigation".to_string();
+                        // 真机切导航模式后会报 `ctrl_source=3`（本体内部任务）；
+                        // 只发 `1204` 时这里仍是 1（`T_TAKE_CONTROL` 里写的），正好复刻
+                        // 「1204 回了 1205 但控制权没真生效」的现场。
+                        guard.ctrl_source = 3;
                         if guard.mode_switch_resets_loc {
                             // 固定固件行为：切模式把已收敛的定位上下文清掉
                             // （见 `MockOptions::mode_switch_resets_loc`）
