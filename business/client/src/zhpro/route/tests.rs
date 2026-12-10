@@ -803,6 +803,36 @@ fn navigation_budget_counts_the_leg_into_the_segment() {
     );
 }
 
+/// 段预算到期但狗还在走：**延长**，不按超时收尾。
+///
+/// 2026-12-10 15:59 现场（`TK-1208-34` 第二跑）：载图刚收敛、拿不到可信的起步位姿，
+/// 第一段退回 `180 s` 地板，而这一腿实际要 ~360 s（取消那帧 `progress=50.1%`）——
+/// 平台收到「超时」后按航点策略「跳过继续」把 P1 整个跳掉（AI / 拍照 / 播报一次没跑）。
+#[test]
+fn a_segment_budget_is_extended_while_the_body_keeps_walking() {
+    // 还在走（1315 5s 前动过）→ 延长
+    assert!(should_extend_segment(Some(Duration::from_secs(5)), 0));
+    assert!(should_extend_segment(
+        Some(Duration::from_secs(5)),
+        NAV_BUDGET_EXTENSIONS - 1
+    ));
+    // 次数用完 → 不再延长
+    assert!(!should_extend_segment(
+        Some(Duration::from_secs(5)),
+        NAV_BUDGET_EXTENSIONS
+    ));
+    // 走到一半卡住（`still` 涨过窗口）→ 不延长，照旧给超时 / 「没驱动底盘」
+    assert!(!should_extend_segment(Some(NAV_STILL_MOVING_WINDOW), 0));
+    // 不知道动没动（1315 过期）→ 不能把「不知道」当在走
+    assert!(!should_extend_segment(None, 0));
+
+    // 延长真的把预算与截止时间一起后移
+    let mut clock = PauseClock::new(Duration::from_secs(180));
+    clock.extend(Duration::from_secs(180));
+    assert_eq!(clock.budget, Duration::from_secs(360));
+    assert!(!clock.expired());
+}
+
 /// 起步点是「起步位姿」而不是路线 P1：**第一段的预算**要算「起点 → P1」这段里程。
 ///
 /// 2026-12-10 `TK-1208-34` 现场：第一段只有 1 个目标、`route_length` 算出的里程是 0

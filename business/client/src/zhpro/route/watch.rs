@@ -175,6 +175,28 @@ impl PauseClock {
     pub(super) fn expired(&self) -> bool {
         !self.is_paused() && self.remaining().is_zero()
     }
+
+    /// 预算估小了（狗还在走、只是没到）时延长：预算与截止时间一起后移。
+    ///
+    /// 调用方只在 [`should_extend_segment`] 成立时用：到期那一刻 1315 还说它在动。
+    pub(super) fn extend(&mut self, extra: Duration) {
+        self.budget += extra;
+        self.deadline += extra;
+    }
+}
+
+/// 段预算到期时该不该**延长**而不是判超时。
+///
+/// 只认「现在还在走」：1315 最近 [`NAV_STILL_MOVING_WINDOW`] 内报过移动（`still_for`）。
+/// 走到一半卡住（人挡了 / 规划不出来）时 `still` 会涨过窗口，那时不延长——按原来的
+/// 超时 / 「没驱动底盘」给结论。
+///
+/// 2026-12-10 15:59 现场（`TK-1208-34` 第二跑）：载图刚收敛、拿不到可信的起步位姿，
+/// 第一段退回 `180 s` 地板，而这一腿实际要 ~360 s（取消那帧 `progress=50.1%`）——
+/// 平台收到「超时」后按航点策略「跳过继续」把 P1 整个跳掉（AI / 拍照 / 播报一次没跑）。
+/// 狗一直在走就不该按超时杀。
+pub(super) fn should_extend_segment(still: Option<Duration>, extensions: u32) -> bool {
+    extensions < NAV_BUDGET_EXTENSIONS && still.is_some_and(|still| still < NAV_STILL_MOVING_WINDOW)
 }
 
 /// 等本体链路断开（`true` = control / bulkdata 已断，旧 client 的通道永久关闭）。

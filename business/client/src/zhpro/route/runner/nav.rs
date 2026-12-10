@@ -127,15 +127,13 @@ impl RouteRunner {
         //
         // 它同时是**第一个航段的「进入腿」**：路线里没有「起步点」这个点，
         // 不算它的话「起点离 P1 很远」的第一段永远只拿到 `180 s` 的下界
-        // （2026-12-10 `TK-1208-34`：段预算先到期，狗还没走到 P1）。
-        // 要返起点时才等那 1.5s；不等的时候只用缓存位姿，不给派单加延迟。
-        let departure = self
-            .departure_pose(if return_to_start {
-                DEPARTURE_POSE_WAIT
-            } else {
-                Duration::ZERO
-            })
-            .await;
+        // （2026-12-10 `TK-1208-34`：段预算先到期，狗还在半路就被判超时，
+        // 平台按「跳过继续」把 P1 整个跳掉）。
+        //
+        // 所以**不管要不要返起点都要等它**（最多 `DEPARTURE_POSE_WAIT`，通常缓存命中 0ms）：
+        // 2026-12-10 15:56 那次就是「不返起点 → 不等」拿到 `None`，第一段退回 180s 地板，
+        // 而那一腿实际要 ~360s。
+        let departure = self.departure_pose(DEPARTURE_POSE_WAIT).await;
         let departure_start = departure
             .as_ref()
             .map(|pose| Waypoint::at_pose("起步点", pose));
@@ -600,6 +598,8 @@ impl RouteRunner {
             ..Default::default()
         };
         let mut nudged = false;
+        // 预算到期但本体还在走时已经延长过几次（见 [`should_extend_segment`]）
+        let mut extensions = 0_u32;
         // 5009 持续报「重定位中 / 定位丢失 / 定位失败」的起点（见 [`LOCALIZATION_LOST_GRACE`]）
         let mut loc_lost_since: Option<tokio::time::Instant> = None;
         let loc_lost_grace = *self.loc_lost_grace.lock().await;
@@ -646,7 +646,29 @@ impl RouteRunner {
                         robot_mode.as_deref(),
                     ));
                 }
-                return Err(nav_timeout_message(round_points, budget));
+                // 还在走却把预算跑完了：多半是**预算估小了**（第一段拿不到起步位姿时只有
+                // `180 s` 地板），不是该判死的时候 —— 延长，别让平台按「跳过继续」
+                // 把这个航点的 AI / 拍照 / 播报静默跳掉。走到一半卡住（`still` 涨过窗口）
+                // 不延长，照旧给超时。
+                let still = self.body_still_for().await;
+                if should_extend_segment(still, extensions) {
+                    extensions += 1;
+                    let extra = budget;
+                    clock.extend(extra);
+                    info!(
+                        "导航段预算用完但本体还在走（1315 {}s 内动过，progress={:?}）：\
+                         延长 {}s（第 {extensions}/{NAV_BUDGET_EXTENSIONS} 次，总预算 {}s），\
+                         不按超时收尾",
+                        still
+                            .map(|still| still.as_secs().to_string())
+                            .unwrap_or_default(),
+                        seen_progress,
+                        extra.as_secs(),
+                        clock.budget.as_secs(),
+                    );
+                    continue;
+                }
+                return Err(nav_timeout_message(round_points, clock.budget));
             }
             let remaining = clock.remaining();
             let mut down = self.body_down.clone();
