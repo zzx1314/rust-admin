@@ -1455,6 +1455,18 @@ async fn dispatch_gate_explains_capability_busy_instead_of_blaming_remote() {
     .execute(&pool)
     .await
     .unwrap();
+    // 这条用例验的是 `ctrl_source=3` 自己的文案：设备上不能同时挂着别的任务，
+    // 否则占用门禁（`device_busy_block_reason`）会先说「还有一条任务」（那是它对，
+    // 见根 AGENTS.md「`ctrl_source=3` 让位给占用门禁」）。种子里的 RD-001 自带一条
+    // 执行中的「A区上午例行巡检」，这里先收尾。
+    sqlx::query(
+        "UPDATE tasks SET task_status = '已完成'
+          WHERE device_id = ?1 AND task_status IN ('执行中', '已暂停')",
+    )
+    .bind(device_pk)
+    .execute(&pool)
+    .await
+    .unwrap();
 
     let task_id: i64 = sqlx::query_scalar(
         "INSERT INTO tasks (task_code, task_name, device_id, park_id, task_status, progress,

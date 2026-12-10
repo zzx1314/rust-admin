@@ -599,8 +599,18 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 下去（靠 `rows_affected() == 0` 分流）；建计划那条并发输掉时按「设备被占用」处理（保持
 待执行 + 留痕），**不能让建计划失败**（判据是 `dispatch::BUSY_REASON_MARKER` /
 `is_device_busy_reason`）。
-回归：`cargo test --test task_device_busy`（7 条：执行中 / 已暂停拦、已完成不拦、同一条
-可重发、到点等待、建计划即下发、两人同时点只成一条）。
+⚠️ **`ctrl_source=3` 那道门禁要让位给占用门禁**（2026-12-10 09:30 `TK-1209-36` 现场）：
+`dispatch::device_block_reason` 里 `ctrl_source==3` 有两条来源——**我们自己的任务**（本体接手
+导航能力后必报 3，任务暂停 / 段与段之间也常停在这里）和别人抢权（物理遥控器 / 第三方 App /
+本体残留任务）。设备上还有 `执行中 / 已暂停` 的计划时，这一条**必须先让位**（返回可下发，
+由 `device_busy_task` 那道门说「设备上还有一条……只允许执行一条任务」并点名是哪条），
+否则到点扫描会把「同一台设备上有两条计划到点」写成一串「控制权不在平台（ctrl_source=3）
+…关闭遥控器电源 / 退出第三方 App / 官方 App 取消任务 → restart dog_task」，现场只能端着
+遥控器干瞪眼。真正空闲时被别人抢权（没任务、`ctrl_source` 仍是 3）照旧拦，文案不变。
+回归：`task_device_busy::our_own_running_task_is_not_reported_as_a_control_takeover` /
+`an_idle_device_with_a_foreign_control_source_is_still_blocked`。
+回归：`cargo test --test task_device_busy`（10 条：执行中 / 已暂停拦、已完成不拦、同一条
+可重发、到点等待、建计划即下发、两人同时点只成一条、自己的任务不报成抢权、空闲被抢权照拦）。
 
 **地图状态 / 版本只有中台一个主库（2026-11-27 起）**：`草稿 / 部分标定 / 已发布 / 已归档`
 全部由中台维护，业务平台只照搬（`sync_map_statuses`），不再自己发布 / 归档——

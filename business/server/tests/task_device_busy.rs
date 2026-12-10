@@ -626,3 +626,111 @@ async fn cancel_carries_the_body_task_id_so_a_stale_task_can_be_cleared() {
         "取消必须带本体任务号（客户端没有执行上下文时唯一的收尾手段）：{cancel}"
     );
 }
+
+/// `ctrl_source=3` 常常**就是我们自己那条任务造成的**（本体接手导航能力后必报 3，
+/// 任务暂停 / 段与段之间也常停在这里）。设备上还有一条执行中的计划时，到点等待 /
+/// 人工下发的文案必须说「设备被占用」，不能写成「控制权不在平台，去关遥控器」。
+///
+/// 现场（2026-12-10 09:30，`TK-1209-36`）：`TK-1208-34` 正在跑（`ctrl_source=3`），
+/// 同一时刻到点的另一条计划被记成「控制权不在平台（1315 ctrl_source=3）…关闭遥控器
+/// 电源 / 退出第三方 App」，现场按那条指引去查遥控器，真实原因只是这台设备上还有一条
+/// 执行中的任务。占用门禁（`device_busy_block_reason`）本来就该说这件事。
+#[tokio::test]
+async fn our_own_running_task_is_not_reported_as_a_control_takeover() {
+    let (state, _db) = test_state().await;
+    let pk = device_pk(&state).await;
+    // 真实（非 sim）设备才会走 ctrl_source 门禁；`3` 是本体在跑我们自己的导航任务
+    sqlx::query(
+        "UPDATE devices SET run_mode = 'real', ctrl_source = 3, body_online = 1,
+            estop_software = 0, sdk_node_available = 1
+         WHERE id = ?1",
+    )
+    .bind(pk)
+    .execute(&state.db)
+    .await
+    .expect("设备置为真实模式失败");
+
+    insert_task(&state, "TK-BUSY-OWN", "正在跑的巡检", "执行中").await;
+    let due = insert_periodic_due(&state, "TK-BUSY-OWN-SCHED", "到点巡检").await;
+    let queued = insert_task(&state, "TK-BUSY-OWN-Q", "排队巡检", "待执行").await;
+
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+
+    // ① 到点扫描：写「设备被占用」，不能写「控制权不在平台」
+    let report = schedule::sweep(&state).await.expect("扫描失败");
+    assert_eq!(report.dispatched, 0, "设备在跑任务时不能再推第二条");
+    let reason: Option<String> = sqlx::query_scalar(
+        "SELECT description FROM task_events
+          WHERE task_id = ?1 AND event_type = 'schedule_wait' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(due)
+    .fetch_optional(&state.db)
+    .await
+    .unwrap();
+    let reason = reason.expect("到点发不出去要留一条等待事件");
+    assert!(
+        reason.contains("只允许执行一条任务"),
+        "要写明设备被占用，实际：{reason}"
+    );
+    assert!(
+        reason.contains("TK-BUSY-OWN"),
+        "要点名占着的那条任务，实际：{reason}"
+    );
+    assert!(
+        !reason.contains("控制权不在平台"),
+        "ctrl_source=3 是我们自己那条任务造成的，不能写成抢权（会让人去关遥控器），\
+         实际：{reason}"
+    );
+
+    // ② 人工「开始执行」另一条：同样按「设备被占用」拒，而不是「控制权不在平台」
+    let token = login(port).await;
+    let (status, body) = dispatch_task(port, &token, queued).await;
+    assert_eq!(status, 400, "设备被占用时必须拒单：{body}");
+    let message = body["msg"].as_str().unwrap_or_default().to_string();
+    assert!(
+        message.contains("只允许执行一条任务") && message.contains("TK-BUSY-OWN"),
+        "拒单要点名占着的那条任务，实际：{message}"
+    );
+    assert!(
+        !message.contains("控制权不在平台"),
+        "不能把「我们自己那条任务在跑」报成控制权被抢，实际：{message}"
+    );
+    assert_eq!(task_status(&state, queued).await, "待执行");
+
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_millis(600))
+            .await
+            .is_none(),
+        "被占用的设备一帧都不该收到"
+    );
+}
+
+/// 真被别人抢了（设备上没有任何任务，ctrl_source 仍是 3）时照旧拦下来，
+/// 文案保留「控制权不在平台」与处置办法——别把上面那条让位写成「永远不拦」。
+#[tokio::test]
+async fn an_idle_device_with_a_foreign_control_source_is_still_blocked() {
+    let (state, _db) = test_state().await;
+    let pk = device_pk(&state).await;
+    sqlx::query(
+        "UPDATE devices SET run_mode = 'real', ctrl_source = 3, body_online = 1,
+            estop_software = 0, sdk_node_available = 1
+         WHERE id = ?1",
+    )
+    .bind(pk)
+    .execute(&state.db)
+    .await
+    .expect("设备置为真实模式失败");
+    let queued = insert_task(&state, "TK-BUSY-FOREIGN", "排队巡检", "待执行").await;
+
+    let port = spawn_server(state.clone()).await;
+    let _ws = register_device(port).await;
+    let token = login(port).await;
+
+    let (status, body) = dispatch_task(port, &token, queued).await;
+    assert_eq!(status, 400, "控制权被抢占时必须拒单：{body}");
+    let message = body["msg"].as_str().unwrap_or_default();
+    assert!(message.contains("控制权不在平台"), "{message}");
+    assert!(message.contains("ctrl_source=3"), "{message}");
+    assert_eq!(task_status(&state, queued).await, "待执行");
+}
