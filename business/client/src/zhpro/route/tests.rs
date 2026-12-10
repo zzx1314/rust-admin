@@ -289,7 +289,7 @@ fn nav_path_points_carry_type_and_tasks() {
         action_type: "可见光拍照".to_string(),
         ..Default::default()
     }];
-    let data = add_nav_path_payload("m", "pid", &p.waypoints);
+    let data = add_nav_path_payload("m", "pid", &p.waypoints, false);
     let tuple = data["add_nav_path"].as_array().cloned().unwrap_or_default();
     assert_eq!(
         tuple.len(),
@@ -336,7 +336,7 @@ fn dwell_seconds_expand_to_repeated_waits() {
         action_type: "可见光拍照".to_string(),
         ..Default::default()
     }];
-    let data = add_nav_path_payload("m", "pid", &p.waypoints);
+    let data = add_nav_path_payload("m", "pid", &p.waypoints, false);
     let points = data["add_nav_path"][2]
         .as_array()
         .cloned()
@@ -350,7 +350,7 @@ fn dwell_seconds_expand_to_repeated_waits() {
 #[test]
 fn modify_nav_path_reuses_point_builder() {
     let p = plan("往返");
-    let data = modify_nav_path_payload("m", "old", "new", &p.waypoints);
+    let data = modify_nav_path_payload("m", "old", "new", &p.waypoints, false);
     let tuple = data["modify_nav_path"]
         .as_array()
         .cloned()
@@ -402,7 +402,7 @@ fn recording_point_stays_long_enough_for_the_clip() {
         }],
         ..Default::default()
     };
-    let (kind, tasks) = point_path_tasks(&point);
+    let (kind, tasks) = point_path_tasks(&point, false);
     assert_eq!(kind, 1, "有作业动作 → 作业点");
     assert_eq!(
         tasks.iter().filter(|task| **task == 0).count(),
@@ -418,12 +418,12 @@ fn recording_point_stays_long_enough_for_the_clip() {
     // 老数据没有 recordSeconds：从 param 文本里读
     point.actions[0].record_seconds = None;
     point.actions[0].param = "1080P / 25fps / 6s".to_string();
-    let (_, tasks) = point_path_tasks(&point);
+    let (_, tasks) = point_path_tasks(&point, false);
     assert_eq!(tasks.iter().filter(|task| **task == 0).count(), 3);
 
     // 用户自己配了更长的停留：以停留为准
     point.dwell = 30;
-    let (_, tasks) = point_path_tasks(&point);
+    let (_, tasks) = point_path_tasks(&point, false);
     assert_eq!(tasks.iter().filter(|task| **task == 0).count(), 15);
 }
 

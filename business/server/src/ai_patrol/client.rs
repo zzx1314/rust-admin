@@ -5,6 +5,145 @@
 #[allow(clippy::wildcard_imports)]
 use super::*;
 
+/// 一个动作解析出来的窗口配置 + 板端模型条目
+struct ResolvedAction {
+    state: ActionState,
+    /// 板端模型名（= 场景 id）；空表示这个动作没有可用模型（调用方跳过）
+    model_task: String,
+    /// 随 `ai_start.models` 下发给设备客户端的条目（板端据此起一个推理进程）
+    model_json: Value,
+}
+
+/// 解析一个「AI 识别」动作：场景 / 类别 / 阈值 / 数量核对 / 相机。
+///
+/// 一个航点 / 航段上的多个动作**各算各的**（板端一个模型一个进程同时识别）：
+/// 动作自己的 `scene` / `labels` / `threshold` / `checkType` / `expectCount` /
+/// `alertWhenMissing` / `notifyWhenCountOk` / `aiCameras` 优先，缺了才用整点请求
+/// （`ai_point`）兜底 —— 兜底只对客户端这次上报的那个动作（`is_start`）有意义，
+/// 别的动作拿它的参数只会张冠李戴。
+#[allow(clippy::too_many_arguments)]
+fn resolve_action(
+    device_code: &str,
+    task: &TaskRow,
+    payload: &AiPointPayload,
+    tasks: Option<&Value>,
+    scope: &'static str,
+    point_name: &str,
+    action: Option<&AiAction>,
+    index: usize,
+    total: usize,
+    secs: u64,
+    dwell: u64,
+    client_cams: &[String],
+    is_start: bool,
+) -> ResolvedAction {
+    let pick_text = |own: Option<&str>, fallback: &str| -> String {
+        match own.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) => text.to_string(),
+            None if is_start => fallback.to_string(),
+            None => String::new(),
+        }
+    };
+    let hint = pick_text(action.map(|a| a.hint.as_str()), &payload.hint);
+    let scene_ref = action
+        .and_then(|a| a.scene.clone())
+        .filter(|text| !text.trim().is_empty())
+        .or_else(|| {
+            if is_start {
+                payload.scene.clone().filter(|text| !text.trim().is_empty())
+            } else {
+                None
+            }
+        });
+    let threshold_text = pick_text(action.map(|a| a.threshold.as_str()), &payload.threshold);
+    // 数量核对：路线动作优先，缺了用客户端随 `ai_point` 带的那一份（只有主作用得上）
+    let (expect_count, check_type, alert_when_missing, notify_when_count_ok) = match action {
+        Some(action) => (
+            action.expect_count,
+            action.check_type.clone(),
+            action.alert_when_missing,
+            action.notify_when_count_ok,
+        ),
+        None => {
+            let expect = payload.expect_count.filter(|value| *value > 0);
+            (
+                expect,
+                normalize_check_type(payload.check_type.as_deref(), expect),
+                payload.alert_when_missing.unwrap_or(false),
+                payload.notify_when_count_ok.unwrap_or(false),
+            )
+        }
+    };
+    let requested_labels: Vec<String> = match action.map(|a| a.labels.clone()) {
+        Some(labels) if !labels.is_empty() => labels,
+        _ if is_start => payload.labels.clone(),
+        _ => Vec::new(),
+    };
+    let route_cams = match action {
+        Some(action) if !action.ai_cameras.is_empty() => action.ai_cameras.clone(),
+        _ if is_start => client_cams.to_vec(),
+        _ => Vec::new(),
+    };
+
+    let scene = resolve_scene(tasks, &hint, scene_ref.as_deref());
+    let model_task = scene
+        .as_ref()
+        .map(|item| item.task.clone())
+        .unwrap_or_else(|| hint.clone());
+    let labels = scene
+        .as_ref()
+        .map(|item| scene_labels(tasks, &item.task, &requested_labels))
+        .unwrap_or_default();
+    let threshold = parse_conf(&threshold_text)
+        .or_else(|| parse_conf(&payload.threshold))
+        .or_else(|| scene.as_ref().map(|item| item.conf))
+        .unwrap_or(0.5)
+        .clamp(0.05, 0.95);
+    let cameras = resolve_cameras(&route_cams, client_cams);
+
+    let cfg = WindowConfig {
+        device_code: device_code.to_string(),
+        device_id: task.device_id,
+        park_id: task.park_id,
+        task_code: payload.task_code.clone(),
+        task_name: task.name.clone(),
+        point_index: payload.point_index,
+        point_name: point_name.to_string(),
+        scope,
+        hint,
+        scene: scene_ref.or_else(|| payload.scene.clone()),
+        labels: labels.clone(),
+        threshold_text,
+        expect_count,
+        check_type: check_type.clone(),
+        alert_when_missing,
+        notify_when_count_ok,
+        cams: cameras.clone(),
+        secs,
+        dwell,
+        action_index: index,
+        actions: total,
+    };
+    ResolvedAction {
+        model_json: json!({
+            "task": model_task,
+            "labels": labels,
+            "conf": threshold,
+            "checkType": check_type,
+            "expectCount": expect_count,
+            "alertWhenMissing": alert_when_missing,
+            "notifyWhenCountOk": notify_when_count_ok,
+            "actionIndex": index,
+        }),
+        model_task,
+        state: ActionState {
+            cfg,
+            hits: Arc::new(Mutex::new(Vec::new())),
+            alerted: Arc::new(AtomicBool::new(false)),
+        },
+    }
+}
+
 /// 客户端代调模式的上报入口（`ai_point` / `ai_detect` / `ai_alert` /
 /// `ai_count` / `ai_end` / `ai_evidence`）。
 impl AiPatrol {
@@ -43,72 +182,10 @@ impl AiPatrol {
             }
         };
 
-        let tasks = payload.tasks.as_ref();
-        let scene = resolve_scene(tasks, &payload.hint, payload.scene.as_deref());
-        let threshold = parse_conf(&payload.threshold)
-            .or_else(|| scene.as_ref().map(|item| item.conf))
-            .unwrap_or(0.5)
-            .clamp(0.05, 0.95);
-        let labels = scene
-            .as_ref()
-            .map(|item| scene_labels(tasks, &item.task, &payload.labels))
-            .unwrap_or_default();
-        let task_name = scene
-            .as_ref()
-            .map(|item| item.task.clone())
-            .unwrap_or_else(|| payload.hint.clone());
-        // 用哪几路：动作 `aiCameras`（多选）/ 老字段 `aiCamera` 优先（客户端从路线数据
-        // 里带上来），两级都没有就 **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）
-        // 顶上：那是配置默认值，不是正在跑的那一路，每次开窗都写回 dogcam 会让操作员在
-        // 「实时视频」里手动切到背包相机的动作白做（挡住机器狗前置时 AI 就只能看黑画面）。
-        // 见 [`resolve_cameras`]。
-        let mut client_cams = payload.ai_cameras.clone();
-        if client_cams.is_empty()
-            && let Some(cam) = payload.ai_camera.as_deref()
-            && !cam.trim().is_empty()
-        {
-            // 老客户端只带单路字段：按一路处理（历史行为不变）
-            client_cams = vec![cam.trim().to_string()];
-        }
-        // 航段窗口：起步就开、到达下一个航点关，没有「停留时长」可用——
-        // 时长只做客户端掉线时的兜底（[`LEG_WINDOW_SECS`] = 30 min），
-        // 不能套 `dwell + 8`（那会默认 12 s，一段路还没走完窗口就到期了）。
         let scope = normalize_scope(payload.scope.as_deref());
-        let (secs, dwell) = if scope == SCOPE_LEG {
-            (LEG_WINDOW_SECS, 0)
-        } else {
-            (
-                window_secs(payload.dwell.unwrap_or(0), state.config.ai_window_max_secs),
-                payload.dwell.unwrap_or(0).max(0) as u64,
-            )
-        };
-        let was_running = payload.agent_running.unwrap_or(false);
-        let point_name = payload
-            .point_name
-            .clone()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| {
-                if scope == SCOPE_LEG {
-                    "航段".to_string()
-                } else {
-                    "航点".to_string()
-                }
-            });
-        let seq = WINDOW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let window_id = format!(
-            "AIW-{device_code}-{}-{scope}-{}-{seq}",
-            payload.task_code, payload.point_index
-        );
-        // 「检查目标数量」以路线数据为准（旧版客户端不会带 `expectCount`）；
-        // 客户端带了而路线里没配时用客户端的值兜底。
-        let mut expect_count = payload.expect_count.filter(|value| *value > 0);
-        // 任务类型同样以路线数据为准；旧版客户端不带 checkType 时按 expectCount 推断
-        let mut check_type = normalize_check_type(payload.check_type.as_deref(), expect_count);
-        // 「未检出也告警」同样以路线数据为准（客户端只做转发）
-        let mut alert_when_missing = payload.alert_when_missing.unwrap_or(false);
-        // 「数量一致也通知」同理：新平台随 `ai_point` 带上，老平台没有就用路线数据
-        let mut notify_when_count_ok = payload.notify_when_count_ok.unwrap_or(false);
-        let route_action = match (task.route_id, scope) {
+        // 路线数据先读出来：一个节点配了几个「AI 识别」动作、这次要跑哪些，都以路线为准
+        // （新平台 + 老客户端也认得出来）。
+        let route = match (task.route_id, scope) {
             (Some(route_id), SCOPE_LEG) => {
                 match load_leg(&state.db, route_id, payload.point_index).await {
                     Ok(point) => point,
@@ -128,43 +205,129 @@ impl AiPatrol {
             },
             _ => None,
         };
-        // 动作 `aiCameras` / `aiCamera`：路线数据是唯一真源（旧版客户端不带这些字段）
-        let mut route_cams: Vec<String> = Vec::new();
-        if let Some(point) = route_action
-            && let Some(action) = point.find_ai_action()
-        {
-            expect_count = action.expect_count.or(expect_count);
-            check_type = action.check_type.clone();
-            alert_when_missing = action.alert_when_missing;
-            notify_when_count_ok = action.notify_when_count_ok;
-            route_cams = action.ai_cameras.clone();
-        }
-        let cameras = resolve_cameras(&route_cams, &client_cams);
+        // 要同时识别几个模型：以路线为准，读不到才用客户端上报的 `aiActions`（再不行 1 个）。
+        // 老客户端不认 `models`，只会跑第一个动作 —— 与今天的行为一致。
+        let route_actions = route
+            .as_ref()
+            .map(PointRow::ai_action_count)
+            .filter(|count| *count > 0);
+        let total = route_actions
+            .or_else(|| {
+                payload
+                    .ai_actions
+                    .filter(|count| *count > 0)
+                    .map(|count| count as usize)
+            })
+            .unwrap_or(1)
+            .clamp(1, MAX_AI_ACTIONS_PER_NODE);
+        // 航段只跑**第一个**动作：段级窗口的终点是「到达下一个航点」，后面的动作
+        // 没有自己的时间窗（编辑器保存时也拦住第二���）。这里再兜一刀，避免老数据 /
+        // 手改路由数据把多个模型塞进一条航段。
+        let total = if scope == SCOPE_LEG { 1 } else { total };
+        // 客户端从第几个动作开始（老客户端 = 0）。它只影响「日志里说的是哪个动作」：
+        // 平台总是把**整点**的动作都开出去（同时识别），不再一个动作一窗。
+        let start_index = payload
+            .action_index
+            .unwrap_or(0)
+            .clamp(0, MAX_AI_ACTIONS_PER_NODE as i64 - 1) as usize;
+        let start_index = if scope == SCOPE_LEG { 0 } else { start_index };
 
-        let cfg = WindowConfig {
-            device_code: device_code.to_string(),
-            device_id: task.device_id,
-            park_id: task.park_id,
-            task_code: payload.task_code.clone(),
-            task_name: task.name.clone(),
-            point_index: payload.point_index,
-            point_name: point_name.clone(),
-            scope,
-            hint: payload.hint.clone(),
-            scene: payload.scene.clone(),
-            labels: payload.labels.clone(),
-            threshold_text: payload.threshold.clone(),
-            expect_count,
-            check_type,
-            alert_when_missing,
-            notify_when_count_ok,
-            cams: cameras.clone(),
-            secs,
-            dwell,
+        // 用哪几路：动作 `aiCameras`（多选）/ 老字段 `aiCamera` 优先（客户端从路线数据
+        // 里带上来），两级都没有就 **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）
+        // 顶上：那是配置默认值，不是正在跑的那一路，每次开窗都写回 dogcam 会让操作员在
+        // 「实时视频」里手动切到背包相机的动作白做（挡住机器狗前置时 AI 就只能看黑画面）。
+        let mut client_cams = payload.ai_cameras.clone();
+        if client_cams.is_empty()
+            && let Some(cam) = payload.ai_camera.as_deref()
+            && !cam.trim().is_empty()
+        {
+            client_cams = vec![cam.trim().to_string()];
+        }
+        let was_running = payload.agent_running.unwrap_or(false);
+        let point_name = payload
+            .point_name
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| {
+                if scope == SCOPE_LEG {
+                    "航段".to_string()
+                } else {
+                    "航点".to_string()
+                }
+            });
+
+        // 窗口时长：**一个窗口同时识别全部模型**，所以还是「停留时长 + 8s 余量」。
+        // 每个动作的「看满了没有」也用完整停留时长（它们看的是同一段时间）。
+        let secs = if scope == SCOPE_LEG {
+            LEG_WINDOW_SECS
+        } else {
+            window_secs(payload.dwell.unwrap_or(0), state.config.ai_window_max_secs)
         };
+        let dwell = if scope == SCOPE_LEG {
+            0
+        } else {
+            payload.dwell.unwrap_or(0).max(0) as u64
+        };
+
+        // 逐个动作算参数：每个模型有自己的 scene / labels / 阈值 / 数量核对 / 相机。
+        let tasks = payload.tasks.as_ref();
+        let mut actions: Vec<ActionState> = Vec::new();
+        let mut models: Vec<Value> = Vec::new();
+        for index in 0..total {
+            let route_action = route.as_ref().and_then(|point| point.ai_action_at(index));
+            let is_start = index == start_index;
+            let resolved = resolve_action(
+                device_code,
+                &task,
+                payload,
+                tasks,
+                scope,
+                &point_name,
+                route_action.as_ref(),
+                index,
+                total,
+                secs,
+                dwell,
+                &client_cams,
+                is_start,
+            );
+            // 板端模型名（= 场景 id）为空的动作跳过：板端没法按空 task 起进程
+            if resolved.model_task.is_empty() {
+                warn!(
+                    "航点 AI 识别：任务 {} 第 {} 个动作没有可用模型（scene/hint 都空），跳过",
+                    payload.task_code,
+                    index + 1
+                );
+                continue;
+            }
+            models.push(resolved.model_json.clone());
+            actions.push(resolved.state);
+        }
+        if actions.is_empty() {
+            warn!(
+                "航点 AI 识别：任务 {} {} {}「{point_name}」没有可识别的动作，跳过",
+                payload.task_code,
+                if scope == SCOPE_LEG {
+                    "航段"
+                } else {
+                    "航点"
+                },
+                payload.point_index
+            );
+            return;
+        }
+
+        // 老字段（`task` / `labels` / `conf` / `checkType` …）取**主动作解析后**的值：
+        // 老客户端只认这几项，拿未解析的 scene 会让它去板端找一个不存在的场景
+        // （`unknown_scene_falls_back_to_keyword…`）。
+        let primary_model = models[0].clone();
+        let primary = &actions[0];
+        let seq = WINDOW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let window_id = format!(
+            "AIW-{device_code}-{}-{scope}-{}-{seq}",
+            payload.task_code, payload.point_index
+        );
         let stop = Arc::new(Notify::new());
-        let hits = Arc::new(Mutex::new(Vec::new()));
-        let alerted = Arc::new(AtomicBool::new(false));
         let previous = {
             let mut guard = self.active.lock().await;
             let previous = guard.take();
@@ -175,16 +338,14 @@ impl AiPatrol {
                 point_index: payload.point_index,
                 point_name: point_name.clone(),
                 scope,
-                scene: task_name.clone(),
-                labels: labels.clone(),
-                threshold,
-                cams: cameras.clone(),
+                scene: primary.cfg.scene.clone().unwrap_or_default(),
+                labels: primary.cfg.labels.clone(),
+                threshold: parse_conf(&primary.cfg.threshold_text).unwrap_or(0.0),
+                cams: primary.cfg.cams.clone(),
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),
-                hits,
-                alerted,
-                cfg: cfg.clone(),
+                actions,
                 closing: None,
             });
             previous
@@ -204,27 +365,34 @@ impl AiPatrol {
             }
         }
 
-        let scene_name = task_name.clone();
+        let window = {
+            let guard = self.active.lock().await;
+            guard.as_ref().map(|window| window.actions[0].cfg.clone())
+        };
+        let Some(primary_cfg) = window else {
+            return;
+        };
         // 板端媒体目录 / 固定帧数：中台参数配置是唯一真源（带 60s 缓存），
         // 客户端原样转给板端 Agent 决定「存哪、存几张」，「同步媒体」按同一目录回传。
         let media =
-            crate::device::zentai::media_capture_config(&state.config, &state.caches.media_config).await;
+            crate::device::zentai::media_capture_config(&state.config, &state.caches.media_config)
+                .await;
         let mut body = json!({
             "windowId": window_id,
             "action": if was_running { "config" } else { "start" },
-            "task": task_name,
+            "task": primary_model["task"],
             "taskCode": payload.task_code,
             "scope": scope,
             "pointIndex": payload.point_index,
             "pointName": point_name,
             "planId": payload.task_code,
-            "checkType": cfg.check_type,
-            "expectCount": expect_count,
+            "checkType": primary_model["checkType"],
+            "expectCount": primary_model["expectCount"],
             // 数量一致也通知：客户端据此把板端 `plan_hit.count_ok=true` 转成 `ai_count`
             // （平台只推企业微信回执，不落告警、不建工单）
-            "notifyWhenCountOk": cfg.notify_when_count_ok,
-            "labels": labels,
-            "conf": threshold,
+            "notifyWhenCountOk": primary_model["notifyWhenCountOk"],
+            "labels": primary_model["labels"],
+            "conf": primary_model["conf"],
             "fps": DETECT_FPS,
             "secs": secs,
             "wasRunning": was_running,
@@ -233,13 +401,17 @@ impl AiPatrol {
             // 航点自动采集总开关（中台 `media_capture_enabled`，默认关）：
             // 关时板端只写告警证据图，不再往媒体归档目录攒训练图。
             "captureEnabled": media.enabled,
+            // **同时识别的模型列表**：一个航点配了几个「AI 识别」就几个，
+            // 板端每个模型一个推理进程、同一帧同时识别（新客户端认它；
+            // 老客户端只读上面的单模型字段 = 只跑第一个动作，行为不变）。
+            "models": models,
         });
         // 相机只在路线动作里明确配了才下发（`cams` 数组 + 老客户端认的 `cam` 首路）：
         // 没配时客户端原样不带这个字段，板端就用它当前那几路（`DETECT_CAMS` /
         // 操作员手动切的），不会被改回 dogcam。
-        if !cameras.is_empty() {
-            body["cams"] = json!(cameras);
-            body["cam"] = json!(cameras[0]);
+        if !primary_cfg.cams.is_empty() {
+            body["cams"] = json!(primary_cfg.cams);
+            body["cam"] = json!(primary_cfg.cams[0]);
         }
         if !crate::device::gateway::send_message_to_device(
             &state.device_connections,
@@ -267,7 +439,7 @@ impl AiPatrol {
             return;
         }
         info!(
-            "航点 AI 识别（客户端代调）开始：任务 {} {} {}「{point_name}」场景={} 类别={} 阈值={threshold:.2} 相机={} 窗口={secs}s 模式={}",
+            "航点 AI 识别（客户端代调）开始：任务 {} {} {}「{point_name}」同时识别 {} 个模型 {} 窗口={secs}s 模式={}",
             payload.task_code,
             if scope == SCOPE_LEG {
                 "航段"
@@ -275,13 +447,29 @@ impl AiPatrol {
                 "航点"
             },
             payload.point_index,
-            scene_name,
-            if labels.is_empty() {
-                "全部".to_string()
-            } else {
-                labels.join("/")
-            },
-            cam_label(&cameras),
+            models.len(),
+            models
+                .iter()
+                .map(|model| {
+                    let task = model["task"].as_str().unwrap_or("");
+                    let labels = model["labels"]
+                        .as_array()
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_str())
+                                .collect::<Vec<_>>()
+                                .join("/")
+                        })
+                        .unwrap_or_default();
+                    if labels.is_empty() {
+                        task.to_string()
+                    } else {
+                        format!("{task}({labels})")
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" + "),
             if was_running {
                 "config（复用已开的识别）"
             } else {
@@ -301,7 +489,7 @@ impl AiPatrol {
         device_code: &str,
         payload: &AiDetectPayload,
     ) {
-        let (cfg, threshold, hits) = {
+        let (cfg, hits) = {
             let guard = self.active.lock().await;
             let Some(window) = guard.as_ref() else {
                 debug!("航点 AI 识别：没有活动窗口，丢弃检出 {}", payload.label);
@@ -316,8 +504,19 @@ impl AiPatrol {
                 );
                 return;
             }
-            (window.cfg.clone(), window.threshold, window.hits.clone())
+            // 多模型：检出归到它所属的那个动作（老客户端不带 = 主动作）
+            let Some(action) = window.action(payload.action_index) else {
+                debug!(
+                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃检出 {}",
+                    payload.window_id,
+                    payload.action_index.unwrap_or(0),
+                    payload.label
+                );
+                return;
+            };
+            (action.cfg.clone(), action.hits.clone())
         };
+        let threshold = parse_conf(&cfg.threshold_text).unwrap_or(0.0);
         if payload.conf + 1e-9 < threshold {
             debug!(
                 "航点 AI 识别：类别 {} 置信度 {:.2} 低于阈值 {threshold:.2}，忽略",
@@ -382,22 +581,35 @@ impl AiPatrol {
         let Some(window) = taken else {
             return;
         };
-        let hits = window.hits.lock().await.len();
+        let hits = window.total_hits().await;
         let at = now();
         // 「看满了一个都没找到」：数量任务算数量不一致，exist + alertWhenMissing 算未检出。
         // 看满 = 客户端回报窗口正常到期，或窗口实际已开够 `dwell` 秒（见 [`settle_no_hit`]）。
-        let enough = payload.expired || watched_enough(&window.cfg, window.watched());
-        settle_no_hit(
-            state,
-            &window.cfg,
-            payload.hits > 0 || hits > 0,
-            &window.alerted,
-            enough,
-        )
-        .await;
+        //
+        // **每个动作各结算自己的结论**（板端多个模型同时识别，各自有检查数量）：
+        // 主动作沿用客户端上报的 `hits`（老客户端只有它），其余动作按自己收到过的
+        // 检出判断（没报过就按「看满没找到」走，去重键带动作序号不会互相顶掉）。
+        let enough = payload.expired || watched_enough(&window.primary().cfg, window.watched());
+        let multi = window.actions.len() > 1;
+        for (index, action) in window.actions.iter().enumerate() {
+            // 老客户端（单动作）只报总检出数 `payload.hits`；多模型时每个动作各算各的
+            // ——不能拿窗口总检出数去顶主动作，否则「另一个模型看到了」会把主动作的
+            // 「数量不一致」吞掉。
+            let action_hits = !action.hits.lock().await.is_empty();
+            let seen = if index == 0 && !multi {
+                payload.hits > 0 || action_hits
+            } else {
+                action_hits
+            };
+            settle_no_hit(state, &action.cfg, seen, &action.alerted, enough).await;
+        }
         info!(
-            "航点 AI 识别结束（客户端回报）：任务 {} 航点 {}「{}」{}，上报 {hits} 类目标",
-            window.task_code, window.point_index, window.point_name, payload.reason
+            "航点 AI 识别结束（客户端回报）：任务 {} 航点 {}「{}」{}，上报 {hits} 类目标（{} 个模型）",
+            window.task_code,
+            window.point_index,
+            window.point_name,
+            payload.reason,
+            window.actions.len()
         );
         let content = format!(
             "AI 识别窗口结束：{}（上报 {hits} 类目标，客户端回报 {}）",
@@ -408,7 +620,8 @@ impl AiPatrol {
             },
             payload.hits
         );
-        if let Err(error) = insert_task_event(&state.db, &window.cfg, &at, &content).await {
+        if let Err(error) = insert_task_event(&state.db, &window.primary().cfg, &at, &content).await
+        {
             warn!("AI 识别：写任务事件失败: {error}");
         }
         // 客户端已经收尾了，但图可能还在后面（`ai_evidence` 跟着 `ai_end` 到）：留下窗口痕迹
@@ -441,11 +654,19 @@ impl AiPatrol {
                 );
                 return;
             }
+            let Some(action) = window.action(payload.action_index) else {
+                debug!(
+                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃数量告警",
+                    payload.window_id,
+                    payload.action_index.unwrap_or(0)
+                );
+                return;
+            };
             (
-                window.cfg.clone(),
-                window.alerted.clone(),
-                window.cfg.expect_count,
-                window.cfg.check_type.clone(),
+                action.cfg.clone(),
+                action.alerted.clone(),
+                action.cfg.expect_count,
+                action.cfg.check_type.clone(),
             )
         };
         if check_type != "count" {
@@ -514,10 +735,18 @@ impl AiPatrol {
                 );
                 return;
             }
+            let Some(action) = window.action(payload.action_index) else {
+                debug!(
+                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃数量一致通知",
+                    payload.window_id,
+                    payload.action_index.unwrap_or(0)
+                );
+                return;
+            };
             (
-                window.cfg.clone(),
-                window.alerted.clone(),
-                window.cfg.expect_count,
+                action.cfg.clone(),
+                action.alerted.clone(),
+                action.cfg.expect_count,
             )
         };
         if cfg.check_type != "count" {

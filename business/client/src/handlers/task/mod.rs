@@ -193,6 +193,11 @@ pub(crate) async fn dispatch(
     }
 
     // ③ 门禁全部通过，到这里才动上下文（理由见 `plans` 模块文档）
+    //
+    // 先探一眼板端能不能**同时**识别多个模型：行程里 `hold_at_point` 按它决定
+    // 「一个点配了几个 AI 动作要不要把停留翻 N 倍」（新板端不用，老板端要）。
+    // 失败只影响停留时长（多等一会儿），不影响任何结论，所以不要等它、也不要报错。
+    let _ = ai.refresh_parallel().await;
     recorder.start_task(meta.code, record).await;
     speaker.start_task(meta.code, speak).await;
     photographer.start_task(meta.code, photo).await;
@@ -218,6 +223,7 @@ pub(crate) async fn dispatch(
         nav_return_trip: false,
         // 还没起步，谈不上「停在航点上」（导航段到点后由 runner 置 true）
         holding_point: false,
+        ai_parallel: false,
     });
     state.lock().await.current_task = Some(task_name.clone());
     // 新任务开始：清掉上一轮同 taskCode 的「已请求 / 已收尾」痕迹，否则计划灯不亮

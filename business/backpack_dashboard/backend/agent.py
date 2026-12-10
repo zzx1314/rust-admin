@@ -561,7 +561,10 @@ async def detect_start(request: Request):
         b.get("cams"), b.get("fps"),
         b.get("plan_id"), b.get("point_index"), b.get("expect_count"),
         b.get("check_type"),
-        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"))
+        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
+        # 一个航点 / 航段配了几个「AI 识别」模型就传几个：每个模型一个推理进程，
+        # 同一帧同时识别（不传 = 老的单模型行为）
+        b.get("models"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -580,7 +583,8 @@ async def detect_plan(request: Request):
         detect.manager.set_plan,
         b.get("plan_id"), b.get("point_index"), b.get("expect_count"),
         b.get("check_type"),
-        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"))
+        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
+        b.get("models"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -642,7 +646,8 @@ async def detect_config(request: Request):
         b.get("cams"), b.get("fps"),
         b.get("plan_id"), b.get("point_index"), b.get("expect_count"),
         b.get("check_type"),
-        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"))
+        b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
+        b.get("models"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

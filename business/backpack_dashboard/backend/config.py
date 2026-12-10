@@ -164,6 +164,11 @@ DETECT_FPS = int(os.getenv("DETECT_FPS", "6"))        # 每秒推理次数（单
 DETECT_FPS_MAX = int(os.getenv("DETECT_FPS_MAX", "12"))  # 网页可调上限；再高会拖垮 NPU
 DETECT_CONF = float(os.getenv("DETECT_CONF", "0.25")) # 默认置信度阈值
 DETECT_MAX_BOXES = int(os.getenv("DETECT_MAX_BOXES", "20"))
+# 同时识别几个模型（一个航点 / 航段配了几个「AI 识别」）：每个模型一个
+# `yolov8_detector --serve` 进程，同一帧同时喂给它们（板端 .236 实测：单次
+# 113 ms、两进程并行 183 ms，RSS 90 MB/进程）。NPU 核有限，默认 3 个封顶：
+# 再多只会把每路的帧率摊薄，不会更快。
+DETECT_MAX_MODELS = int(os.getenv("DETECT_MAX_MODELS", "3"))
 
 # ---- 版本 2.2：检出框的标签文字（中文 + 同类数量）----
 # 由 detect.py._emit() 统一生成一次，板端 OSD / SSE / 事件落盘 / 浏览器 SVG

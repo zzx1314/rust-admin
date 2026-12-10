@@ -31,7 +31,13 @@ def main():
         delay = 0.0
     if delay > 0:
         time.sleep(delay)
-    emit({"ok": True, "model": {"n_elems": 0, "task": "selftest"}})
+    # 回显 `--task`：多模型自检要分清「哪个进程是哪个模型」（真板端同理）
+    task = "selftest"
+    argv = sys.argv[1:]
+    for i, arg in enumerate(argv):
+        if arg == "--task" and i + 1 < len(argv):
+            task = argv[i + 1]
+    emit({"ok": True, "task": task, "model": {"n_elems": 0, "task": task}})
     while True:
         line = sys.stdin.readline()
         if not line:

@@ -24,7 +24,7 @@
 //!   页手动开的识别只做热更新（`/api/detect/config`），窗口结束**不会**把它停掉；
 //! - Agent 连不上时只打 WARN 并跳过，巡检照常跑完（识别失败不影响任务）。
 
-use super::route_actions::{RouteActions, first_action};
+use super::route_actions::RouteActions;
 use crate::net::wire::{WsMessage, send};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -179,25 +179,47 @@ pub struct AiPoint {
     /// 空 = 没配（历史路线）：随 `ai_point` 不带 `aiCameras` / `aiCamera`，平台也就不下发
     /// `cams`，板端用它自己那几路。挡住机器狗前置的现场靠它把 AI 换到背包相机。
     pub cameras: Vec<String>,
+    /// 同一个航点 / 航段里的第几个 AI 动作（0 基，按路线 `actions[]` 的顺序）。
+    ///
+    /// 平台据此挑路线里的第几个动作（`ai_point.actionIndex`），告警去重键也要带上它，
+    /// 否则同一个点上两个模型的「未检出 / 数量不一致」会互相顶掉。
+    ///
+    /// 新平台会把**整点的全部动作**放进同一个窗口（`ai_start.models`），板端一个模型
+    /// 一个推理进程同时识别；只有**老平台**（没有 `models`）才按这个顺序一窗一动作
+    /// 地推进（见 [`AiPatrol::advance`]）。
+    pub ordinal: usize,
 }
 
 /// 解析 `routeData`（`{"points":[...]}`）里所有带 AI 识别动作的航点。
 ///
 /// 没有 AI 动作的航点不进结果——到点时查不到就说明「这个点不用识别」。
+/// **一个航点配了多个「AI 识别」动作时每个动作一条**（同 `index`、`ordinal` 递增），
+/// 由 [`AiPatrol`] 按顺序各开一个窗口跑（板端单模型，不能同时跑）。
 pub fn parse_ai_points(route_data: &Value) -> Vec<AiPoint> {
-    RouteActions::parse(route_data)
-        .points()
-        .filter_map(|node| {
-            let action = first_action(node.actions, is_ai_kind)?;
-            Some(ai_point_from_action(
+    let mut out: Vec<AiPoint> = Vec::new();
+    for node in RouteActions::parse(route_data).points() {
+        for (ordinal, action) in ai_actions(node.actions).enumerate() {
+            out.push(ai_point_from_action(
                 node.index,
                 AiScope::Point,
                 &node.name,
                 node.dwell,
+                ordinal,
                 action,
-            ))
-        })
-        .collect()
+            ));
+        }
+    }
+    out
+}
+
+/// 一个节点上的全部 AI 识别动作（按路线里的顺序）。
+fn ai_actions<'a>(actions: &'a [Value]) -> impl Iterator<Item = &'a Value> + 'a {
+    actions.iter().filter(|action| {
+        action
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(is_ai_kind)
+    })
 }
 
 /// 解析 `routeData` 里所有带 AI 识别动作的**航段**。
@@ -211,20 +233,26 @@ pub fn parse_ai_points(route_data: &Value) -> Vec<AiPoint> {
 pub fn parse_ai_legs(route_data: &Value) -> Vec<AiPoint> {
     let mut out: Vec<AiPoint> = Vec::new();
     for node in RouteActions::parse(route_data).legs() {
-        let Some(action) = first_action(node.actions, is_ai_kind) else {
+        let actions: Vec<&Value> = ai_actions(node.actions).collect();
+        if actions.is_empty() {
             continue;
-        };
+        }
         // 返航段与「从这里出发的段」撞了同一个起点（脏数据）：出发段优先
         if node.yields_to_start_leg(|index| out.iter().any(|leg| leg.index == index)) {
             continue;
         }
-        out.push(ai_point_from_action(
-            node.index,
-            AiScope::Leg,
-            &node.name,
-            0,
-            action,
-        ));
+        // 航段解析出全部动作（日志 / 校验要看得到配了几个），但**只有第一个会执行**：
+        // 段级窗口跟着「这一路」走，到达下一个航点才收口，后面的动作没有时间窗。
+        for (ordinal, action) in actions.into_iter().enumerate() {
+            out.push(ai_point_from_action(
+                node.index,
+                AiScope::Leg,
+                &node.name,
+                0,
+                ordinal,
+                action,
+            ));
+        }
     }
     out
 }
@@ -235,10 +263,12 @@ fn ai_point_from_action(
     scope: AiScope,
     name: &str,
     dwell: i64,
+    ordinal: usize,
     action: &Value,
 ) -> AiPoint {
     AiPoint {
         index,
+        ordinal,
         scope,
         name: name.to_string(),
         dwell,
@@ -290,15 +320,9 @@ fn ai_point_from_action(
     }
 }
 
-/// 从 `ai_legs` 里取「从 `index` 这个航点出发」的 AI 动作
-pub fn ai_leg_at(legs: &[AiPoint], index: i64) -> Option<&AiPoint> {
-    legs.iter()
-        .find(|leg| leg.index == index && leg.scope == AiScope::Leg)
-}
-
 /// 动作类型是不是「AI 识别」：与业务平台 `ai_patrol::is_ai_action` 同一规则
 /// （含 `AI` 或 `识别`；「红外测温」这类不受影响）。
-fn is_ai_kind(kind: &str) -> bool {
+pub(crate) fn is_ai_kind(kind: &str) -> bool {
     kind.to_ascii_uppercase().contains("AI") || kind.contains("识别")
 }
 
@@ -311,9 +335,20 @@ fn is_ai_action(action: &Value) -> bool {
         .is_some_and(is_ai_kind)
 }
 
-/// 从 `ai_points` 里取指定下标的 AI 动作
+/// 从 `ai_points` 里取指定下标的**第一个** AI 动作（单测里断言「这个点有没有 AI」用）。
+#[cfg(test)]
 pub fn ai_point_at(points: &[AiPoint], index: i64) -> Option<&AiPoint> {
     points.iter().find(|point| point.index == index)
+}
+
+/// 指定下标上的全部 AI 动作，**按 `ordinal` 排序**（= 路线 `actions[]` 的顺序）。
+///
+/// 一个航点配了几个「AI 识别」就返回几条：客户端按顺序各开一个窗口
+/// （见 [`AiPatrol::point_arrived`] / [`AiPatrol::advance`]）。
+pub fn ai_points_at(points: &[AiPoint], index: i64) -> Vec<&AiPoint> {
+    let mut found: Vec<&AiPoint> = points.iter().filter(|point| point.index == index).collect();
+    found.sort_by_key(|point| point.ordinal);
+    found
 }
 
 /// 5009 阶段是否仍在航点上：与业务平台 `ai_patrol::is_point_stage` 同一规则。
@@ -356,6 +391,26 @@ pub fn is_arrival_stage(stage: &str) -> bool {
     )
 }
 
+/// 一个航点 / 航段上同时识别的一个模型（`ai_start.models[]`）。
+///
+/// 板端一个模型一个推理进程、同一帧同时识别，所以一个窗口里可以有多个模型；
+/// 每个模型有自己的类别 / 阈值 / 数量核对规则，检出按 `task` + `actionIndex` 归位。
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiModel {
+    /// 这是节点上的第几个「AI 识别」动作（0 基，与路线 `actions[]` 顺序一致）
+    pub action_index: i64,
+    /// 板端模型名（= 场景 id），`/api/detect/start|config` 的 `models[*].task`
+    pub task: String,
+    /// 这个模型勾选的类别（空 = 该模型全部类别）
+    pub labels: Vec<String>,
+    pub conf: f64,
+    /// `exist` / `count`
+    pub check_type: String,
+    pub expect_count: Option<i64>,
+    pub alert_when_missing: bool,
+    pub notify_when_count_ok: bool,
+}
+
 /// 平台下发的开窗指令（`ai_start`）
 #[derive(Debug, Clone, PartialEq)]
 pub struct AiStart {
@@ -368,6 +423,8 @@ pub struct AiStart {
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,
     pub point_index: i64,
+    /// 航点名 / 航段名（`ai_start.pointName`）：日志里点名用；老平台不带就是空
+    pub point_name: String,
     /// 计划 id（= 业务任务号）：板端拿它建存证目录 `detect_jobs/<planId>/pt<下标>/`
     pub plan_id: String,
     /// 检查目标数量（数量任务必填）
@@ -397,6 +454,11 @@ pub struct AiStart {
     pub media_capture: Option<bool>,
     /// 开窗前 Agent 是否已在识别（操作员手动开的）：是则窗口结束不停它
     pub was_running: bool,
+    /// 这个窗口里要**同时**识别的模型（新平台下发；老平台没有 = 用上面的单模型字段）
+    pub models: Vec<AiModel>,
+    /// 这个窗口属于节点上的第几个「AI 识别」动作（老平台 / 单模型 = 0）。
+    /// 只用于回传 `ai_detect` / `ai_alert` / `ai_count` 时标明「归哪个动作」。
+    pub action_index: i64,
 }
 
 impl AiStart {
@@ -427,6 +489,11 @@ impl AiStart {
                 .get("pointIndex")
                 .and_then(Value::as_i64)
                 .unwrap_or(-1),
+            point_name: value
+                .get("pointName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
             // 计划 id 以平台下发的 `planId` 为准，老平台没这个字段时退回 taskCode
             plan_id: value
                 .get("planId")
@@ -482,7 +549,83 @@ impl AiStart {
                 .get("wasRunning")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
+            models: value
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, item)| {
+                            let task = item
+                                .get("task")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())?;
+                            Some(AiModel {
+                                action_index: item
+                                    .get("actionIndex")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(index as i64),
+                                task: task.to_string(),
+                                labels: item
+                                    .get("labels")
+                                    .and_then(Value::as_array)
+                                    .map(|labels| {
+                                        labels
+                                            .iter()
+                                            .filter_map(Value::as_str)
+                                            .map(str::to_string)
+                                            .collect()
+                                    })
+                                    .unwrap_or_default(),
+                                conf: item.get("conf").and_then(Value::as_f64).unwrap_or(0.5),
+                                check_type: normalize_check_type(
+                                    item.get("checkType").and_then(Value::as_str),
+                                    parse_expect_count(item.get("expectCount")),
+                                ),
+                                expect_count: parse_expect_count(item.get("expectCount")),
+                                alert_when_missing: item
+                                    .get("alertWhenMissing")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                                notify_when_count_ok: item
+                                    .get("notifyWhenCountOk")
+                                    .and_then(Value::as_bool)
+                                    .unwrap_or(false),
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            action_index: value
+                .get("actionIndex")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
         })
+    }
+
+    /// 这个窗口要同时识别的模型；老平台（没有 `models`）就是单模型自己。
+    pub fn model_views(&self) -> Vec<AiStart> {
+        if self.models.is_empty() {
+            return vec![self.clone()];
+        }
+        self.models
+            .iter()
+            .map(|model| {
+                let mut view = self.clone();
+                view.task = model.task.clone();
+                view.labels = model.labels.clone();
+                view.conf = model.conf;
+                view.check_type = model.check_type.clone();
+                view.expect_count = model.expect_count;
+                view.notify_when_count_ok = model.notify_when_count_ok;
+                view.action_index = model.action_index;
+                // 单模型视图：`models` 只留自己（下游拼 `/api/detect` 的载荷时用）
+                view.models = vec![model.clone()];
+                view
+            })
+            .collect()
     }
 }
 
@@ -560,6 +703,13 @@ struct Window {
     scope: AiScope,
     /// 停止信号：`notify_one` 留 permit，窗口任务即使在 `chunk().await` 里也能立刻醒
     cancel: Arc<Notify>,
+    /// 同一个「停止」的布尔镜像（配合 [`Self::cancel`] 用）。
+    ///
+    /// 多模型时**每个模型各有一个消费者**在等 `cancel`，而 `Notify::notify_one` 只会
+    /// 唤醒其中一个 —— 另一个要干等到窗口到期（8~18s），期间还会把「离开航点之后」
+    /// 的画面算成这个点的检出。所以停窗时同时置位这个标志（+ `notify_waiters`），
+    /// 消费者每轮循环先看它。
+    cancelled: Arc<AtomicBool>,
 }
 
 /// 待清理的板端存证目标：（计划 id, 航点下标）
@@ -571,6 +721,25 @@ type CleanupTarget = (String, i64);
 /// 存成（任务, 航点）是为了只认当前这个点（上一个点的标记不能用）。
 type SettledPoint = (String, i64);
 
+/// 一个节点（航点 / 航段）上待执行的 AI 动作队列。
+///
+/// 板端单模型（`--task` + `SWITCH`），同一时刻只能识别一个场景，所以一个节点配了多个
+/// 「AI 识别」动作时只能按顺序各开一窗：本结构记着「这个节点是谁、一共几个、还剩哪些」。
+struct ActionQueue {
+    /// (任务号, 航点下标 / 航段起点下标, 航点还是航段)：换节点才重建队列
+    key: (String, i64, AiScope),
+    /// 这个节点一共配了几个 AI 动作（随 `ai_point.aiActions` 下发，平台据此平分停留）
+    total: usize,
+    /// 还没开过窗的动作（按路线 `actions[]` 的顺序）
+    remaining: Vec<AiPoint>,
+    /// 已经请求过、还没收尾的那个动作的 `ordinal`：它跑完之前不许开下一个。
+    ///
+    /// 没有这个标记时，「到点」的后续帧（`patrol.waiting` 每秒好几帧）会一路
+    /// `advance` 下去：第一个动作刚请求完、窗口还没开，第二个 `ai_point` 就发出去了
+    /// （两个模型同时开窗，板端单模型只能二选一）。
+    in_flight: Option<usize>,
+}
+
 /// 航点 AI 识别运行态
 pub struct AiPatrol {
     /// 板端 Agent 基地址（默认 `http://127.0.0.1:8000`）
@@ -580,9 +749,15 @@ pub struct AiPatrol {
     action: reqwest::Client,
     stream: reqwest::Client,
     window: Mutex<Option<Window>>,
-    /// 已经为哪个 (任务, 下标, 航点/航段) 发过 `ai_point`：5009 每 500ms 一帧，
-    /// 没有这个去重就会把同一个点请求几十次。窗口建立或换点/结束时清掉。
-    requested: Mutex<Option<(String, i64, AiScope)>>,
+    /// 已经为哪个 (任务, 下标, 航点/航段, 动作序号) 发过 `ai_point`：5009 每 500ms 一帧，
+    /// 没有这个去重就会把同一个动作请求几十次。窗口建立或换点/结束时清掉。
+    requested: Mutex<Option<(String, i64, AiScope, usize)>>,
+    /// 当前节点上还没开过窗的 AI 动作（一个航点 / 航段配了多个「AI 识别」时按顺序来）。
+    ///
+    /// 板端 Agent 是单模型的（`--task` + `SWITCH`），同一时刻只能识别一个场景，所以不能
+    /// 同时开几个窗口。队列在「同一个节点」的 5009 帧里保持不变（否则每帧都会从头重来），
+    /// 换点 / 离开 / 终态时清掉。
+    queue: Mutex<Option<ActionQueue>>,
     /// 本体已经在这个点停稳过（`patrol.waiting` / 阶段越过到点）：
     ///
     /// 窗口在到点就开了（板端提前预热），但计数/上报要等停稳 —— 见
@@ -590,6 +765,12 @@ pub struct AiPatrol {
     settled: Mutex<Option<SettledPoint>>,
     /// 等停稳的兜底时长（生产是 [`WAITING_GRACE`]，测试里调小）
     settle_grace: Duration,
+    /// 板端能不能**同时**跑多个模型（`/api/detect/status` 的 `multi_model`）。
+    ///
+    /// 新板端（`detect.py` 多进程）为 true：一个窗口里全部模型同时识别；
+    /// 老板端（单进程 + `SWITCH`）为 false/未知：同一个窗口里按切片依次跑（降级），
+    /// 停留时长不变、每个模型分到的时间少一些。每次到点探状态时顺手刷新。
+    parallel: Mutex<Option<bool>>,
     /// 板端存证根目录（`detect_jobs`）：检出告警要的证据图从这里读。
     ///
     /// 三类来源，优先级从高到低：显式配置（`[ai] jobs_dir` / `ROBODOG_AI_JOBS_DIR`）→
@@ -660,6 +841,8 @@ impl AiPatrol {
                 .unwrap_or_else(|_| reqwest::Client::new()),
             window: Mutex::new(None),
             requested: Mutex::new(None),
+            queue: Mutex::new(None),
+            parallel: Mutex::new(None),
             settled: Mutex::new(None),
             // 单测里「等停稳」不拖时间（每窗 5s 会把测试拖成分钟级）：要验这个行为的
             // 用例自己 `set_settle_grace`；生产走 `WAITING_GRACE`（实测转身 2~3s，留 5s 余量）。
@@ -746,7 +929,39 @@ impl AiPatrol {
         }
     }
 
+    /// 板端能不能同时识别多个模型（缓存；未知一律按「不能」，走切片降级）。
+    pub async fn is_parallel(&self) -> bool {
+        self.parallel.lock().await.unwrap_or(false)
+    }
+
+    /// 取能力位；不知道就现在探一次（窗口开始时兜底，不依赖派单前的预探）。
+    pub async fn ensure_parallel(&self) -> bool {
+        if let Some(value) = *self.parallel.lock().await {
+            return value;
+        }
+        self.refresh_parallel().await
+    }
+
+    /// 主动探一次板端能力（`/api/detect/status.multi_model`）。
+    ///
+    /// 派单前调一次，行程里的 `hold_at_point` 就能按「同时识别」压停留时长
+    /// （不能再按「每个模型一窗」把停留翻 N 倍）。
+    pub async fn refresh_parallel(&self) -> bool {
+        let Ok(status) = self.fetch_json("/api/detect/status").await else {
+            return self.is_parallel().await;
+        };
+        let parallel = status
+            .get("multi_model")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        *self.parallel.lock().await = Some(parallel);
+        parallel
+    }
+
     /// 到点：探测 Agent → 上报 `ai_point`，等平台用同一套规则算好参数再回 `ai_start`。
+    ///
+    /// `points` 是这个航点上的**全部** AI 识别动作（按路线顺序）。一个航点配了几个模型
+    /// 就按顺序各开一窗：每窗跑完（正常到期）自动推进到下一个，见 [`Self::advance`]。
     ///
     /// 探测失败（没接背包 / Agent 挂了）只打 WARN 并返回：不往平台发消息，
     /// 免得每跑一条普通路线就在事件流里留一条「AI 跳过」的噪音。
@@ -754,34 +969,138 @@ impl AiPatrol {
         self: &Arc<Self>,
         out_tx: &mpsc::Sender<WsMessage>,
         task_code: &str,
-        point: &AiPoint,
+        points: &[AiPoint],
     ) {
-        self.request_window(out_tx, task_code, point).await;
+        self.begin_node(out_tx, task_code, points, AiScope::Point)
+            .await;
     }
 
     /// 起步：离开起点航点（真正开始走这一段）→ 上报 `ai_point`（scope=leg）开窗。
     ///
     /// 与航段录像 / 播报 / 灯光同一个时机：**到点不开**（那时狗还在跑这个航点的作业，
     /// 窗口会白白消耗到点后的停留）；到达下一个航点 / 任务终态 / 取消时由主循环收口。
+    ///
+    /// 航段只跑**第一个** AI 动作：段级窗口跟着「这一路」走，到达下一个航点才收口，
+    /// 后面的动作没有各自的时间窗。编辑器已拦住「航段配多个 AI 识别」（见 `saveAction`），
+    /// 这里是老数据 / 手改路由数据的兜底：只跑第一条并逐条 WARN。
     pub async fn leg_started(
         self: &Arc<Self>,
         out_tx: &mpsc::Sender<WsMessage>,
         task_code: &str,
-        leg: &AiPoint,
+        legs: &[AiPoint],
     ) {
-        debug_assert_eq!(leg.scope, AiScope::Leg, "航段 AI 动作的 scope 必须是 Leg");
-        self.request_window(out_tx, task_code, leg).await;
+        debug_assert!(
+            legs.iter().all(|leg| leg.scope == AiScope::Leg),
+            "航段 AI 动作的 scope 必须是 Leg"
+        );
+        if legs.len() > 1 {
+            warn!(
+                "航段 AI 识别：任务 {task_code} 航段 {}「{}」配了 {} 个 AI 动作，\
+                 只执行第一个（板端单模型，一段只能跟一个模型；要都跑请把类别合到一个模型里）",
+                legs[0].index,
+                legs[0].name,
+                legs.len()
+            );
+        }
+        self.begin_node(out_tx, task_code, legs, AiScope::Leg).await;
     }
 
-    /// 探测 Agent 后上报 `ai_point`（航点 / 航段共用同一份载荷）
+    /// 登记这个节点（航点 / 航段）的动作队列，并把队头的窗口开出去。
+    ///
+    /// 5009 每 500ms 一帧、`patrol.waiting` 每秒好几帧，所以只有「换了个节点」才重置队列：
+    /// 同一节点的后续帧不动队列（否则每帧都从第一个动作重来）。
+    async fn begin_node(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        task_code: &str,
+        points: &[AiPoint],
+        scope: AiScope,
+    ) {
+        let Some(first) = points.first() else {
+            return;
+        };
+        let key = (task_code.to_string(), first.index, scope);
+        {
+            let mut guard = self.queue.lock().await;
+            let same = guard.as_ref().is_some_and(|queue| queue.key == key);
+            if !same {
+                *guard = Some(ActionQueue {
+                    key,
+                    total: points.len(),
+                    remaining: points.to_vec(),
+                    in_flight: None,
+                });
+            }
+        }
+        self.advance(out_tx).await;
+    }
+
+    /// 把队列头上的那个动作开出去（**开成功才出队**）。
+    ///
+    /// **只给老平台用**：新平台的一个窗口已经包含整点的全部模型（`ai_start.models`），
+    /// 不再一窗一动作。老平台没有 `models`，窗口正常到期 / 启动失败时由 `run_window`
+    /// 再调一次，于是同一个航点上的第二个、第三个模型依次跑。
+    /// 被平台 `ai_stop` / 离开航点 / 终态打断时队列已经被清掉
+    /// （见 [`Self::leave_point`] / [`Self::stop`]），这里自然什么都不做。
+    pub async fn advance(&self, out_tx: &mpsc::Sender<WsMessage>) {
+        if !self.enabled {
+            return;
+        }
+        let Some((task_code, point, total)) = self.queue_head().await else {
+            return;
+        };
+        if !self.request_window(out_tx, &task_code, &point, total).await {
+            return;
+        }
+        if let Some(queue) = self.queue.lock().await.as_mut()
+            && queue.key == (task_code.clone(), point.index, point.scope)
+            && queue
+                .remaining
+                .first()
+                .is_some_and(|head| head.ordinal == point.ordinal)
+        {
+            queue.remaining.remove(0);
+            queue.in_flight = Some(point.ordinal);
+        }
+    }
+
+    /// 某个动作的窗口收尾了（正常到期 / 启动失败）→ 同一节点上的下一个动作可以开了。
+    ///
+    /// 只有「窗口还是自己的」才调（见 `window::finish` 的返回值）：被新窗口顶替 /
+    /// 离开航点时队列已经清掉，这里自然什么都不做。
+    pub async fn advance_after(&self, out_tx: &mpsc::Sender<WsMessage>, start: &AiStart) {
+        if let Some(queue) = self.queue.lock().await.as_mut()
+            && queue.key == (start.task_code.clone(), start.point_index, start.scope)
+        {
+            queue.in_flight = None;
+        }
+        self.advance(out_tx).await;
+    }
+
+    /// 队列头：(任务号, 动作, 这个节点一共配了几个动作)。已经有动作在跑时返回 `None`。
+    async fn queue_head(&self) -> Option<(String, AiPoint, usize)> {
+        let guard = self.queue.lock().await;
+        let queue = guard.as_ref()?;
+        if queue.in_flight.is_some() {
+            return None;
+        }
+        let head = queue.remaining.first()?;
+        Some((queue.key.0.clone(), head.clone(), queue.total))
+    }
+
+    /// 探测 Agent 后上报 `ai_point`（航点 / 航段共用同一份载荷）。
+    ///
+    /// 返回 `true` = 请求已经发出（可以出队）；`false` = Agent 不可达 / 已有窗口在跑 /
+    /// 同一动作已经请求过（调用方下次再试）。
     async fn request_window(
-        self: &Arc<Self>,
+        &self,
         out_tx: &mpsc::Sender<WsMessage>,
         task_code: &str,
         point: &AiPoint,
-    ) {
+        total: usize,
+    ) -> bool {
         if !self.enabled {
-            return;
+            return false;
         }
         {
             // 窗口已经在这个点 / 这一段上（或请求已发出）：5009 每 500ms 一帧，不能反复开窗
@@ -791,13 +1110,25 @@ impl AiPatrol {
                 && window.point_index == point.index
                 && window.scope == point.scope
             {
-                return;
+                return false;
             }
             let mut guard = self.requested.lock().await;
-            if guard.as_ref() == Some(&(task_code.to_string(), point.index, point.scope)) {
-                return;
+            if guard.as_ref()
+                == Some(&(
+                    task_code.to_string(),
+                    point.index,
+                    point.scope,
+                    point.ordinal,
+                ))
+            {
+                return false;
             }
-            *guard = Some((task_code.to_string(), point.index, point.scope));
+            *guard = Some((
+                task_code.to_string(),
+                point.index,
+                point.scope,
+                point.ordinal,
+            ));
         }
 
         let tasks = match self.fetch_json("/api/detect/tasks").await {
@@ -812,7 +1143,7 @@ impl AiPatrol {
                 );
                 // 允许下一个点 / 下一段再试（Agent 可能只是刚重启）
                 *self.requested.lock().await = None;
-                return;
+                return false;
             }
         };
         let status = self.fetch_json("/api/detect/status").await.ok();
@@ -821,6 +1152,14 @@ impl AiPatrol {
             .and_then(|value| value.get("running"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        // 顺便学「板端能不能同时识别多个模型」（决定 `ai_start.models` 是并行还是切片降级）
+        if let Some(parallel) = status
+            .as_ref()
+            .and_then(|value| value.get("multi_model"))
+            .and_then(Value::as_bool)
+        {
+            *self.parallel.lock().await = Some(parallel);
+        }
         // 板端**当前在跑**的那几路：`cams` 才是真的（`default_cam` 只是配置默认值，
         // 操作员可能在「实时视频」里手动换过）。只用于日志 / 上报信息，平台不会再拿它
         // 覆盖路线动作里配的 `aiCameras`。
@@ -840,12 +1179,14 @@ impl AiPatrol {
             .to_string();
 
         info!(
-            "航点 AI 识别：请求开窗 任务 {task_code} {} {}「{}」场景={:?} 类别={:?} 板端在跑={running} 板端相机={cam} 动作相机={}",
+            "航点 AI 识别：请求开窗 任务 {task_code} {} {}「{}」场景={:?} 类别={:?} 第 {}/{} 个 AI 动作 板端在跑={running} 板端相机={cam} 动作相机={}",
             point.scope.label(),
             point.index,
             point.name,
             point.scene,
             point.labels,
+            point.ordinal + 1,
+            total.max(1),
             if point.cameras.is_empty() {
                 "板端默认".to_string()
             } else {
@@ -862,6 +1203,10 @@ impl AiPatrol {
                 "scope": point.scope.as_str(),
                 "pointIndex": point.index,
                 "pointName": point.name,
+                // 这个节点配了多个 AI 动作时，平台按 `actionIndex` 挑路线里的第几个动作；
+                // `aiActions` 是总数，平台据此把停留时长平分给各个动作（各开一窗）。
+                "actionIndex": point.ordinal,
+                "aiActions": total.max(1),
                 "dwell": point.dwell,
                 "hint": point.hint,
                 "scene": point.scene,
@@ -884,6 +1229,7 @@ impl AiPatrol {
             }),
         )
         .await;
+        true
     }
 
     /// 平台下发 `ai_start`：启停 Agent 并开始收事件
@@ -892,6 +1238,7 @@ impl AiPatrol {
             return;
         }
         let cancel = Arc::new(Notify::new());
+        let cancelled = Arc::new(AtomicBool::new(false));
         // 同一计划号又开窗了（任务号复用 / 重跑）：上一次收尾还没删的整个计划目录
         // 现在装着**这一轮**的存证，不能再删（见 [`AiPatrol::ending_plans`]）。
         self.ending_plans
@@ -900,8 +1247,11 @@ impl AiPatrol {
             .retain(|plan| plan != &start.plan_id);
         {
             let mut guard = self.window.lock().await;
-            // 抢占：Agent 单路，先让旧窗口收尾（它自己判断要不要停 Agent）
+            // 抢占：先让旧窗口收尾（它自己判断要不要停 Agent）。
+            // 多模型时旧窗口可能有好几个消费者，必须**全唤醒**（见 `Window::cancelled`）。
             if let Some(previous) = guard.take() {
+                previous.cancelled.store(true, Ordering::Release);
+                previous.cancel.notify_waiters();
                 previous.cancel.notify_one();
             }
             *guard = Some(Window {
@@ -911,13 +1261,14 @@ impl AiPatrol {
                 point_index: start.point_index,
                 scope: start.scope,
                 cancel: cancel.clone(),
+                cancelled: cancelled.clone(),
             });
         }
 
         let this = self.clone();
         let out = out_tx.clone();
         tokio::spawn(async move {
-            this.run_window(out, start, cancel).await;
+            this.run_window(out, start, cancel, cancelled).await;
         });
     }
 
@@ -943,14 +1294,19 @@ impl AiPatrol {
                 "航点 AI 识别窗口关闭（{reason}）：航点 {}，窗口 {}",
                 window.point_index, window.id
             );
+            window.cancelled.store(true, Ordering::Release);
+            window.cancel.notify_waiters();
             window.cancel.notify_one();
         }
         // 停稳标记只对航点窗口有意义（航段不等停稳）
         self.settled.lock().await.take();
+        // 离开航点 = 这个节点的 AI 作业结束了：队列里剩下的动作不再开窗
+        // （否则「离开航点」之后还会冒出一条 `ai_point`，两边状态对不上）
+        *self.queue.lock().await = None;
         let mut requested = self.requested.lock().await;
         if requested
             .as_ref()
-            .is_some_and(|(_, _, scope)| *scope == AiScope::Point)
+            .is_some_and(|(_, _, scope, _)| *scope == AiScope::Point)
         {
             *requested = None;
         }
@@ -960,6 +1316,8 @@ impl AiPatrol {
     pub async fn stop(&self, reason: &str) {
         // 停稳标记只是「计数器放行」用的，窗口关了就没意义（下个点会重新写）
         self.settled.lock().await.take();
+        // 队列也一起清：任务终态 / 取消时不能再开下一个动作的窗
+        *self.queue.lock().await = None;
         let taken = self.window.lock().await.take();
         if let Some(window) = taken {
             info!(
@@ -968,6 +1326,8 @@ impl AiPatrol {
                 window.point_index,
                 window.id
             );
+            window.cancelled.store(true, Ordering::Release);
+            window.cancel.notify_waiters();
             window.cancel.notify_one();
         }
         *self.requested.lock().await = None;
@@ -1023,6 +1383,39 @@ fn parse_ai_cameras(multi: Option<&Value>, single: Option<&Value>) -> Vec<String
         push(&mut out, value);
     }
     out
+}
+
+/// 一个节点配了 `actions` 个 AI 动作时，单个动作分到的「停留」秒数。
+///
+/// 一个航点上的几个模型是**排队**跑的（板端单模型），所以总停留要按动作数平分；
+/// 单个动作至少留 4 s（窗口秒数会在它之上再加 8 s 余量）。
+///
+/// ⚠️ 与业务平台 `ai_patrol::parse::action_dwell_share` 同一口径（两边各自算一次：
+/// 客户端用它决定「在这个点停多久」，平台用它决定每窗开多长）——**改一处要同步改另一处**。
+/// 不一致的后果：停得比窗口短 → 后面那几个动作永远等不到「看满」的结论。
+pub fn action_dwell_share(dwell: i64, actions: usize) -> i64 {
+    let dwell = dwell.max(0);
+    if actions <= 1 {
+        return dwell;
+    }
+    (dwell / actions as i64).max(4)
+}
+
+/// 单个动作的识别窗口秒数：与平台 `window_secs` 同一条公式（分摊停留 + 8 s 余量）。
+pub fn action_window_secs(dwell: i64, actions: usize) -> u64 {
+    (action_dwell_share(dwell, actions).max(4) + 8) as u64
+}
+
+/// 这个节点上 AI 一共要占多久（`hold_at_point` / 巡检路径点等待任务用它压节奏）。
+///
+/// 只配一个动作（历史路线）时保持原行为 `max(dwell, record)`；配了多个动作时
+/// 每个动作各一窗，总时长 = 动作数 × 单窗时长（至少盖住录像时长）。
+pub fn node_hold_secs(dwell: i64, record: u64, actions: usize) -> u64 {
+    let dwell = dwell.max(0) as u64;
+    if actions <= 1 {
+        return dwell.max(record);
+    }
+    (actions as u64 * action_window_secs(dwell as i64, actions)).max(record)
 }
 
 /// 任务类型归一化：`exist`（检测是否存在）/ `count`（检测数量是否正确）。

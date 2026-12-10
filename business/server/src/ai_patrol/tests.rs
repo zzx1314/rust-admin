@@ -181,6 +181,8 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         cams: Vec::new(),
         secs: 20,
         dwell: 10,
+        action_index: 0,
+        actions: 1,
     };
     let hit = json!({
         "type": "plan_hit", "count_ok": true, "count_alert": false,
@@ -353,13 +355,21 @@ fn detect_hit_needs_type_and_threshold() {
     // 第 3、4 项是「这一帧是哪一路拍的」：告警正文写「摄像头 左后(cam3)」
     assert_eq!(
         detect_hit(&event, 0.8),
-        Some(("火焰".to_string(), 0.91, "cam3".to_string(), "左后".to_string()))
+        Some((
+            "火焰".to_string(),
+            0.91,
+            "cam3".to_string(),
+            "左后".to_string()
+        ))
     );
     assert_eq!(detect_hit(&event, 0.95), None);
     assert_eq!(detect_hit(&json!({"type": "telemetry"}), 0.1), None);
     // 老板端不带 cam：空串（正文不出现「摄像头」）
     assert_eq!(
-        detect_hit(&json!({"type": "detect", "boxes": [{"zh": "火焰", "conf": 0.9}]}), 0.8),
+        detect_hit(
+            &json!({"type": "detect", "boxes": [{"zh": "火焰", "conf": 0.9}]}),
+            0.8
+        ),
         Some(("火焰".to_string(), 0.9, String::new(), String::new()))
     );
 }
@@ -472,4 +482,93 @@ fn point_reads_ai_action_from_route_data() {
         actions: vec![json!({"type": "静默通行"})],
     };
     assert!(plain.find_ai_action().is_none());
+}
+
+/// 一个节点配多个「AI 识别」动作时，`PointRow` 按 `actions[]` 顺序取第 N 个。
+///
+/// 板端单模型，客户端是按顺序各开一窗的（`ai_point.actionIndex`）；平台必须能取到
+/// **那一个**动作的 scene / checkType / expectCount，不能永远拿第一个。
+#[test]
+fn point_row_picks_the_nth_ai_action() {
+    let point = PointRow {
+        name: "新航点 1".to_string(),
+        dwell: 10,
+        actions: vec![
+            json!({"type": "语音播报", "param": "巡检中"}),
+            json!({"type": "AI 识别", "scene": "model_1204_trash_bin",
+                   "labels": ["trash_bin"], "checkType": "count", "expectCount": 1}),
+            json!({"type": "AI 识别", "scene": "model_1209_trash_overflow",
+                   "labels": ["overflow"], "checkType": "exist", "alertWhenMissing": true}),
+        ],
+    };
+    assert_eq!(point.ai_action_count(), 2, "播报不算 AI 动作");
+    let first = point.ai_action_at(0).expect("第一个 AI 动作");
+    assert_eq!(first.scene.as_deref(), Some("model_1204_trash_bin"));
+    assert_eq!(first.check_type, "count");
+    assert_eq!(first.expect_count, Some(1));
+    let second = point.ai_action_at(1).expect("第二个 AI 动作");
+    assert_eq!(second.scene.as_deref(), Some("model_1209_trash_overflow"));
+    assert_eq!(second.check_type, "exist");
+    assert!(second.alert_when_missing);
+    assert!(point.ai_action_at(2).is_none(), "只有两个 AI 动作");
+    // 老调用方（客户端直连 / 单动作节点）拿到的还是第一个
+    assert_eq!(
+        point.find_ai_action().and_then(|action| action.scene),
+        Some("model_1204_trash_bin".to_string())
+    );
+}
+
+/// 告警去重键要带动作序号：同一个航点上两个模型的「未检出 / 数量不一致」不能互相顶掉。
+///
+/// 第一个动作**不加**前缀（历史键完全不变，老工单复用不受影响），
+/// 而且 `evidence_cleanup` 只反解前三段，加了 `a2:` 也照样能认出存证目录。
+#[test]
+fn dedup_keys_keep_the_actions_apart() {
+    let base = WindowConfig {
+        device_code: "D1".to_string(),
+        device_id: None,
+        park_id: None,
+        task_code: "TK-1".to_string(),
+        task_name: "巡检".to_string(),
+        point_index: 2,
+        point_name: "P3".to_string(),
+        scope: SCOPE_POINT,
+        hint: String::new(),
+        scene: None,
+        labels: vec![],
+        threshold_text: String::new(),
+        expect_count: Some(1),
+        check_type: "count".to_string(),
+        alert_when_missing: false,
+        notify_when_count_ok: false,
+        cams: Vec::new(),
+        secs: 13,
+        dwell: 5,
+        action_index: 0,
+        actions: 2,
+    };
+    assert_eq!(ai_dedup_key(&base, "count"), "ai:D1:TK-1:2:count");
+
+    let mut second = base.clone();
+    second.action_index = 1;
+    assert_eq!(ai_dedup_key(&second, "count"), "ai:D1:TK-1:2:a2:count");
+    assert_eq!(
+        ai_dedup_key(&second, "overflow"),
+        "ai:D1:TK-1:2:a2:overflow"
+    );
+    assert_ne!(
+        ai_dedup_key(&base, "count"),
+        ai_dedup_key(&second, "count"),
+        "两个动作的数量结论必须是两条告警"
+    );
+
+    // 航段的 scope 前缀 + 动作序号都在 `what` 之前：存证清理只取前三段，仍能反解
+    let mut leg = second.clone();
+    leg.scope = SCOPE_LEG;
+    let key = ai_dedup_key(&leg, "missing");
+    assert_eq!(key, "ai:D1:TK-1:2:leg:a2:missing");
+    let target = crate::alert::notify::evidence_cleanup(Some(&key), None).expect("AI 键应能反解");
+    assert_eq!(target.device_code, "D1");
+    assert_eq!(target.plan_id, "TK-1");
+    assert_eq!(target.point_index, 2);
 }

@@ -122,6 +122,8 @@ pub(crate) async fn send_detect(
     let mut detect = json!({
         "windowId": start.window_id,
         "task": start.task,
+        // 哪个动作（一个航点配了几个模型就同时识别几个，平台按它归位）
+        "actionIndex": start.action_index,
         "planId": start.plan_id,
         "pointIndex": start.point_index,
         "label": detected.label,
@@ -158,6 +160,8 @@ pub(crate) async fn send_evidence(
     let mut payload = json!({
         "windowId": start.window_id,
         "taskCode": start.task_code,
+        "task": start.task,
+        "actionIndex": start.action_index,
         "planId": start.plan_id,
         "pointIndex": start.point_index,
         "evidence": path,

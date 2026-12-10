@@ -92,14 +92,14 @@
 //!   只配 `ROBODOG_BACKPACK_BROWSER_URL`（浏览器直连）时，服务端连不到 Agent，
 //!   窗口会立刻收掉并打 WARN——现场「配了 AI 识别却没告警」先查这一点。
 
+use crate::alert::notify::NoticeImage;
 use crate::app::AppState;
-use crate::media::backpack;
 use crate::core::db::now;
 use crate::domain::gateway_types::{
     AiAlertPayload, AiCountPayload, AiDetectPayload, AiEndPayload, AiEvidencePayload,
     AiPointPayload, TaskProgressPayload,
 };
-use crate::alert::notify::NoticeImage;
+use crate::media::backpack;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -120,6 +120,10 @@ pub(crate) const DETECT_FPS: u32 = 3;
 /// `lights::LightScope` 同一套命名，载荷字段就是 `ai_point.scope`。
 pub(crate) const SCOPE_POINT: &str = "point";
 pub(crate) const SCOPE_LEG: &str = "leg";
+/// 一个节点最多允许几个「AI 识别」动作（防脏数据把停留时长 / 窗口数放大到不可控）。
+/// 板端是**排队**跑的，每个动作至少 4s 停留 + 8s 余量，5 个动作就已经 60s 了。
+pub(crate) const MAX_AI_ACTIONS_PER_NODE: usize = 5;
+
 /// 航段窗口的时长上限（秒）：段级窗口由「到达下一个航点 / 终态 / 取消」收口，
 /// 这只是客户端掉线时的兜底。一整段按 30 分钟算（巡检航段远到不了），
 /// **不能**复用 `ai_window_max_secs`（那是航点停留上限，默认 300 s）:
@@ -169,6 +173,16 @@ pub(crate) use repo::*;
 #[allow(clippy::wildcard_imports)]
 pub(crate) use window::*;
 
+/// 窗口里一个「AI 识别」动作的状态（与板端一个模型一一对应）
+pub(crate) struct ActionState {
+    /// 告警 / 任务事件需要的上下文（任务名、园区、航点名、场景、检查数量…）
+    pub(crate) cfg: WindowConfig,
+    /// 本动作已上报的类别（同一类别只报一次，避免 3 fps 刷屏）
+    pub(crate) hits: Arc<Mutex<Vec<Hit>>>,
+    /// 本动作是否已报过「数量不一致 / 未检出」：告警只落一条
+    pub(crate) alerted: Arc<AtomicBool>,
+}
+
 /// 已经在跑的一个识别窗口
 pub(crate) struct Window {
     /// 客户端代调模式下的窗口 ID（服务端直连模式为空串）
@@ -191,12 +205,16 @@ pub(crate) struct Window {
     started: Instant,
     /// 停止信号：`notify_one` 会留 permit，窗口任务即使在 `chunk().await` 里也能立刻醒
     stop: Arc<Notify>,
-    /// 本窗口已上报的类别（同一类别只报一次，避免 3 fps 刷屏）
-    hits: Arc<Mutex<Vec<Hit>>>,
-    /// 本窗口是否已经报过「数量不一致」：告警只落一条（同一个窗口可能收到多帧结论）
-    alerted: Arc<AtomicBool>,
-    /// 告警 / 任务事件需要的上下文（任务名、园区、航点名等）
-    cfg: WindowConfig,
+    /// 这个窗口里要**同时**识别的动作（0 = 主动作）。
+    ///
+    /// 板端一个模型一个推理进程：一个航点 / 航段配了几个「AI 识别」就同时识别几个
+    /// （见 `detect.py` 的 `models`）。每个动作各有自己的阈值 / 数量核对 / 检出表，
+    /// 客户端在 `ai_detect` / `ai_alert` / `ai_count` 里用 `actionIndex` 指明是哪一个。
+    /// 老客户端只会有一个动作（`actions.len() == 1`），行为与以前完全一致。
+    ///
+    /// 与 `scene` / `labels` / `threshold` / `cams` 的关系：后四者是**主动作**的展示
+    /// 副本（`/api/backpack/ai-window` 与直连模式的热更新用），真值在 `actions` 里。
+    actions: Vec<ActionState>,
     /// 已经下发 `ai_stop`、正等客户端把本窗口的结论说完（见 [`CLOSE_GRACE`]）。
     ///
     /// `Some(原因)` = 窗口已经「下班」（不再对外开窗、也不会再开新的一轮），但还留在
@@ -210,6 +228,38 @@ impl Window {
     /// 这个窗口从开出来到现在过了多久（判「看够了没有」用，见 [`watched_enough`]）
     fn watched(&self) -> Duration {
         self.started.elapsed()
+    }
+
+    /// 按 `actionIndex` 取动作状态；越界（脏数据 / 老客户端不带）返回 `None`。
+    fn action(&self, index: Option<i64>) -> Option<&ActionState> {
+        let idx = index.unwrap_or(0);
+        if idx < 0 {
+            return None;
+        }
+        self.actions.get(idx as usize)
+    }
+
+    /// 主动作（0 号）：老客户端、状态展示、只跑一个模型的直连模式都用它。
+    fn primary(&self) -> &ActionState {
+        &self.actions[0]
+    }
+
+    /// 所有动作的检出（按动作顺序拍平）：`remember` / 证据图认领用。
+    async fn hits_flat(&self) -> Vec<Hit> {
+        let mut out = Vec::new();
+        for action in &self.actions {
+            out.extend(action.hits.lock().await.iter().cloned());
+        }
+        out
+    }
+
+    /// 所有动作一共上报了几类目标（状态 / 日志用）。
+    async fn total_hits(&self) -> usize {
+        let mut total = 0;
+        for action in &self.actions {
+            total += action.hits.lock().await.len();
+        }
+        total
     }
 }
 
@@ -320,7 +370,7 @@ impl AiPatrol {
         match guard.as_ref() {
             None => json!({ "active": false }),
             Some(window) => {
-                let hits = window.hits.lock().await.clone();
+                let hits = window.hits_flat().await;
                 json!({
                     "active": true,
                     "windowId": if window.window_id.is_empty() {
@@ -343,7 +393,19 @@ impl AiPatrol {
                     "cam": window.cams.first(),
                     "cams": window.cams,
                     "startedAt": window.started_at,
-                    "windowSecs": window.cfg.secs,
+                    "windowSecs": window.primary().cfg.secs,
+                    // 这个窗口里同时识别的动作（板端一个模型一个推理进程）
+                    "actionIndex": window.primary().cfg.action_index,
+                    "actions": window.primary().cfg.actions,
+                    "models": window.actions.iter().map(|action| json!({
+                        "actionIndex": action.cfg.action_index,
+                        "task": action.cfg.scene,
+                        "labels": action.cfg.labels,
+                        "threshold": action.cfg.threshold_text,
+                        "checkType": action.cfg.check_type,
+                        "expectCount": action.cfg.expect_count,
+                        "cams": action.cfg.cams,
+                    })).collect::<Vec<_>>(),
                     // 收尾宽限期里窗口还「在」，但已经不再接受新的一轮（见 `CLOSE_GRACE`）
                     "closing": window.closing,
                     "hits": hits.iter().map(|h| json!({
@@ -461,6 +523,19 @@ impl AiPatrol {
             return;
         }
 
+        // 一个点配了几个「AI 识别」动作：**直连模式只跑第一个**（板端同时跑多个模型
+        // 需要客户端那套「一个窗口带 `models[]` + 每个模型一条事件流」；生产环境是
+        // 客户端代调，见 `ai_patrol::client::on_client_point`）。
+        // 窗口时长仍是「整个停留 + 8s」（狗停多久就开多久），不按动作数拆。
+        let actions = point.ai_action_count();
+        if actions > 1 {
+            warn!(
+                "航点 AI 识别（服务端直连）：任务 {} 航点 {}「{}」配了 {actions} 个 AI 动作，\
+                 直连模式只跑第一个；要多模型同时识别请把 `point_ai` 切到客户端代调 \
+                 （auto + 不配 ROBODOG_BACKPACK_URL）",
+                payload.task_code, point_index, point.name
+            );
+        }
         let window_secs = window_secs(point.dwell, state.config.ai_window_max_secs);
         self.open_server_window(
             state,
@@ -473,6 +548,8 @@ impl AiPatrol {
             window_secs,
             point.dwell.max(0) as u64,
             SCOPE_POINT,
+            0,
+            actions.max(1),
         )
         .await;
     }
@@ -526,6 +603,8 @@ impl AiPatrol {
             LEG_WINDOW_SECS,
             0,
             SCOPE_LEG,
+            0,
+            leg.ai_action_count().max(1),
         )
         .await;
         debug!(
@@ -562,6 +641,8 @@ impl AiPatrol {
         secs: u64,
         dwell: u64,
         scope: &'static str,
+        action_index: usize,
+        actions: usize,
     ) {
         let threshold = parse_conf(&action.threshold).unwrap_or(0.0);
         let stop = Arc::new(Notify::new());
@@ -587,6 +668,8 @@ impl AiPatrol {
             cams: action.ai_cameras.clone(),
             secs,
             dwell,
+            action_index,
+            actions,
         };
 
         // 抢占：Agent 单路，先关旧窗口再开新窗口
@@ -609,9 +692,13 @@ impl AiPatrol {
                 started_at: now(),
                 started: Instant::now(),
                 stop: stop.clone(),
-                hits: hits.clone(),
-                alerted: alerted.clone(),
-                cfg: config.clone(),
+                // 直连模式只跑一个模型（板端多模型要客户端那套「一窗多模型」，
+                // 见 `business/docs/ai-parallel.md`）
+                actions: vec![ActionState {
+                    cfg: config.clone(),
+                    hits: hits.clone(),
+                    alerted: alerted.clone(),
+                }],
                 closing: None,
             });
         }
@@ -701,9 +788,12 @@ impl AiPatrol {
     ///
     /// 关窗、宽限期到点、被新航点顶替都走这里：判定规则只有 [`settle_no_hit`] 一份。
     async fn settle_and_remember(&self, state: &AppState, window: Window) {
-        let hit_seen = !window.hits.lock().await.is_empty();
-        let enough = watched_enough(&window.cfg, window.watched());
-        settle_no_hit(state, &window.cfg, hit_seen, &window.alerted, enough).await;
+        let enough = watched_enough(&window.primary().cfg, window.watched());
+        // 每个动作各结算「没找到」：板端多个模型同时识别，各自的检查数量 / 告警规则不同
+        for action in &window.actions {
+            let hit_seen = !action.hits.lock().await.is_empty();
+            settle_no_hit(state, &action.cfg, hit_seen, &action.alerted, enough).await;
+        }
         self.remember(window).await;
     }
 
@@ -711,7 +801,7 @@ impl AiPatrol {
     ///
     /// 迟到的证据图（`ai_evidence`）要靠它找到「本窗口哪条告警还没图」。
     async fn remember(&self, window: Window) {
-        let hits = window.hits.lock().await.clone();
+        let hits = window.hits_flat().await;
         let mut recent = self.recent.lock().await;
         recent.retain(|item| item.closed_at.elapsed() < RECENT_WINDOW_TTL);
         recent.push(ClosedWindow {
@@ -748,10 +838,15 @@ impl AiPatrol {
                 && window.device_code == device_code
                 && (window.window_id.is_empty() || window.window_id == window_id)
             {
-                let mut hits = window.hits.lock().await;
-                let hit = claim_hit(&mut hits, label)?;
-                hit.image = true;
-                return hit.alert_code.clone();
+                // 多模型：按顺序在每个动作的检出里找这条（带类别就只认那一类）
+                for action in &window.actions {
+                    let mut hits = action.hits.lock().await;
+                    if let Some(hit) = claim_hit(&mut hits, label) {
+                        hit.image = true;
+                        return hit.alert_code.clone();
+                    }
+                }
+                return None;
             }
         }
         let mut recent = self.recent.lock().await;

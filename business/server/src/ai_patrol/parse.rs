@@ -307,10 +307,7 @@ pub(crate) fn plan_hit_count_ok(
 ///
 /// 返回（类别, 置信度, 相机, 相机中文名）：`cam` 是**这一帧**是哪一路推理出来的
 /// （多路分时轮询，每帧只有一路），告警正文靠它写「摄像头 左后(cam3)」。
-pub(crate) fn detect_hit(
-    event: &Value,
-    threshold: f64,
-) -> Option<(String, f64, String, String)> {
+pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64, String, String)> {
     if event.get("type").and_then(Value::as_str) != Some("detect") {
         return None;
     }

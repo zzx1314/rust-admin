@@ -1255,6 +1255,14 @@ pub(crate) struct ActiveTask {
     pub(crate) holding_point: bool,
     /// 本条路线里带「AI 识别」动作的航点（到点时按 `detail_index` 查）
     pub(crate) ai_points: Vec<AiPoint>,
+    /// 板端能不能**同时**识别多个模型（`/api/detect/status.multi_model`）。
+    ///
+    /// 决定 `hold_at_point` 要不要把停留时长按 AI 动作数拉长：
+    /// - 能同时识别（新板端）：一个窗口跑完全部模型，停留还是 `max(dwell, record)`；
+    /// - 不能（老板端）：一个窗口里按切片依次跑，得留出 N 份时间。
+    ///
+    /// pump 每帧到点顺手刷新（`AiPatrol::is_parallel`），派单前也会主动探一次。
+    pub(crate) ai_parallel: bool,
     /// 本条路线里带「AI 识别」动作的**航段**（`legs[]` / `returnLeg`）。
     /// 下标 = 起点航点下标：起步（离开这个航点）才开窗，到达下一个航点 / 终态收口。
     pub(crate) ai_legs: Vec<AiPoint>,
@@ -1305,13 +1313,7 @@ impl ActiveTask {
     pub(crate) fn plan_lighting(&self) -> bool {
         self.plan_lights.is_some()
     }
-
-    /// 从这个航点出发那一段的 AI 识别动作（`legs[index]` / 返航段）
-    pub(crate) fn ai_leg_at(&self, index: i64) -> Option<&AiPoint> {
-        crate::actions::ai_patrol::ai_leg_at(&self.ai_legs, index)
-    }
 }
-
 pub(crate) type Shared<T> = Arc<Mutex<T>>;
 
 /// 复位本地任务上下文。

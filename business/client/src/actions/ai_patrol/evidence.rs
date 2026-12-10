@@ -298,6 +298,12 @@ impl AiPatrol {
             .join(plan)
             .join(format!("pt{}", start.point_index))
             .join("labels");
+        // 多模型时板端把文件名写成 `<模型>__<类别>_<时间戳>.jpg`（同名类别会串图）：
+        // 先去掉该模型的前缀再看类别，单模型（老写法 `<类别>_<时间戳>.jpg`）照旧。
+        let task_prefix = safe_label(&start.task)
+            .map(|task| format!("{task}__"))
+            .unwrap_or_default();
+        let label_prefix = format!("{needle}_");
         let mut entries = tokio::fs::read_dir(&dir).await.ok()?;
         let mut best: Option<(SystemTime, String)> = None;
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -306,7 +312,11 @@ impl AiPatrol {
                 .file_name()
                 .map(|name| name.to_string_lossy().to_lowercase())
                 .unwrap_or_default();
-            if !(name.ends_with(".jpg") || name.ends_with(".png")) || !name.starts_with(&needle) {
+            if !(name.ends_with(".jpg") || name.ends_with(".png")) {
+                continue;
+            }
+            let body = name.strip_prefix(&task_prefix).unwrap_or(&name);
+            if !body.starts_with(&label_prefix) {
                 continue;
             }
             let Ok(meta) = entry.metadata().await else {

@@ -91,6 +91,17 @@ impl Waypoint {
         })
     }
 
+    /// 这个点配了几个「AI 识别」动作。
+    ///
+    /// 板端单模型，所以一个点配几个就只能**排队各开一窗**（见 `actions::ai_patrol`）。
+    /// 停留时长要按它拉长，否则后面那几个模型一帧都跑不到。
+    pub fn ai_action_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|action| crate::actions::ai_patrol::is_ai_kind(&action.action_type))
+            .count()
+    }
+
     /// 这个点是否需要**停下来做作业**（停留 / 拍照 / 其它动作）。
     ///
     /// 巡检里它决定路径点的 `properties.type`：有作业就是 `1`（作业点），否则 `0`

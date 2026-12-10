@@ -44,58 +44,84 @@ pub(crate) struct AiAction {
 }
 
 impl PointRow {
+    /// 第一个「AI 识别」动作（老调用方 / 单动作节点）。
     pub(crate) fn find_ai_action(&self) -> Option<AiAction> {
-        self.actions.iter().find_map(|action| {
-            let kind = action.get("type").and_then(Value::as_str).unwrap_or("");
-            if !is_ai_action(kind) {
-                return None;
-            }
-            Some(AiAction {
-                hint: action
-                    .get("param")
+        self.ai_action_at(0)
+    }
+
+    /// 这个节点一共配了几个「AI 识别」动作。
+    ///
+    /// 板端一个模型一个推理进程（同一帧同时识别），客户端按这份数量把全部模型塞进
+    /// 同一个窗口（`ai_start.models`）；服务端直连模式只跑第一个（见 `mod.rs::on_progress`）。
+    pub(crate) fn ai_action_count(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|action| {
+                action
+                    .get("type")
                     .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                threshold: action
-                    .get("threshold")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                expect_count: parse_expect_count(action.get("expectCount")),
-                check_type: normalize_check_type(
-                    action.get("checkType").and_then(Value::as_str),
-                    parse_expect_count(action.get("expectCount")),
-                ),
-                alert_when_missing: action
-                    .get("alertWhenMissing")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                notify_when_count_ok: action
-                    .get("notifyWhenCountOk")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
-                ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
-                scene: action
-                    .get("scene")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty())
-                    .map(str::to_string),
-                labels: action
-                    .get("labels")
-                    .and_then(Value::as_array)
-                    .map(|labels| {
-                        labels
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
+                    .is_some_and(is_ai_action)
             })
+            .count()
+    }
+
+    /// 第 `ordinal` 个「AI 识别」动作（0 基，按路线 `actions[]` 的顺序）。
+    pub(crate) fn ai_action_at(&self, ordinal: usize) -> Option<AiAction> {
+        let action = self
+            .actions
+            .iter()
+            .filter(|action| {
+                action
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_ai_action)
+            })
+            .nth(ordinal)?;
+        Some(AiAction {
+            hint: action
+                .get("param")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            threshold: action
+                .get("threshold")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            expect_count: parse_expect_count(action.get("expectCount")),
+            check_type: normalize_check_type(
+                action.get("checkType").and_then(Value::as_str),
+                parse_expect_count(action.get("expectCount")),
+            ),
+            alert_when_missing: action
+                .get("alertWhenMissing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            notify_when_count_ok: action
+                .get("notifyWhenCountOk")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
+            ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
+            scene: action
+                .get("scene")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
+            labels: action
+                .get("labels")
+                .and_then(Value::as_array)
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -262,9 +288,18 @@ pub(crate) fn ai_dedup_key(config: &WindowConfig, what: &str) -> String {
     } else {
         ""
     };
+    // 同一个航点上的第 2、3 个动作要各算各的告警：「未检出 / 数量不一致」的 `what`
+    // 都是固定的（`missing` / `count`），不带动作序号时第二个动作会被第一个的去重键
+    // 顶掉（24h 内在办工单复用 + 1 分钟推送去重），现场看到的就是「配了不告警」。
+    // 第一个动作不加前缀，老数据 / 单动作航点的键与历史完全一致（工单复用不受影响）。
+    let action = if config.action_index == 0 {
+        String::new()
+    } else {
+        format!("a{}:", config.action_index + 1)
+    };
     format!(
-        "ai:{}:{}:{}:{}{}",
-        config.device_code, config.task_code, config.point_index, scope, what
+        "ai:{}:{}:{}:{}{}{}",
+        config.device_code, config.task_code, config.point_index, scope, action, what
     )
 }
 

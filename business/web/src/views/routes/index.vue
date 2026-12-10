@@ -486,6 +486,18 @@ function thermalParamLabel(threshold?: number | null, region?: number | null) {
 /** 背包 AI 模型目录（场景 + 类别）：仅在配「AI 识别」动作时按需加载 */
 const aiCatalog = useAiCatalog();
 const isAiAction = computed(() => actionForm.type === "AI 识别");
+/** 本航点已有的其它「AI 识别」动作数（编辑当前动作时排除它自己） */
+const otherPointAiActions = computed(() => {
+  if (actionKind.value !== "point") return 0;
+  return (selectedPoint.value?.actions ?? []).filter(
+    (item, index) => index !== actionEditIndex.value && isAiActionKind(item.type)
+  ).length;
+});
+/** 已保存动作的类型是不是「AI 识别」（与后端 `ai_patrol::is_ai_action` 同规则） */
+function isAiActionKind(type?: string) {
+  const text = type ?? "";
+  return text.toUpperCase().includes("AI") || text.includes("识别");
+}
 /** 目录里选中了场景时，执行参数由场景 + 类别自动生成，不用手填 */
 const aiParamAuto = computed(
   () => isAiAction.value && !!aiCatalog.taskOf(actionForm.scene)
@@ -2354,6 +2366,21 @@ function saveAction() {
     ElMessage.error("「补光」动作至少要勾一盏灯（补光灯 / LED 灯带）");
     return;
   }
+  // AI 识别：一个**航点**可以配多个（板端一个模型一个推理进程，同一帧同时识别）；
+  // 一个**航段**只能配一个 —— 段级窗口的终点是「到达下一个航点」，第二个模型
+  // 没有自己的时间窗，板端只会跑第一个（现场会以为「配了不生效」）。
+  if (isAiAction.value && actionKind.value === "leg") {
+    const others = (selectedLeg.value?.actions ?? []).filter(
+      (item, index) => index !== actionEditIndex.value && isAiActionKind(item.type)
+    );
+    if (others.length) {
+      ElMessage.error(
+        "一个航段只能配一个「AI 识别」动作（板端单模型，一段只能跟一个模型）；" +
+          "要同时识别几个目标，请把类别合到同一个模型里"
+      );
+      return;
+    }
+  }
   // 语音播报：内容必须能过板端 TTS 的白名单（越界字被板端丢掉就成了半句话）
   const speak = isSpeakAction.value;
   const speakText = speak ? normalizeSpeakText(actionForm.speakText) : null;
@@ -3751,6 +3778,22 @@ onBeforeUnmount(() => {
           <select v-model="actionForm.type" class="select" @change="syncActionDefaults">
             <option v-for="type in actionOptions(actionKind)" :key="type">{{ type }}</option>
           </select>
+        </div>
+
+        <!-- 一个航点可以配多个「AI 识别」：板端一个模型一个推理进程，同一帧同时识别，
+             不会把停留时长翻倍；航段只能一个（见 `saveAction` 的校验）。 -->
+        <div
+          v-if="isAiAction && actionKind === 'point' && otherPointAiActions > 0"
+          class="field"
+          style="grid-column: 1 / -1"
+        >
+          <label>本航点的 AI 识别</label>
+          <div class="muted tiny">
+            这个航点已经有 {{ otherPointAiActions }} 个「AI 识别」动作；保存后
+            <b>共 {{ otherPointAiActions + 1 }} 个模型同时识别</b>（板端每个模型一个推理进程，
+            同一帧各出一份结果）。共存时每个模型都要启动约 1s，停留时长不会翻倍，
+            但每个模型拿到的帧数会少一些。
+          </div>
         </div>
 
         <!-- AI 识别：场景 + 类别 + 阈值直接复用「实时视频」的 AI 模型目录 -->

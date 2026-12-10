@@ -29,7 +29,7 @@ pub(crate) fn spawn_client_window_timeout(
         let Some(window) = taken else {
             return;
         };
-        let hits = window.hits.lock().await.len();
+        let hits = window.total_hits().await;
         warn!(
             "航点 AI 识别：客户端窗口 {window_id} 超过 {}s 未回报结束，服务端清掉窗口态",
             secs.saturating_add(10)
@@ -43,7 +43,7 @@ pub(crate) fn spawn_client_window_timeout(
         // 这里**不**记「没找到」：客户端的结论（有没有检出 / 停够了没有）全在它手里，
         // 它一句话都没回来说明链路己经断了，推“未检出”只会是误报。
         let content = format!("AI 识别窗口超时未收到客户端结束回报（已上报 {hits} 类目标）");
-        let cfg = window.cfg.clone();
+        let cfg = window.primary().cfg.clone();
         ai.remember(window).await;
         if let Err(error) = insert_task_event(&state.db, &cfg, &now(), &content).await {
             warn!("AI 识别：写任务事件失败: {error}");
@@ -72,7 +72,7 @@ pub(crate) fn spawn_close_grace(state: AppState, stop: Arc<Notify>) {
         let Some(window) = taken else {
             return;
         };
-        let hits = window.hits.lock().await.len();
+        let hits = window.total_hits().await;
         warn!(
             "航点 AI 识别：窗口 {} 收尾 {}s 内没等到客户端回报结束，按已上报的 {hits} 类目标结算",
             window.window_id,
@@ -127,7 +127,17 @@ pub(crate) struct WindowConfig {
     pub(crate) cams: Vec<String>,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论
+    ///
+    /// 多动作节点这里是**单动作分摊到的停留**（`dwell / 动作数`），不是路线上的总停留。
     pub(crate) dwell: u64,
+    /// 这是这个节点上的第几个「AI 识别」动作（0 基）。
+    ///
+    /// 板端单模型，一个航点配几个模型就按顺序各开一窗；告警去重键 `ai_dedup_key`
+    /// 带上它，否则第二个动作的「未检出 / 数量不一致」会被第一个的键顶掉。
+    pub(crate) action_index: usize,
+    /// 这个节点一共配了几个「AI 识别」动作（客户端代调模式下由 `ai_point.aiActions`
+    /// 与路线数据核对；服务端直连模式据此决定要不要接着开下一窗）。
+    pub(crate) actions: usize,
 }
 
 /// 打开识别 → 收 SSE → 检出即告警 → 到期/抢占收尾
@@ -229,7 +239,7 @@ pub(crate) async fn run_window(
         return;
     }
     info!(
-        "航点 AI 识别开始：任务 {} 航点 {}「{}」场景={task_name} 类别={} 阈值={threshold:.2} 相机={} 窗口={}s",
+        "航点 AI 识别开始：任务 {} 航点 {}「{}」场景={task_name} 类别={} 阈值={threshold:.2} 相机={} 窗口={}s 第 {}/{} 个 AI 动作",
         config.task_code,
         config.point_index,
         config.point_name,
@@ -239,7 +249,9 @@ pub(crate) async fn run_window(
             labels.join("/")
         },
         cam_label(&cams),
-        config.secs
+        config.secs,
+        config.action_index + 1,
+        config.actions
     );
 
     // 3) 收事件（到期或被打断就收尾）
@@ -465,7 +477,8 @@ pub(crate) async fn record_hit(
     } else {
         match insert_alert(&state.db, config, &content, &key).await {
             Ok(alert_code) => {
-                crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
+                crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image)
+                    .await;
                 Some(alert_code)
             }
             Err(error) => {
@@ -524,7 +537,8 @@ pub(crate) async fn record_count_alert(
     let key = ai_dedup_key(config, "count");
     match insert_alert(&state.db, config, &content, &key).await {
         Ok(alert_code) => {
-            crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image).await;
+            crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image)
+                .await;
         }
         Err(error) => warn!("AI 识别：写数量告警失败: {error}"),
     }

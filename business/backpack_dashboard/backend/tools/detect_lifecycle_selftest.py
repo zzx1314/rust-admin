@@ -8,8 +8,8 @@
 链路是：航点 1 离开时平台下发 `ai_stop`，300ms 后航段 1→2 的 `ai_start` 又到 ——
 板端 `stop()` 先把 `state` 置成 stopped，然后慢慢收尾（flush 计划 / join 抓帧线程 /
 等推理进程退出）；`start()` 这时插进去起了**新的**推理进程，旧 `stop()` 的
-`_cleanup_proc()` 再把「当时的 self._proc」QUIT 掉 —— 留下
-`state == "running"`、`_proc == None`：
+`_cleanup_procs()` 再把「当时的推理进程」QUIT 掉 —— 留下
+`state == "running"`、推理进程已经没了：
 
 - `/api/detect/status` 说 `running=false`（进程没了）→ 客户端按 `start` 开窗；
 - `/api/detect/start` 又按 `state == "running"` 回「识别已在运行，请先停止」；
@@ -113,10 +113,15 @@ def main():
                       "cams": ["dogcam"], "fps": 3})
         return m
 
+    def slot_of(m):
+        """第一个推理进程（多模型时是列表，自检只看第一个 / 或看是否全空）。"""
+        with m._lock:
+            return m._procs[0] if m._procs else None
+
     def alive(m):
-        proc = m._proc
-        return (m.status()["running"] and proc is not None
-                and proc.poll() is None)
+        slot = slot_of(m)
+        return (m.status()["running"] and slot is not None
+                and slot.get("proc") is not None and slot["proc"].poll() is None)
 
     print("== 1. 旧 stop 的收尾不许杀掉新 start 起的推理进程（现场死结）==")
     os.environ.pop("STUB_SERVE_EXIT_CODE", None)
@@ -126,8 +131,8 @@ def main():
     check("首次 start 后 running=true", alive(m), str(m.status()))
 
     # 复刻现场时序：stop 还在收尾（这里把「等进程回收」拖慢 300ms），300ms 后
-    # 又有窗口来 start。没有 _lifecycle 时，旧 stop 的 _cleanup_proc 会把新进程杀掉。
-    real_cleanup = m._cleanup_proc
+    # 又有窗口来 start。没有 _lifecycle 时，旧 stop 的 _cleanup_procs 会把新进程杀掉。
+    real_cleanup = m._cleanup_procs
     events = []
 
     def slow_cleanup():
@@ -135,7 +140,7 @@ def main():
         real_cleanup()
         events.append("stop_cleanup_done")
 
-    m._cleanup_proc = slow_cleanup
+    m._cleanup_procs = slow_cleanup
     stopper = threading.Thread(target=lambda: (m.stop(), events.append("stop_done")),
                                daemon=True)
     stopper.start()
@@ -143,7 +148,7 @@ def main():
     started_at = time.monotonic()
     r = m.start(task="selftest")
     start_ms = (time.monotonic() - started_at) * 1000
-    m._cleanup_proc = real_cleanup
+    m._cleanup_procs = real_cleanup
     stopper.join(timeout=5)
 
     check("stop 进行中再 start 仍然成功", r.get("ok") is True, str(r))
@@ -159,10 +164,12 @@ def main():
     m = new_manager()
     check("start 成功", m.start(task="selftest").get("ok") is True)
     # 现场的死结：state=running，但 _proc 已经被旧 stop 收走（None）。
-    # 先把 `_proc` 摘掉再杀进程，模拟「读线程认不出这是自己的进程」——这样状态就
+    # 先把推理进程从 `_procs` 里摘掉再杀进程，模拟「读线程认不出这是自己的进程」——这样状态就
     # 一直停在 running，只能靠下一次 `start()` 自己收残留。
-    proc = m._proc
-    m._proc = None
+    slot = slot_of(m)
+    proc = slot.get("proc")
+    with m._lock:
+        m._procs = []
     m.state = "running"
     m._stop_evt.set()
     _kill_serve(proc)
@@ -177,15 +184,15 @@ def main():
     print("== 3. 推理进程自己退出：状态降下来 + 自动清理 ==")
     m = new_manager()
     check("start 成功", m.start(task="selftest").get("ok") is True)
-    _kill_serve(m._proc)
+    _kill_serve((slot_of(m) or {}).get("proc"))
     check("进程退出后 running 变 false",
           _wait_for(lambda: m.status()["running"] is False, 2.0), str(m.status()))
     check("进程退出后 state 不再是 running",
           _wait_for(lambda: m.status()["state"] != "running", 2.0), str(m.status()))
     cfg = m.configure(task="selftest")
     check("进程没了：热更新不再回 ok", cfg.get("ok") is False, str(cfg))
-    check("自动清理把残留收干净（_proc 清空）",
-          _wait_for(lambda: m._proc is None, 3.0), str(m._proc))
+    check("自动清理把残留收干净（_procs 清空）",
+          _wait_for(lambda: slot_of(m) is None, 3.0), str(slot_of(m)))
     check("清理后再 start 成功", m.start(task="selftest").get("ok") is True)
     check("清理后再 start 真的在跑", alive(m), str(m.status()))
 
@@ -214,6 +221,39 @@ def main():
     # 收尾：把最后一个会话停掉，别留 ffmpeg / 调度线程
     m.stop()
     check("收尾后 status.running=false", m.status()["running"] is False, str(m.status()))
+
+    print("== 6. 多模型：一个模型一个进程，同时起 / 同时收 ==")
+    m = new_manager()
+    models = [{"task": "model_a", "conf": 0.3}, {"task": "model_b", "conf": 0.5}]
+    r = m.start(models=models)
+    check("多模型 start 成功", r.get("ok") is True, str(r))
+    st = m.status()
+    check("status.running=true", st["running"] is True, str(st))
+    check("两个模型各一个进程", len(st.get("models") or []) == 2, str(st.get("models")))
+    check("进程按模型分开（task 各自对得上）",
+          sorted(x["task"] for x in st["models"]) == ["model_a", "model_b"],
+          str([x["task"] for x in st["models"]]))
+    check("两个进程都活着",
+          all(x.get("alive") for x in st["models"]), str(st["models"]))
+    check("两个进程都能应答",
+          m._request_on(slot_of(m), "PING", timeout=3).get("ok") is True
+          and len(m._detect_all(os.path.join(config.DETECT_FRAME_DIR, "x.jpg"))) == 2,
+          str(m._detect_all(os.path.join(config.DETECT_FRAME_DIR, "x.jpg"))))
+    # 同一批模型再次 configure：不许重启（客户端每个航点开窗都会发一次 config）
+    before = len(calls)
+    r = m.configure(models=models)
+    check("同批模型 configure 不重启抓帧", r.get("ok") is True and len(calls) == before,
+          "%s / calls=%d" % (r, len(calls)))
+    check("同批模型 configure 后仍是两个进程",
+          len(m.status().get("models") or []) == 2, str(m.status().get("models")))
+    # 模型集合变了：重建（换航点 / 换模型组）
+    r = m.configure(models=[{"task": "model_c"}])
+    st = m.status()
+    check("换模型组后重建成功", r.get("ok") is True, str(r))
+    check("换模型组后只剩一个进程",
+          [x["task"] for x in st.get("models") or []] == ["model_c"], str(st.get("models")))
+    m.stop()
+    check("多模型 stop 把进程全收掉", slot_of(m) is None, str(m.status()))
 
     print()
     if failures:

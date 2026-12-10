@@ -118,9 +118,14 @@ pub(crate) fn navigation_task_payload(
 ///
 /// `points` 是 `[点名, {position, orientation, properties:{type, tasks}}]`，
 /// `properties.type` = `0` 途径点 / `1` 作业点，`tasks` = `[0 等待(固定 2 s) / 1 拍照]`。
-pub(crate) fn add_nav_path_payload(map_id: &str, path_id: &str, points: &[Waypoint]) -> Value {
+pub(crate) fn add_nav_path_payload(
+    map_id: &str,
+    path_id: &str,
+    points: &[Waypoint],
+    ai_parallel: bool,
+) -> Value {
     json!({
-        "add_nav_path": [map_id, path_id, nav_path_points(points), []]
+        "add_nav_path": [map_id, path_id, nav_path_points(points, ai_parallel), []]
     })
 }
 
@@ -130,18 +135,19 @@ pub(crate) fn modify_nav_path_payload(
     old_path: &str,
     new_path: &str,
     points: &[Waypoint],
+    ai_parallel: bool,
 ) -> Value {
     json!({
-        "modify_nav_path": [map_id, old_path, new_path, nav_path_points(points), []]
+        "modify_nav_path": [map_id, old_path, new_path, nav_path_points(points, ai_parallel), []]
     })
 }
 
-pub(super) fn nav_path_points(points: &[Waypoint]) -> Vec<Value> {
+pub(super) fn nav_path_points(points: &[Waypoint], ai_parallel: bool) -> Vec<Value> {
     points
         .iter()
         .map(|point| {
             let pose = point.pose();
-            let (kind, tasks) = point_path_tasks(point);
+            let (kind, tasks) = point_path_tasks(point, ai_parallel);
             json!([
                 point.name,
                 {
@@ -165,7 +171,7 @@ pub(super) fn nav_path_points(points: &[Waypoint]) -> Vec<Value> {
 /// - `tasks`：协议只认 `0`（等待，**固定 2 s**）/ `1`（拍照），可重复；
 ///   途径点即使写了 `tasks` 也会被忽略，所以这里对 `type=0` 直接给空数组。
 /// - 平台配的 `dwell`（秒）靠**重复 `0`** 表达：`dwell=6 → [0,0,0]`，粒度 2 s。
-pub(super) fn point_path_tasks(point: &Waypoint) -> (u8, Vec<u8>) {
+pub(super) fn point_path_tasks(point: &Waypoint, ai_parallel: bool) -> (u8, Vec<u8>) {
     if !point.has_on_point_work() {
         return (0, Vec::new());
     }
@@ -173,11 +179,17 @@ pub(super) fn point_path_tasks(point: &Waypoint) -> (u8, Vec<u8>) {
     // 录像点必须让狗留在点上：本体只有「固定 2 s 的等待任务」，所以按
     // 「停留时长」和「录制时长」里更长的那个展开。只配了录像没配停留时，
     // 不这么做就是「到点拍张照就走」，板端只录到 1~2 秒。
-    let dwell = point
-        .record_seconds()
-        .map(|seconds| point.dwell.max(i64::from(seconds)))
-        .unwrap_or(point.dwell);
-    let waits = wait_task_count(dwell);
+    // 一个点配了多个「AI 识别」动作时，**老板端**（单模型）要按动作数拉长，
+    // 否则后面的模型一帧都跑不到；能同时识别（新板端）就不用拉长。
+    // 公式与平台 / 导航模式同一份：`actions::ai_patrol::node_hold_secs`。
+    let record = point.record_seconds().map(u64::from).unwrap_or(0);
+    let actions = point.ai_action_count();
+    let hold = if actions > 1 && ai_parallel {
+        (point.dwell.max(0) as u64).max(record) as i64
+    } else {
+        crate::actions::ai_patrol::node_hold_secs(point.dwell, record, actions) as i64
+    };
+    let waits = wait_task_count(hold);
     if waits > 0 {
         tasks.extend(std::iter::repeat_n(0, waits)); // 等待（本体每次固定 2 s）
     }

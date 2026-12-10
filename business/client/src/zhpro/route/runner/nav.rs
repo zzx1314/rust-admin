@@ -410,16 +410,41 @@ impl RouteRunner {
 
     /// 段尾停留：把「停留时长」与「录像时长」里更长的那个等完（与巡检路径点的
     /// `tasks` 展开同一口径：`dwell` 与 `recordSeconds` 取大）。
+    ///
+    /// 一个点配了多个「AI 识别」动作时还要按动作数拉长（板端单模型，几个模型
+    /// 只能一窗接一窗地跑，每窗至少 `dwell/N + 8s`）——不停够的话第二个模型
+    /// 一帧都跑不到，或者窗口刚开狗就走了（`stopped_early`，数量结论拿不到）。
+    /// 公式与平台 `ai_patrol::parse::action_dwell_share` 一致，见
+    /// [`crate::actions::ai_patrol::node_hold_secs`]。
     pub(crate) async fn hold_at_point(&self, point: &Waypoint) {
         let dwell = point.dwell.max(0) as u64;
         let record = point.record_seconds().map(u64::from).unwrap_or(0);
-        let hold = dwell.max(record);
+        let ai_actions = point.ai_action_count();
+        // 板端能同时识别多个模型时，一个窗口就把这个点的全部模型跑完，
+        // 停留还是 `max(dwell, record)`；老板端（单模型）才按动作数拉长。
+        let active = self.active.lock().await.clone();
+        let parallel = match active {
+            Some(shared) => shared.lock().await.as_ref().is_some_and(|a| a.ai_parallel),
+            None => false,
+        };
+        let hold = if ai_actions > 1 && parallel {
+            dwell.max(record)
+        } else {
+            crate::actions::ai_patrol::node_hold_secs(point.dwell, record, ai_actions)
+        };
         if hold == 0 {
             return;
         }
         info!(
-            "导航段尾 {}：停留 {}s（dwell={dwell}s，录像={record}s），到点作业在这一段里完成",
-            point.name, hold
+            "导航段尾 {}：停留 {}s（dwell={dwell}s，录像={record}s，AI 动作={ai_actions} 个，\
+             {}），到点作业在这一段里完成",
+            point.name,
+            hold,
+            if parallel {
+                "板端同时识别"
+            } else {
+                "逐模型依次识别"
+            }
         );
         self.sleep_checked(Duration::from_secs(hold)).await;
     }

@@ -171,6 +171,25 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 `pointIndex` 是「已完成航点数」，混用会让 AI 窗口每 5s 被当成「到达下一个点」关掉**
 （2026-11-17 现场事故，回归测试 `tests/ai_patrol.rs::interval_summary_does_not_kill_the_window`）。
 
+**一个航点可以配多个「AI 识别」动作 → 板端同时识别（2026-12-10 起）**：板端一个模型一个
+推理进程（`detect.py` 的 `models`），同一帧喂给所有模型，平台一个窗口带 N 个模型
+（`ai_start.models`），客户端并发收事件、按 `task` 过滤、回传 `actionIndex`。
+**停留时长不翻倍**：能同时识别时 `hold_at_point` 仍是 `max(dwell, recordSeconds)`；
+老板端（`/api/detect/status` 没有 `multi_model`）自动降级成「同一个窗口里按切片依次跑」，
+那时才按动作数拉长（`node_hold_secs`）。**航段仍然只能配一个**（段级窗口的终点是
+「到达下一个航点」，第二个模型没有时间窗；编辑器保存时拦住）。
+⚠️ 告警去重键、证据图、结论文件都要**按动作分开**：`ai:<设备>:<任务>:<航点>:<scope><aN:><what>`
+（第 1 个动作不加前缀，历史键不变）、`evidence_by_label` 的键多模型时是 `<模型>|<类别>`、
+文件名 `<模型>__<类别>_*.jpg`、`result.<模型>.json`。否则同一个点两个模型的「未检出 /
+数量不一致」会互相顶掉，同名类别（`trash_bin`）会串图。
+**为什么必须支持**：2026-12-10 `TK-1209-36` 现场一个航点配了「垃圾桶数量」+「垃圾溢出」，
+两边解析都只取第一个动作，第二个模型（`model_1209_trash_overflow`）从来没被启动过
+（板端 `detect_events.jsonl` 里出现 0 次）。设计 / 协议 / 回归见
+`business/docs/ai-parallel.md`；回归 `client ai_patrol::agent_flow::several_models_are_started_together…` /
+`old_board_runs_the_models_one_after_another_in_one_window`、
+`server tests/ai_client_mode.rs::several_ai_actions_at_one_point_share_one_window`、
+`python3 business/backpack_dashboard/backend/tools/{plan_count,detect_lifecycle}_selftest.py`。
+
 **「AI 识别」航点 / 航段都能配**（2026-11-27 起，动作库 `kind: "both"`）：航段上的语义与
 航段录像 / 播报 / 灯一致——**起步（离开起点航点、`pending_task` 不算）才开窗，
 到达下一个航点 / 终态 / 取消时收口**，到点不开（那时狗还要跑这个点的作业）。链路复用

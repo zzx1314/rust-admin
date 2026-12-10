@@ -942,6 +942,46 @@ async fn leg_lights_start_when_the_dog_leaves_the_waypoint() {
     );
 }
 
+/// 一个航点配两个「AI 识别」：到点只请求**第一个**（`actionIndex=0`），带 `aiActions=2`
+/// 让平台按动作数平分停留；后续 5009 帧不能把第二个也提前请求出去（板端单模型，
+/// 要等第一窗跑完才由 `ai_patrol` 自己推进）。
+#[tokio::test]
+async fn point_with_two_ai_actions_requests_them_in_order() {
+    let agent = spawn_ai_agent().await;
+    let mut task = active_task("TK-1", Some("robot-1"));
+    let mut trash_bin = test_ai_point(0);
+    trash_bin.scene = Some("model_1204_trash_bin".to_string());
+    let mut overflow = test_ai_point(0);
+    overflow.ordinal = 1;
+    overflow.scene = Some("model_1209_trash_overflow".to_string());
+    task.ai_points = vec![trash_bin, overflow];
+    let mut h = Harness::new(task).with_ai(agent);
+
+    for _ in 0..3 {
+        h.feed(&frame(
+            task_at("robot-1", "running", "patrol.waiting", 0),
+            Value::Null,
+            json!([]),
+        ))
+        .await;
+    }
+    let points = drain_ai_points(&mut h);
+    assert_eq!(points.len(), 1, "只请求第一个动作: {points:?}");
+    assert_eq!(points[0]["actionIndex"], 0);
+    assert_eq!(points[0]["aiActions"], 2);
+    assert_eq!(points[0]["scene"], "model_1204_trash_bin");
+    assert_eq!(points[0]["pointIndex"], 0);
+
+    // 换到下一个点（这个点没有 AI）：窗口收口，队列清掉
+    h.feed(&frame(
+        task_at("robot-1", "running", "patrol.point_arrived", 1),
+        Value::Null,
+        json!([]),
+    ))
+    .await;
+    assert!(drain_ai_points(&mut h).is_empty());
+}
+
 /// 航段「AI 识别」跟着起步走：**到点不开**（那时狗还要跑这个点的作业），
 /// 起步（离开起点航点）才上报 `ai_point`（scope=leg），同一个航段只报一次。
 #[tokio::test]
@@ -950,6 +990,7 @@ async fn leg_ai_opens_on_departure_not_on_arrival() {
     let mut task = active_task("TK-1", Some("robot-1"));
     task.ai_legs = vec![AiPoint {
         index: 0,
+        ordinal: 0,
         scope: AiScope::Leg,
         name: "航段 1→2".to_string(),
         dwell: 0,
@@ -1131,6 +1172,7 @@ fn nav_frame_at(id: &str, stage: &str) -> Value {
 fn test_ai_point(index: i64) -> AiPoint {
     AiPoint {
         index,
+        ordinal: 0,
         scope: AiScope::Point,
         name: format!("新航点 {}", index + 1),
         dwell: 10,
@@ -1149,6 +1191,7 @@ fn test_ai_point(index: i64) -> AiPoint {
 fn test_ai_leg(index: i64) -> AiPoint {
     AiPoint {
         index,
+        ordinal: 0,
         scope: AiScope::Leg,
         name: "航段 1→2".to_string(),
         dwell: 0,

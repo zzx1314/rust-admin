@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// 一个模型的收尾材料：（这个模型的 `AiStart` 视图, 上报类别数, 待补的证据/检出）
+pub(crate) type ModelOutcome = (AiStart, usize, Leftover);
+
 impl AiPatrol {
     /// 窗口主流程：到点先让板端**预热** → 等本体停稳 → 登记计划 + 收 SSE → 收尾。
     ///
@@ -23,127 +26,110 @@ impl AiPatrol {
         out_tx: mpsc::Sender<WsMessage>,
         start: AiStart,
         cancel: Arc<Notify>,
+        cancelled: Arc<AtomicBool>,
     ) {
-        // 第一段：识别参数（场景 / 类别 / 阈值 / 相机 / 帧率），**不带计划**
-        //
-        // 相机只在平台明确下发相机时带上（`cams` 多选数组）：没带就不传 `cams`，板端用它
-        // 当前那几路（`DETECT_CAMS`，或操作员在「实时视频」里手动切的）——以前这里回退成
-        // `dogcam`，每次开窗都把背包相机改回机器狗前置（挡住前置时 AI 全是黑画面）。
-        let mut preheat = json!({
-            "task": start.task,
-            "labels": if start.labels.is_empty() { Value::Null } else { json!(start.labels) },
-            "conf": start.conf,
-            "fps": start.fps,
-        });
-        // 第二段：停稳后补下去的计划参数（存证目录 / 数量核对 / 自动采集开关）
-        let mut plan = json!({
-            "task": start.task,
-            "labels": if start.labels.is_empty() { Value::Null } else { json!(start.labels) },
-            "conf": start.conf,
-            "fps": start.fps,
-            // 航点计划：板端据此把证据图 + result.json 落到
-            // detect_jobs/<plan_id>/pt<航点下标>/，并按 expect_count 核对数量
-            "plan_id": start.plan_id,
-            "point_index": start.point_index,
-            "check_type": start.check_type,
-            "expect_count": start.expect_count,
-            // 中台参数配置里的板端媒体目录 / 固定帧数（缺省由板端 config.py 兜底）
-            "media_dir": start.media_dir,
-            "save_frames": start.media_frames,
-            // 航点自动采集总开关（中台 `media_capture_enabled`，默认关；
-            // 老平台没下发时不传，板端按老行为——即「开」）
-            "capture_enabled": start.media_capture,
-        });
-        // 平台配了相机才覆盖（`ai_start.cams`，老平台只有 `cam` 单路），否则两边都不传 `cams`
-        if !start.cams.is_empty() {
-            preheat["cams"] = json!(start.cams);
-            plan["cams"] = json!(start.cams);
+        // 这个窗口要同时识别哪几个模型（新平台下发 `models`；老平台 = 单模型自己）
+        let views = start.model_views();
+        let multi = views.len() > 1;
+        // 板端能不能同时跑多个模型（`/api/detect/status` 的 `multi_model`）。
+        // 老/单模型板端只能一次跑一个：同一个窗口里按切片依次跑（降级），
+        // 停留时长不变，只是每个模型分到的时间少一些。
+        let parallel = multi && self.ensure_parallel().await;
+        if multi && !parallel {
+            warn!(
+                "航点 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
+                 本次 {} 个模型按切片依次跑（每个约 {}s）；升级板端 backpack-agent 可同时识别",
+                views.len(),
+                (start.secs / views.len() as u64).max(1)
+            );
         }
-        let cam_label = if start.cams.is_empty() {
-            "板端默认".to_string()
-        } else {
-            start.cams.join("/")
-        };
-        let path = if start.action == "config" {
-            "/api/detect/config"
-        } else {
-            "/api/detect/start"
-        };
-        // 航段窗口与航点相反：**起步即开始算**（狗已经在走这一段，没有「转身」阶段），
-        // 不需要预热 / 等停稳，直接带计划开起来。
+
+        // 航段窗口（`start.scope == Leg`）：起步即开始算（狗已经在走这一段，没有「转身」
+        // 阶段），不需要预热 / 等停稳，直接带计划开起来。航段只跑一个模型（见
+        // `AiPatrol::leg_started`），所以这条路径保持单模型。
         if start.scope == AiScope::Leg {
-            match self.post_detect(&start, &start.action, &plan).await {
+            let view = views[0].clone();
+            let plan = Self::session_body(&view, std::slice::from_ref(&view), true);
+            match self.post_detect(&view, &view.action, &plan).await {
                 Ok(_) => info!(
                     "航段 AI 识别开始：场景={} 类别={} 阈值={:.2} 相机={} 窗口上限={}s（到达下一个航点停）",
-                    start.task,
-                    if start.labels.is_empty() {
+                    view.task,
+                    if view.labels.is_empty() {
                         "全部".to_string()
                     } else {
-                        start.labels.join("/")
+                        view.labels.join("/")
                     },
-                    start.conf,
-                    cam_label,
-                    start.secs
+                    view.conf,
+                    if view.cams.is_empty() {
+                        "板端默认".to_string()
+                    } else {
+                        view.cams.join("/")
+                    },
+                    view.secs
                 ),
                 Err(error) => {
-                    warn!(
-                        "航段 AI 识别：启动失败（场景 {}，{path}）: {error}",
-                        start.task
-                    );
+                    warn!("航段 AI 识别：启动失败（场景 {}）: {error}", view.task);
                     // 启动就失败：窗口没真正开起来，别让「未命中」被算成数量不一致
-                    self.finish(
-                        &out_tx,
-                        &start,
-                        &format!("启动失败: {error}"),
-                        0,
-                        false,
-                        Leftover::default(),
-                        SystemTime::now() - EVIDENCE_MTIME_SLACK,
-                    )
-                    .await;
+                    let _ = self
+                        .finish(
+                            &out_tx,
+                            &start,
+                            &format!("启动失败: {error}"),
+                            0,
+                            false,
+                            Leftover::default(),
+                            SystemTime::now() - EVIDENCE_MTIME_SLACK,
+                        )
+                        .await;
                     return;
                 }
             }
             let since = SystemTime::now() - EVIDENCE_MTIME_SLACK;
-            let (hits, stopped_early, leftover) =
-                self.consume(&out_tx, &start, &cancel, since).await;
+            let (hits, stopped_early, leftover) = self
+                .consume(&out_tx, &view, &cancel, &cancelled, since)
+                .await;
             let reason = if stopped_early {
                 "到达下一个航点 / 任务结束".to_string()
             } else {
-                format!("窗口到期（{}s）", start.secs)
+                format!("窗口到期（{}s）", view.secs)
             };
-            self.finish(
-                &out_tx,
-                &start,
-                &reason,
-                hits,
-                !stopped_early,
-                leftover,
-                since,
-            )
-            .await;
+            let _ = self
+                .finish(
+                    &out_tx,
+                    &start,
+                    &reason,
+                    hits,
+                    !stopped_early,
+                    leftover,
+                    since,
+                )
+                .await;
             return;
         }
-        match self.post_detect(&start, &start.action, &preheat).await {
-            Ok(_) => info!(
-                "航点 AI 识别预热：场景={} 类别={} 阈值={:.2} 相机={} 窗口={}s（等本体停稳再计数）",
-                start.task,
-                if start.labels.is_empty() {
-                    "全部".to_string()
-                } else {
-                    start.labels.join("/")
-                },
-                start.conf,
-                cam_label,
-                start.secs
-            ),
-            Err(error) => {
-                warn!(
-                    "航点 AI 识别：启动失败（场景 {}，{path}）: {error}",
-                    start.task
-                );
-                // 启动就失败：窗口没真正开起来，别让「未命中」被算成数量不一致
-                self.finish(
+
+        // 第一条：预热。**一次**把全部模型起起来（板端每个模型一个推理进程），
+        // 此时不带计划（转身期的命中不进结论）。
+        let action = start.action.as_str();
+        // 预热：能同时识别就一次起全部模型；老板端只起第一个（后面的靠 `config` 热切换）
+        let preheat_views: &[AiStart] = if parallel {
+            &views
+        } else {
+            std::slice::from_ref(&start)
+        };
+        let preheat = Self::session_body(&start, preheat_views, false);
+        if let Err(error) = self.post_detect(&start, action, &preheat).await {
+            warn!(
+                "航点 AI 识别：启动失败（{} 个模型，{}）: {error}",
+                views.len(),
+                views
+                    .iter()
+                    .map(|v| v.task.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            );
+            // 启动就失败：窗口没真正开起来，别让「未命中」被算成数量不一致
+            let owner = self
+                .finish(
                     &out_tx,
                     &start,
                     &format!("启动失败: {error}"),
@@ -153,12 +139,14 @@ impl AiPatrol {
                     SystemTime::now() - EVIDENCE_MTIME_SLACK,
                 )
                 .await;
-                return;
+            // 这个模型组起不来不能把同一航点的下一组也拖死（老平台一窗一动作）
+            if owner && start.models.is_empty() {
+                self.advance_after(&out_tx, &start).await;
             }
+            return;
         }
 
-        // 等本体真正停稳（本体转完身）：这之前画面在转，不读 SSE、不计数量。
-        // 等不到（老本体不报 `waiting`）就按老行为继续，不能把识别整条弄丢。
+        // 第二条：等本体真正停稳（转身 2~3s），这段时间的帧不计数量。
         if !self.wait_settled(&start.task_code, start.point_index).await {
             debug!(
                 "航点 AI 识别：任务 {} 航点 {} 没等到停稳事件（{}s），按老行为开始计数",
@@ -167,37 +155,222 @@ impl AiPatrol {
                 self.settle_grace.as_secs()
             );
         }
-        // 计划登记（存证 / 数量核对）从**停稳这一刻**开始算：转身期的命中不进结论。
-        // 这里也走 `post_detect`：预热那几秒里板端会话要是断了（进程退出 / 被别的
-        // 窗口停掉），热更新会回「识别未运行」，那就得重新起一个带计划的识别，
-        // 否则这个航点的识别窗口整个是空的。
-        if let Err(error) = self.post_detect(&start, "config", &plan).await {
+        // 第三条：带计划热更新（每个模型各自的检查数量 / 存证目录）。
+        // 降级路径（老板端）这里不下：每一片的 `config` 自己带计划（一次只跑一个模型）。
+        if (parallel || !multi)
+            && let Err(error) = self
+                .post_detect(&start, "config", &Self::session_body(&start, &views, true))
+                .await
+        {
             warn!("航点 AI 识别：停稳后登记航点计划失败（存证 / 数量核对可能缺失）: {error}");
         }
-        // 证据图的「新鲜度」基准同是整个窗口开始（板端写完图再发 SSE，留余量）；
-        // 停稳之后才开始收事件，所以用此刻而不是预热那一刻。
         let since = SystemTime::now() - EVIDENCE_MTIME_SLACK;
+        info!(
+            "航点 AI 识别开始：任务 {} 航点 {}「{}」同时识别 {} 个模型（{}，{}）窗口={}s",
+            start.task_code,
+            start.point_index,
+            start.point_name,
+            views.len(),
+            views
+                .iter()
+                .map(|view| if view.labels.is_empty() {
+                    view.task.clone()
+                } else {
+                    format!("{}({})", view.task, view.labels.join("/"))
+                })
+                .collect::<Vec<_>>()
+                .join(" + "),
+            if parallel { "并行" } else { "切片降级" },
+            start.secs
+        );
 
-        let (hits, stopped_early, leftover) = self.consume(&out_tx, &start, &cancel, since).await;
+        // 第四条：收事件。
+        // - 并行：每个模型一条 SSE（板端 broadcaster 广播给所有订阅者），各读各的；
+        // - 降级（板端单模型）：同一个窗口里按切片依次跑，每片用该模型自己的参数。
+        let mut outcomes: Vec<ModelOutcome> = Vec::new();
+        let mut stopped_early = false;
+        if !multi {
+            // 单模型（老平台 / 一窗一动作）：预热 + 计划已经在上面下好，直接收事件
+            let (hits, stopped, leftover) = self
+                .consume(&out_tx, &start, &cancel, &cancelled, since)
+                .await;
+            stopped_early = stopped;
+            outcomes.push((start.clone(), hits, leftover));
+        } else if parallel {
+            let mut handles = Vec::new();
+            for view in &views {
+                let this = self.clone();
+                let out = out_tx.clone();
+                let cancel = cancel.clone();
+                let cancelled = cancelled.clone();
+                let view = view.clone();
+                handles.push(tokio::spawn(async move {
+                    this.consume(&out, &view, &cancel, &cancelled, since).await
+                }));
+            }
+            for view in views.iter() {
+                let Ok((hits, stopped, leftover)) = handles.remove(0).await else {
+                    continue;
+                };
+                stopped_early |= stopped;
+                outcomes.push((view.clone(), hits, leftover));
+            }
+        } else {
+            let slice = (start.secs / views.len() as u64).max(1);
+            for (index, view) in views.iter().enumerate() {
+                let mut view = view.clone();
+                // 最后一片吃掉余数：总时长仍受窗口约束
+                view.secs = if index + 1 == views.len() {
+                    start.secs.saturating_sub(slice * index as u64).max(1)
+                } else {
+                    slice
+                };
+                // 预热已经起好了第一个模型（不带计划）；每片都用 `config`：
+                // 第一片是「补计划」，后面几片是「换模型 + 各自的计划」。
+                let action = "config";
+                if let Err(error) = self
+                    .post_detect(
+                        &view,
+                        action,
+                        &Self::session_body(&view, std::slice::from_ref(&view), true),
+                    )
+                    .await
+                {
+                    warn!("航点 AI 识别：切片启动失败（场景 {}）: {error}", view.task);
+                    continue;
+                }
+                let (hits, stopped, leftover) = self
+                    .consume(
+                        &out_tx,
+                        &view,
+                        &cancel,
+                        &cancelled,
+                        SystemTime::now() - EVIDENCE_MTIME_SLACK,
+                    )
+                    .await;
+                outcomes.push((view, hits, leftover));
+                if stopped {
+                    stopped_early = true;
+                    break;
+                }
+            }
+        }
+
+        let expired = !stopped_early;
         let reason = if stopped_early {
             "任务结束 / 被新航点顶替".to_string()
         } else {
             format!("窗口到期（{}s）", start.secs)
         };
-        // `expired = true` 只代表「窗口正常到期」：数量任务这时一个都没找到，
-        // 服务端才把它算成数量不一致（0 ≠ N）；被任务结束/新航点打断不算账。
-        // （平台另外还会把「停满 dwell 后离开」当看满——窗口是 dwell+8，狗停到 dwell
-        // 就走，只认到期会让「没找到也告警」永远报不出来，见 server/src/ai_patrol/。）
-        self.finish(
-            &out_tx,
-            &start,
-            &reason,
-            hits,
-            !stopped_early,
-            leftover,
-            since,
-        )
-        .await;
+        let owner = self
+            .close_session(&out_tx, &start, &views, outcomes, &reason, expired, since)
+            .await;
+        // 老平台（一窗一个动作）才需要接着请求同一航点的下一个动作；
+        // 新平台的窗口已经包含整点的全部模型，不再推进。
+        if owner && !stopped_early && start.models.is_empty() {
+            self.advance_after(&out_tx, &start).await;
+        }
+    }
+
+    /// `/api/detect/start|config` 的载荷：模型列表（+ 计划参数）。
+    ///
+    /// 板端 `detect.py` 认 `models`：一个模型一个推理进程、同一帧同时识别；
+    /// 只给它一条时就是老的单模型行为。计划参数里的 `models[*].check_type` /
+    /// `expect_count` 让板端给每个模型各建一份计划（各自的存证与数量结论）。
+    fn session_body(start: &AiStart, views: &[AiStart], with_plan: bool) -> Value {
+        let primary = &views[0];
+        let models: Vec<Value> = views
+            .iter()
+            .map(|view| {
+                json!({
+                    "task": view.task,
+                    "labels": if view.labels.is_empty() {
+                        Value::Null
+                    } else {
+                        json!(view.labels)
+                    },
+                    "conf": view.conf,
+                    "checkType": view.check_type,
+                    "expectCount": view.expect_count,
+                    "notifyWhenCountOk": view.notify_when_count_ok,
+                    "actionIndex": view.action_index,
+                })
+            })
+            .collect();
+        let mut body = json!({
+            "task": primary.task,
+            "labels": if primary.labels.is_empty() {
+                Value::Null
+            } else {
+                json!(primary.labels)
+            },
+            "conf": primary.conf,
+            "fps": start.fps,
+            "models": models,
+        });
+        if with_plan {
+            body["plan_id"] = json!(start.plan_id);
+            body["point_index"] = json!(start.point_index);
+            body["check_type"] = json!(primary.check_type);
+            body["expect_count"] = json!(primary.expect_count);
+            // 中台参数配置里的板端媒体目录 / 固定帧数（缺省由板端 config.py 兜底）
+            body["media_dir"] = json!(start.media_dir);
+            body["save_frames"] = json!(start.media_frames);
+            // 航点自动采集总开关（中台 `media_capture_enabled`，默认关；
+            // 老平台没下发时不传，板端按老行为——即「开」）
+            body["capture_enabled"] = json!(start.media_capture);
+        }
+        // 平台配了相机才覆盖（`ai_start.cams`，老平台只有 `cam` 单路），否则两边都不传 `cams`
+        if !start.cams.is_empty() {
+            body["cams"] = json!(start.cams);
+        }
+        body
+    }
+
+    /// 多模型收尾：停识别（一次）→ 每个模型补证据 / 补检出 → 一次 `ai_end` → 释放槽位。
+    ///
+    /// 返回 `true` = 这个窗口到最后还是「当前窗口」（没被新窗口顶替），调用方据此决定
+    /// 要不要接着推进同一航点的下一个动作（老平台）。
+    #[allow(clippy::too_many_arguments)]
+    async fn close_session(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        start: &AiStart,
+        views: &[AiStart],
+        outcomes: Vec<ModelOutcome>,
+        reason: &str,
+        expired: bool,
+        since: SystemTime,
+    ) -> bool {
+        let replaced = {
+            let guard = self.window.lock().await;
+            guard
+                .as_ref()
+                .map(|window| window.id != start.window_id)
+                .unwrap_or(false)
+        };
+        // 停识别 / 摘计划只做一次（板端是**一个会话**跑全部模型）
+        self.stop_detection(start, replaced).await;
+        // 每个模型各自补：挂起的检出、卡片已发但图晚到的类别
+        let mut total = 0usize;
+        for (view, hits, leftover) in outcomes {
+            total += hits;
+            self.flush_leftover(out_tx, &view, leftover, since).await;
+        }
+        info!(
+            "航点 AI 识别结束：{} {} {} 个模型 {}，上报 {total} 类目标",
+            start.scope.label(),
+            start.point_index,
+            views.len(),
+            reason
+        );
+        self.send_ai_end(out_tx, start, reason, total, expired)
+            .await;
+        if !replaced {
+            *self.window.lock().await = None;
+        }
+        self.release_evidence(start).await;
+        !replaced
     }
 
     /// 读 SSE，把超过阈值的类别按「本窗口首次出现」上报。
@@ -211,6 +384,7 @@ impl AiPatrol {
         out_tx: &mpsc::Sender<WsMessage>,
         start: &AiStart,
         cancel: &Arc<Notify>,
+        cancelled: &Arc<AtomicBool>,
         since: SystemTime,
     ) -> (usize, bool, Leftover) {
         let response = self
@@ -255,6 +429,10 @@ impl AiPatrol {
         let mut missing: Vec<String> = Vec::new();
 
         let stopped_early = loop {
+            // 停窗信号（多模型时 `notify_one` 只唤醒一个消费者，见 `Window::cancelled`）
+            if cancelled.load(Ordering::Acquire) {
+                break true;
+            }
             let flush_at = pending_deadline.unwrap_or(deadline);
             tokio::select! {
                 _ = &mut notified => break true,
@@ -301,6 +479,16 @@ impl AiPatrol {
                                 let Ok(event) = serde_json::from_str::<Value>(&payload) else {
                                     continue;
                                 };
+                                // 多模型同时识别时，板端每条 `detect` / `plan_hit` 都带 `task`；
+                                // 这个窗口的每个模型各读一条流，只看自己那个模型的事件。
+                                // 老板端不带 `task`（只有单模型），原样放行。
+                                let event_task = event
+                                    .get("task")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default();
+                                if !event_task.is_empty() && event_task != start.task {
+                                    continue;
+                                }
                                 // 板端已判定「数量与检查目标数量不一致」：转发成 ai_alert
                                 if let Some(mut alert) = count_alert(&event, start)
                                     && !alerted.swap(true, Ordering::Relaxed)
@@ -355,6 +543,9 @@ impl AiPatrol {
                                 // 中间才落盘的），别只看 `plan_hit`。
                                 let mut fresh: Vec<String> = Vec::new();
                                 for (label, found) in event_label_evidence(&event).await {
+                                    // 多模型时板端的键是 `<模型>|<类别>`（同名类别要分开）；
+                                    // 这个窗口的每一条流只属于一个模型，剥掉前缀就是裸类别
+                                    let label = label_for_this_model(&start.task, &label);
                                     if label_evidence.insert(label.clone(), found).is_none() {
                                         fresh.push(label);
                                     }
@@ -492,7 +683,10 @@ impl AiPatrol {
         )
     }
 
-    /// 收尾：按需停 Agent →（补发挂起的检出 / 补一张证据图）→ 上报 `ai_end` → 释放窗口槽位
+    /// 收尾：按需停 Agent →（补发挂起的检出 / 补一张证据图）→ 上报 `ai_end` → 释放窗口槽位。
+    ///
+    /// 返回 `true` = 这个窗口到最后还是「当前窗口」（没被新窗口顶替）。调用方据此决定
+    /// 要不要接着开同一个航点上的下一个 AI 动作（见 [`AiPatrol::advance`]）。
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn finish(
         &self,
@@ -503,7 +697,7 @@ impl AiPatrol {
         expired: bool,
         leftover: Leftover,
         since: SystemTime,
-    ) {
+    ) -> bool {
         // 与平台侧 `replaced_by_other` 同一语义：窗口已被**新窗口**顶替时不停 Agent
         // （新窗口可能继承着操作员手动开的识别）；被 stop()/任务终态摘掉时窗口为空，
         // 这时 `replaced = false`，必须把 Agent 停掉，否则 NPU 一直占着。
@@ -514,111 +708,154 @@ impl AiPatrol {
                 .map(|window| window.id != start.window_id)
                 .unwrap_or(false)
         };
-        if start.was_running {
-            info!("航点 AI 识别窗口结束（保留操作员已开启的识别）：{reason}");
-            // 识别留着，但计划必须摘掉：否则之后画面再命中会继续写这个航点的
-            // 存证目录、并可能重复上报数量告警。
-            if !replaced
-                && let Err(error) = self.post_json("/api/detect/plan/clear", &json!({})).await
-            {
-                debug!("航点 AI 识别：清除板端计划失败（不影响后续巡检）: {error}");
-            }
-        } else if !replaced && let Err(error) = self.post_json("/api/detect/stop", &json!({})).await
-        {
-            warn!("航点 AI 识别：停识别失败: {error}");
-        }
-        // 到窗口结束还没等到 `plan_hit` 的检出（命中后板端还在采样）：停识别会让板端
-        // `_plan_flush` 把采样中的命中画框存证，所以**先停再扫**一次盘，往往能补上图。
-        // 停之前扫是白扫——那时图根本还没写。
-        if !leftover.pending.is_empty() || !leftover.missing.is_empty() {
-            let evidence = self.window_evidence(start, since, 4).await;
-            let Leftover {
-                pending,
-                missing,
-                mut label_evidence,
-                frame_labels,
-            } = leftover;
-            // 已经发过卡片的（`missing`）由后面按类别单独补图，所以这里补发的卡片
-            // 就不再带整帧图了——否则同一窗口会在群里冒出两张一样的命中帧。
-            let attach = if missing.is_empty() {
-                evidence.as_ref()
-            } else {
-                None
-            };
-            // 板端到收尾才落盘时 `plan_hit` 已经赶不上读事件流了：按类别各扫一张
-            // （`pt<n>/labels/<类别>_<时间戳>.jpg`），别让两条告警共用整帧那张图。
-            for label in pending
-                .iter()
-                .map(|detected| &detected.label)
-                .chain(missing.iter())
-            {
-                if label_evidence.contains_key(label) {
-                    continue;
-                }
-                if let Some(found) = self.label_evidence(start, label, since).await {
-                    label_evidence.insert(label.clone(), found);
-                }
-            }
-            for detected in pending {
-                // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片
-                let found =
-                    evidence_for_label(&detected.label, &label_evidence, attach, &frame_labels);
-                if found.is_none() {
-                    debug!(
-                        "航点 AI 识别：窗口收尾时 {} 还没有自己的证据图，只发卡片",
-                        detected.label
-                    );
-                }
-                send_detect(out_tx, start, &detected, found).await;
-            }
-            for label in missing {
-                let found =
-                    evidence_for_label(&label, &label_evidence, evidence.as_ref(), &frame_labels);
-                match found {
-                    Some((path, image)) => {
-                        debug!(
-                            "航点 AI 识别：卡片已发、{label} 的图才落盘，单独补一张证据图（{path}）"
-                        );
-                        send_evidence(out_tx, start, Some(&label), path, image).await;
-                    }
-                    None => {
-                        debug!("航点 AI 识别：窗口收尾时仍没有 {label} 的证据图，不再补图")
-                    }
-                }
-            }
-        }
+        // 先停识别再补图：停识别会让板端 `_plan_flush` 把采样中的命中画框存证，
+        // 停之前扫是白扫（那时图根本还没写）。
+        self.stop_detection(start, replaced).await;
+        self.flush_leftover(out_tx, start, leftover, since).await;
         info!(
             "航点 AI 识别结束：{} {} 场景={} {reason}，上报 {hits} 类目标",
             start.scope.label(),
             start.point_index,
             start.task
         );
+        self.send_ai_end(out_tx, start, reason, hits, expired).await;
+        if !replaced {
+            *self.window.lock().await = None;
+        }
+        self.release_evidence(start).await;
+        !replaced
+    }
 
+    /// 停板端识别 / 摘计划（一次会话只做一次；多模型时也只做一次）。
+    ///
+    /// - 操作员本来开着识别（`was_running`）：**不**停，只摘计划（否则之后画面再命中
+    ///   会继续写这个航点的存证目录、并可能重复上报数量告警）；
+    /// - 被新窗口顶替：不停（新窗口已经接管）；
+    /// - 之外一律 `/api/detect/stop`（NPU 不能一直占着）。
+    pub(crate) async fn stop_detection(&self, start: &AiStart, replaced: bool) {
+        if start.was_running {
+            info!("航点 AI 识别窗口结束（保留操作员已开启的识别）");
+            if !replaced
+                && let Err(error) = self.post_json("/api/detect/plan/clear", &json!({})).await
+            {
+                debug!("航点 AI 识别：清除板端计划失败（不影响后续巡检）: {error}");
+            }
+            return;
+        }
+        if !replaced && let Err(error) = self.post_json("/api/detect/stop", &json!({})).await {
+            warn!("航点 AI 识别：停识别失败: {error}");
+        }
+    }
+
+    /// 补发这个模型收尾要补的活：挂起的检出（带它自己那张图）+ 卡片已发但图晚到的类别。
+    async fn flush_leftover(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        start: &AiStart,
+        leftover: Leftover,
+        since: SystemTime,
+    ) {
+        if leftover.pending.is_empty() && leftover.missing.is_empty() {
+            return;
+        }
+        let evidence = self.window_evidence(start, since, 4).await;
+        let Leftover {
+            pending,
+            missing,
+            mut label_evidence,
+            frame_labels,
+        } = leftover;
+        // 已经发过卡片的（`missing`）由后面按类别单独补图，所以这里补发的卡片
+        // 就不再带整帧图了——否则同一窗口会在群里冒出两张一样的命中帧。
+        let attach = if missing.is_empty() {
+            evidence.as_ref()
+        } else {
+            None
+        };
+        // 板端到收尾才落盘时 `plan_hit` 已经赶不上读事件流了：按类别各扫一张
+        // （`pt<n>/labels/<类别>_<时间戳>.jpg`），别让两条告警共用整帧那张图。
+        for label in pending
+            .iter()
+            .map(|detected| &detected.label)
+            .chain(missing.iter())
+        {
+            if label_evidence.contains_key(label) {
+                continue;
+            }
+            if let Some(found) = self.label_evidence(start, label, since).await {
+                label_evidence.insert(label.clone(), found);
+            }
+        }
+        for detected in pending {
+            // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片
+            let found = evidence_for_label(&detected.label, &label_evidence, attach, &frame_labels);
+            if found.is_none() {
+                debug!(
+                    "航点 AI 识别：窗口收尾时 {} 还没有自己的证据图，只发卡片",
+                    detected.label
+                );
+            }
+            send_detect(out_tx, start, &detected, found).await;
+        }
+        for label in missing {
+            let found =
+                evidence_for_label(&label, &label_evidence, evidence.as_ref(), &frame_labels);
+            match found {
+                Some((path, image)) => {
+                    debug!(
+                        "航点 AI 识别：卡片已发、{label} 的图才落盘，单独补一张证据图（{path}）"
+                    );
+                    send_evidence(out_tx, start, Some(&label), path, image).await;
+                }
+                None => {
+                    debug!("航点 AI 识别：窗口收尾时仍没有 {label} 的证据图，不再补图")
+                }
+            }
+        }
+    }
+
+    /// 上报 `ai_end`（一个窗口一条；`hits` 是全部模型加起来的上报类别数）。
+    async fn send_ai_end(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        start: &AiStart,
+        reason: &str,
+        hits: usize,
+        expired: bool,
+    ) {
         send(
             out_tx,
             "ai_end",
             json!({
                 "windowId": start.window_id,
                 "task": start.task,
+                "taskCode": start.task_code,
                 "reason": reason,
                 "hits": hits,
                 // 窗口是否正常到期：数量任务未命中时服务端据此判「数量不一致」
                 "expired": expired,
+                // 这个窗口同时识别了几个模型（平台据此逐个动作结算）
+                "models": start.models.len().max(1),
             }),
         )
         .await;
+    }
 
-        if !replaced {
-            *self.window.lock().await = None;
-        }
-        // 平台已经把这些航点的证据图推进群了：窗口收尾（含停识别后的补图扫描）
-        // 之后才真删板端存证。还属于「当前活动窗口」的条目留着，不能提前删。
+    /// 平台已经把这些航点的证据图推进群了：窗口收尾（含停识别后的补图扫描）之后
+    /// 才真删板端存证。还属于「当前活动窗口」的条目留着，不能提前删。
+    async fn release_evidence(&self, start: &AiStart) {
+        let _ = start;
         let active = self
             .window
             .lock()
             .await
             .as_ref()
             .map(|window| (window.plan_id.clone(), window.point_index));
+        self.release_pending_evidence(active).await;
+    }
+
+    /// 把 `pending_cleanup` 里「不属于当前活动窗口」的存证目录真删掉。
+    async fn release_pending_evidence(&self, active: Option<(String, i64)>) {
         let (ready, keep): (Vec<CleanupTarget>, Vec<CleanupTarget>) = {
             let mut pending = self.pending_cleanup.lock().await;
             std::mem::take(&mut *pending)
@@ -683,6 +920,9 @@ pub(crate) fn count_alert(event: &Value, start: &AiStart) -> Option<Value> {
     Some(json!({
         "windowId": start.window_id,
         "taskCode": start.task_code,
+        "task": start.task,
+        // 哪个动作的「数量不一致」（多模型同时识别时平台按它归位）
+        "actionIndex": start.action_index,
         "planId": start.plan_id,
         "pointIndex": start.point_index,
         "expectCount": event
@@ -724,6 +964,8 @@ pub(crate) fn count_matched(event: &Value, start: &AiStart) -> Option<Value> {
     Some(json!({
         "windowId": start.window_id,
         "taskCode": start.task_code,
+        "task": start.task,
+        "actionIndex": start.action_index,
         "planId": start.plan_id,
         "pointIndex": start.point_index,
         "expectCount": expect,
@@ -735,6 +977,18 @@ pub(crate) fn count_matched(event: &Value, start: &AiStart) -> Option<Value> {
 }
 
 /* ------------------------------- 证据图 ------------------------------- */
+
+/// `evidence_by_label` 里的键 → 本窗口的裸类别名。
+///
+/// 单模型时板端的键就是类别名；多模型时是 `<模型>|<类别>`（同名类别必须分开）。
+/// 这个窗口的每条事件流只属于一个模型（`consume` 已按 `task` 过滤），所以前缀是
+/// 自己的就剥掉；别人的（脏数据）原样留着——宁可查不到，也不拿别人的图顶上。
+pub(crate) fn label_for_this_model(task: &str, key: &str) -> String {
+    match key.split_once('|') {
+        Some((prefix, rest)) if prefix == task => rest.to_string(),
+        _ => key.to_string(),
+    }
+}
 
 /// 某一类命中该用哪张证据图：优先它自己那张（`labels/<类别>_*.jpg`），退整帧图。
 ///

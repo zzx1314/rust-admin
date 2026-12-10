@@ -225,7 +225,12 @@ impl RouteRunner {
         path_id: &str,
         points: &[Waypoint],
     ) -> Result<(), String> {
-        let add = add_nav_path_payload(map_id, path_id, points);
+        // 板端能不能同时识别多个模型：决定「一个点配了几个 AI 动作要不要把等待拉长」
+        let ai_parallel = match self.active.lock().await.clone() {
+            Some(shared) => shared.lock().await.as_ref().is_some_and(|a| a.ai_parallel),
+            None => false,
+        };
+        let add = add_nav_path_payload(map_id, path_id, points, ai_parallel);
         match self.client.call(T_PATH_ADD, add).await {
             Ok(_) => {
                 info!("已写入本体巡检路径: {path_id}（{} 个点）", points.len());
@@ -233,7 +238,7 @@ impl RouteRunner {
             }
             Err(first) => {
                 debug!("4024 添加路径失败（{first}），改用 4028 覆盖");
-                let modify = modify_nav_path_payload(map_id, path_id, path_id, points);
+                let modify = modify_nav_path_payload(map_id, path_id, path_id, points, ai_parallel);
                 match self.client.call(T_PATH_MODIFY, modify).await {
                     Ok(_) => {
                         info!("已覆盖本体巡检路径: {path_id}（{} 个点）", points.len());

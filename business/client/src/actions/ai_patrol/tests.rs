@@ -500,3 +500,126 @@ fn ai_start_reads_scope() {
     assert_eq!(leg.scope, AiScope::Leg);
     assert_eq!(leg.secs, 1800);
 }
+
+/// 一个航点配几个「AI 识别」就解析出几条（同 `index`、`ordinal` 递增）：
+/// 板端单模型，客户端靠这份顺序逐个开窗（见 `AiPatrol::advance`）。
+#[test]
+fn several_ai_actions_on_one_point_are_all_parsed_in_order() {
+    let route = json!({
+        "points": [{
+            "name": "新航点 1",
+            "dwell": 10,
+            "actions": [
+                {"type": "AI 识别", "param": "垃圾桶", "scene": "model_1204_trash_bin",
+                 "labels": ["trash_bin"], "checkType": "count", "expectCount": 1},
+                {"type": "语音播报", "param": "巡检中，请注意避让"},
+                {"type": "AI 识别", "param": "垃圾桶溢出", "scene": "model_1209_trash_overflow",
+                 "labels": ["overflow"], "checkType": "exist", "alertWhenMissing": true},
+                {"type": "AI 识别", "param": "灭火器", "scene": "model_1204_extinguisher"}
+            ]
+        }]
+    });
+    let points = parse_ai_points(&route);
+    assert_eq!(
+        points.len(),
+        3,
+        "三条 AI 动作都要解析出来（播报不算）: {points:?}"
+    );
+    assert_eq!(
+        points.iter().map(|point| point.index).collect::<Vec<_>>(),
+        vec![0, 0, 0]
+    );
+    assert_eq!(
+        points.iter().map(|point| point.ordinal).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "ordinal 必须跟着路线 actions[] 的顺序（平台按它挑动作）"
+    );
+    assert_eq!(
+        points[1].scene.as_deref(),
+        Some("model_1209_trash_overflow")
+    );
+    assert_eq!(points[1].check_type, "exist");
+    assert!(points[1].alert_when_missing);
+    assert_eq!(points[2].scene.as_deref(), Some("model_1204_extinguisher"));
+
+    // 按点位取：全部按 ordinal 排好序
+    let at = ai_points_at(&points, 0);
+    assert_eq!(at.len(), 3);
+    assert_eq!(at[0].ordinal, 0);
+    assert_eq!(at[2].ordinal, 2);
+    assert!(ai_points_at(&points, 1).is_empty());
+    // 老调用方（单动作）拿到的还是第一个
+    assert_eq!(ai_point_at(&points, 0).map(|p| p.ordinal), Some(0));
+}
+
+/// 航段也解析出全部动作（日志 / 校验看得到配了几个），但客户端只跑第一个。
+#[test]
+fn several_ai_actions_on_one_leg_are_parsed_but_only_the_first_runs() {
+    let route = json!({
+        "points": [{"name": "P1"}, {"name": "P2"}],
+        "legs": [{"actions": [
+            {"type": "AI 识别", "scene": "model_1208_road_trash"},
+            {"type": "AI 识别", "scene": "model_1209_trash_overflow"}
+        ]}]
+    });
+    let legs = parse_ai_legs(&route);
+    assert_eq!(legs.len(), 2);
+    assert_eq!(legs[0].ordinal, 0);
+    assert_eq!(legs[1].ordinal, 1);
+    assert_eq!(
+        legs[0].index, legs[1].index,
+        "同一条航段，只有 ordinal 不同"
+    );
+}
+
+/// 停留时长按动作数平分：每个模型至少留 4s（窗口再 +8s 余量），
+/// 只有一条动作时与老行为完全一致（`max(dwell, record)`）。
+///
+/// ⚠️ 这三个值必须与业务平台 `ai_patrol::parse::action_dwell_share` 一致，
+/// 否则「狗停得比窗口短」——后面那个动作永远等不到「看满」的数量结论。
+#[test]
+fn ai_hold_secs_split_the_dwell_between_actions() {
+    // 只有一条（历史路线）：保持原行为
+    assert_eq!(action_dwell_share(10, 1), 10);
+    assert_eq!(node_hold_secs(10, 0, 1), 10);
+    assert_eq!(node_hold_secs(10, 15, 1), 15, "录像比停留长就等录像");
+    assert_eq!(node_hold_secs(0, 0, 1), 0);
+
+    // 两条：10/2 = 5s 分摊，单窗 13s，总停留 26s
+    assert_eq!(action_dwell_share(10, 2), 5);
+    assert_eq!(action_window_secs(10, 2), 13);
+    assert_eq!(node_hold_secs(10, 0, 2), 26);
+
+    // 三条：10/3 = 3 → 下限 4s，单窗 12s，总停留 36s
+    assert_eq!(action_dwell_share(10, 3), 4);
+    assert_eq!(action_window_secs(10, 3), 12);
+    assert_eq!(node_hold_secs(10, 0, 3), 36);
+
+    // 停留很长时平分，且总停留不会小于 dwell
+    assert_eq!(action_dwell_share(60, 2), 30);
+    assert_eq!(node_hold_secs(60, 0, 2), 76);
+    // 录像更长时以录像为准
+    assert_eq!(node_hold_secs(10, 100, 2), 100);
+}
+
+/// 多模型的证据键：板端给的是 `<模型>|<类别>`，本窗口只认自己那个模型的前缀。
+///
+/// 同名类别（`trash_bin` 在好几个模型里都有）必须能分开，否则两条告警会共用一张图。
+#[test]
+fn evidence_keys_drop_only_this_models_prefix() {
+    assert_eq!(
+        label_for_this_model("model_1204_trash_bin", "trash_bin"),
+        "trash_bin",
+        "单模型的键就是类别名"
+    );
+    assert_eq!(
+        label_for_this_model("model_1204_trash_bin", "model_1204_trash_bin|trash_bin"),
+        "trash_bin",
+        "自己的前缀要剥掉"
+    );
+    assert_eq!(
+        label_for_this_model("model_1204_trash_bin", "model_1209_trash_overflow|overflow"),
+        "model_1209_trash_overflow|overflow",
+        "别的模型的键不能顶替（宁可查不到）"
+    );
+}

@@ -38,6 +38,7 @@ import queue
 import shutil
 import threading
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 
 import config
 import osd
@@ -213,6 +214,16 @@ def scan_tasks(force=False):
         _CACHE["sig"] = sig
         _CACHE["data"] = data
     return data
+
+
+def _spec_value(spec, snake, camel, default=None):
+    """模型条目里取一个字段：板端下发的载荷是 camelCase（`checkType` / `expectCount`），
+    自检 / 脚本用 snake_case；两种都认，缺了才用 `default`。"""
+    if snake in spec:
+        return spec.get(snake)
+    if camel in spec:
+        return spec.get(camel)
+    return default
 
 
 def _media_root(value):
@@ -425,10 +436,14 @@ class DetectManager:
         # 所以 start / stop 必须互斥，谁也别插到对方的清理中间。
         self._lifecycle = threading.RLock()
         self._io_lock = threading.Lock()
-        self._proc = None
+        # 一个模型 = 一个 `--serve` 进程（板端单模型），多个模型 = 多个进程并行：
+        # 同一帧同时喂给每个进程，各自返回自己的框（板端 .236 实测：单次 113ms，
+        # 两进程并行 183ms vs 串行 226ms）。**不要**再退回到「SWITCH 热切换 +
+        # 排队各跑一窗」：那样一个航点配两个模型就要占两倍停留时长。
+        self._procs = []
+        self._pool = None
+        self._seq_lock = threading.Lock()
         self._log_fh = None
-        self._resp_q = queue.Queue()
-        self._reader = None
         self._grabbers = {}
         self._sched = None
         self._stop_evt = threading.Event()
@@ -439,12 +454,17 @@ class DetectManager:
         self.warnings = []
         self.model = {}
         self._task_info = None
+        self._task_infos = {}           # task -> scan 结果（多模型各一份）
+        self._task_stats = {}           # task -> {frames,hits,fps,last_ms,last}
         self.cfg = {
             "task": "",
             "labels": None,             # None = 全部未忽略类别；否则为英文标签名列表
             "conf": config.DETECT_CONF,
             "cams": self._norm_cams(config.DETECT_CAMS),
             "fps": config.DETECT_FPS,
+            # 同时识别的模型包（一个航点 / 航段配了几个「AI 识别」）：
+            # [{task, labels, conf}]；空 = 用上面的单模型字段。
+            "models": [],
         }
         self.stats = {}
         # ---- 版本 3：任务化识别状态 ----
@@ -453,7 +473,10 @@ class DetectManager:
         self._job_hits = {}             # {cam: 连续命中次数}，任一路达标即结束
         self._job_seq_lock = threading.Lock()
         # ---- 版本 4：航点计划模式 ----
-        # plan = None 表示普通识别；有值时命中即按计划目录存证 + 数量核对。
+        # plans = {task: plan}：一个航点配了几个模型就各有一份计划（各自的检查数量 /
+        # 存证采样 / 未检出结论）。plan 指向**主计划**（第一个模型），给
+        # `/api/detect/status` 与单模型调用方保留原语义。
+        self.plans = {}
         self.plan = None
 
     # ---------- 对外：注入 SSE 发布函数 ----------
@@ -468,43 +491,59 @@ class DetectManager:
             except Exception:
                 pass
 
-    # ---------- C++ --serve 通信 ----------
-    def _reader_loop(self, proc):
+    # ---------- C++ --serve 通信（一个模型一个进程，各自一个读取线程）----------
+    @staticmethod
+    def _slot_proc(slot):
+        proc = slot.get("proc") if slot else None
+        return proc
+
+    @staticmethod
+    def _slot_alive(slot):
+        proc = DetectManager._slot_proc(slot)
+        return proc is not None and proc.poll() is None
+
+    def _reader_loop(self, slot):
+        """一个推理进程一个读取线程：把 stdout 的行丢进**它自己**的队列。
+
+        多模型并行时每个进程队列独立：`DETECT` 分别写给各进程、各自读自己那行，
+        不会出现「A 的响应被 B 读走」。
+        """
+        proc = slot["proc"]
+        q = slot["q"]
         while True:
             try:
                 line = proc.stdout.readline()
             except Exception:
-                self._resp_q.put({"ok": False, "error": "推理服务已退出"})
-                self._mark_serve_gone(proc)
+                q.put({"ok": False, "error": "推理服务已退出"})
+                self._mark_serve_gone(slot)
                 return
             if not line:
-                self._resp_q.put({"ok": False, "error": "推理服务已退出"})
-                self._mark_serve_gone(proc)
+                q.put({"ok": False, "error": "推理服务已退出"})
+                self._mark_serve_gone(slot)
                 return
             line = line.strip()
             if not line:
                 continue
             try:
-                self._resp_q.put(json.loads(line))
+                q.put(json.loads(line))
             except Exception:
-                self._resp_q.put({"ok": False, "error": "非法响应: %s" % line[:120]})
+                q.put({"ok": False, "error": "非法响应: %s" % line[:120]})
 
-    def _mark_serve_gone(self, proc):
-        """推理进程自己退了（不是 `stop()` 主动 QUIT）：先把状态降下来。
+    def _mark_serve_gone(self, slot):
+        """某个推理进程自己退了（不是 `stop()` 主动 QUIT）：整轮识别判失败。
 
-        不降的话 `/api/detect/status` 的 running 一直是 false（进程没了），
-        而 `/api/detect/start` 又按 `state == "running"` 回「识别已在运行，请先停止」
-        —— 两个接口互相矛盾，碰上就得重启 Agent 才能再开识别。
-
-        这里只记账 + 让调度线程退出，真正的清理（抓帧 / 画框 / 等进程回收）交给
-        后台线程，并且要**认准还是这个死进程**才收：下一次 `start()` 可能已经
-        先一步把残留清掉、起了新会话，那就不许再动它。
+        多模型时任何一个模型掉了，这一轮识别都不完整（那个场景后面一帧都不会再
+        出结果），所以按「推理服务已退出」整体收尾 —— 下一次 `start()` 会重建全部
+        进程。同单模型口径：只记账 + 让调度线程退出，真正的清理交给后台线程，
+        并且要**认准还是这一批进程**才收，不能误伤下一次 start() 起的新会话。
         """
+        proc = slot.get("proc")
         with self._lock:
-            if self._proc is not proc or self.state not in ("starting", "running"):
+            current = [s.get("proc") for s in self._procs]
+            if proc not in current or self.state not in ("starting", "running"):
                 return
             self.state = "error"
-            self.error = self.error or "推理服务已退出"
+            self.error = self.error or "推理服务已退出（%s）" % slot.get("task")
             msg = self.error
         self._stop_evt.set()
         self._emit_sse({"type": "detect_error", "msg": msg})
@@ -515,29 +554,63 @@ class DetectManager:
         """把「推理进程自己退出」的残留（抓帧线程 / 画框 / 死进程）收干净。"""
         with self._lifecycle:
             with self._lock:
-                if self._proc is not proc:
+                if proc not in [s.get("proc") for s in self._procs]:
                     return      # 已经被下一次 start()/stop() 收拾过了
             self.stop()
 
-    def _request(self, line, timeout=15):
-        """串行访问 serve：写一行命令 -> 从读取线程队列取一行 JSON（带超时）。"""
+    def _request_on(self, slot, line, timeout=15):
+        """向**指定**推理进程写一行命令 -> 从它自己的队列取一行 JSON（带超时）。"""
         with self._io_lock:
-            if self._proc is None or self._proc.poll() is not None:
+            proc = slot.get("proc")
+            q = slot.get("q")
+            if proc is None or proc.poll() is not None:
                 return {"ok": False, "error": "推理服务未运行"}
             while True:
                 try:
-                    self._resp_q.get_nowait()
+                    q.get_nowait()
                 except queue.Empty:
                     break
             try:
-                self._proc.stdin.write(line + "\n")
-                self._proc.stdin.flush()
+                proc.stdin.write(line + "\n")
+                proc.stdin.flush()
             except Exception as e:
                 return {"ok": False, "error": "写命令失败: %s" % e}
             try:
-                return self._resp_q.get(timeout=timeout)
+                return q.get(timeout=timeout)
             except queue.Empty:
                 return {"ok": False, "error": "推理服务 %ss 无响应" % timeout}
+
+    def _request(self, line, timeout=15):
+        """单模型快捷方式：对第一个（主）推理进程发命令。
+
+        `once()` / `configure()` 的 `SWITCH` / 单测都走它；多模型的正常推理
+        走 `_detect_all()`。
+        """
+        with self._lock:
+            slot = self._procs[0] if self._procs else None
+        if slot is None:
+            return {"ok": False, "error": "推理服务未运行"}
+        return self._request_on(slot, line, timeout=timeout)
+
+    def _detect_all(self, path):
+        """同一帧喂给**所有**模型（并行），返回 [(slot, resp)]。
+
+        各进程有自己的 NPU 上下文，互不影响；用线程池让墙钟 ≈ max(单模型耗时)
+        而不是 sum（.236 实测 226ms → 183ms）。只有一个模型时直接同步发，不起线程。
+        """
+        with self._lock:
+            slots = list(self._procs)
+            pool = self._pool
+        if not slots:
+            return []
+        with self._seq_lock:
+            self._seq += 1
+            seq = self._seq
+        line = "DETECT %d %s" % (seq, path)
+        if len(slots) == 1 or pool is None:
+            return [(slot, self._request_on(slot, line)) for slot in slots]
+        futures = [pool.submit(self._request_on, slot, line) for slot in slots]
+        return [(slot, future.result()) for slot, future in zip(slots, futures)]
 
     @staticmethod
     def _check_contract(model, task_info):
@@ -742,7 +815,7 @@ class DetectManager:
     # ---------- 调度：单线程串行推理，多路分时复用 ----------
     def _sched_loop(self):
         i = 0
-        # 上一轮「写帧 + DETECT + 拿到响应」的墙钟耗时。
+        # 上一轮「写帧 + 对所有模型 DETECT + 拿到全部响应」的墙钟耗时。
         # 推理本身已经占用了这一轮的时间，节拍里必须把它减掉；
         # 若再按「推理耗时」额外 sleep 一次，等于把耗时算了两遍：
         # 单次 120ms 时每轮变成 120+126=246ms，四路只剩约 1fps/路。
@@ -783,29 +856,51 @@ class DetectManager:
                 self._write_frame(path, jpg)
             except Exception:
                 continue
-            self._seq += 1
-            resp = self._request("DETECT %d %s" % (self._seq, path), timeout=15)
-            if not resp.get("ok"):
-                err = resp.get("error")
-                # 任务模式：推理中断也作为任务失败结束，通知前端
-                if job:
-                    self._finish_job(found=False, error="推理中断: %s" % err)
+            # 同一帧喂给所有模型（并行）：一个航点配了几个「AI 识别」就同时识别几个，
+            # 各模型各自出框；不再「SWITCH 切模型、排队各跑一窗」。
+            results = self._detect_all(path)
+            if not results:
+                self._stop_evt.wait(0.1)
+                continue
+            for det, resp in results:
+                if not resp.get("ok"):
+                    err = resp.get("error")
+                    # 任务模式：推理中断也作为任务失败结束，通知前端
+                    if job:
+                        self._finish_job(found=False, error="推理中断: %s" % err)
+                        return
+                    self._fail("推理中断: %s" % err)
+                    self.stop()
                     return
-                self._fail("推理中断: %s" % err)
-                self.stop()
-                return
             # 用墙钟耗时（含 C++ 的 imread / letterbox / 后处理 / 行协议），
             # 而不是只覆盖 detect() 的 infer_ms，否则节拍会被低估。
             last_cost = min(0.5, max(0.0, time.monotonic() - t0))
-            boxes, counts = self._emit(cam, resp, ts or time.time())
-
-            # 航点计划模式：命中即采样存证 + 按「检查目标数量」核对（见 _plan_frame）
-            if boxes and self.plan:
-                self._plan_frame(cam, jpg, boxes, counts, resp.get("frame") or {})
+            osd_boxes = []
+            frame_wh = None
+            first_boxes = None
+            for det, resp in results:
+                boxes, counts = self._emit(cam, det, resp, ts or time.time())
+                frame = resp.get("frame") or {}
+                frame_wh = frame_wh or frame
+                osd_boxes.extend(boxes)
+                if first_boxes is None:
+                    first_boxes = (boxes, counts, resp)
+                # 航点计划模式：命中即采样存证 + 按「检查目标数量」核对（每个模型
+                # 各有一份计划，见 `_plan_frame` 的 `task`）
+                if boxes and det["task"] in self.plans:
+                    self._plan_frame(cam, jpg, boxes, counts, frame,
+                                     task=det["task"])
+            # 板端 OSD 一次画完所有模型的框（`osd.update` 是整表替换，多模型必须合并）
+            if osd_boxes or frame_wh:
+                osd.update(cam, osd_boxes,
+                           (frame_wh or {}).get("w") or config.CAPTURE_WIDTH,
+                           (frame_wh or {}).get("h") or config.CAPTURE_HEIGHT)
 
             # 任务模式：按路维护"连续命中"计数（同一路连续 N 帧命中才算找到，
             # 任一路未命中就清零该路计数），达标即结束并画框存证。
+            # 任务模式（`/api/detect/job`）只跑一个模型（第一个），保持原行为。
             if job:
+                boxes, _counts, resp = first_boxes or ([], {}, {})
                 hit = bool(boxes)
                 with self._lock:
                     cur = 0 if not hit else self._job_hits.get(cam, 0) + 1
@@ -907,7 +1002,7 @@ class DetectManager:
     # ---------- 版本 4：航点计划模式（plan_id + 检查目标数量）----------
     def set_plan(self, plan_id=None, point_index=None, expect_count=None,
                  check_type=None, media_dir=None, save_frames=None,
-                 capture_enabled=None):
+                 capture_enabled=None, models=None):
         """登记航点计划（运行中也能调，不必重启识别）。
 
         `check_type` 两类任务：
@@ -917,12 +1012,19 @@ class DetectManager:
           不一致就发 `plan_hit.count_alert`；窗口结束仍未命中也算不一致（0 ≠ N），
           发 `plan_miss`。
 
+        `models`（新）：一个航点配了几个「AI 识别」模型就传几个，每个模型各有一份
+        计划（自己的 `check_type` / `expect_count` / 采样 / 未检出结论）；不传就按
+        当前在跑的模型列表（`cfg["models"]`）各建一份。
+
         换计划/清计划时会把上一个还在采样的命中先收尾（不丢证据）。
         """
         plan = self._plan_set(plan_id, point_index, expect_count, check_type,
                               media_dir=media_dir, save_frames=save_frames,
-                              capture_enabled=capture_enabled)
-        return {"ok": True, "plan": None if not plan else {
+                              capture_enabled=capture_enabled, models=models)
+        if not plan:
+            return {"ok": True, "plan": None}
+        plans = list(self.plans.values())
+        return {"ok": True, "plan": {
             "plan_id": plan["id"],
             "point_index": plan["point_index"],
             "check_type": plan["check_type"],
@@ -933,6 +1035,12 @@ class DetectManager:
                 plan["id"], plan["point_index"], root=plan["media_dir"]),
             "save_frames": plan["save_frames"],
             "capture_enabled": plan["capture_enabled"],
+            # 多模型：每个模型一份计划（各自的检查数量 / 结论）
+            "models": [{
+                "task": p["task"],
+                "check_type": p["check_type"],
+                "expect_count": p["expect_count"],
+            } for p in plans],
         }}
 
     def clear_plan(self):
@@ -944,58 +1052,91 @@ class DetectManager:
 
     def _plan_set(self, plan_id=None, point_index=None, expect_count=None,
                   check_type=None, media_dir=None, save_frames=None,
-                  capture_enabled=None):
+                  capture_enabled=None, models=None):
         pid = "" if plan_id is None else str(plan_id).strip()
         if not pid:
             self._plan_flush("计划结束")
             with self._lock:
+                self.plans = {}
                 self.plan = None
             return None
         # 换计划前先把上一个还在采样的命中收尾（证据不丢）
         self._plan_flush("计划切换")
-        expect = _as_int(expect_count)
-        if expect is not None:
-            expect = max(1, min(999, expect))
-        # 没传 check_type 时用旧调用口径推断：给了数量就是数量任务
-        mode = _norm_check_type(check_type, expect)
-        if mode != CHECK_COUNT:
-            # 存在性任务：即使误传了数量也不报数量告警
-            expect = None
-        count_missing = mode == CHECK_COUNT and expect is None
-        if count_missing:
-            print("[detect] 计划 %s 是数量任务但没填检查目标数量，按存在性判定" % pid[:80],
-                  flush=True)
-        plan = {
-            "id": pid[:80],
-            "point_index": _as_int(point_index),
-            "check_type": mode,
-            "expect_count": expect,
-            "count_missing": count_missing,
-            # 媒体归档目录与固定帧数：中台参数配置随 ai_start 下发
-            # （客户端转成 media_dir / save_frames），缺省用板端 config 兜底。
-            "media_dir": _media_root(media_dir),
-            "save_frames": _save_frames(save_frames),
-            # 到点自动采集总开关（中台 `media_capture_enabled`，默认关）：关时
-            # 只写 detect_jobs 告警证据图，不攒媒体归档（训练数据）。
-            "capture_enabled": _capture_enabled(capture_enabled),
-            "sampling": None,
-            "done": False,
-            # 已经有「自己那份证据图」的类别：`plan_hit` 整帧图上画着的（`best_counts`）
-            # 与 `labels/` 里已经写过的。其余类别由 `_track_label_evidence` 各自补一张。
-            "evidence_labels": set(),
-            # 本窗口已经按类别采样过的（成功与否都算）：一个类别只写一次，见
-            # `_track_label_evidence`
-            "labels_tracked": set(),
-            # 类别 → `labels/<类别>_<时间戳>.jpg`：随每帧 `detect` 事件的
-            # `evidence_by_label` 下发，客户端按类别取图
-            "evidence_paths": {},
-            "t_start": time.monotonic(),
-        }
+        media_root = _media_root(media_dir)
+        frames = _save_frames(save_frames)
+        capture = _capture_enabled(capture_enabled)
+        # 一个模型一份计划；不传 `models` 就按当前在跑的模型列表（单模型时就是它自己）。
+        # 每个模型自己的 `check_type` / `expect_count` 优先，缺了才用整点的参数兜底。
+        specs = [m for m in (models or []) if isinstance(m, dict)] or self._model_specs()
+        plans = {}
+        for spec in specs:
+            task = str(spec.get("task") or "").strip()
+            if not task or task in plans:
+                continue
+            expect = _as_int(_spec_value(spec, "expect_count", "expectCount", expect_count))
+            if expect is not None:
+                expect = max(1, min(999, expect))
+            # 没传 check_type 时用旧调用口径推断：给了数量就是数量任务
+            mode = _norm_check_type(
+                _spec_value(spec, "check_type", "checkType", check_type), expect)
+            if mode != CHECK_COUNT:
+                # 存在性任务：即使误传了数量也不报数量告警
+                expect = None
+            count_missing = mode == CHECK_COUNT and expect is None
+            if count_missing:
+                print("[detect] 计划 %s 的模型 %s 是数量任务但没填检查目标数量，按存在性判定"
+                      % (pid[:80], task), flush=True)
+            plans[task] = {
+                "id": pid[:80],
+                "task": task,
+                "labels": spec.get("labels"),
+                "conf": spec.get("conf"),
+                "point_index": _as_int(point_index),
+                "check_type": mode,
+                "expect_count": expect,
+                "count_missing": count_missing,
+                # 媒体归档目录与固定帧数：中台参数配置随 ai_start 下发
+                # （客户端转成 media_dir / save_frames），缺省用板端 config 兜底。
+                "media_dir": media_root,
+                "save_frames": frames,
+                # 到点自动采集总开关（中台 `media_capture_enabled`，默认关）：关时
+                # 只写 detect_jobs 告警证据图，不攒媒体归档（训练数据）。
+                "capture_enabled": capture,
+                "sampling": None,
+                "done": False,
+                # 已经有「自己那份证据图」的类别：`plan_hit` 整帧图上画着的（`best_counts`）
+                # 与 `labels/` 里已经写过的。其余类别由 `_track_label_evidence` 各自补一张。
+                "evidence_labels": set(),
+                # 本窗口已经按类别采样过的（成功与否都算）：一个类别只写一次，见
+                # `_track_label_evidence`
+                "labels_tracked": set(),
+                # 类别 → `labels/<类别>_<时间戳>.jpg`：随每帧 `detect` 事件的
+                # `evidence_by_label` 下发，客户端按类别取图（多模型时 key 带 task 前缀）
+                "evidence_paths": {},
+                "t_start": time.monotonic(),
+            }
         with self._lock:
-            self.plan = plan
-        return plan
+            self.plans = plans
+            self.plan = next(iter(plans.values()), None)
+        return self.plan
 
-    def _plan_frame(self, cam, jpg, boxes, counts, frame):
+    def _evidence_key(self, plan, label):
+        """证据图在 `evidence_by_label` / 文件名里的键。
+
+        多模型时同名类别（`trash_bin` 在好几个模型里都有）必须分开，键与文件名都带
+        `<task>|` / `<task>__` 前缀；单模型保持原样（老板端按裸类别名取图）。
+        """
+        with self._lock:
+            multi = len(self.plans) > 1
+        if not multi:
+            return label
+        return "%s|%s" % (plan.get("task") or "", label)
+
+    @staticmethod
+    def _evidence_file_prefix(task):
+        return _safe_label(task) + "__"
+
+    def _plan_frame(self, cam, jpg, boxes, counts, frame, task=None):
         """计划模式的一帧命中：按类别收证据图 + 采样 `DETECT_PLAN_COUNT_SAMPLE` 帧出结论。
 
         为什么采样：数量核对只看一帧时，遮挡 / 运动模糊少画一个框就会误报
@@ -1010,7 +1151,8 @@ class DetectManager:
         final = None
         label_items = []
         with self._lock:
-            plan = self.plan
+            # 多模型：一帧只归给产出它的那个模型（`task`）；单模型 / 老调用方不传就用主计划
+            plan = (self.plans.get(task) if task else None) or self.plan
             if plan is None:
                 return
             save_frames = max(1, min(10, int(plan.get("save_frames") or
@@ -1071,23 +1213,29 @@ class DetectManager:
             self._plan_write_label(plan, label, item)
 
     def _plan_flush(self, reason="窗口结束"):
-        """把采样中的命中收尾；没命中也要收尾（未命中同样写 result.json）。"""
-        final = None
-        miss = None
+        """把采样中的命中收尾；没命中也要收尾（未命中同样写 result.json）。
+
+        多模型时会**逐个模型**收尾：每个模型各写自己的 `result.json` 结论 / `plan_hit`
+        / `plan_miss`（各自的检查数量），客户端按 `task` 归到对应航点动作上。
+        """
+        finals = []
+        misses = []
         with self._lock:
-            plan = self.plan
-            if plan and not plan.get("done"):
+            plans = list(self.plans.values()) or ([self.plan] if self.plan else [])
+            for plan in plans:
+                if not plan or plan.get("done"):
+                    continue
                 st = plan.get("sampling")
                 plan["sampling"] = None
                 plan["done"] = True
                 if st:
-                    final = (plan, st)
+                    finals.append((plan, st))
                 else:
-                    miss = plan
-        if final:
-            self._plan_write(final[0], final[1], reason)
-        elif miss:
-            self._plan_miss(miss, reason)
+                    misses.append(plan)
+        for plan, st in finals:
+            self._plan_write(plan, st, reason)
+        for plan in misses:
+            self._plan_miss(plan, reason)
 
     def _plan_write_media(self, plan, st, result):
         """把本轮命中帧写进媒体归档目录（中台「同步媒体」取图）。
@@ -1116,12 +1264,17 @@ class DetectManager:
         frames = frames[:limit]
         cam = st.get("cam") or "cam"
         stamp = time.strftime("%Y%m%d_%H%M%S")
+        # 多模型同时写同一个 `pt<n>/`：文件名必须带模型前缀，否则同一秒互相覆盖
+        prefix = ""
+        with self._lock:
+            if len(self.plans) > 1:
+                prefix = self._evidence_file_prefix(plan.get("task") or "")
         written = []
         for seq, item in enumerate(frames, start=1):
             jpg = item.get("jpg") or b""
             if not jpg:
                 continue
-            name = "%s_%02d_%s.jpg" % (cam, seq, stamp)
+            name = "%s%s_%02d_%s.jpg" % (prefix, cam, seq, stamp)
             out = os.path.join(out_dir, name)
             try:
                 evidence.save_raw(jpg, out)
@@ -1161,9 +1314,10 @@ class DetectManager:
             "expect_count": expect,
             "count_ok": (False if warned else None),
             "count_alert": warned,
-            "task": self.cfg["task"],
-            "labels": self.cfg["labels"],
-            "conf": self.cfg["conf"],
+            # 哪个模型下的结论（多模型时客户端按它归到对应航点动作）
+            "task": plan.get("task") or self.cfg["task"],
+            "labels": plan.get("labels"),
+            "conf": plan.get("conf"),
             "cams": list(self.cfg["cams"]),
             "elapsed_s": round(time.monotonic() - plan["t_start"], 3),
             "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -1172,11 +1326,35 @@ class DetectManager:
             "evidence": None,
         }
         try:
-            result["result_json"] = evidence.write_json(out_dir, result)
+            result["result_json"] = self._write_plan_result(plan, result)
         except Exception as e:
             result["write_error"] = "写 result.json 失败: %s" % e
         self._emit_sse(dict(result))
         return result
+
+    def _plan_result_name(self, plan):
+        """结论文件名：单模型仍是 `result.json`（老工具 / list_jobs 不变），
+        多模型时各写一份 `result.<模型>.json`（同一秒两个模型不能互相覆盖）。"""
+        with self._lock:
+            multi = len(self.plans) > 1
+        if not multi:
+            return "result.json"
+        return "result.%s.json" % _safe_label(plan.get("task") or "model")
+
+    def _write_plan_result(self, plan, result):
+        """把某个模型的结论写进计划目录；多模型时主模型额外再写一份 `result.json`
+        （`/api/detect/jobs` 只认这个文件名）。"""
+        out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
+        name = self._plan_result_name(plan)
+        path = evidence.write_json(out_dir, result, name=name)
+        with self._lock:
+            primary = self.plan
+        if name != "result.json" and primary is plan:
+            try:
+                evidence.write_json(out_dir, result)
+            except Exception:
+                pass
+        return path
 
     def _plan_write(self, plan, st, reason):
         """命中帧画框存证到 `<jobs>/<plan_id>/pt<下标>/`，按数量核对出结论并发 SSE。"""
@@ -1214,23 +1392,26 @@ class DetectManager:
         # 但路径要随 `plan_hit` 一起带上：客户端按 `evidence_by_label` 取图。
         label_evidence = {
             **dict(plan.get("evidence_paths") or {}),
-            **self._plan_write_labels(st, out_dir, skip=plan.get("evidence_labels") or set()),
+            **self._plan_write_labels(plan, st, out_dir,
+                                      skip=plan.get("evidence_labels") or set()),
         }
         # 这一帧上画着的类别（`best_counts`）由整帧图覆盖，`labels/` 里已经有文件的
         # 类别也算「有自己的图」：之后新出现的类别才由按类别采样补（`_plan_frame`）。
         with self._lock:
             covered = plan.setdefault("evidence_labels", set())
             covered.update((st.get("best_counts") or {}).keys())
-            covered.update(label_evidence.keys())
+            # 证据键在多模型时是 `<task>|<类别>`，`evidence_labels` 里存的是裸类别
+            covered.update(key.split("|", 1)[-1] for key in label_evidence)
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
             "point_index": plan.get("point_index"),
             "check_type": plan.get("check_type"),
             "found": True,
-            "task": self.cfg["task"],
-            "labels": self.cfg["labels"],
-            "conf": self.cfg["conf"],
+            # 哪个模型下的结论（多模型时客户端按它归到对应航点动作）
+            "task": plan.get("task") or self.cfg["task"],
+            "labels": plan.get("labels"),
+            "conf": plan.get("conf"),
             "cams": list(self.cfg["cams"]),
             "found_cam": cam,
             "found_cam_title": config.CAMERAS.get(cam, {}).get("title") or cam,
@@ -1260,7 +1441,7 @@ class DetectManager:
         if evidence_error:
             result["evidence_error"] = evidence_error
         try:
-            result["result_json"] = evidence.write_json(out_dir, result)
+            result["result_json"] = self._write_plan_result(plan, result)
         except Exception as e:
             result["write_error"] = "写 result.json 失败: %s" % e
         # SSE：`plan_hit` 只发一次（每个计划/航点一份存证），调用方据此上报
@@ -1272,7 +1453,11 @@ class DetectManager:
         """把某一类的命中帧（只画这一类的框）落到 `pt<n>/labels/`，并登记给客户端。
 
         文件名口径与设备客户端 `ai_patrol::label_evidence` 扫 `labels/` 时一致
-        （`<类别>_<时间戳>.jpg`），改这里要同步改那边（`_safe_label`）。
+        （`<类别>_<时间戳>.jpg`；多模型时 `<模型>__<类别>_<时间戳>.jpg`），
+        改这里要同步改那边（`_safe_label`）。
+
+        `evidence_paths` 的键在多模型时是 `<模型>|<类别>`：同名类别（`trash_bin`
+        在好几个模型里都有）必须能区分，否则两条告警会共用一张图。
 
         写盘 / 画框失败只丢这一类：撤销 `evidence_labels` 里的登记（后续该类别
         还能再试），客户端退回整帧图，告警本身照发。
@@ -1280,7 +1465,12 @@ class DetectManager:
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
         label_dir = os.path.join(out_dir, "labels")
         stamp = time.strftime("%Y%m%d_%H%M%S")
-        path = os.path.join(label_dir, "%s_%s.jpg" % (_safe_label(label), stamp))
+        prefix = ""
+        with self._lock:
+            if len(self.plans) > 1:
+                prefix = self._evidence_file_prefix(plan.get("task") or "")
+        path = os.path.join(label_dir, "%s%s_%s.jpg"
+                            % (prefix, _safe_label(label), stamp))
         try:
             os.makedirs(label_dir, exist_ok=True)
             os.makedirs(FRAME_DIR, exist_ok=True)
@@ -1298,14 +1488,15 @@ class DetectManager:
             with self._lock:
                 plan.get("evidence_labels", set()).discard(label)
             return None
+        key = self._evidence_key(plan, label)
         with self._lock:
-            plan.setdefault("evidence_paths", {})[label] = path
+            plan.setdefault("evidence_paths", {})[key] = path
             # 这一类别已经有自己那张图了，后续命中不再重复写（`_plan_frame`）
             plan.setdefault("evidence_labels", set()).add(label)
         return path
 
-    def _plan_write_labels(self, st, out_dir, skip=()):
-        """按类别写 `pt<n>/labels/<类别>_<时间戳>.jpg`，返回 `{类别: 路径}`。
+    def _plan_write_labels(self, plan, st, out_dir, skip=()):
+        """按类别写 `pt<n>/labels/<类别>_<时间戳>.jpg`，返回 `{证据键: 路径}`。
 
         为什么要放 `labels/` 子目录：设备客户端「拿不到 `plan_hit` 的路径时扫点目录
         取最新一张」只看 `pt<n>/` 这一层（`newest_evidence_file`），子目录里的图不会
@@ -1330,8 +1521,13 @@ class DetectManager:
             return out
         stamp = time.strftime("%Y%m%d_%H%M%S")
         src = os.path.join(FRAME_DIR, "_plan_best_label.jpg")
+        prefix = ""
+        with self._lock:
+            if len(self.plans) > 1:
+                prefix = self._evidence_file_prefix(plan.get("task") or "")
         for label, item in by_label.items():
-            path = os.path.join(label_dir, "%s_%s.jpg" % (_safe_label(label), stamp))
+            path = os.path.join(label_dir, "%s%s_%s.jpg"
+                                % (prefix, _safe_label(label), stamp))
             try:
                 os.makedirs(FRAME_DIR, exist_ok=True)
                 with open(src, "wb") as f:
@@ -1342,20 +1538,28 @@ class DetectManager:
                     frame.get("w") or config.CAPTURE_WIDTH,
                     frame.get("h") or config.CAPTURE_HEIGHT,
                     path)
-                out[label] = path
+                out[self._evidence_key(plan, label)] = path
             except Exception as e:
                 print("[detect] 按类别证据图写失败 %s: %s" % (path, e), flush=True)
         return out
 
-    def _emit(self, cam, resp, ts):
-        """过滤 + 中文映射 -> SSE detect 事件；有检出才落盘。"""
+    def _emit(self, cam, slot, resp, ts):
+        """过滤 + 中文映射 -> SSE detect 事件（一个模型一条）；有检出才落盘。
+
+        多模型时**每个模型各发一条** `detect` 事件（各自带自己的 `task` / `labels` /
+        `counts`），客户端按 `task` 把检出归到对应的航点动作上。
+        """
+        task = slot.get("task") or self.cfg["task"]
         with self._lock:
-            info = self._task_info or {}
-            conf = float(self.cfg["conf"])
-            enabled = self.cfg["labels"]
+            info = slot.get("info") or {}
+            conf = float(slot.get("conf") if slot.get("conf") is not None
+                         else self.cfg["conf"])
+            enabled = slot.get("labels")
+            plan = self.plans.get(task) or {}
             # 按类别存的命中帧（`plan["evidence_paths"]`）：跟每帧一起下发，客户端按
             # 类别取图。命中那一刻往往还没落盘，下一帧的 detect 事件就能带上。
-            label_paths = dict((self.plan or {}).get("evidence_paths") or {})
+            # 多模型时 key 是 `<task>|<类别>`（同名类别在不同模型里含义不同）。
+            label_paths = dict(plan.get("evidence_paths") or {})
         lmap = {l["name"]: l for l in (info.get("labels") or [])}
         boxes = []
         for b in resp.get("boxes") or []:
@@ -1412,18 +1616,17 @@ class DetectManager:
             "cam_title": config.CAMERAS.get(cam, {}).get("title") or cam, "ts": ts,
             "frame_w": frame.get("w") or config.CAPTURE_WIDTH,
             "frame_h": frame.get("h") or config.CAPTURE_HEIGHT,
-            "task": resp.get("task") or self.cfg["task"],
+            # 哪个模型出的这一帧（多模型并行时客户端按它归到对应航点动作）
+            "task": resp.get("task") or task,
             "infer_ms": resp.get("infer_ms"),
             "boxes": boxes,
             # {模型原始类别名: 本帧数量}，平台可直接消费，无需自己再数框
             "counts": counts,
+            "multi_model": len(self.cfg.get("models") or []) > 1,
         }
         if label_paths:
             event["evidence_by_label"] = label_paths
         self._emit_sse(event)
-        # 版本 2：把框交给板端 OSD 烧进视频；osd 未启用/未就绪时它自己忽略，
-        # SSE 事件仍然发出（落盘、排错、以及浏览器回退叠加都还要用）。
-        osd.update(cam, boxes, event["frame_w"], event["frame_h"])
 
         now = time.time()
         with self._lock:
@@ -1437,6 +1640,17 @@ class DetectManager:
             st["hits"] += len(boxes)
             st["last_ms"] = event["infer_ms"] or 0
             st["ts"] = now
+            # 每个模型各自一份统计（`status.models[*]` 用）
+            tst = self._task_stats.setdefault(event["task"], {
+                "frames": 0, "hits": 0, "fps": 0.0, "last_ms": 0, "last": 0.0})
+            if tst["last"]:
+                inst = 1.0 / max(0.001, now - tst["last"])
+                tst["fps"] = (round(tst["fps"] * 0.7 + inst * 0.3, 1)
+                              if tst["fps"] else round(inst, 1))
+            tst["last"] = now
+            tst["frames"] += 1
+            tst["hits"] += len(boxes)
+            tst["last_ms"] = event["infer_ms"] or 0
 
         if boxes:
             rec = {"ts": ts, "cam": cam, "task": event["task"],
@@ -1453,12 +1667,17 @@ class DetectManager:
     # ---------- 对外：启停 / 配置 / 立即识别 ----------
     def start(self, task=None, labels=None, conf=None, cams=None, fps=None,
               plan_id=None, point_index=None, expect_count=None, check_type=None,
-              media_dir=None, save_frames=None, capture_enabled=None):
-        """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。"""
+              media_dir=None, save_frames=None, capture_enabled=None, models=None):
+        """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。
+
+        `models`（新）：`[{task, labels, conf, check_type, expect_count}]`，一个航点 /
+        航段配了几个「AI 识别」动作就传几个 —— 每个模型一个推理进程，**同一帧同时
+        识别**（见模块注释）。不传就按老的 `task` / `labels` / `conf` 单模型跑。
+        """
         with self._lifecycle:
             return self._start(task, labels, conf, cams, fps, plan_id, point_index,
                                expect_count, check_type, media_dir, save_frames,
-                               capture_enabled)
+                               capture_enabled, models)
 
     def _needs_cleanup(self):
         """开识别前先收一遍上一轮的残留（死进程）？
@@ -1469,13 +1688,99 @@ class DetectManager:
         就能把它们收干净（`stop()` 本身幂等）。
         """
         with self._lock:
-            if self._proc is not None:
+            if self._procs:
                 return True     # 活着的会话已在外面拦下，这里都是死人/坏会话
             return self.state in ("starting", "running", "error")
 
+    def _model_specs(self):
+        """当前要同时识别的模型列表（老字段 → 单元素，保持原语义）。"""
+        with self._lock:
+            models = list(self.cfg.get("models") or [])
+            if models:
+                return [dict(m) for m in models]
+            return [{
+                "task": self.cfg["task"],
+                "labels": self.cfg["labels"],
+                "conf": self.cfg["conf"],
+            }]
+
+    def _norm_models(self, models, task, labels, conf, expect_count=None,
+                     check_type=None):
+        """把请求里的 `models` 归一化并校验（每个模型必须能加载）。
+
+        规则：
+        - 不传 / 空 → 用 `task` + `labels` + `conf` 组成单模型（历史行为）；
+        - 每项必须有 `task`，可带自己的 `labels` / `conf` / `check_type` /
+          `expect_count`（航点动作是**按模型**配的，不能互相串）；
+        - 去重（同一个模型只起一个进程）、上限 `DETECT_MAX_MODELS`；
+        - 任一模型找不到 / 契约不通过就整体失败（半套模型比没有更坑：用户以为两个
+          都在识别）。
+        """
+        raw = [m for m in (models or []) if isinstance(m, dict)]
+        if not raw:
+            raw = [{"task": task, "labels": labels, "conf": conf}]
+        out = []
+        seen = set()
+        for item in raw:
+            name = str(item.get("task") or "").strip()
+            if not name or name in seen:
+                continue
+            seen.add(name)
+            info = _find_task(name)
+            if not info:
+                return None, "未找到场景 %s（检查 rknn/models/ 目录）" % name
+            if not info["ok"]:
+                return None, "场景 %s 未通过校验: %s" % (name, "；".join(info["issues"]))
+            item_labels = item.get("labels", labels)
+            item_conf = item.get("conf", conf)
+            expect = _as_int(_spec_value(item, "expect_count", "expectCount", expect_count))
+            if expect is not None:
+                expect = max(1, min(999, expect))
+            mode = _norm_check_type(
+                _spec_value(item, "check_type", "checkType", check_type), expect)
+            if mode != CHECK_COUNT:
+                expect = None      # 存在性任务不判数量
+            out.append({
+                "task": name,
+                "labels": list(item_labels) if item_labels else None,
+                "conf": float(item_conf if item_conf is not None
+                              else (info.get("conf") or config.DETECT_CONF)),
+                "check_type": mode,
+                "expect_count": expect,
+                "info": info,
+            })
+            if len(out) >= max(1, int(config.DETECT_MAX_MODELS)):
+                print("[detect] 同时识别最多 %d 个模型（DETECT_MAX_MODELS），多出来的动作被忽略：%s"
+                      % (config.DETECT_MAX_MODELS, name), flush=True)
+                break
+        if not out:
+            return None, "没有可用的识别模型"
+        return out, ""
+
+    def _spawn_detector(self, spec):
+        """起一个 `--serve` 推理进程并等 READY（一个模型一个进程）。"""
+        cmd = [BIN, "--serve", "--task", spec["task"], "--models-root", MODELS_DIR]
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=self._log_fh, text=True, bufsize=1,
+                                cwd=os.path.dirname(BIN) or None)
+        slot = {"task": spec["task"], "proc": proc, "q": queue.Queue(),
+                "reader": None, "model": {}, "warnings": [], "info": spec["info"],
+                "labels": spec["labels"], "conf": spec["conf"],
+                "check_type": spec.get("check_type"),
+                "expect_count": spec.get("expect_count")}
+        slot["reader"] = threading.Thread(target=self._reader_loop, args=(slot,),
+                                          name="detect-serve-%s" % spec["task"],
+                                          daemon=True)
+        slot["reader"].start()
+        try:
+            ready = slot["q"].get(timeout=30)
+        except queue.Empty:
+            ready = {"ok": False, "error": "模型加载超时（30s）"}
+        return slot, ready
+
     def _start(self, task=None, labels=None, conf=None, cams=None, fps=None,
                plan_id=None, point_index=None, expect_count=None, check_type=None,
-               media_dir=None, save_frames=None, capture_enabled=None):
+               media_dir=None, save_frames=None, capture_enabled=None, models=None):
         with self._lock:
             # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
             # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
@@ -1501,84 +1806,81 @@ class DetectManager:
             self.state = "stopped"
             return {"ok": False, "error": self.error}
 
-        task = task or self.cfg["task"] or ""
-        info = _find_task(task)
-        if not info:
-            self._fail("未找到场景 %s（检查 rknn/models/ 目录）" % task)
-            self.state = "stopped"
-            return {"ok": False, "error": self.error}
-        if not info["ok"]:
-            self._fail("场景 %s 未通过校验: %s" % (task, "；".join(info["issues"])))
+        specs, err = self._norm_models(models, task, labels, conf,
+                                       expect_count=expect_count,
+                                       check_type=check_type)
+        if specs is None:
+            self._fail(err)
             self.state = "stopped"
             return {"ok": False, "error": self.error}
 
+        os.makedirs(FRAME_DIR, exist_ok=True)
+        try:
+            self._log_fh = open(SERVE_LOG, "ab", buffering=0)
+        except Exception as e:
+            self._fail("打开推理日志失败: %s" % e)
+            self.state = "stopped"
+            return {"ok": False, "error": self.error}
+
+        spawned = []
+        try:
+            for spec in specs:
+                slot, ready = self._spawn_detector(spec)
+                if not ready.get("ok"):
+                    raise RuntimeError("场景 %s 模型加载失败: %s"
+                                       % (spec["task"], ready.get("error")))
+                model = ready.get("model") or {}
+                ok, err, warns = self._check_contract(model, spec["info"])
+                if not ok:
+                    raise RuntimeError(err)
+                slot["model"] = model
+                slot["warnings"] = warns
+                spawned.append(slot)
+        except Exception as e:
+            for slot in spawned:
+                self._close_slot(slot)
+            if spawned:
+                # 起了一半：把刚起的也收掉（`_close_slot` 只 QUIT，不碰抓帧/画框）
+                pass
+            self._cleanup_procs()
+            self._fail(str(e))
+            self.state = "stopped"
+            return {"ok": False, "error": self.error}
+
+        primary = spawned[0]
         with self._lock:
+            self._procs = spawned
+            self._pool = (ThreadPoolExecutor(max_workers=len(spawned))
+                          if len(spawned) > 1 else None)
             self.cfg.update({
-                "task": task,
-                "labels": list(labels) if labels else None,
-                "conf": float(conf if conf is not None else (info.get("conf") or config.DETECT_CONF)),
+                "task": primary["task"],
+                "labels": primary["labels"],
+                "conf": primary["conf"],
                 # 单路约束：传多个也只取第一个；默认 dogcam（机器狗前置 RTSP）
                 "cams": self._norm_cams(cams if cams else self.cfg["cams"]),
                 "fps": max(1, min(config.DETECT_FPS_MAX, int(fps or self.cfg["fps"]))),
+                "models": [{"task": s["task"], "labels": s["labels"], "conf": s["conf"]}
+                           for s in spawned],
             })
-            self._task_info = info
+            self._task_infos = {s["task"]: s["info"] for s in spawned}
+            self.model = dict(primary["model"])
+            self.warnings = list(primary["warnings"])
+            self._task_info = primary["info"]
             self.stats = {}
-
-        os.makedirs(FRAME_DIR, exist_ok=True)
-        cmd = [BIN, "--serve", "--task", task, "--models-root", MODELS_DIR]
-        try:
-            self._log_fh = open(SERVE_LOG, "ab", buffering=0)
-            proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                    stderr=self._log_fh, text=True, bufsize=1,
-                                    cwd=os.path.dirname(BIN) or None)
-        except Exception as e:
-            self._fail("启动推理服务失败: %s" % e)
-            self.state = "stopped"
-            return {"ok": False, "error": self.error}
-
-        with self._lock:
-            self._proc = proc
+            self._task_stats = {}
             self._stop_evt = threading.Event()
-        # 清掉上一轮 stop 时读取线程可能残留的「服务已退出」消息，
-        # 否则下面的 READY 等待会误读旧消息。
-        while True:
-            try:
-                self._resp_q.get_nowait()
-            except queue.Empty:
-                break
-        self._reader = threading.Thread(target=self._reader_loop, args=(proc,),
-                                        name="detect-serve-reader", daemon=True)
-        self._reader.start()
-
-        # READY 由进程主动输出，直接等它（此时还没有其它请求占用响应队列）
-        try:
-            ready = self._resp_q.get(timeout=30)
-        except queue.Empty:
-            ready = {"ok": False, "error": "模型加载超时（30s）"}
-        if not ready.get("ok"):
-            self._cleanup_proc()
-            self._fail("模型加载失败: %s" % ready.get("error"))
-            self.state = "stopped"
-            return {"ok": False, "error": self.error}
-
-        model = ready.get("model") or {}
-        ok, err, warns = self._check_contract(model, info)
-        if not ok:
-            self._cleanup_proc()
-            self._fail(err)
-            self.state = "stopped"
-            return {"ok": False, "error": err}
-
-        with self._lock:
-            self.model = model
-            self.warnings = warns
             self.state = "running"
 
         # 航点任务：登记计划（计划 id / 航点下标 / 任务类型 / 检查目标数量）。
-        # 命中即按计划目录存证并核对数量；传空即清掉旧计划（普通「开始识别」与计划模式互斥）。
+        # 一个航点配了几个模型就各有一份计划（各自的检查数量与未检出结论）。
         self._plan_set(plan_id, point_index, expect_count, check_type,
                        media_dir=media_dir, save_frames=save_frames,
-                       capture_enabled=capture_enabled)
+                       capture_enabled=capture_enabled,
+                       models=[{"task": s["task"], "labels": s["labels"],
+                                "conf": s["conf"],
+                                "check_type": s.get("check_type"),
+                                "expect_count": s.get("expect_count")}
+                               for s in spawned])
 
         self._start_grabbers()
         # 版本 2：板端本地画框。失败只记日志，不中断识别 —— 前端看到
@@ -1592,7 +1894,9 @@ class DetectManager:
         self._sched = threading.Thread(target=self._sched_loop,
                                        name="detect-sched", daemon=True)
         self._sched.start()
-        self._emit_sse({"type": "detect_state", "running": True, "task": task,
+        self._emit_sse({"type": "detect_state", "running": True,
+                        "task": primary["task"],
+                        "tasks": [s["task"] for s in spawned],
                         "cam": self.cfg["cams"][0], "osd": osd.status()})
         return {"ok": True, "status": self.status()}
 
@@ -1701,34 +2005,50 @@ class DetectManager:
         return {"count": len(out), "jobs": out}
 
     def _proc_alive(self):
-        """推理进程还活着吗（`status.running` 与 `start()` 的判据必须一致）。"""
+        """推理进程都活着吗（`status.running` 与 `start()` 的判据必须一致）。"""
         with self._lock:
-            proc = self._proc
-            return proc is not None and proc.poll() is None
+            slots = list(self._procs)
+        return bool(slots) and all(self._slot_alive(s) for s in slots)
 
-    def _cleanup_proc(self):
-        proc = self._proc
-        if proc:
+    @staticmethod
+    def _close_slot(slot):
+        """让一个推理进程退出（QUIT → 3s 不走走 kill）。只碰进程，不碰抓帧/画框。"""
+        proc = slot.get("proc")
+        if not proc:
+            return
+        try:
+            proc.stdin.write("QUIT\n")
+            proc.stdin.flush()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
             try:
-                proc.stdin.write("QUIT\n")
-                proc.stdin.flush()
+                proc.kill()
             except Exception:
                 pass
+        slot["proc"] = None
+
+    def _cleanup_procs(self):
+        with self._lock:
+            slots = list(self._procs)
+            self._procs = []
+            pool = self._pool
+            self._pool = None
+        for slot in slots:
+            self._close_slot(slot)
+        if pool is not None:
             try:
-                proc.wait(timeout=3)
+                pool.shutdown(wait=False)
             except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
+                pass
         if self._log_fh:
             try:
                 self._log_fh.close()
             except Exception:
                 pass
             self._log_fh = None
-        with self._lock:
-            self._proc = None
 
     def stop(self):
         """停识别（对外入口）：与 [`start`] 互斥，见 `_lifecycle`。"""
@@ -1744,6 +2064,7 @@ class DetectManager:
             self.state = "stopped"
             self.error = ""
             self.plan = None
+            self.plans = {}
         self._stop_evt.set()
         self._stop_grabbers()
         # 关掉板端画框编码器，preview 流随之消失，前端把卡片切回干净流
@@ -1755,10 +2076,13 @@ class DetectManager:
         if (self._sched and self._sched.is_alive()
                 and self._sched is not threading.current_thread()):
             self._sched.join(timeout=2)
-        self._cleanup_proc()
+        self._cleanup_procs()
         with self._lock:
             self.model = {}
             self._task_info = None
+            self._task_infos = {}
+            self._task_stats = {}
+            self.cfg["models"] = []
         # 发一条全局清空事件，前端立即擦掉所有残留框并切回干净流
         self._emit_sse({"type": "detect_clear", "osd": osd.status()})
         if was != "stopped":
@@ -1767,17 +2091,21 @@ class DetectManager:
 
     def configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
-                  media_dir=None, save_frames=None, capture_enabled=None):
+                  media_dir=None, save_frames=None, capture_enabled=None, models=None):
         """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
         with self._lifecycle:
             return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
                                    expect_count, check_type, media_dir, save_frames,
-                                   capture_enabled)
+                                   capture_enabled, models)
 
     def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                    plan_id=None, point_index=None, expect_count=None, check_type=None,
-                   media_dir=None, save_frames=None, capture_enabled=None):
+                   media_dir=None, save_frames=None, capture_enabled=None, models=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
+
+        `models`（新）：一个航点配了几个「AI 识别」模型。集合变了就**重启识别**
+        （多进程没法靠 `SWITCH` 增量加），集合没变就只更新各模型的类别 / 阈值 / 计划
+        —— 客户端每个航点开窗都会带一份完整模型列表，这是常态路径。
 
         `plan_id` 不为 None 时顺便登记/清掉航点计划（空串 = 清），这样「操作员
         已经开着识别」时也能用 `/api/detect/config` 带上计划，不必重启识别。
@@ -1787,10 +2115,50 @@ class DetectManager:
         # 客户端也就不会改走 `/api/detect/start` 重起）。
         if self.state != "running" or not self._proc_alive():
             return {"ok": False, "error": "识别未运行，请先点「开始识别」"}
+        if models is not None:
+            want, err = self._norm_models(models, task, labels, conf,
+                                          expect_count=expect_count,
+                                          check_type=check_type)
+            if want is None:
+                return {"ok": False, "error": err}
+            with self._lock:
+                current = [s["task"] for s in self._procs]
+            if [w["task"] for w in want] != current:
+                # 模型集合变了（换航点 / 换模型）→ 重建推理进程。
+                # `_lifecycle` 是 RLock，这里可以直接调 stop/start。
+                self.stop()
+                return self._start(task, labels, conf, cams, fps, plan_id,
+                                   point_index, expect_count, check_type,
+                                   media_dir, save_frames, capture_enabled, models)
+            # 同一批模型：类别 / 阈值是 Python 侧过滤 + C++ 粗筛，零成本热更新
+            by_task = {w["task"]: w for w in want}
+            with self._lock:
+                for slot in self._procs:
+                    spec = by_task.get(slot["task"])
+                    if not spec:
+                        continue
+                    slot["labels"] = spec["labels"]
+                    slot["conf"] = spec["conf"]
+            for spec in want:
+                with self._lock:
+                    slot = next((s for s in self._procs
+                                 if s["task"] == spec["task"]), None)
+                if slot is not None:
+                    self._request_on(slot, "CONF %s" % spec["conf"])
+            with self._lock:
+                self.cfg["labels"] = want[0]["labels"]
+                self.cfg["conf"] = want[0]["conf"]
+                self.cfg["models"] = [{"task": w["task"], "labels": w["labels"],
+                                       "conf": w["conf"]} for w in want]
         if plan_id is not None:
             self._plan_set(plan_id, point_index, expect_count, check_type,
                            media_dir=media_dir, save_frames=save_frames,
-                           capture_enabled=capture_enabled)
+                           capture_enabled=capture_enabled,
+                           models=([{"task": w["task"], "labels": w["labels"],
+                                     "conf": w["conf"],
+                                     "check_type": w.get("check_type"),
+                                     "expect_count": w.get("expect_count")}
+                                    for w in want] if models is not None else None))
         with self._lock:
             old = dict(self.cfg)
         switched = False
@@ -1869,12 +2237,16 @@ class DetectManager:
         if not info["ok"]:
             return {"ok": False, "error": "场景 %s 未通过校验" % task}
 
-        if self.state == "running" and self._proc is not None:
-            self._seq += 1
-            resp = self._request("DETECT %d %s" % (self._seq, path), timeout=20)
+        with self._lock:
+            slot = self._procs[0] if self._procs else None
+        if self.state == "running" and slot is not None:
+            with self._seq_lock:
+                self._seq += 1
+                seq = self._seq
+            resp = self._request_on(slot, "DETECT %d %s" % (seq, path), timeout=20)
             if not resp.get("ok"):
                 return {"ok": False, "error": resp.get("error") or "推理失败"}
-            self._emit(cam, resp, time.time())
+            self._emit(cam, slot, resp, time.time())
             return {"ok": True, "boxes": len(resp.get("boxes") or []),
                     "infer_ms": resp.get("infer_ms")}
 
@@ -1895,6 +2267,7 @@ class DetectManager:
         if not resp.get("frame"):
             return {"ok": False, "error": "推理未返回有效结果（检查 serve.log）"}
 
+        # 一次性 CLI 只跑一个模型：用一个临时 slot 让 `_emit` 的过滤/映射走同一条路
         with self._lock:
             saved = dict(self.cfg)
             saved_info = self._task_info
@@ -1903,8 +2276,11 @@ class DetectManager:
                 self.cfg["conf"] = float(conf)
             self.cfg["labels"] = list(labels) if labels else None
             self._task_info = info
+            temp_slot = {"task": task, "info": info,
+                         "labels": list(labels) if labels else None,
+                         "conf": float(conf if conf is not None else self.cfg["conf"])}
         try:
-            self._emit(cam, resp, time.time())
+            self._emit(cam, temp_slot, resp, time.time())
         finally:
             with self._lock:
                 self.cfg = saved
@@ -1914,7 +2290,19 @@ class DetectManager:
 
     def status(self):
         with self._lock:
-            proc_alive = self._proc is not None and self._proc.poll() is None
+            slots = list(self._procs)
+            proc_alive = bool(slots) and all(
+                s.get("proc") is not None and s["proc"].poll() is None for s in slots)
+            models = [{
+                "task": s["task"],
+                "labels": s.get("labels"),
+                "conf": s.get("conf"),
+                "model": dict(s.get("model") or {}),
+                "warnings": list(s.get("warnings") or []),
+                "alive": s.get("proc") is not None and s["proc"].poll() is None,
+                "stats": dict(self._task_stats.get(s["task"]) or {}),
+                "plan": self._plan_summary(self.plans.get(s["task"])),
+            } for s in slots]
             grab = {c: {"has_frame": bool(s.get("frame")),
                         "error": s.get("error") or ""}
                     for c, s in self._grabbers.items()}
@@ -1923,6 +2311,10 @@ class DetectManager:
                 "state": self.state,
                 # 进程真实存活：排查「running=false 但 /start 说已在运行」时看它
                 "proc_alive": proc_alive,
+                # 同时识别的模型（一个模型一个推理进程）；空 = 没在跑
+                "models": models,
+                "multi_model": True,
+                "multi_model_max": max(1, int(config.DETECT_MAX_MODELS)),
                 "task": self.cfg["task"],
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],
@@ -1983,17 +2375,26 @@ class DetectManager:
                         self.job["id"]),
                 } if self.job else None),
                 # 版本 4：航点计划快照（plan=None 表示当前不是计划模式）
-                "plan": ({
-                    "plan_id": self.plan["id"],
-                    "point_index": self.plan.get("point_index"),
-                    "check_type": self.plan.get("check_type"),
-                    "expect_count": self.plan.get("expect_count"),
-                    "done": bool(self.plan.get("done")),
-                    "sampling": bool(self.plan.get("sampling")),
-                    "elapsed_s": round(time.monotonic() - self.plan["t_start"], 2),
-                    "dir": evidence.plan_dir(self.plan["id"], self.plan.get("point_index")),
-                } if self.plan else None),
+                "plan": self._plan_summary(self.plan),
+                # 多模型：每个模型一份计划（各自的检查数量 / 未检出结论）
+                "plans": [self._plan_summary(p) for p in self.plans.values()],
             }
+
+    @staticmethod
+    def _plan_summary(plan):
+        if not plan:
+            return None
+        return {
+            "plan_id": plan["id"],
+            "task": plan.get("task"),
+            "point_index": plan.get("point_index"),
+            "check_type": plan.get("check_type"),
+            "expect_count": plan.get("expect_count"),
+            "done": bool(plan.get("done")),
+            "sampling": bool(plan.get("sampling")),
+            "elapsed_s": round(time.monotonic() - plan["t_start"], 2),
+            "dir": evidence.plan_dir(plan["id"], plan.get("point_index")),
+        }
 
 
 manager = DetectManager()

@@ -320,6 +320,93 @@ def main():
     check("换计划：旧计划被收尾",
           any(e.get("type") == "plan_hit" and e.get("point_index") == 4 for e in events))
 
+    # ---- 多模型（一个航点配两个「AI 识别」）：各一份计划、各一条结论 ----
+    #
+    # 现场（2026-12-10 RT-036）：一个航点先配「垃圾桶数量核对」，后来又加了
+    # 「垃圾溢出」—— 板端每个模型一个进程同时识别，结论必须**分开**：
+    # 各自的 check_type / expect_count、各自的证据图（同名类别不能互相覆盖）。
+    manager.set_plan("SELFTEST-MULTI", 0, None, None, models=[
+        {"task": "model_a", "labels": ["extinguisher"], "conf": 0.3,
+         "check_type": "count", "expect_count": 3},
+        {"task": "model_b", "labels": ["overflow"], "conf": 0.3,
+         "check_type": "exist", "alert_when_missing": True},
+    ])
+    check("多模型：每个模型一份计划", set(manager.plans) == {"model_a", "model_b"},
+          str(sorted(manager.plans)))
+    check("多模型：各自的检查类型 / 数量",
+          manager.plans["model_a"]["check_type"] == "count"
+          and manager.plans["model_a"]["expect_count"] == 3
+          and manager.plans["model_b"]["check_type"] == "exist"
+          and manager.plans["model_b"]["expect_count"] is None,
+          str([(k, v["check_type"], v["expect_count"]) for k, v in manager.plans.items()]))
+
+    def run_task(task, boxes, counts):
+        for _ in range(max(1, config.DETECT_PLAN_COUNT_SAMPLE)):
+            manager._plan_frame("dogcam", RAW_JPEG, boxes, counts,
+                                {"w": 640, "h": 360}, task=task)
+
+    # model_a：2 个框（expect 3 → 数量不一致）；model_b：1 个框（存在性）
+    before = len(events)
+    run_task("model_a", [_box(0), _box(1)], {"extinguisher": 2})
+    run_task("model_b", [dict(_box(0), label="overflow", zh="溢出")], {"overflow": 1})
+    hits = [e for e in events[before:] if e.get("type") == "plan_hit"]
+    check("多模型：两个模型各一条 plan_hit（互不顶替）", len(hits) == 2,
+          str([(h.get("task"), h.get("found_count")) for h in hits]))
+    by_task = {h.get("task"): h for h in hits}
+    hit_a = by_task.get("model_a")
+    hit_b = by_task.get("model_b")
+    check("多模型：结论按模型分开",
+          hit_a is not None and hit_a.get("expect_count") == 3
+          and hit_a.get("found_count") == 2 and hit_a.get("count_alert") is True
+          and hit_b is not None and hit_b.get("check_type") == "exist"
+          and hit_b.get("count_ok") is None,
+          str([(k, v.get("expect_count"), v.get("found_count"), v.get("count_ok"))
+               for k, v in by_task.items()]))
+    if hit_a:
+        labels = hit_a.get("evidence_by_label") or {}
+        check("多模型：证据键带模型前缀（同名类别不串）",
+              set(labels) == {"model_a|extinguisher"}, str(sorted(labels)))
+        check("多模型：证据文件名带模型前缀",
+              all(os.path.basename(p).startswith("model_a__") for p in labels.values()),
+              str(list(labels.values())))
+        check("多模型：结果文件按模型分开",
+              bool(hit_a.get("result_json"))
+              and os.path.basename(hit_a["result_json"]) == "result.model_a.json",
+              str(hit_a.get("result_json")))
+
+    # 收尾：model_b 已经有结论；再建一个新计划，只让 model_a 命中 → model_b 未命中
+    manager.set_plan("SELFTEST-MULTI2", 1, None, None, models=[
+        {"task": "model_a", "labels": ["extinguisher"], "conf": 0.3,
+         "check_type": "count", "expect_count": 1},
+        {"task": "model_b", "labels": ["overflow"], "conf": 0.3,
+         "check_type": "count", "expect_count": 2},
+    ])
+    run_task("model_a", [_box(0)], {"extinguisher": 1})
+    before = len(events)
+    manager._plan_flush("窗口结束")
+    miss = [e for e in events[before:] if e.get("type") == "plan_miss"]
+    check("多模型：没命中的那个模型单独发 plan_miss",
+          len(miss) == 1 and miss[0].get("task") == "model_b", str(miss))
+    if miss:
+        check("多模型：plan_miss 用该模型自己的检查数量",
+              miss[0].get("expect_count") == 2 and miss[0].get("count_alert") is True,
+              str(miss[0]))
+    # 客户端实际发的是 camelCase（`checkType` / `expectCount`）：两种写法都要认，
+    # 否则每个模型都会退到整点的参数（第二个模型拿第一个的数量核对）
+    manager.set_plan("SELFTEST-MULTI3", 2, None, None, models=[
+        {"task": "model_a", "labels": ["extinguisher"], "conf": 0.3,
+         "checkType": "count", "expectCount": 2},
+        {"task": "model_b", "labels": ["overflow"], "conf": 0.3,
+         "checkType": "exist"},
+    ])
+    check("多模型：camelCase 字段也认（客户端发 checkType/expectCount）",
+          manager.plans["model_a"]["expect_count"] == 2
+          and manager.plans["model_a"]["check_type"] == "count"
+          and manager.plans["model_b"]["check_type"] == "exist"
+          and manager.plans["model_b"]["expect_count"] is None,
+          str([(k, v["check_type"], v["expect_count"]) for k, v in manager.plans.items()]))
+    manager.set_plan(None)
+
     listed = manager.list_jobs()["count"]
     check("list_jobs 递归列出计划结果", listed >= 4, str(listed))
 

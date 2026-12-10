@@ -134,7 +134,10 @@ async fn test_state_with_wecom(
         let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
         (notifier, rx)
     } else {
-        (robodog_ops_server::alert::notify::Notifier::disabled(), None)
+        (
+            robodog_ops_server::alert::notify::Notifier::disabled(),
+            None,
+        )
     };
     let state = AppState {
         db: pool,
@@ -495,6 +498,19 @@ async fn alert_contents(state: &AppState) -> Vec<String> {
         .fetch_all(&state.db)
         .await
         .expect("查告警失败")
+}
+
+/// 当前所有 AI 告警的去重键（`ai:...`）：多模型时靠它核对「哪个动作的结论」。
+async fn alert_keys(state: &AppState) -> Vec<String> {
+    sqlx::query_scalar::<_, Option<String>>(
+        "SELECT dedup_key FROM alerts WHERE content LIKE 'AI 识别%' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .expect("查告警失败")
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 async fn event_descriptions(state: &AppState) -> Vec<String> {
@@ -2896,4 +2912,203 @@ async fn replacing_a_leg_window_settles_its_count_conclusion() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     state.ai_patrol.stop("用例结束").await;
+}
+
+/// 在路线第 0 个航点上追加第二个「AI 识别」动作（场景 `fire`）。
+///
+/// 模拟现场：一个航点先配「垃圾桶数量核对」，后来又加了「垃圾溢出 / 火焰」——
+/// 板端单模型，客户端会按顺序各开一窗（`ai_point.actionIndex` = 0 / 1）。
+async fn add_second_ai_action(state: &AppState, task_code: &str) {
+    let route_data: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("查路线失败");
+    let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
+    let actions = data["points"][0]["actions"]
+        .as_array_mut()
+        .expect("航点要有 actions");
+    actions.push(json!({
+        "type": "AI 识别",
+        "param": "model_1209_overflow · 火焰",
+        "scene": "fire",
+        "labels": ["flame"],
+        "trigger": "到达即执行",
+        "threshold": "置信度 ≥ 0.40",
+        "retry": 1,
+        "checkType": "exist",
+        "alertWhenMissing": true,
+    }));
+    sqlx::query(
+        "UPDATE routes SET route_data = ?1
+         WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
+    )
+    .bind(data.to_string())
+    .bind(task_code)
+    .execute(&state.db)
+    .await
+    .expect("更新路线失败");
+}
+
+/// 指定 `actionIndex` / `aiActions` 的开窗请求（一个航点多个 AI 动作时用）。
+fn ai_point_for_action(task_code: &str, action_index: i64, actions: i64, dwell: i64) -> Value {
+    json!({
+        "msgType": "ai_point",
+        "ts": "2026-12-10 09:35:00",
+        "payload": {
+            "taskCode": task_code,
+            "pointIndex": 0,
+            "pointName": "新航点 1",
+            "actionIndex": action_index,
+            "aiActions": actions,
+            "dwell": dwell,
+            "hint": "灭火器 · 灭火器",
+            "scene": "firextinguisher",
+            "labels": ["extinguisher"],
+            "threshold": "置信度 ≥ 0.35",
+            "tasks": serde_json::from_str::<Value>(TASKS).unwrap(),
+            "agentRunning": false,
+            "agentCam": "dogcam"
+        }
+    })
+}
+
+/// 一个航点配两个「AI 识别」动作：平台把**两个模型放进同一个窗口**（板端一个模型
+/// 一个推理进程，同一帧同时识别），各动作自己的 scene / labels / checkType /
+/// expectCount / alertWhenMissing 各归各的；窗口结束时逐个动作结算。
+///
+/// 现场事故（2026-12-10 `TK-1209-36` RT-036）：航点上配了「垃圾桶数量」+「垃圾溢出」，
+/// 只有第一个跑了 —— 客户端与平台两边都只取第一个 AI 动作。
+#[tokio::test]
+async fn several_ai_actions_at_one_point_share_one_window() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("count"),
+        Some(1),
+    )
+    .await;
+    add_second_ai_action(&state, &task_code).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    // 到点开窗：一个窗口、两个模型（不再一个动作一窗）
+    ws.send(Message::Text(
+        ai_point_for_action(&task_code, 0, 2, 10).to_string(),
+    ))
+    .await
+    .expect("发送 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    let start = &start["payload"];
+    let models = start["models"].as_array().expect("ai_start 必须带 models");
+    assert_eq!(
+        models.len(),
+        2,
+        "一个航点两个动作 = 两个模型同时识别: {start}"
+    );
+    assert_eq!(models[0]["actionIndex"], 0);
+    assert_eq!(models[0]["task"], "firextinguisher");
+    assert_eq!(models[0]["checkType"], "count");
+    assert_eq!(models[0]["expectCount"], 1);
+    assert_eq!(models[1]["actionIndex"], 1, "{start}");
+    assert_eq!(models[1]["task"], "fire");
+    assert_eq!(models[1]["labels"], json!(["flame"]));
+    assert_eq!(models[1]["checkType"], "exist");
+    assert_eq!(models[1]["alertWhenMissing"], true);
+    // 老字段 = 主动作（老客户端只认它们）
+    assert_eq!(start["task"], "firextinguisher");
+    assert_eq!(start["checkType"], "count");
+    // 同时识别：窗口还是「停留 + 8s」，不再按动作数翻倍
+    assert_eq!(
+        start["secs"], 18,
+        "一个窗口同时跑两个模型，时长 = dwell 10 + 8: {start}"
+    );
+    let window_id = start["windowId"].as_str().expect("windowId").to_string();
+    let status = state.ai_patrol.status().await;
+    assert_eq!(status["actions"], 2, "{status}");
+    assert_eq!(
+        status["models"].as_array().map(|items| items.len()),
+        Some(2),
+        "状态里要能看到两个模型: {status}"
+    );
+
+    // 只有第二个模型检出（`actionIndex=1`）：不能算到第一个动作头上
+    let mut hit = detect(&window_id, "flame", 0.92);
+    hit["payload"]["actionIndex"] = json!(1);
+    hit["payload"]["task"] = json!("fire");
+    ws.send(Message::Text(hit.to_string()))
+        .await
+        .expect("发送检出失败");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let contents = alert_contents(&state).await;
+    assert_eq!(contents.len(), 1, "只有一条检出告警: {contents:?}");
+    assert!(
+        contents[0].contains("flame"),
+        "检出要归到第二个动作: {contents:?}"
+    );
+
+    // 窗口结束：第一个动作（count 1）没检出 → 数量不一致；第二个动作检出过 flame，
+    // **不该**再报「未检出」（去重键带动作序号，各算各的）。
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-12-10 09:35:26",
+            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 1, "expired": true }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let keys = alert_keys(&state).await;
+    assert!(
+        keys.iter().any(|key| key.ends_with(":count")),
+        "第一个动作（数量任务）没检出要报数量不一致: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|key| key.ends_with(":missing")),
+        "第二个动作检出过 flame，不该报未检出: {keys:?}"
+    );
+
+    // 第二个窗口：两个动作都没检出 → 各自结算，第二个动作的「未检出」用自己的键
+    ws.send(Message::Text(
+        ai_point_for_action(&task_code, 0, 2, 10).to_string(),
+    ))
+    .await
+    .expect("发送 ai_point 失败");
+    let start = next_msg(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-12-10 09:36:00",
+            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 0, "expired": true }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    let mut missing_key = None;
+    for _ in 0..40 {
+        missing_key = sqlx::query_scalar::<_, String>(
+            "SELECT dedup_key FROM alerts WHERE dedup_key LIKE '%:missing' ORDER BY id DESC LIMIT 1",
+        )
+        .fetch_optional(&state.db)
+        .await
+        .expect("查告警失败");
+        if missing_key.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let dedup_key = missing_key.expect("两个动作都没检出：第二个动作要报「未检出」");
+    assert!(
+        dedup_key.ends_with(":a2:missing"),
+        "第二个动作的未检出要有自己的去重键（否则被第一个动作顶掉）: {dedup_key}"
+    );
 }

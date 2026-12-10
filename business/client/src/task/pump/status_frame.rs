@@ -2,7 +2,7 @@
 //! （[`handle_status_frame`]）。
 
 use crate::actions::ai_patrol::AiPatrol;
-use crate::actions::ai_patrol::ai_point_at;
+use crate::actions::ai_patrol::ai_points_at;
 use crate::actions::ai_patrol::is_arrival_stage;
 use crate::actions::ai_patrol::is_point_stage;
 use crate::actions::lights::PointLights;
@@ -229,9 +229,12 @@ pub(crate) async fn handle_status_frame(
     // 5009 里这时只是本段任务的 `navigation.succeeded/failed`，不能当业务终态处理——
     // 否则会提前关 AI 窗口 / 收灯 / 停录像回传，平台也会把任务翻成「已完成」。
     let segment_end = nav_mode && task.is_terminal() && !nav_final_segment;
+    // 板端能不能同时识别多个模型（runner 的 `hold_at_point` 据此决定停留时长）
+    let ai_parallel = ai.is_parallel().await;
     {
         let mut guard = active.lock().await;
         if let Some(a) = guard.as_mut() {
+            a.ai_parallel = ai_parallel;
             // 导航模式的本体任务号由 runner 按段写（`mark_active_nav` / `bind_active_nav_task`），
             // pump 不去改：段与段之间旧任务的终态帧还在 `recent_terminal_tasks` 里，
             // 拿它覆盖会把 5009 的跟随绑回上一段。
@@ -443,13 +446,18 @@ pub(crate) async fn handle_status_frame(
                 // （现场实测恒定 2~3s）。所以到点只让板端**预热**（模型 + 抓帧 +
                 // 画框与转身重叠），`mark_settled`（下面的 `waiting` 帧）之后才开始
                 // 计数/上报 —— 转身帧既无信息量又易误检（见 `AiPatrol::run_window`）。
-                match ai_point_at(&current.ai_points, index) {
-                    Some(point) => {
-                        ai.point_arrived(out_tx, &current.task_code.clone(), point)
-                            .await
-                    }
+                // 一个航点配了几个「AI 识别」就全部交给 `AiPatrol`：它按路线里的顺序
+                // 逐个开窗（板端单模型，一窗跑完再开下一窗，见 `AiPatrol::advance`）。
+                let points: Vec<_> = ai_points_at(&current.ai_points, index)
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if points.is_empty() {
                     // 这个点没有 AI 动作：上一个点的窗口别继续跑（画面已经变了）
-                    None => ai.stop("到达无 AI 动作的航点").await,
+                    ai.stop("到达无 AI 动作的航点").await;
+                } else {
+                    ai.point_arrived(out_tx, &current.task_code.clone(), &points)
+                        .await;
                 }
                 if task.stage == "patrol.waiting" || task.stage == "navigation.goal_arrived" {
                     // 导航模式没有 `patrol.waiting`：`navigation.goal_arrived` 就表示
@@ -537,14 +545,21 @@ pub(crate) async fn handle_status_frame(
             let leg_start = if pending {
                 None
             } else {
-                active.lock().await.as_ref().and_then(|task| {
-                    leg_from
-                        .and_then(|index| task.ai_leg_at(index))
-                        .map(|leg| (task.task_code.clone(), leg.clone()))
+                let guard = active.lock().await;
+                guard.as_ref().and_then(|task| {
+                    leg_from.and_then(|index| {
+                        let legs: Vec<_> = task
+                            .ai_legs
+                            .iter()
+                            .filter(|leg| leg.index == index)
+                            .cloned()
+                            .collect();
+                        (!legs.is_empty()).then(|| (task.task_code.clone(), legs))
+                    })
                 })
             };
-            if let Some((task_code, leg)) = leg_start {
-                ai.leg_started(out_tx, &task_code, &leg).await;
+            if let Some((task_code, legs)) = leg_start {
+                ai.leg_started(out_tx, &task_code, &legs).await;
             }
         }
     }

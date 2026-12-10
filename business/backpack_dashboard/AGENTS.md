@@ -178,6 +178,34 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 回归：`python3 backend/tools/detect_lifecycle_selftest.py`（第 1 项就是上面那个交错；
 拿旧代码跑会直接复刻现场：`state=running` + `running=false` + `start` 回「已在运行」）。
 
+## 同时识别多个模型（`detect.py` 的 `models`，2026-12-10 起）
+
+一个航点可以配多个「AI 识别」动作：板端**一个模型一个推理进程**（`self._procs` 列表），
+同一帧喂给所有进程（`_detect_all`，线程池并发，墙钟 ≈ max 而不是 sum）。实测（`.236`）：
+单次 113ms、两进程并行 183ms、每进程 RSS 90MB。
+
+四条不能松（详见 `business/docs/ai-parallel.md`）：
+
+1. **一个模型一个进程 + 独立响应队列**：`_reader_loop(slot)` / `_request_on(slot, …)`；
+   任何一个进程自己退了（`_mark_serve_gone`）就把整轮识别判失败（那个模型后面一帧都
+   不会出结果），按进程收口、认准还是这一批进程才收。`stop()` / `_cleanup_procs` 要收全部。
+2. **`configure(models=…)` 模型集合没变就不重启**：客户端每个航点开窗都会发一次
+   `config`；集合变了才 `stop()` + `start()`（多进程没法靠 `SWITCH` 增量加）。
+3. **每个模型一份计划**（`self.plans = {task: plan}`，各自的 `check_type` /
+   `expect_count` / 采样 / 结论），`plan_hit` / `plan_miss` 各发一条（带 `task`）；
+   单模型时 `self.plan` 仍指向它（`status.plan` / 老调用方不变）。
+4. **同名类别必须分开**：多模型时 `evidence_by_label` 的键是 `<模型>|<类别>`、
+   证据图文件名 `<模型>__<类别>_<时间戳>.jpg`、媒体归档名也带模型前缀、
+   结论文件 `result.<模型>.json`（主模型另写一份 `result.json`，`/api/detect/jobs` 只认它）。
+   `trash_bin` 在好几个模型里都有，只按类别会串图。
+
+`status()` 回 `models[]`（每个模型的 labels/conf/stats/plan/alive）与
+`multi_model: true`（能力位，客户端据此决定「同时」还是「切片降级」）。
+
+回归：`python3 backend/tools/detect_lifecycle_selftest.py` 第 6 项（多模型启停 / 同批
+`config` 不重启 / 换组重建）、`plan_count_selftest.py` 的多模型段（各自的结论 / 证据键 /
+`result.<模型>.json`）。
+
 ## 录像（航点 / 航段「录像采集」）
 
 板端只负责「按客户端的指令起停 ffmpeg」和「落盘」，起停时机全在设备客户端

@@ -181,6 +181,15 @@ pub struct AiPointPayload {
     pub point_index: i64,
     #[serde(default)]
     pub point_name: Option<String>,
+    /// 这个节点上的第几个「AI 识别」动作（0 基，按路线 `actions[]` 顺序）。
+    ///
+    /// 板端单模型，一个航点配几个模型就按顺序各开一窗；老客户端不发这个字段 = 0
+    /// （只跑第一个，行为不变）。
+    #[serde(default)]
+    pub action_index: Option<i64>,
+    /// 这个节点一共配了几个「AI 识别」动作（老客户端不发时平台按路线数据自己数）
+    #[serde(default)]
+    pub ai_actions: Option<i64>,
     #[serde(default)]
     pub dwell: Option<i64>,
     /// 动作 `param`：历史数据的关键词提示
@@ -244,6 +253,12 @@ pub struct AiDetectPayload {
     pub window_id: String,
     #[serde(default)]
     pub task: String,
+    /// 这个检出属于窗口里第几个「AI 识别」动作（0 基，板端同时跑多个模型时用）。
+    ///
+    /// 一个航点配了几个模型，板端就同时识别几个（每个模型一个推理进程），
+    /// 客户端把每个模型的检出带着自己的 `actionIndex` 回传；老客户端不带 = 0。
+    #[serde(default)]
+    pub action_index: Option<i64>,
     pub label: String,
     pub conf: f64,
     /// 命中帧路径（板端本地绝对路径，仅作运维线索）。
@@ -293,6 +308,9 @@ pub struct AiEndPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AiAlertPayload {
     pub window_id: String,
+    /// 数量结论属于窗口里第几个动作（老客户端不带 = 0）
+    #[serde(default)]
+    pub action_index: Option<i64>,
     #[serde(default)]
     pub task_code: String,
     /// 计划 id（= 业务任务号），板端按它建存证目录
@@ -337,6 +355,9 @@ pub struct AiAlertPayload {
 #[serde(rename_all = "camelCase")]
 pub struct AiCountPayload {
     pub window_id: String,
+    /// 数量一致回执属于窗口里第几个动作（老客户端不带 = 0）
+    #[serde(default)]
+    pub action_index: Option<i64>,
     #[serde(default)]
     pub task_code: String,
     /// 计划 id（= 业务任务号），板端按它建存证目录
