@@ -39,6 +39,23 @@ pub(super) async fn run(
         "收到「重启算法服务」：在 {}@{} 执行 `{}`（force={force}），后台执行中",
         config.body_ssh_host, config.body_ssh_user, config.body_restart_cmd
     );
+    // 厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据：没开关 / 没密码时
+    // 不要去试 ssh（那条只会 45s 超时），直接回执说清剩下的手段。
+    if !config.body_restart_available() {
+        finish_command(
+            out_tx,
+            msg,
+            "重启算法服务",
+            Err(
+                "未启用「重启算法服务」：厂商不再提供 .1 的登录凭据（[body] restart_enabled / \
+                 ssh_password 为空）。残留任务可按 5009 上报的任务号自动清理（下发时门禁自动做），\
+                 清不掉只能人工在官方 App 里取消或现场重启本体"
+                    .to_string(),
+            ),
+        )
+        .await;
+        return;
+    }
     let job = crate::body::body_restart::RestartJob::from_config(config);
     let result_msg = msg.clone();
     let result_tx = out_tx.clone();

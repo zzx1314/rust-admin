@@ -79,7 +79,8 @@ pub(super) async fn flush_cancels(
         }
         warn!(
             "补发 5002 后 {}s 内本体仍未回到 idle：{} 条任务号保留登记，下一拍再补\
-             （长时间不释放需要重启算法服务 dog_task 或在官方 App 里取消那条任务）",
+             （厂商已不提供 .1 登录凭据：先按 5009 上报的任务号清理，\
+             仍不释放只能人工在官方 App 里取消或现场重启本体）",
             wait.as_secs(),
             sent_ids.len()
         );
@@ -115,6 +116,135 @@ pub async fn wait_body_idle(client: &ZhProClient, max_wait: Duration) -> bool {
             return true;
         }
     }
+}
+
+/// 「清理本体残留任务」阶梯里，每一步之后等它释放的时长。
+///
+/// 比 [`IDLE_WAIT`] 短一档：阶梯最多要走三四步，等满 15s × 4 会把下发路径拖成 60s+，
+/// 而一条能收掉的任务通常几百毫秒就回 idle 了。
+pub const CLEAR_STEP_WAIT: Duration = Duration::from_secs(8);
+
+/// 补 `5004` / `5006` 之后给本体状态机换拍的窗口
+const TASK_STATE_SETTLE: Duration = Duration::from_millis(600);
+
+/// 允许「按 5009 上报的任务号清残留任务」吗（`ROBODOG_CLEAR_FOREIGN_TASK`）。
+///
+/// 默认开：厂商 2026-12 起不再提供 `.1` 凭据后，这是残留任务**唯一**的自动清理通路
+/// （`restart dog_task` 那条已经用不了）。关掉 = 退回老口径「只补自己登记过的任务号，
+/// 其余只写进日志让人去官方 App 里取消」——排查时怀疑误伤人工任务就用它。
+pub fn clear_foreign_task_enabled() -> bool {
+    match std::env::var("ROBODOG_CLEAR_FOREIGN_TASK") {
+        Ok(raw) => !matches!(
+            raw.trim().to_ascii_lowercase().as_str(),
+            "0" | "off" | "false" | "no"
+        ),
+        Err(_) => true,
+    }
+}
+
+/// 单发一条 `5002`：`Ok(true)` = 本体还在（请求被受理），`Ok(false)` = 本体上已经没有这条任务
+async fn cancel_once(client: &ZhProClient, task_id: &str, tag: &str) -> Result<bool, String> {
+    match client
+        .call(T_TASK_CANCEL, json!({ "task_id": task_id }))
+        .await
+    {
+        Ok(_) => {
+            info!("{tag}：5002 取消本体任务 {task_id}");
+            Ok(true)
+        }
+        Err(e) if is_task_not_found(&e) => {
+            debug!("{tag}：本体上已没有任务 {task_id}（13896），视为已收尾");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// 按**本体 5009 上报的任务号**收掉一条残留任务（不是我们登记簿里的那种）。
+///
+/// 为什么需要它：厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据，
+/// 「`robot-launch restart dog_task`」那条兜底路现场已经**用不了**。而残留任务堵住
+/// 导航能力（`13897 capability busy` / `task_state=paused`）时，只剩协议这一条路：
+/// `5009` 的 `current_task.task_id` / `pending_task.task_id` 就是那条任务的号。
+///
+/// 阶梯（现场口径）：
+/// 1. `5002` 取消；
+/// 2. 还不走 → `5004` 让它显式进入 `paused` 再 `5002`（暂停态的任务对 `5002` 常常
+///    **只回回执不动手**，见 `TK-1208-34`）；
+/// 3. 还不走 → `5006` 恢复一下状态机再 `5002`。
+///
+/// 返回 `true` = 本体确认回到 idle。没成功就把任务号登记进孤儿簿
+/// （[`crate::body::orphan`]），60s 节拍继续补——那条任务一直挂着，下一次下发还是会被拒。
+///
+/// ⚠️ 调用方必须先确认「这条任务不是我们自己正在跑的那条」：本函数不判归属，
+/// 拿错号会把别人的任务（官方 App 正在跑的）取消掉。
+pub async fn clear_body_task(client: &ZhProClient, task_id: &str, wait: Duration) -> bool {
+    let task_id = task_id.trim();
+    if task_id.is_empty() {
+        return false;
+    }
+    // ① 直接取消
+    match cancel_once(client, task_id, "清理残留任务").await {
+        Ok(false) => return true,
+        Ok(true) => {
+            if wait_body_idle(client, wait).await {
+                return true;
+            }
+        }
+        Err(e) => {
+            warn!("清理残留任务 {task_id} 的 5002 没送到: {e}（登记，下一拍再补）");
+            crate::body::orphan::remember(task_id).await;
+            return false;
+        }
+    }
+
+    // ② 暂停态的任务常常对 5002 只回回执：先让它显式进入 paused，再取消一次
+    info!("清理残留任务 {task_id}：5002 后未回到 idle，补 5004 暂停再取消一次");
+    if let Err(e) = client
+        .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
+        .await
+    {
+        debug!("清理残留任务 {task_id} 时 5004 没被受理: {e}（继续按 5002 重试）");
+    }
+    tokio::time::sleep(TASK_STATE_SETTLE).await;
+    match cancel_once(client, task_id, "清理残留任务（5004 之后）").await {
+        Ok(false) => return true,
+        Ok(true) => {
+            if wait_body_idle(client, wait).await {
+                info!("残留任务 {task_id} 已按「暂停 → 取消」收掉，本体回到 idle");
+                return true;
+            }
+        }
+        Err(e) => debug!("清理残留任务 {task_id} 的第二条 5002 没送到: {e}"),
+    }
+
+    // ③ 还不动：用 5006 把状态机重新驱动一下，再取消
+    warn!("残留任务 {task_id} 取消两次都不走：补 5006 恢复再取消（最后一次）");
+    if let Err(e) = client
+        .call(T_TASK_RESUME, json!({ "task_id": task_id }))
+        .await
+    {
+        debug!("清理残留任务 {task_id} 时 5006 没被受理: {e}");
+    }
+    tokio::time::sleep(TASK_STATE_SETTLE).await;
+    match cancel_once(client, task_id, "清理残留任务（5006 之后）").await {
+        Ok(false) => return true,
+        Ok(true) => {
+            if wait_body_idle(client, wait).await {
+                info!("残留任务 {task_id} 已按「恢复 → 取消」收掉，本体回到 idle");
+                return true;
+            }
+        }
+        Err(e) => debug!("清理残留任务 {task_id} 的第三条 5002 没送到: {e}"),
+    }
+
+    crate::body::orphan::remember(task_id).await;
+    warn!(
+        "残留任务 {task_id} 走完「取消 / 暂停+取消 / 恢复+取消」仍未释放：任务号留在登记簿，\
+         60s 节拍继续补（厂商已不提供 .1 登录凭据，重启算法服务不能再当兜底；\
+         长时间不释放只能人工在官方 App 里取消或现场重启本体）"
+    );
+    false
 }
 
 /// 终态后确认本体真的把导航能力放掉。
@@ -154,8 +284,9 @@ pub async fn release_nav_capability(client: &ZhProClient, task_id: &str, task_st
     if !wait_body_idle(client, IDLE_WAIT).await {
         warn!(
             "终态任务 {task_id} 补 5002 后 {}s 内本体仍未回到 idle：下一条任务很可能被 \
-             13897 拒；需要在本体取消残留任务，或到运控机 .1 执行 \
-             robot-launch restart dog_task（不动 motion_control，腿不掉力）",
+             13897 拒；先按 5009 上报的任务号自动清理（`zhpro::route::clear_body_task`），\
+             仍不释放只能人工在官方 App 里取消或现场重启本体 \
+             （厂商已不提供 .1 登录凭据，`robot-launch restart dog_task` 不再是常规手段）",
             IDLE_WAIT.as_secs()
         );
     }

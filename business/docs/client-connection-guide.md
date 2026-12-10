@@ -424,6 +424,7 @@ cargo run -- --print-config      # 查看脱敏后的生效配置
 | `mapping.sync_interval_secs` | `ROBODOG_MAP_SYNC_INTERVAL` | `--map-sync-interval` / `--no-map-sync` | `600`（地图定时**增量**同步：只补平台没有的图；`0` = 关闭；`mapping.upload = false` 时强制关闭） |
 | `simulation.battery` / `position` / `firmware` | — | `--battery` / `--position` / `--firmware` | `86` / `0.0, 0.0` / `Hermes_M_v0.3.2` |
 | `body.ssh_host` | `ROBODOG_BODY_SSH_HOST` | — | `192.168.234.1`（运控机；平台「重启算法服务」用） |
+| `body.restart_enabled` | `ROBODOG_BODY_RESTART_ENABLED` | `true` | 「重启算法服务」总开关：厂商 2026-12 起不再提供 `.1` 凭据，这类现场置 `false`（残留任务改走 5009 任务号协议清理） |
 | `body.ssh_user` | `ROBODOG_BODY_SSH_USER` | — | `firefly` |
 | `body.ssh_password` | `ROBODOG_BODY_SSH_PASSWORD` | — | `firefly`（板端出厂默认，现场改过密码必须覆盖；`--print-config` 打码） |
 | `body.restart_cmd` | `ROBODOG_BODY_RESTART_CMD` | — | `robot-launch restart dog_task`（固定模板，不接受平台传参） |

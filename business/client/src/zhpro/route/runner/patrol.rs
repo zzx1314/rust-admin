@@ -176,6 +176,11 @@ impl RouteRunner {
                     "本体能力忙（13897），{}s 后重试 {busy_waits}/{BUSY_RETRIES}",
                     BUSY_BACKOFF.as_secs()
                 );
+                // 13897 = 本体上还有一条任务没结束。厂商 2026-12 起不再提供 `.1` 凭据，
+                // 「重启 dog_task」那条兜底没了：第一次重试就先按 5009 报的任务号清一次。
+                if busy_waits == 1 {
+                    self.clear_residual_body_task().await;
+                }
                 tokio::time::sleep(BUSY_BACKOFF).await;
                 // ⛔ 第一次 13897 **不许**补 `1302 cmd=62`。
                 //

@@ -1821,3 +1821,80 @@ async fn a_segment_control_that_took_is_not_switched_again() {
         "1204 已经生效时不该再切模式（会重置定位）：{log:?}"
     );
 }
+
+/// 暂停态的残留任务只能靠「暂停 → 取消 / 恢复 → 取消」收掉（按 5009 上报的任务号）。
+///
+/// 现场背景：厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据，
+/// `robot-launch restart dog_task` 那条兜底路用不了了；而暂停态的任务对 `5002`
+/// **只回回执、不动手**（2026-12-08 `TK-1208-34`：那条任务挂了 8 分钟，每次下发都被拒成
+/// 「本体正在执行上一轮任务」）。所以清理必须带阶梯，并且以「本体回到 idle」为准。
+#[tokio::test]
+async fn a_paused_residual_task_is_cleared_by_pause_then_cancel() {
+    let (host, events) = crate::body::mock_body::start_ignore_cancel_while_paused(
+        0,
+        Duration::from_secs(30),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+
+    let created = client
+        .call(
+            T_TASK_CREATE,
+            json!({ "kind": 2, "name": "残留任务", "params": { "goals": [ { "x": 1.0, "y": 0.0 } ] } }),
+        )
+        .await
+        .expect("建任务失败");
+    let task_id = created["task_id"]
+        .as_str()
+        .expect("5001 要回 task_id")
+        .to_string();
+    client
+        .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
+        .await
+        .expect("暂停失败");
+    // 5009 是 500ms 一拍：等两拍，让 `lifecycle=paused` 真的推出来
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    assert!(
+        super::cancel::clear_body_task(&client, &task_id, Duration::from_secs(2)).await,
+        "暂停态的任务应该能被「暂停 → 取消 / 恢复 → 取消」清掉"
+    );
+
+    let log = events.lock().await.clone();
+    assert!(
+        log.iter().filter(|event| event.starts_with("5002")).count() >= 2,
+        "暂停态的第一条 5002 会被吞掉，必须再发一次：{log:?}"
+    );
+    assert!(
+        log.iter().any(|event| event == "5004"),
+        "要补 5004 让它显式进入 paused：{log:?}"
+    );
+    assert!(
+        log.iter().any(|event| event == "5006"),
+        "还不走就要补 5006 把状态机重新驱动一下：{log:?}"
+    );
+}
+
+/// 本体上已经没有这条任务（`13896`）：直接算清完，不再走阶梯。
+#[tokio::test]
+async fn clearing_a_task_the_body_never_had_is_a_no_op() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+
+    assert!(
+        // 5009 是 500ms 一拍：等够一拍才看得到「本体已 idle」
+        super::cancel::clear_body_task(&client, "no-such-task", Duration::from_secs(2)).await,
+        "本体上没有这条任务 = 已经清完"
+    );
+    let log = events.lock().await.clone();
+    assert!(
+        !log.iter().any(|event| event == "5004" || event == "5006"),
+        "已经不在了就不该再走阶梯：{log:?}"
+    );
+}

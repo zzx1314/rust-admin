@@ -245,8 +245,8 @@ function desiredControlNotice(device: {
       message:
         `设备 ${device.deviceId} 上报 ctrl_source=3：可能是物理遥控器 / 第三方 App，` +
         "也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。" +
-        "摇杆与任务下发已暂停：请关闭遥控器电源；残留任务在官方 App 取消，或到运控机 .1 执行 " +
-        "robot-launch restart dog_task（不动 motion_control，腿不掉力）。" +
+        "摇杆与任务下发已暂停：请关闭遥控器电源；残留任务在官方 App 取消 " +
+        "（下一次下发也会按本体内上报的任务号自动清理），清不掉再联系厂商。" +
         "确认遥控器已断电可直接「强制接管」。点此查看设备。"
     };
   }

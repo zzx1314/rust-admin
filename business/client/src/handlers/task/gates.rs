@@ -162,12 +162,19 @@ impl Running {
     }
 }
 
-/// 本体上挂着一条**孤儿任务**：本地没有任何执行上下文，但它占着导航能力。
-/// 能确定是我们自己留下的就先发 `5002` 收尾，返回收尾后本体是否已空闲。
+/// 本体上挂着一条**残留任务**：本地没有任何执行上下文，但它占着导航能力。
 ///
-/// 只补发**登记簿里的那几条**（[`crate::body::orphan`]）：那些任务号是客户端自己起的，
-/// 取消它们绝不会误伤「有人正在 APP 上跑的任务」。所以这里**不拿 5009 里的任务号去发
-/// 5002**，只把它写进日志与拒单文案，让人一眼看出该去取消谁。
+/// 分两步，安全的那一步先做：
+///
+/// 1. **先补发登记簿里的那几条**（[`crate::body::orphan`]）：那些任务号是客户端自己起的，
+///    取消它们绝不会误伤「有人正在 APP 上跑的任务」；
+/// 2. 还不空闲才按 **5009 上报的任务号**清（[`crate::zhpro::route::clear_body_task`]）。
+///    这一步以前是**故意不做**的（怕误伤官方 App 正在跑的人工任务），现在必须做：
+///    厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据，
+///    `robot-launch restart dog_task` 那条兜底路现场已经用不了——不按号清，
+///    「点了开始执行没反应、一直报本体在忙」就再也没有自动通路了。
+///    防误伤靠**调用方的前置条件**（`orphan_busy`：本地没有 runner、没有 `active`、
+///    不在建图），加上开关 `ROBODOG_CLEAR_FOREIGN_TASK=0`。
 ///
 /// 为什么需要这一步：链路**没断**也会丢 5002（本体对暂停中的任务不回 `5003`），
 /// 那条任务就一直挂在那。以前只能等人工去点取消，而现场看到的是“点了开始执行没用、
@@ -179,14 +186,45 @@ async fn clear_orphan_body_task(
     busy_task: Option<&(String, String)>,
 ) -> bool {
     let pending = crate::body::orphan::len().await;
-    if pending == 0 {
+    if pending > 0 {
+        info!(
+            "任务 {task_code} 下发前发现本体上残留任务{}（登记簿 {pending} 条待补发 5002）：先补发取消再继续",
+            describe_busy_task(busy_task)
+        );
+        crate::zhpro::route::flush_pending_cancels(client, crate::zhpro::route::IDLE_WAIT).await;
+    }
+    let idle = {
+        let guard = state.lock().await;
+        guard.status_fresh() && guard.body_idle
+    };
+    if idle {
+        return true;
+    }
+    // ② 登记簿里的号补完还是忙：按 5009 报的任务号清
+    let Some((body_task_id, name)) = busy_task else {
+        return false;
+    };
+    if !crate::zhpro::route::clear_foreign_task_enabled() {
+        warn!(
+            "任务 {task_code} 下发前本体仍被残留任务 {body_task_id}（{name}）占着，\
+             但 `ROBODOG_CLEAR_FOREIGN_TASK` 关着：不下发 5002"
+        );
         return false;
     }
     info!(
-        "任务 {task_code} 下发前发现本体上残留任务{}（登记簿 {pending} 条待补发 5002）：先补发取消再继续",
-        describe_busy_task(busy_task)
+        "任务 {task_code} 下发前本体仍被残留任务 {body_task_id}（{name}）占着：\
+         按 5009 上报的任务号清理（5002 / 暂停→取消 / 恢复→取消）"
     );
-    crate::zhpro::route::flush_pending_cancels(client, crate::zhpro::route::IDLE_WAIT).await;
+    let cleared = crate::zhpro::route::clear_body_task(
+        client,
+        body_task_id,
+        crate::zhpro::route::CLEAR_STEP_WAIT,
+    )
+    .await;
+    if !cleared {
+        warn!("残留任务 {body_task_id}（{name}）清不掉：本次下发按「本体正在执行上一轮任务」拒绝");
+        return false;
+    }
     let guard = state.lock().await;
     guard.status_fresh() && guard.body_idle
 }

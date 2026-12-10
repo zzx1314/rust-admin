@@ -306,6 +306,47 @@ impl RouteRunner {
         }
     }
 
+    /// 本体上挂着一条**不是这一轮**的任务（`5009` 报的任务号）→ 按号清掉。
+    ///
+    /// 为什么需要它：厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据，
+    /// `13897 capability busy` 时已经**没有**「重启 `dog_task`」这条兜底了，只剩协议：
+    /// `5009` 的 `current_task.task_id` 就是那条残留任务的号，按号发
+    /// `5002` / `5004` / `5006`（见 [`crate::zhpro::route::clear_body_task`]）。
+    ///
+    /// 返回 `true` = 本体现在空闲了。`false` 的三种情形：没有可信快照、本来空闲、
+    /// 或者那条任务就是我们自己这一轮的（`abort_task` 已经在收它）。
+    pub(crate) async fn clear_residual_body_task(&self) -> bool {
+        let Some(state) = self.state.lock().await.clone() else {
+            return false;
+        };
+        let (idle, busy, fresh) = {
+            let guard = state.lock().await;
+            (
+                guard.body_idle,
+                guard.busy_body_task(),
+                guard.status_fresh(),
+            )
+        };
+        if idle || !fresh {
+            return false;
+        }
+        let Some((task_id, name)) = busy else {
+            return false;
+        };
+        // 我们自己这条由 `abort_task` 负责（它等 idle / 登记孤儿簿）；别重复发
+        if self.nav_task_id.lock().await.as_deref() == Some(task_id.as_str()) {
+            return false;
+        }
+        if !crate::zhpro::route::clear_foreign_task_enabled() {
+            return false;
+        }
+        info!(
+            "本体上仍有残留任务 {task_id}（{name}）占着导航能力：按 5009 上报的任务号清理\
+             （厂商不再提供 .1 凭据，不能靠重启 dog_task）"
+        );
+        crate::zhpro::route::clear_body_task(&self.client, &task_id, CLEAR_STEP_WAIT).await
+    }
+
     /// 失败 / 取消后把当前导航任务收尾，并**等本体真的释放导航能力**再继续。
     pub(crate) async fn abort_task(&self) {
         let task_id = self.nav_task_id.lock().await.take();
@@ -348,7 +389,8 @@ impl RouteRunner {
             crate::body::orphan::remember(&task_id).await;
             warn!(
                 "5002 取消 {task_id} 后 {}s 内本体仍未回到 idle：任务号保留在登记簿，\
-                 按 60s 节拍继续补发（长时间不释放需要重启算法服务 dog_task 或在官方 App 里取消）",
+                 按 60s 节拍继续补发；下发门禁还会按 5009 上报的任务号再清一次\
+                 （厂商已不提供 .1 登录凭据：仍不释放只能人工在官方 App 取消或现场重启本体）",
                 IDLE_WAIT.as_secs()
             );
         }

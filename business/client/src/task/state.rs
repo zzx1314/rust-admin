@@ -1895,7 +1895,10 @@ mod pose_snapshot_tests {
 
         // 收敛那一刻还没有任何新帧：调用方（`departure_pose`）会等一帧，等不到退回 P1
         state.on_status_snapshot(true, "boot-1", 100, None);
-        assert!(state.standstill_pose().is_none(), "收敛那一刻不该凭空多一帧");
+        assert!(
+            state.standstill_pose().is_none(),
+            "收敛那一刻不该凭空多一帧"
+        );
 
         // 收敛后到达的真位姿才可用
         state.apply_pose(&pose_frame(9.8, -139.2));

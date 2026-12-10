@@ -125,14 +125,18 @@ impl RouteRunner {
     }
 
     /// 从客户端配置组装强制恢复手段（`[body] force_control` / `auto_restart`）
+    ///
+    /// ⚠️ 重启这条只在**开关开着 + 真配了 `.1` 的凭据**时才接上：现场 2026-12 起厂商
+    /// 不再提供 RK3588 运控机的账号密码，`body_restart_available()` 为假时 `restart` 是
+    /// `None`，自动恢复阶梯不会再去试 ssh（那条只能等 45s 超时）。
+    /// 残留任务改由下发门禁按 5009 上报的任务号清（`zhpro::route::clear_body_task`）。
     pub fn recovery_from_config(
         config: &robodog_device_client::core::config::Config,
         locate_timeout: Duration,
     ) -> Recovery {
         Recovery {
             force_control: config.body_force_control,
-            restart: config
-                .body_auto_restart
+            restart: (config.body_auto_restart && config.body_restart_available())
                 .then(|| crate::body::body_restart::RestartJob::from_config(config)),
             map_root: config.map_root.clone(),
             locate_timeout,

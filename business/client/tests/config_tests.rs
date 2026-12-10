@@ -842,3 +842,46 @@ fn body_force_recovery_defaults_on_and_can_be_disabled() {
     assert!(!config.body_force_control);
     assert!(!config.body_auto_restart);
 }
+
+/// 厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录凭据：
+/// 停用「重启算法服务」**不能变成「客户端起不来」**，也不能让自动恢复阶梯去试 ssh。
+///
+/// 停用后残留任务改走「按 5009 上报的任务号清」（`zhpro::route::clear_body_task`），
+/// 这条路不依赖任何 ssh 凭据。
+#[test]
+fn body_restart_can_be_disabled_when_the_vendor_stops_giving_credentials() {
+    use robodog_device_client::core::config::ENV_BODY_RESTART_ENABLED;
+
+    // 默认可用：老现场升级后行为不变（还配着凭据，只是不再给新的）
+    let path = write_config("[body]\nssh_password = \"firefly\"\n");
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(
+        config.body_restart_available(),
+        "默认要保留「重启算法服务」（现场还有凭据时用它）"
+    );
+    assert!(
+        config.redacted_report().contains("body.restart_enabled"),
+        "生效配置要打出来，现场好确认这条路到底开没开"
+    );
+
+    // 文件停用
+    let path = write_config("[body]\nssh_password = \"firefly\"\nrestart_enabled = false\n");
+    let config = load_file(&path, EnvConfig::default(), CliArgs::default());
+    assert!(
+        !config.body_restart_available(),
+        "restart_enabled = false 时不许再去试 ssh"
+    );
+    assert_eq!(
+        config.body_ssh_password, "firefly",
+        "停用不等于把凭据删掉：其它地方（运维排查）还可能要用"
+    );
+
+    // 环境变量优先（现场临时停用不用改 client.toml）
+    let path = write_config("[body]\nssh_password = \"firefly\"\n");
+    let config = load_file(
+        &path,
+        EnvConfig::default().with(ENV_BODY_RESTART_ENABLED, "0"),
+        CliArgs::default(),
+    );
+    assert!(!config.body_restart_available());
+}

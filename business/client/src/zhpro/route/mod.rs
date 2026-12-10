@@ -37,6 +37,9 @@ mod tests;
 // 本仓库里看不到调用方，但**不要删**——删了等于悄悄改了模块的 API。
 #[allow(unused_imports)]
 mod api {
+    pub use super::cancel::CLEAR_STEP_WAIT;
+    pub use super::cancel::clear_body_task;
+    pub use super::cancel::clear_foreign_task_enabled;
     pub(crate) use super::cancel::flush_due_cancels;
     pub use super::cancel::flush_pending_cancels;
     pub use super::cancel::release_nav_capability;

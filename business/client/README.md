@@ -269,6 +269,15 @@ jq -c 'select(.dir=="recv" and .frame.head.type==4013)' /tmp/frames.jsonl
   `ssh_password` / `restart_cmd`，默认 `.1` / `firefly` / 出厂密码 /
   `robot-launch restart dog_task`）；密码优先用 `ROBODOG_BODY_SSH_PASSWORD`，
   `--print-config` 只打掩码。
+  ⚠️ 厂商 2026-12 起**不再提供 `.1`（RK3588 运控机）的登录账号密码**：这类现场把
+  `[body] restart_enabled = false`（或 `ROBODOG_BODY_RESTART_ENABLED=0`）关掉这条路
+  ——客户端照常启动，自动恢复阶梯也不会再去试 ssh（那条只能白等 45s 超时）。
+  残留任务 / 卡住的导航能力改走**协议**：下发门禁（以及 `13897` 的第 1 次重试）按 5009
+  上报的 `current_task.task_id` 清（`zhpro::route::clear_body_task`：`5002` →
+  `5004`+`5002` → `5006`+`5002`，以「本体回 idle」为准），关掉这个行为用
+  `ROBODOG_CLEAR_FOREIGN_TASK=0`。⚠️ 卡死的**软件急停**（`estop.software` 恒 true）
+  没有协议解：清除急停本身就是 `1302 cmd=1`，它失效的原因正是 sdk 通道 / `dog_task`
+  卡住（`../../deploy/robodog-body.md` §10），只剩人工现场处理。
 - 未知字段会直接报错（防止 `secrect` 这类拼写错误被忽略），`--print-config` 可核对生效值与来源。
 
 完整字段、默认值与 systemd 示例见

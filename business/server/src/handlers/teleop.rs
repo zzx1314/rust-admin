@@ -334,7 +334,7 @@ pub async fn take_over(
             format!(
                 "本体 motion_status={} 仍在移动，已先下发急停（1302 cmd=0，wsDelivered={stopped}）。\
                  急停在固件上是锁定的：摇杆前请先「解除急停」；若本体卡在残留任务，\
-                 按告警指引在 .1 执行 robot-launch restart dog_task 重启算法服务（会一并清掉急停）",
+                 下一次下发会按本体内上报的任务号自动清理（清不掉请在官方 App 里取消）",
                 device.motion_status.as_deref().unwrap_or("unknown")
             ),
         )

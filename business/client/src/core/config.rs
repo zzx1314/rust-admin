@@ -133,6 +133,19 @@ pub const ENV_BODY_SSH_USER: &str = "ROBODOG_BODY_SSH_USER";
 pub const ENV_BODY_SSH_PASSWORD: &str = "ROBODOG_BODY_SSH_PASSWORD";
 pub const ENV_BODY_RESTART_CMD: &str = "ROBODOG_BODY_RESTART_CMD";
 
+/// 「重启算法服务」（运控机 `.1` 的 `robot-launch restart dog_task`）这条路的总开关
+/// （`[body] restart_enabled` / `ROBODOG_BODY_RESTART_ENABLED`）。
+///
+/// ⚠️ 现场 2026-12 起厂商**不再提供** `.1`（RK3588 运控机）的登录账号 / 密码，
+/// ssh 这条路走不通了：置 0 就整体停用（[`Config::body_restart_available`]），客户端改走
+/// 「按 5009 上报的任务号清残留任务」（[`crate::zhpro::route::clear_body_task`]）。
+/// 默认开：老现场升级后行为不变。
+///
+/// 注意**不能**靠「删掉 / 留空 `ssh_password`」来停用：配置里空串会被当成「没配」，
+/// 回落到出厂默认密码（`pick_string` 跳过空值）。要停就用这个开关。
+pub const DEFAULT_BODY_RESTART_ENABLED: bool = true;
+pub const ENV_BODY_RESTART_ENABLED: &str = "ROBODOG_BODY_RESTART_ENABLED";
+
 /// 「段起步一直不动 → 用强制手段拿控制权」（`[body] force_control`）。
 ///
 /// 现场 2026-12-03：每段 `5000` 受理后本体仍是 `ctrl_source=1`（APP / 平板占着）、
@@ -378,6 +391,8 @@ pub struct BodySection {
     pub ssh_password: Option<String>,
     /// 重启命令（固定模板，不接受平台传参），默认 `robot-launch restart dog_task`
     pub restart_cmd: Option<String>,
+    /// 「重启算法服务」这条路能不能用（厂商不再提供 `.1` 凭据时置 false）
+    pub restart_enabled: Option<bool>,
     /// 段起步一直不动时用强制手段拿控制权（`1204` + 切导航模式），默认开
     pub force_control: Option<bool>,
     /// 强制拿控制权还不走 → 自动重启 `.1` 的 `dog_task` 并重发本段，默认开
@@ -837,6 +852,11 @@ pub struct Config {
     /// 密码只在 `body_restart` 里用，`redacted_report` 只打掩码
     pub body_ssh_password: String,
     pub body_restart_cmd: String,
+    /// 「重启算法服务」这条路能不能用（`[body] restart_enabled`，默认开）
+    ///
+    /// 厂商不再提供 `.1` 登录凭据的现场要置 false：随后 `body_restart_available()` 为假，
+    /// 自动恢复阶梯不会再呼叫 ssh，平台按钮也只回「未配凭据」。
+    pub body_restart_enabled: bool,
     /// 段起步一直不动时用强制手段拿控制权（`[body] force_control`，默认开）
     pub body_force_control: bool,
     /// 强制拿控制权还不走就自动重启 `.1` 的 `dog_task`（`[body] auto_restart`，默认开）
@@ -1159,6 +1179,13 @@ impl Config {
         .unwrap_or(DEFAULT_BODY_RESTART_CMD)
         .trim()
         .to_string();
+        // 「重启算法服务」这条路能不能用：现场 2026-12 起厂商不再提供 `.1` 的账号密码，
+        // 置 0 就整体停用（不报错：没这条路也得起得来，残留任务改走 5002 那条协议通路）。
+        let body_restart_enabled = env
+            .get(ENV_BODY_RESTART_ENABLED)
+            .map(parse_bool)
+            .or(file.body.restart_enabled)
+            .unwrap_or(DEFAULT_BODY_RESTART_ENABLED);
         // 目标机 / 账号不能有空白（会被拼进 `user@host`）；重启命令是 shell 串，
         // 本来就含空格（`robot-launch restart dog_task`），只要求非空、单行。
         for (label, value) in [
@@ -1180,12 +1207,8 @@ impl Config {
                 "body.restart_cmd 不能为空 / 不能含换行（只接受单条固定命令）".to_string(),
             ));
         }
-        if body_ssh_password.is_empty() {
-            return Err(ConfigError::Invalid(
-                "body.ssh_password 为空：用 ROBODOG_BODY_SSH_PASSWORD 或 [body] ssh_password 配置"
-                    .to_string(),
-            ));
-        }
+        // 密码留空**不再当配置错误**（否则现场把凭据删掉就直接起不来）：
+        // 只是这条路不可用，见 [`Config::body_restart_available`]。
 
         // 起步不动 / 拿不到完整控制权时的强制恢复（现场口径 2026-12-03）：
         // 先强制拿控制权（1204 + 切导航模式），还不动就自动重启 `.1` 的 `dog_task`。
@@ -1320,6 +1343,7 @@ impl Config {
             body_ssh_user,
             body_ssh_password,
             body_restart_cmd,
+            body_restart_enabled,
             body_force_control,
             body_auto_restart,
             body_restart_locate_before_load,
@@ -1333,6 +1357,20 @@ impl Config {
             tls_ca,
             log_filter: file.log.filter.clone(),
         })
+    }
+
+    /// 「重启算法服务」（运控机 `.1` 的 `robot-launch restart dog_task`）这条路能不能用。
+    ///
+    /// 现场 2026-12 起厂商**不再提供** `.1`（RK3588 运控机）的登录账号 / 密码，
+    /// 所以这里把「开关」和「有没有凭据」放在一起判：
+    /// - `[body] restart_enabled = false`（或 `ROBODOG_BODY_RESTART_ENABLED=0`）→ 不可用；
+    /// - `ssh_password` 为空（程序内构造的 Config / 以后改成「空 = 停用」）→ 也不可用，
+    ///   不去试 ssh（那条只会 45s 超时）。
+    ///
+    /// 不可用不等于没手段：残留任务改走「按 5009 上报的任务号清」的协议通路
+    /// （[`crate::zhpro::route::clear_body_task`]，下发门禁里自动做）。
+    pub fn body_restart_available(&self) -> bool {
+        self.body_restart_enabled && !self.body_ssh_password.trim().is_empty()
     }
 
     /// 业务服务 REST 基地址：显式配置优先，否则由 WS 地址推导
@@ -1395,6 +1433,7 @@ body.ssh_host           = {body_ssh_host}
 body.ssh_user           = {body_ssh_user}
 body.ssh_password       = {body_ssh_password}
 body.restart_cmd        = {body_restart_cmd}
+body.restart_enabled    = {body_restart_enabled}
 body.force_control      = {body_force_control}
 body.auto_restart       = {body_auto_restart}
 body.restart_locate     = {body_restart_locate_before_load}
@@ -1455,6 +1494,11 @@ log.filter              = {log_filter}",
             body_ssh_user = self.body_ssh_user,
             body_ssh_password = mask(&self.body_ssh_password),
             body_restart_cmd = self.body_restart_cmd,
+            body_restart_enabled = if self.body_restart_available() {
+                "可用"
+            } else {
+                "不可用（没开关 / 没配凭据：残留任务走 5009 任务号清理）"
+            },
             body_force_control = self.body_force_control,
             body_auto_restart = self.body_auto_restart,
             body_restart_locate_before_load = self.body_restart_locate_before_load,

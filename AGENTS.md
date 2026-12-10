@@ -992,8 +992,9 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
    没有本体任务号（没 runner / 导航模式段与段之间 `mark_active_nav` 把号清空）时，
    `handlers/control.rs::cancel_body_task` 直接拿它 `5002`，同样按 idle 判收没收掉；
    老平台不带这个字段时退回原行为（**不要**拿 5009 里的任务号去猜，那是别人的任务）；
-3. 长时间不释放（本体一直回 `5003` 却不动）只能人工：设备抽屉「重启算法服务」
-   （`.1` 上 `robot-launch restart dog_task`）或在官方 App 里取消那条任务。
+3. 长时间不释放（本体一直回 `5003` 却不动）：先按 **5009 上报的任务号**清
+   （`zhpro::route::clear_body_task`，下发门禁自动做，见下文「厂商 2026-12 起不再提供
+   `.1` 凭据」）；还是不放只能人工——官方 App 里取消那条任务，或现场处理本体。
 
 回归：`client body::orphan::tests::a_cancel_the_body_did_not_act_on_stays_in_the_registry` /
 `a_cancel_the_body_acted_on_leaves_the_registry`、
@@ -1076,6 +1077,28 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 `mapping::tests::a_body_that_stayed_localized_is_ready_right_after_a_restart` /
 `a_body_without_a_map_is_ready_right_after_a_restart`、
 `client tests/config_tests.rs::body_force_recovery_defaults_on_and_can_be_disabled`。
+
+⛔ **厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录账号密码：“重启算法服务”不再是兜底**：
+`robot-launch restart dog_task` 靠 `[body] ssh_*` 密码 ssh，凭据没了那条就只能白等 45s 超时。
+所以分两条收口：① 现场置 `[body] restart_enabled = false`（`ROBODOG_BODY_RESTART_ENABLED=0`）
+→ `Config::body_restart_available()` 为假：`recovery_from_config` 不接 `RestartJob`（自动恢复
+阶梯不做无用的 ssh）、平台指令只回「未启用」；`ssh_password` 空也判不可用（空串会被
+`pick_string` 当“没配”回落到出厂密码，所以停用要用**开关**，不能只删密码）。
+② **清残留任务 / 卡住的导航能力改走协议**（`zhpro::route::clear_body_task`）：
+`5009 current_task.task_id` / `pending_task.task_id` 就是那条任务的号，下发门禁
+（`handlers::task::gates::clear_orphan_body_task`）先补登记簿里的号、仍不 idle 再按上报号清，
+阶梯 `5002` → `5004`+`5002` → `5006`+`5002`（暂停态任务对 5002 只回回执，`TK-1208-34`），
+**判据始终是 5009 回 idle、不是 5003 回执**；清不掉就登记孤儿簿按 60s 节拍继续补，并把
+「本体正在执行上一轮任务」拒给平台。`13897` 的第 1 次重试（导航 / 巡检两条路）也走
+`RouteRunner::clear_residual_body_task` 清一次，不再指望重启。开关
+`ROBODOG_CLEAR_FOREIGN_TASK=0` 退回老口径（只补自己的号）。⚠️ 防误伤靠调用方前置条件（无 runner / 无 `active` / 不在建图），
+这一同步特别重要：**不能**把正在跑的自己任务或人工在 App 里跑的任务取消掉。
+⚠️ **卡死的软件急停没有协议解**：清急停本身就是 `1302 cmd=1`，它失效的原因正是
+sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启清不了，1302 发出
+状态不变）——这条只能人工现场处理（官方 App 取消 / 重启本体），别再写成「重启算法服务」的自动兜底。
+回归：`client zhpro::route::tests::a_paused_residual_task_is_cleared_by_pause_then_cancel` /
+`clearing_a_task_the_body_never_had_is_a_no_op`、
+`tests/config_tests.rs::body_restart_can_be_disabled_when_the_vendor_stops_giving_credentials`。
 ⚠️ **`navigation.settling` / `navigation.succeeded` 也算「还在航点上」**（客户端与平台两
 份 `is_point_stage` 都不能漏）：本体到点后连发 `goal_arrived` → `settling`（`lifecycle`
 还是 running），狗其实还站着做 `hold_at_point` 停留。2026-12-02 `TK-1202-28` 现场：
@@ -1939,6 +1962,9 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 `bodyRestart{ok,message}`，服务端 60s / 浏览器 90s）。目标机与密码在客户端 `[body]`
 （`ssh_host`/`ssh_user`/`ssh_password`/`restart_cmd`，密码优先
 `ROBODOG_BODY_SSH_PASSWORD`，`--print-config` 打码，固定命令不接受平台传参）。
+⚠️ **厂商 2026-12 起不再提供 `.1` 的登录账号密码**：这类现场把 `[body] restart_enabled`
+置 false（或 `ROBODOG_BODY_RESTART_ENABLED=0`），这个按钮只回「未启用」，客户端也不会
+在自动恢复阶梯里去试 ssh（白等 45s）；残留任务改走 5009 任务号的协议清理。
 无效再按 `deploy/robodog-body.md` §4.5 停栈清 `/dev/shm`。
 回归：`business/server/tests/control_source.rs`、
 `business/client/src/zhpro/client.rs::describe_control_failure`、

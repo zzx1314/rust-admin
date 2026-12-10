@@ -184,6 +184,12 @@ pub struct MockOptions {
     /// 载图前那发 `1302 cmd=62` 没生效；`4030` 收敛后本体仍停在 `remote`，nav2 的
     /// `cmd_vel` 全被丢，狗 4 分钟没动。用来回归「载图收敛后必须复核 / 补发导航模式」。
     pub mode_switch_requires_localization: bool,
+    /// 暂停态的任务对 `5002` **只回回执、不动手**（复刻 2026-12-08 `TK-1208-34`）。
+    ///
+    /// 真机现场：被 `5004` 暂停过的任务挂在 `dog_task` 里，`5002` 回了 `5003` 却什么都没做，
+    /// 那条任务占着导航能力，之后每次下发都被拒成「本体正在执行上一轮任务」。
+    /// 用来回归「按 5009 任务号清理」的阶梯（`5004` 后再取消 / `5006` 后再取消）。
+    pub ignore_cancel_while_paused: bool,
     /// 假本体一上来就报这个定位状态（`None` = 原来的 `100`），而且**永远不变**。
     ///
     /// 用 `Some(120)` 复刻「`robot-launch` 重启定位节点后节点自己在按 `prior_pose` 载图」：
@@ -340,6 +346,31 @@ pub async fn start_busy_patrol_once(
         route_exist,
         MockOptions {
             busy_patrol_creates: 1,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：**暂停态的任务对 `5002` 只回回执、不动手**（见
+/// [`MockOptions::ignore_cancel_while_paused`]）。
+///
+/// 用来回归「按 5009 上报的任务号清残留任务」的阶梯：厂商不再提供 `.1` 的登录凭据后，
+/// `restart dog_task` 那条兜底路用不了，只剩协议（5002 / 5004 / 5006）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_ignore_cancel_while_paused(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            ignore_cancel_while_paused: true,
             ..Default::default()
         },
     )
@@ -561,6 +592,7 @@ struct MockState {
     stall_navigation: StallNavigation,
     /// 还要拒绝几次巡检 `5000 kind=4`（见 [`MockOptions::busy_patrol_creates`]）。
     busy_patrol_left: u32,
+    ignore_cancel_while_paused: bool,
     /// 切导航模式后是否把定位状态清掉（见 [`MockOptions::mode_switch_resets_loc`]）。
     mode_switch_resets_loc: bool,
     /// 载图 / 定位收敛前收到的 `1302 cmd=62` 是否被丢弃
@@ -598,6 +630,7 @@ impl MockState {
             stall_patrol: options.stall_patrol,
             stall_navigation: options.stall_navigation,
             busy_patrol_left: options.busy_patrol_creates,
+            ignore_cancel_while_paused: options.ignore_cancel_while_paused,
             mode_switch_resets_loc: options.mode_switch_resets_loc,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
         }
@@ -1198,6 +1231,18 @@ async fn run_control<S>(
                 }
             }
             T_TASK_CANCEL => {
+                // 暂停态对 5002 只回回执、不动手（真机 `TK-1208-34`）：回归「按 5009
+                // 任务号清理」的阶梯必须靠 5004 / 5006 换一拍状态机才收得掉。
+                if guard.ignore_cancel_while_paused
+                    && guard
+                        .current
+                        .as_ref()
+                        .is_some_and(|task| task.lifecycle == "paused")
+                {
+                    let _ = tx.send(ok_ack(T_TASK_CANCEL, msg_id)).await;
+                    debug!("假本体: ← 5002 收到（任务暂停中，只回回执不动作）");
+                    continue;
+                }
                 let cancelled = guard.current.take();
                 let _ = tx.send(ok_ack(T_TASK_CANCEL, msg_id)).await;
                 match cancelled {

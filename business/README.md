@@ -1746,9 +1746,14 @@ POST /api/devices/{id}/teleop/take
 | `sdk_node=false` 或 `body_online=false` | 1302 根本没到本体（链路断） | 本体运维手册 §4 |
 | `sdk_node=1`、1315 一直刷，但 `estop_software` 恒为 true、`robot_mode`/`motion_status` 都是 `unknown` | 急停位锁在 `.1` 的 `dog_task` 状态机里（当日多次 `bad_alloc` / `/navigation_state` 反序列化崩溃） | `.1` `robot-launch restart dog_task`，详见本体运维手册 §10 |
 
-两种都是**本体侧**问题，平台只需按告警/事件如实报导。注意「重启算法服务」指的是
+两种都是**本体侧**问题，平台只需按告警/事件如实报导。「重启算法服务」指的是
 **`.1` 上的 `dog_task`**（`robot-launch restart dog_task`）——重启 `.234` 的算法机
 清不了 `dog_task` 里锁住的急停位（见本体运维手册 §10）。
+
+⚠️ 厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录账号密码，所以设备抽屉里的
+**「重启算法服务」按钮已下线**（残留**任务**不依赖凭据：客户端按 5009 上报的任务号
+发 `5002`/`5004`/`5006` 自动清，见下面「重启算法服务」那节）。卡死的**软件急停**没有
+协议解，只能人工（官方 App 取消任务 / 现场处理本体）。
 
 #### 重连本体链路（运维手段）
 
@@ -1767,8 +1772,14 @@ POST /api/devices/{id}/teleop/take
 
 `POST /api/devices/{id}/command` 的 `{"command": "重启算法服务", "params": {"force": false}}`：
 设备客户端在**运控机 `.1`** 上执行 `robot-launch restart dog_task`（不动
-`motion_control`，腿不掉力，会一并清掉卡死的急停）。设备抽屉「链路工具」里的
-**重启算法服务**按钮就是这个入口，二次确认后下发。
+`motion_control`，腿不掉力，会一并清掉卡死的急停）。
+
+⚠️ **设备抽屉里的按钮已在 2026-12 下线**（厂商不再提供 `.1` 的登录凭据）。接口保留给
+还拿得到凭据的现场 / 脚本；客户端侧 `[body] restart_enabled`（`ROBODOG_BODY_RESTART_ENABLED`）
+关掉或密码为空时直接回执「未启用」，自动恢复阶梯也不会再去试 ssh（白等 45s）。
+残留**任务**改用协议清：客户端在下发门禁与 `13897` 第 1 次重试时按 5009 的
+`current_task.task_id` 发 `5002` →（不响应时）`5004`+`5002` → `5006`+`5002`，
+判据是本体回 `idle`；清不掉进孤儿簿按 60s 节拍继续补。
 
 - **不设本体健康门禁**：`ctrl_source=3` + `13897 capability busy` / 急停卡死正是它的用途；
   但设备客户端本身必须在线（否则 400「未连接」）；
@@ -2027,7 +2038,7 @@ curl -X POST /api/devices/12/locate -H 'Content-Type: application/json' \
 | 原因 | 判据 | 处理 |
 | --- | --- | --- |
 | 只拿了控制权，本体不在运动模式 | 1304 `lx/ly` 在**原地模式**下按协议「无作用」 | 客户端接管时自动补一条 `1302 cmd=60`（通用模式）；也可在设备抽屉手动切「通用模式」 |
-| 控制权不在平台 | `1315 ctrl_source = 3`（other），平台发 1204 也拿不回来 | 三种来源：物理遥控器、第三方 App、**本体内部残留任务占着导航能力**。先看告警文案（平台会结合近 5 分钟是否出现 `13897/13440` 区分）；前者关遥控器电源/按「释放控制」，后者去官方 App 取消任务或重启算法服务；**确认遥控器已断电** 可直接点「强制接管」 |
+| 控制权不在平台 | `1315 ctrl_source = 3`（other），平台发 1204 也拿不回来 | 三种来源：物理遥控器、第三方 App、**本体内部残留任务占着导航能力**。先看告警文案（平台会结合近 5 分钟是否出现 `13897/13440` 区分）；前者关遥控器电源/按「释放控制」，后者去官方 App 取消任务（下发时会按 5009 上报的任务号自动清）；**确认遥控器已断电** 可直接点「强制接管」 |
 | 摇杆帧太稀 | 浏览器 ~10Hz 的离散帧，本体侧看着像点动 | 客户端按协议建议 50Hz 重发（`teleop::spawn_republisher`），松手立即停车 |
 | 本体卧倒 / 锁定 | `1315 motion_status = lie_down / locked` | 先点「站立」，等 `motion_status` 变成 `stand_up` 再遥控 |
 | SDK 节点未就绪 | `1207 sdk_node=false` | 本体侧问题，不是等一等就好：先看 `.234` 的 `robot_sdk_node.stdout` 是否在刷 `Model/transport not ready`，再看 `.1` 的 `dog_task` 与 `df -h /dev/shm`；排查与修法见 [`../deploy/robodog-body.md`](../deploy/robodog-body.md) §4 |
