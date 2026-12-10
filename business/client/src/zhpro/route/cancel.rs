@@ -46,6 +46,30 @@ pub(super) async fn flush_cancels(
     if pending.is_empty() {
         return 0;
     }
+    // ⚠️ 网关的门禁：`.234` `gateway` 只处理 **RoamerX owner** 发来的 `4000~5999` 帧
+    // （`ws_server.h`：`丢弃无 RoamerX 控制权消息 type=5002 client_id=1
+    // owner=unset_or_other`），而且是**静默丢弃、不回 `5003`** —— 客户端只看得到
+    // 「等待 5003 响应超时」，很容易当成链路断了。
+    //
+    // 2026-12-10 `TK-1210-37` 现场：16:23:16 平台点暂停（那时平台是 owner），
+    // 16:28:23 官方 App（`client_id=2`）抢走控制权，之后 19 条补发的 `5002` 全被丢弃，
+    // 那条暂停任务一直挂在 `dog_task` 里占着导航能力。
+    //
+    // 这里**不抢控制权**：后台补发是无人值守的，现场可能正是人拿着 App 在开狗
+    // （发 `1204` 会把人手里的控制权抽走、狗当场停住）。只把原因说清楚，任务号继续登记；
+    // 真正要取消的那两条路径（派单门禁 `clear_orphan_body_task` / 人工点「开始执行」）
+    // 会先 `1204` 拿回控制权再清理。
+    if let Some(owner) = client.external_control_owner().await {
+        warn!(
+            "补发 5002 暂不送达：RoamerX 控制权在 client_id={owner} 手里\n             （网关会丢弃非 owner 的取消帧）；任务号保留登记，下一次派单 / 远程接管时先 1204 再清理"
+        );
+        return 0;
+    }
+    // 没人在手（owner 已释放 / 未知）：补发前拿回控制权是安全的——网关对「无人持有」
+    // 状态下的 `5002` 同样不转发，而这时不存在「从人手里抢控制权」的问题。
+    if let Err(error) = client.ensure_control().await {
+        warn!("补发 5002 前没拿到 RoamerX 控制权：{error}（任务号保留登记，下一拍再试）");
+    }
     let mut sent = 0_usize;
     // 本体回了 `5003` 的那几条：**先别当收掉了**，后面要看 5009 是否真的回到 idle
     let mut sent_ids: Vec<String> = Vec::new();
@@ -183,7 +207,15 @@ pub async fn clear_body_task(client: &ZhProClient, task_id: &str, wait: Duration
     if task_id.is_empty() {
         return false;
     }
-    // ① 直接取消
+    // ① 先拿回 RoamerX 控制权：不是 owner 时网关会把 `5002` / `5004` / `5006`
+    // **静默丢弃**（不回 `5003`，客户端只看到超时）。不先拿回来，下面三步全是白跑
+    // （2026-12-10 `TK-1210-37`：官方 App 抢走控制权后 19 条 5002 全被丢弃）。
+    if let Err(error) = client.ensure_control().await {
+        warn!(
+            "清理残留任务 {task_id} 前没拿回 RoamerX 控制权：{error}\n             （5002 / 5004 / 5006 可能被网关丢弃，仍按阶梯试一遍）"
+        );
+    }
+    // ② 直接取消
     match cancel_once(client, task_id, "清理残留任务").await {
         Ok(false) => return true,
         Ok(true) => {
@@ -192,13 +224,15 @@ pub async fn clear_body_task(client: &ZhProClient, task_id: &str, wait: Duration
             }
         }
         Err(e) => {
-            warn!("清理残留任务 {task_id} 的 5002 没送到: {e}（登记，下一拍再补）");
+            // ⚠️ 以前这里直接 `return false`（只登记就完了）。可「没有回执」除了链路真断，
+            // 更常见的是**被网关静默丢弃**（控制权在别的客户端手里 / owner 不存在）——
+            // 那种情况下 `5004` / `5006` 把状态机换一拍同样能救回来，所以超时也要继续走阶梯。
+            warn!("清理残留任务 {task_id} 的 5002 没送到: {e}（继续走暂停 / 恢复阶梯）");
             crate::body::orphan::remember(task_id).await;
-            return false;
         }
     }
 
-    // ② 暂停态的任务常常对 5002 只回回执：先让它显式进入 paused，再取消一次
+    // ③ 暂停态的任务常常对 5002 只回回执：先让它显式进入 paused，再取消一次
     info!("清理残留任务 {task_id}：5002 后未回到 idle，补 5004 暂停再取消一次");
     if let Err(e) = client
         .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
@@ -218,7 +252,7 @@ pub async fn clear_body_task(client: &ZhProClient, task_id: &str, wait: Duration
         Err(e) => debug!("清理残留任务 {task_id} 的第二条 5002 没送到: {e}"),
     }
 
-    // ③ 还不动：用 5006 把状态机重新驱动一下，再取消
+    // ④ 还不动：用 5006 把状态机重新驱动一下，再取消
     warn!("残留任务 {task_id} 取消两次都不走：补 5006 恢复再取消（最后一次）");
     if let Err(e) = client
         .call(T_TASK_RESUME, json!({ "task_id": task_id }))

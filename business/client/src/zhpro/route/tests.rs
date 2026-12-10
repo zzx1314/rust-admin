@@ -2050,6 +2050,105 @@ async fn a_paused_residual_task_is_cleared_by_pause_then_cancel() {
     );
 }
 
+/// 取消 / 清理残留任务前**必须先拿回 RoamerX 控制权**：网关对非 owner 的
+/// `5002` / `5004` / `5006` 是**静默丢弃、不回 `5003`**，客户端只能看到超时。
+///
+/// 现场 2026-12-10 `TK-1210-37`：16:23 暂停（当时平台是 owner）→ 16:28:23 官方 App
+/// 抢走控制权 → 之后 19 条补发的 `5002` 全被 `.234` gateway 丢弃，那条任务一直占着
+/// 导航能力，平台每次下发都被拒成「本体正在执行上一轮任务」。
+#[tokio::test]
+async fn clearing_a_residual_task_takes_control_back_first() {
+    let (host, events) = crate::body::mock_body::start_control_hijacked_after_pause(
+        0,
+        Duration::from_secs(30),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+
+    // 我们本来是 owner：建任务 → 暂停（随后假本体把控制权丢给 client_id=9）
+    client.ensure_control().await.expect("先拿控制权");
+    let created = client
+        .call(
+            T_TASK_CREATE,
+            json!({ "kind": 2, "name": "残留任务", "params": { "goals": [ { "x": 1.0, "y": 0.0 } ] } }),
+        )
+        .await
+        .expect("建任务失败");
+    let task_id = created["task_id"]
+        .as_str()
+        .expect("5001 要回 task_id")
+        .to_string();
+    client
+        .call(T_TASK_PAUSE, json!({ "task_id": task_id }))
+        .await
+        .expect("暂停失败");
+    // 5009 是 500ms 一拍：等两拍，让 `lifecycle=paused` 真的推出来
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    assert!(
+        super::cancel::clear_body_task(&client, &task_id, Duration::from_secs(2)).await,
+        "控制权被抢走后，先 1204 再 5002 应该能把暂停任务收掉"
+    );
+
+    let log = events.lock().await.clone();
+    assert!(
+        !log.iter().any(|event| event.starts_with("dropped:")),
+        "取消前必须先把控制权拿回来，否则 5002/5004/5006 会被网关丢弃：{log:?}"
+    );
+    let last_take = log.iter().rposition(|event| event == "1204");
+    let last_cancel = log.iter().rposition(|event| event.starts_with("5002"));
+    assert!(
+        last_take.is_some() && last_take < last_cancel,
+        "1204 必须排在最后一条 5002 之前：{log:?}"
+    );
+}
+
+/// 后台补取消**不抢人手里的控制权**：owner 是别的客户端时只把原因写进日志、不发 `5002`。
+///
+/// 无人值守的 60s 节拍一旦发 `1204`，就会把现场正拿着 App 开狗的人踢出去（狗当场停住）。
+/// 真正要取消的两条路径（派单门禁 / 人工点「开始执行」）会先拿回控制权再清理。
+#[tokio::test]
+async fn background_cancel_retry_does_not_steal_control_from_a_human() {
+    let (host, events) = crate::body::mock_body::start_control_owned_by_other(
+        0,
+        Duration::from_secs(30),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    // 等假本体那条「当前 owner 是 client_id=9」的 1205 广播（建链 500ms 后才发）
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        client.external_control_owner().await,
+        Some(9),
+        "握手后应该知道控制权在别人手里"
+    );
+
+    let sent = super::cancel::flush_cancels(
+        &client,
+        vec!["残留任务".to_string()],
+        Duration::from_secs(1),
+        "定时重试补发",
+    )
+    .await;
+    assert_eq!(sent, 0, "控制权在别人手里时不该发 5002（会被网关丢弃）");
+
+    let log = events.lock().await.clone();
+    assert!(
+        !log.iter().any(|event| event == "1204"),
+        "后台补发不该从人手里抢控制权：{log:?}"
+    );
+    assert!(
+        !log.iter().any(|event| event.starts_with("5002")),
+        "已知会被网关丢弃，就不该白发 5002：{log:?}"
+    );
+}
+
 /// 本体上已经没有这条任务（`13896`）：直接算清完，不再走阶梯。
 #[tokio::test]
 async fn clearing_a_task_the_body_never_had_is_a_no_op() {

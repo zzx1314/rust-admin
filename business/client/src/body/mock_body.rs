@@ -195,6 +195,75 @@ pub struct MockOptions {
     /// 用 `Some(120)` 复刻「`robot-launch` 重启定位节点后节点自己在按 `prior_pose` 载图」：
     /// 这时客户端根本没有 `locate_flight` 登记，只能靠 5009 的 `120/121` 认出来。
     pub initial_loc_status: Option<i64>,
+    /// 任务类控制帧（`5000` / `5002` / `5004` / `5006` / `4030` / 路径写入）必须是
+    /// **RoamerX owner** 才处理，否则**静默丢弃、一个应答都不回**。
+    ///
+    /// 复刻 `.234` gateway 的门禁（`ws_server.h`：`丢弃无 RoamerX 控制权消息
+    /// type=5002 client_id=1 owner=unset_or_other`）。2026-12-10 `TK-1210-37` 现场：
+    /// 官方 App 抢走控制权后，19 条补发的 `5002` 全被丢弃，客户端只看到「等待 5003 超时」，
+    /// 那条暂停任务一直占着导航能力。
+    pub task_frames_require_control: bool,
+    /// 一上来 RoamerX owner 就是别的客户端（`client_id` 固定成这个值）。
+    /// 配 [`Self::task_frames_require_control`] 用：不先发 `1204` 什么都做不了。
+    pub owner_client_id: Option<u32>,
+    /// 收到 `5004` 暂停后把控制权丢给另一个客户端（`client_id=9`，并发一条 `1205`
+    /// 通知，客户端据此把本地「已持有」标记作废）。只触发一次。
+    ///
+    /// 复刻现场时序：16:23:16 平台点暂停（当时平台是 owner）→ 16:28:23 官方 App 抢走
+    /// 控制权 → 之后每一条 `5002` 都在网关被丢弃。
+    pub lose_control_after_pause: bool,
+}
+
+/// 起假本体：**RoamerX 控制权一开始就在别的客户端**（`client_id=9`）手里，
+/// 且任务类帧会被网关门禁丢弃。
+///
+/// 用来回归「后台补取消**不许从人手里抢控制权**」：现场可能正是人拿着 App 在开狗。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_control_owned_by_other(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            task_frames_require_control: true,
+            owner_client_id: Some(9),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：**任务类帧必须是 RoamerX owner**（复刻 `.234` gateway 的门禁），
+/// 并且 `5004` 暂停之后控制权会被另一个客户端（`client_id=9`）抢走。
+///
+/// 用来回归 2026-12-10 `TK-1210-37` 现场：官方 App 抢走控制权后，补发的 `5002`
+/// 全在网关被静默丢弃，客户端只看到超时；正确做法是取消之前先 `1204` 把控制权拿回来。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_control_hijacked_after_pause(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            task_frames_require_control: true,
+            lose_control_after_pause: true,
+            ignore_cancel_while_paused: true,
+            ..Default::default()
+        },
+    )
+    .await
 }
 
 /// 起假本体：**巡检任务受理后不驱动底盘**，直到收到 `5006` 恢复才起步。
@@ -592,6 +661,24 @@ impl MockTask {
     }
 }
 
+/// 网关只处理 RoamerX owner 发来的 `4000~5999` 帧（白名单 `4012`/`4022`/`5010` 除外）。
+///
+/// 假本体只按用例真正用到的那几条判：`4013`（地图列表）实测**非 owner 也能拿到**，
+/// 不能一起拦掉，否则现场行为反而不对。
+fn requires_control(msg_type: u32) -> bool {
+    matches!(
+        msg_type,
+        T_TASK_CREATE
+            | T_TASK_CANCEL
+            | T_TASK_PAUSE
+            | T_TASK_RESUME
+            | T_RETURN_TO_CHARGE
+            | T_LOCATE
+            | T_PATH_ADD
+            | T_PATH_MODIFY
+    )
+}
+
 struct MockState {
     boot_id: String,
     snapshot_seq: i64,
@@ -622,6 +709,12 @@ struct MockState {
     /// 还要拒绝几次巡检 `5000 kind=4`（见 [`MockOptions::busy_patrol_creates`]）。
     busy_patrol_left: u32,
     ignore_cancel_while_paused: bool,
+    /// 任务类帧必须是 owner 才处理（见 [`MockOptions::task_frames_require_control`]）
+    task_frames_require_control: bool,
+    /// 暂停后把控制权丢给别的客户端（见 [`MockOptions::lose_control_after_pause`]）
+    lose_control_after_pause: bool,
+    /// 已经丢过一次了（同一个用例里只丢一次，否则阶梯里的 `5004` 会再次抢权）
+    hijacked: bool,
     /// 切导航模式后是否把定位状态清掉（见 [`MockOptions::mode_switch_resets_loc`]）。
     mode_switch_resets_loc: bool,
     /// 载图 / 定位收敛前收到的 `1302 cmd=62` 是否被丢弃
@@ -648,7 +741,7 @@ impl MockState {
             loc_pending: 0,
             mode: "remote".to_string(),
             ctrl_source: options.ctrl_source.unwrap_or(2),
-            owner: None,
+            owner: options.owner_client_id,
             map_dirs,
             paths: std::collections::HashMap::new(),
             route_exist,
@@ -660,6 +753,9 @@ impl MockState {
             stall_navigation: options.stall_navigation,
             busy_patrol_left: options.busy_patrol_creates,
             ignore_cancel_while_paused: options.ignore_cancel_while_paused,
+            task_frames_require_control: options.task_frames_require_control,
+            lose_control_after_pause: options.lose_control_after_pause,
+            hijacked: false,
             mode_switch_resets_loc: options.mode_switch_resets_loc,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
         }
@@ -895,6 +991,20 @@ async fn run_control<S>(
         if ticker_tx.send(module).await.is_err() {
             return;
         }
+        // 「owner 一开始就是别的客户端」的场景：建链 500ms 后广播一次 `1205`。
+        // 不能紧跟在 1201 后面发：客户端那一刻还没订阅推送通道（broadcast 没有接收方，直接丢）。
+        if let Some(owner) = ticker_state.lock().await.owner
+            && owner != client_id
+        {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = ticker_tx
+                .send(notify(
+                    T_TAKE_CONTROL_NOTIFY,
+                    SRC_GATEWAY,
+                    json!({ "status_code": 0, "client_id": owner, "message": "ok" }),
+                ))
+                .await;
+        }
         let mut ticker = tokio::time::interval(SNAPSHOT_INTERVAL);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut tick: u32 = 0;
@@ -1010,6 +1120,24 @@ async fn run_control<S>(
             if log.len() > 256 {
                 log.remove(0);
             }
+        }
+        // 网关门禁：不是 RoamerX owner 的客户端发来的任务类帧**静默丢弃**
+        // （一个应答都不回 —— 真机现场客户端只等到「5003 超时」）。
+        if guard.task_frames_require_control
+            && requires_control(req_type)
+            && guard.owner != Some(client_id)
+        {
+            warn!(
+                "假本体: 丢弃无 RoamerX 控制权消息 type={req_type} client_id={client_id} \
+                 owner={:?}",
+                guard.owner
+            );
+            let mut log = events.lock().await;
+            log.push(format!("dropped:{req_type}"));
+            if log.len() > 256 {
+                log.remove(0);
+            }
+            continue;
         }
         match req_type {
             T_HANDSHAKE => {
@@ -1311,6 +1439,29 @@ async fn run_control<S>(
                 if let Some(task) = guard.current.as_mut() {
                     task.lifecycle = "paused".to_string();
                     task.stage = "navigation.paused".to_string();
+                }
+                // 现场时序：暂停那一刻平台还是 owner，几秒后官方 App 把控制权抢走。
+                // 发一条 `1205` 让客户端把本地「已持有」标记作废（否则下一次
+                // `ensure_control` 会以为已经持有，一条 `1204` 都不发）。
+                if guard.lose_control_after_pause && !guard.hijacked {
+                    guard.hijacked = true;
+                    guard.owner = Some(9);
+                    guard.ctrl_source = 1;
+                    warn!("假本体: 控制权被另一个客户端（client_id=9）抢走");
+                    let _ = tx
+                        .send(notify(
+                            T_TAKE_CONTROL_NOTIFY,
+                            SRC_GATEWAY,
+                            json!({ "status_code": 0, "client_id": 9, "message": "ok" }),
+                        ))
+                        .await;
+                    let _ = tx
+                        .send(notify(
+                            T_ROAMER_CONTROL_NOTIFY,
+                            SRC_GATEWAY,
+                            json!({ "client_id": 9 }),
+                        ))
+                        .await;
                 }
                 let _ = tx.send(ok_ack(T_TASK_PAUSE, msg_id)).await;
             }
