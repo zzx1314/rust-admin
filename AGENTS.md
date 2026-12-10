@@ -1121,7 +1121,15 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
   补暂停没用，还会顺带切一次导航模式、可能白载一份 6.5~8.8 GB 的图）。判定阶段限定
   `is_travel_stage`：到点停留 / 段尾作业时狗本来就该站着，不能拿它算「没动」。
 - 段预算把**起步位姿 → 第一点**那条腿算进第一段（`plan::segment_entry`）：`routeData` 里
-  没有「起点」这个点，不算的话「起点离 P1 很远」的第一段永远只有 `180 s` 地板。
+  没有「起点」这个点，不算的话「起点离 P1 很远」的第一段永远只有 `180 s` 地板。起步位姿
+  **不管要不要返起点都要等**（最多 `DEPARTURE_POSE_WAIT`，缓存命中 0ms）——2026-12-10 15:56
+  那次就是「不返起点 → 不等」拿到 `None`，第一段退回 180s 地板。
+- **预算到期但本体还在走就延长，不按超时收尾**（`should_extend_segment` + `PauseClock::extend`，
+  每次 +1 份预算、最多 `NAV_BUDGET_EXTENSIONS`=2 次）：判据是 1315 最近
+  `NAV_STILL_MOVING_WINDOW`=20s 内动过。同一现场 14:59 那次 `180s` 预算到期时取消帧
+  `progress=50.1%`（这一腿实际要 ~360s）→ 平台按 P1 的「跳过继续」把**整个航点**跳掉
+  （AI / 拍照 / 播报一次没跑，任务照样「已完成」，只有横幅和地图红圈说明跳过了 1 个点）。
+  走到一半卡住（`still` 涨过窗口）**不延长**，照旧给超时 / 「没驱动底盘」。
 
 回归 `navigation_segment_nudges_a_body_driven_task_that_stands_still` /
 `a_recent_movement_in_1315_counts_as_walking` /
