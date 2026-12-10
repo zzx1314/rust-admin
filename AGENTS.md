@@ -1107,6 +1107,26 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 `a_body_without_a_map_is_ready_right_after_a_restart`、
 `client tests/config_tests.rs::body_force_recovery_defaults_on_and_can_be_disabled`。
 
+⚠️ **「没驱动底盘」只能拿 1315 判，不能只看 `ctrl_source`；第一段的预算要算「起步位姿 → P1」**
+（2026-12-10 `TK-1208-34` 现场）：`5000 kind=2` 受理后 `ctrl_source` 变成 `3`（本体内部任务）
+是**正常**的，可那段路的三个「在走」信号全哑 —— 一段只有一个目标时 `progress` 整段是 `None`
+（取消那帧才出数）、`mile_data` 在这台固件**恒 0**、`detail_index` 到点前一直是空。老口径
+「`ctrl_source != 3` 才判卡住」于是整段沉默，只能等 180s 段预算到期被判「没驱动底盘」→
+自动 `robot-launch restart dog_task`；现场看到的就是 **「变为蓝灯、直接趴下、大约 1 分钟站
+起来继续走」**（重启 `dog_task` 让本体卧倒），而人工点一次「暂停 → 继续」它立刻就走了。
+现在两条都收口：
+- 起步看门狗多一个来源：**1315 `still_for`（`speed` / 里程合成）持续 ≥ `START_STALL_GRACE`
+  一点没动**就补那一对 `5004`→`5006`（`ctrl_source=3` 也判）；但**排除「规划器一直报
+  `13377/13378/13440/13446`」**的那种（那是这个点进不去，见 `waypoint_stall_reason`，
+  补暂停没用，还会顺带切一次导航模式、可能白载一份 6.5~8.8 GB 的图）。判定阶段限定
+  `is_travel_stage`：到点停留 / 段尾作业时狗本来就该站着，不能拿它算「没动」。
+- 段预算把**起步位姿 → 第一点**那条腿算进第一段（`plan::segment_entry`）：`routeData` 里
+  没有「起点」这个点，不算的话「起点离 P1 很远」的第一段永远只有 `180 s` 地板。
+
+回归 `navigation_segment_nudges_a_body_driven_task_that_stands_still` /
+`a_recent_movement_in_1315_counts_as_walking` /
+`segment_entry_uses_the_departure_pose_for_the_first_leg`。
+
 ⛔ **厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录账号密码：“重启算法服务”不再是兜底**：
 `robot-launch restart dog_task` 靠 `[body] ssh_*` 密码 ssh，凭据没了那条就只能白等 45s 超时。
 所以分两条收口：① 现场置 `[body] restart_enabled = false`（`ROBODOG_BODY_RESTART_ENABLED=0`）

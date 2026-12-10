@@ -269,6 +269,35 @@ pub async fn start_never_moving_navigation(
     .await
 }
 
+/// 起假本体：导航任务受理后不动（收到 `5006` 才真正起步），**`ctrl_source=3`**
+/// （本体说「这是我自己在跑的内部任务」）。
+///
+/// 复刻 2026-12-10 `TK-1208-34` 现场：5009 一路 `running / navigation.navigating`、
+/// `progress` 整段是 `None`（取消那帧才出数）、`mile_data` 恒 0、`detail_index` 到点前
+/// 为空 —— 三个「在走」信号全哑，`ctrl_source=3` 又让老看门狗整段沉默，最后只能等
+/// 180s 段预算到期被判「没驱动底盘」→ `robot-launch restart dog_task`（狗趴下 ~1 分钟）。
+/// 而那时人工点一次「暂停 → 继续」立刻就走了。（没有故障码：不是「这个点进不去」。）
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_stalled_navigation_body_driven(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::UntilNudge,
+            ctrl_source: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// 起假本体：导航任务受理后**规划不出来、一直停在原地**（`ctrl_source=3`，本体自己在跑任务）。
 ///
 /// 模拟「设计点位被障碍物 / 未知区占了」：5009 一路 `running / navigation.navigating`、

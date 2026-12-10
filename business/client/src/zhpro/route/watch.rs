@@ -33,28 +33,46 @@ impl Default for Recovery {
 /// 导航段「这一段到底有没有往前走」的判据。
 ///
 /// 只判**起步**（一次都没动），不判中途停一下（让行 / 绕障 / 等路径都可能是正常的）：
-/// 三个信号任一成立就算真的在走——
+/// 四个信号任一成立就算真的在走——
 /// 1. 5009 `progress` 涨够 [`NAV_MOVED_PROGRESS`] 点；
 /// 2. 1315 累计里程涨够 [`NAV_MOVED_METERS`] 米；
-/// 3. 5009 的到点下标前进到 **1 个以上**目标（`detail.last_arrived_goal.index >= 1`）。
+/// 3. 5009 的到点下标前进到 **1 个以上**目标（`detail.last_arrived_goal.index >= 1`）；
+/// 4. 1315 的「多久没动」在段内**变小过**（= 这期间又动了一次，见
+///    `RobotState::still_for`）。
 ///
 /// 下标 0 不算：那是「第 1 个目标到达」，单目标段就是收尾那一刻；而且有的固件 /
 /// 假本体把 `last_arrived_goal.index` 一开始就填成 0，拿它当「走过了」会把卡住的段
 /// 直接放行。
+///
+/// ⚠️ 第 4 个信号是 2026-12-10 现场补的：导航段一段只有一个目标时，`progress` 整段是
+/// `None`（到取消那帧才有数）、`mile_data` 在这台固件**恒为 0**、`detail_index` 到点前
+/// 一直是空。三个信号全哑，一条**正在正常行走**的长第一腿与「受理了没驱动底盘」在
+/// 客户端眼里一模一样（`TK-1208-34`：180s 后判「没驱动底盘」→ 重启 `dog_task`）。
+/// 1315 的 `speed` 是 1Hz 瞬时值，真在走就一定非零。
 #[derive(Debug, Default)]
 pub(super) struct MotionWatch {
     pub(super) baseline_progress: Option<f64>,
     pub(super) baseline_odometer: Option<f64>,
+    /// 上一帧的「本体多久没动」（`still_for`）：变小说明这期间又发生了一次移动
+    pub(super) last_still: Option<Duration>,
     pub(super) moved: bool,
 }
 
 impl MotionWatch {
     /// 喂一帧信号，返回「现在能确认它真的在走吗」。
+    ///
+    /// `still` 由调用方从 1315 合成（`RouteRunner::body_still_for`）：从「上次移动」
+    /// 或「拿到第一帧 1315」算起的时长。
+    ///
+    /// ⚠️ **只在它「变小」时才算在走**，不能拿「很小」当在走：有人刚把狗开到停车位
+    /// 就派单，`still` 一开始就是几秒，然后一直变大（狗其实卡住了）。「变小」才意味着
+    /// 段内真的又动了一次。
     pub(super) fn observe(
         &mut self,
         progress: Option<f64>,
         odometer: Option<f64>,
         arrived_index: Option<i64>,
+        still: Option<Duration>,
     ) -> bool {
         if self.moved {
             return true;
@@ -75,6 +93,12 @@ impl MotionWatch {
         }
         if arrived_index.is_some_and(|index| index >= 1) {
             self.moved = true;
+        }
+        if let Some(still) = still {
+            if self.last_still.is_some_and(|last| still < last) {
+                self.moved = true;
+            }
+            self.last_still = Some(still);
         }
         self.moved
     }

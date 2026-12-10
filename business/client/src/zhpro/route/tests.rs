@@ -47,6 +47,24 @@ async fn robot_state_with(
     state
 }
 
+/// 测试用本体状态：1315 已经流了 `still` 这么久、期间**一次没动过**（`still_for` 用它）。
+///
+/// `robot_state_with` 只写 `body_status_at`，`body_status_since` / `moved_at` 都是 `None`
+/// —— 那在 `still_for()` 眼里是「不知道动没动」，判不出「60s 里一厘米没动」。
+async fn robot_state_still_for(
+    still: Duration,
+    ctrl_source: i64,
+    odometer: f64,
+) -> crate::task::state::Shared<crate::task::state::RobotState> {
+    let state = robot_state_with(ctrl_source, odometer).await;
+    {
+        let mut guard = state.lock().await;
+        guard.moved_at = None;
+        guard.body_status_since = Some(std::time::Instant::now() - still);
+    }
+    state
+}
+
 /// 最近一帧 5009 说「本体空闲」时，5000 前不要再为等下一帧空转
 ///
 /// 现场「点了开始执行很久才动」的一部分就是这类「每段都等一帧 5009」：5009 是 500ms
@@ -785,6 +803,46 @@ fn navigation_budget_counts_the_leg_into_the_segment() {
     );
 }
 
+/// 起步点是「起步位姿」而不是路线 P1：**第一段的预算**要算「起点 → P1」这段里程。
+///
+/// 2026-12-10 `TK-1208-34` 现场：第一段只有 1 个目标、`route_length` 算出的里程是 0
+/// （路线里没有「起点」这个点），预算永远只有 `180 s` 地板；起点离 P1 一远，狗还没走到
+/// 就被判「超时 / 没驱动底盘」，接着去重启 `dog_task`（现场看到「变蓝灯、直接趴下」）。
+#[test]
+fn segment_entry_uses_the_departure_pose_for_the_first_leg() {
+    let route = vec![point("P1", 0.0), point("P2", 10.0)];
+    // 狗停在 P1 以西 50 m 的停车位上
+    let start = Waypoint::at_pose("起步点", &Pose::new(-50.0, 0.0, 0.0));
+
+    assert_eq!(
+        segment_entry(&route, 0, Some(&start)).map(|point| point.name.as_str()),
+        Some("起步点"),
+        "全量起步的第一段用起步位姿当进入腿"
+    );
+    assert_eq!(
+        segment_entry(&route, 1, Some(&start)).map(|point| point.name.as_str()),
+        Some("P1"),
+        "后续段 / 断点续跑用上一个航点，不能用起步位姿"
+    );
+    assert!(
+        segment_entry(&route, 0, None).is_none(),
+        "没拿到可信的 1401 位姿时退回地板"
+    );
+
+    // 确实抬起了预算：50 m / 0.4 m/s ≈ 125 s 行进，远超 180 s 的地板
+    let budget = patrol_timeout_secs_from(
+        segment_entry(&route, 0, Some(&start)),
+        std::slice::from_ref(&route[0]),
+        1.0,
+        1,
+    );
+    assert!(
+        budget > 180,
+        "起步点到 P1 的 50 m 必须算进第一段预算（实际 {budget}s）"
+    );
+    assert!(budget < 600, "也不能宽到半小时：{budget}s");
+}
+
 /// 「到底动没动」不能看阶段串：本体受理后第一帧就是
 /// `lifecycle=running stage=navigation.navigating`，那时狗可能一厘米都没走
 /// （2026-12-03 `TK-1203-30`：`progress` 卡在 3.2%、里程不变）。
@@ -792,24 +850,49 @@ fn navigation_budget_counts_the_leg_into_the_segment() {
 fn motion_watch_needs_real_movement_not_the_stage_string() {
     let mut watch = MotionWatch::default();
     // 5009 说在跑、`progress` 纹丝不动、里程只漂了 0.1 m：不算走
-    assert!(!watch.observe(Some(3.2), Some(12.4), None));
-    assert!(!watch.observe(Some(3.2), Some(12.5), None));
+    assert!(!watch.observe(Some(3.2), Some(12.4), None, None));
+    assert!(!watch.observe(Some(3.2), Some(12.5), None, None));
     assert!(!watch.moved());
     // 里程涨够 0.5 m：算真的在走
-    assert!(watch.observe(Some(3.2), Some(12.9), None));
+    assert!(watch.observe(Some(3.2), Some(12.9), None, None));
     assert!(watch.moved());
 
     // 只有 progress 的固件（没有里程）也能判
     let mut progress_only = MotionWatch::default();
-    assert!(!progress_only.observe(Some(0.0), None, None));
-    assert!(!progress_only.observe(Some(1.5), None, None));
-    assert!(progress_only.observe(Some(3.0), None, None));
+    assert!(!progress_only.observe(Some(0.0), None, None, None));
+    assert!(!progress_only.observe(Some(1.5), None, None, None));
+    assert!(progress_only.observe(Some(3.0), None, None, None));
 
     // 到点下标前进也算（多目标段到达了下一个目标）；0 不算，见 [`MotionWatch`]
     let mut by_index = MotionWatch::default();
-    assert!(!by_index.observe(Some(0.0), Some(0.0), Some(-1)));
-    assert!(!by_index.observe(Some(0.0), Some(0.0), Some(0)));
-    assert!(by_index.observe(Some(0.0), Some(0.0), Some(1)));
+    assert!(!by_index.observe(Some(0.0), Some(0.0), Some(-1), None));
+    assert!(!by_index.observe(Some(0.0), Some(0.0), Some(0), None));
+    assert!(by_index.observe(Some(0.0), Some(0.0), Some(1), None));
+}
+
+/// 这台固件的三个「在走」信号全哑（`progress` 整段 `None`、`mile_data` 恒 0、
+/// `detail_index` 到点前为空）：1315 的「多久没动」在段内**变小过**（= 又动了一次）
+/// 必须算「真的在走」，否则正常行走的长航段会被当成「没驱动底盘」去重启 `dog_task`。
+///
+/// 2026-12-10 `TK-1208-34` 现场：起步点一厘米没动 3 分钟 → 180s 预算到期被判
+/// 「没驱动底盘」→ 重启 `dog_task`，现场看到狗「变蓝灯、直接趴下、约 1 分钟后
+/// 才站起来继续走」。同一个信号反过来也不能乱用：派单前刚被人开过（`still` 一开始
+/// 就只有几秒）不算「在走」。
+#[test]
+fn a_recent_movement_in_1315_counts_as_walking() {
+    let mut watch = MotionWatch::default();
+    // 停着不动：`still` 只涨不跌（progress / 里程 / 下标全哑）
+    assert!(!watch.observe(None, Some(0.0), None, Some(Duration::from_secs(62))));
+    assert!(!watch.observe(None, Some(0.0), None, Some(Duration::from_secs(63))));
+    assert!(!watch.moved(), "停着不动不许算成在走");
+    // 新的一次移动：`still` 从 63s 掉到 0.2s
+    assert!(watch.observe(None, Some(0.0), None, Some(Duration::from_millis(200))));
+
+    // 派单前刚被人开过（`still` 一开始就只有 2s，然后只涨）→ 不能当在走
+    let mut warm = MotionWatch::default();
+    assert!(!warm.observe(None, Some(0.0), None, Some(Duration::from_secs(2))));
+    assert!(!warm.observe(None, Some(0.0), None, Some(Duration::from_secs(20))));
+    assert!(!warm.moved(), "刚开过来的余温不是「这一段在走」");
 }
 
 /// 断链后旧 `client` 永久死掉：runner 必须立刻失败，
@@ -972,6 +1055,65 @@ async fn navigation_segment_nudges_when_the_body_never_moves() {
         "暂停之后必须补恢复（5006），否则本体一直停在暂停态：{log:?}"
     );
     // 只踢一次：跑起来之后不许再反复暂停/恢复（会打断段内作业）
+    assert_eq!(
+        log.iter().filter(|event| *event == "5004").count(),
+        1,
+        "看门狗只该踢一次：{log:?}"
+    );
+}
+
+/// `ctrl_source=3`（本体自己在跑任务）且三个「在走」信号全哑时，看门狗也不能沉默。
+///
+/// 现场 2026-12-10 `TK-1208-34`：5009 一路 `running / navigation.navigating`、
+/// `progress` 整段是 `None`、`mile_data` 恒 0、`detail_index` 到点前为空，而
+/// `ctrl_source=3` 让老看门狗整段不判 —— 结果干等到 180s 段预算到期被判「没驱动底盘」，
+/// 然后重启 `dog_task`：现场看到的是「变为蓝灯、直接趴下、大约 1 分钟站起来继续走」。
+/// 而人工点一次「暂停 → 继续」本体立刻就走。
+/// 现在用 1315 的「多久没动」当第二个来源：60s 一点没动就先补那一下。
+#[tokio::test]
+async fn navigation_segment_nudges_a_body_driven_task_that_stands_still() {
+    let (host, events) = crate::body::mock_body::start_stalled_navigation_body_driven(
+        0,
+        Duration::from_millis(100),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    // 1315 已经流了 2 分钟、期间一帧都没动过（`still_for`），`ctrl_source=3`
+    runner
+        .set_state(robot_state_still_for(Duration::from_secs(120), 3, 12.4).await)
+        .await;
+    runner
+        .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(5))
+        .await;
+
+    let plan = plan("原地待命");
+    let entry = point("A", 0.0);
+    let target = point("B", 80.8);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+    )
+    .await
+    .expect("看门狗应该把卡住的段踢起来，而不是干等到段预算");
+    assert!(
+        outcome.is_ok(),
+        "补一次暂停/恢复后本体真的起步，这一段应当成功: {outcome:?}"
+    );
+
+    let log = events.lock().await.clone();
+    let pause = log
+        .iter()
+        .position(|event| event == "5004")
+        .unwrap_or_else(|| panic!("ctrl_source=3 但一厘米没动也要补一次暂停（5004）：{log:?}"));
+    assert!(
+        log.iter().skip(pause + 1).any(|event| *event == "5006"),
+        "暂停之后必须补恢复（5006）：{log:?}"
+    );
     assert_eq!(
         log.iter().filter(|event| *event == "5004").count(),
         1,

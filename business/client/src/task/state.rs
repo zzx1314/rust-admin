@@ -200,6 +200,12 @@ pub(crate) struct RobotState {
     pub(crate) body_maps: Option<Vec<String>>,
     /// 最近一次收到本体 1315 的时刻：超过 `BODY_STATUS_FRESH` 视为本体掉线
     pub(crate) body_status_at: Option<Instant>,
+    /// **第一次**收到 1315 的时刻（之后不再刷新）
+    ///
+    /// 只给 [`Self::still_for`] 用：`moved_for()` 在「起来之后一次都没动过」时返回
+    /// `None`（不知道），而那一刻我们其实已经观测了这么久 —— 看成「不知道」会让起步看门狗
+    /// 永远不判「60s 里一厘米没动」
+    pub(crate) body_status_since: Option<Instant>,
     /// 工作模式：robot（接本体）/ sim（纯模拟）
     pub(crate) mode: &'static str,
     /// 充电状态：来自 1315（充电桩接入 / 电池电源状态），模拟模式恒 false
@@ -312,6 +318,7 @@ impl RobotState {
             cancel_while_dispatching: None,
             body_maps: None,
             body_status_at: None,
+            body_status_since: None,
             mode: "sim",
             charging: false,
             robot_mode: None,
@@ -698,6 +705,27 @@ impl RobotState {
         self.moved_at.map(|at| at.elapsed())
     }
 
+    /// 本体「已经多久没动过」：**「从拿到第一帧 1315 起就没动过」也算**（返回观测了多久）。
+    ///
+    /// 与 [`Self::moved_for`] 只差「没见过它动」这一种情况：那边返回 `None`（不知道），
+    /// 这里返回「从第一帧 1315 到现在」——那时我们确实观测了这么久、一帧都没动过。
+    /// 也只有这时才返回 `Some` 之外的 `None`：1315 过期（现在真的不知道它在不在动）。
+    ///
+    /// 消费方是起步看门狗（[`crate::zhpro::route`]）：2026-12-10 `TK-1208-34` 现场
+    /// 5009 一路 `running / navigation.navigating`、`ctrl_source=3`，狗在起步点
+    /// 一厘米没动，而 `progress` 整段是 `None`、`mile_data` 恒 0、`detail_index` 空——
+    /// 三个「在走」信号全哑，`moved_for() == None` 又让它判不出「没动」，最后只能等
+    /// 180s 段预算到期报「没驱动底盘」→ 重启 `dog_task`（现场看到狗趴下 ~1 分钟）。
+    pub(crate) fn still_for(&self) -> Option<Duration> {
+        if !self.body_status_fresh() {
+            return None;
+        }
+        match self.moved_at {
+            Some(at) => Some(at.elapsed()),
+            None => self.body_status_since.map(|at| at.elapsed()),
+        }
+    }
+
     /// 距离上次「本体被人工驱动」多久（`None` = 自上次定位确认以来没被遥控 / 摇杆开过）
     ///
     /// **不过期**：人开了狗又放着不动，模式仍然停在遥控，派单前照样要先切导航模式。
@@ -802,6 +830,7 @@ impl RobotState {
             self.forget_pose();
         }
         self.body_status_at = Some(Instant::now());
+        self.body_status_since.get_or_insert_with(Instant::now);
 
         if let Some(battery) = data.get("battery") {
             // 电量：只接受**可信**读数。重连后的第一帧常常是 `power1 = power2 = 0`

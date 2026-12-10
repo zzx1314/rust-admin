@@ -90,6 +90,20 @@ impl RouteRunner {
         value
     }
 
+    /// 本体「已经多久没动过」：与 [`Self::body_unmoved_for`] 同一份 1315 数据，
+    /// 但「起来之后一次都没动过」算**观测了这么久**（`Some`）而不是「不知道」（`None`）。
+    ///
+    /// 起步看门狗（[`super::nav`]）用它判「60s 里一厘米没动」：拿 `body_unmoved_for`
+    /// 的话，客户端刚起来 / 刚重连（`moved_at` 还是 `None`）就永远判不出来。1315 过期
+    /// 仍返回 `None`（现在真的不知道它在不在动）。
+    pub(crate) async fn body_still_for(&self) -> Option<std::time::Duration> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = guard.still_for();
+        drop(guard);
+        value
+    }
+
     /// 本体控制源（1315 `ctrl_source`）与机器模式（`mode`）。
     ///
     /// 本体自己在跑任务时报 `3`（见 `business/server/src/device/gateway/tasks.rs`），

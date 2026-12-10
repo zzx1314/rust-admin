@@ -124,11 +124,21 @@ impl RouteRunner {
         // `capture_origin_pose` 同一口径）。必须在发第一条 `5000` 之前采：
         // 等整条路线跑完再读位姿，那时狗已经站在最后一个航点上了。
         // 拿不到 = 退回路线 P1（`navigate_back_to_start` 里处理）。
-        let departure = if return_to_start {
-            self.departure_pose().await
-        } else {
-            None
-        };
+        //
+        // 它同时是**第一个航段的「进入腿」**：路线里没有「起步点」这个点，
+        // 不算它的话「起点离 P1 很远」的第一段永远只拿到 `180 s` 的下界
+        // （2026-12-10 `TK-1208-34`：段预算先到期，狗还没走到 P1）。
+        // 要返起点时才等那 1.5s；不等的时候只用缓存位姿，不给派单加延迟。
+        let departure = self
+            .departure_pose(if return_to_start {
+                DEPARTURE_POSE_WAIT
+            } else {
+                Duration::ZERO
+            })
+            .await;
+        let departure_start = departure
+            .as_ref()
+            .map(|pose| Waypoint::at_pose("起步点", pose));
         info!(
             "航线执行计划（导航模式 5000 kind=2）: {} 个航点 → {} 段导航任务\
              （本体同一时刻只允许一个导航任务）{}",
@@ -158,9 +168,9 @@ impl RouteRunner {
             // **不能**算它的作业（那个点的停留 / 拍照 / AI 已经在上一段做完了）。
             // 不传的话「一段一个目标」永远只拿到 180 s 的下界，见
             // [`patrol_timeout_secs_from`]。
-            let entry = absolute_start
-                .checked_sub(1)
-                .and_then(|index| plan.waypoints.get(index));
+            //
+            // 全量起步的第一段没有「上一个航点」：用**起步位姿**当进入腿。
+            let entry = segment_entry(&plan.waypoints, absolute_start, departure_start.as_ref());
             // 派单链路已经 `ensure_localized`（「这张图 + 100」）才走到这里：
             // 再让本体载一次图白花 10~30s、还会重置位姿，所以 `need_locate=false`。
             // `final_segment=false`：路线段的终态只代表「这一段跑完了」，后面还有段尾作业，
@@ -307,17 +317,20 @@ impl RouteRunner {
     /// 可信位姿 = 定位就绪（`loc_status == 100`）时收到的那一帧 `1401`，且之后本体
     /// 没再动过（见 `RobotState::standstill_pose`）。
     ///
-    /// **刚重定位收敛时可以短暂等一帧**（[`DEPARTURE_POSE_WAIT`]）：`1401` 现场约
-    /// 2 Hz，收敛后才到的第一帧正常位姿通常 0.5 s 内就到；直接拿缓存会把
-    /// 载图期间那帧 `(0,0)`（地图原点，2026-12-08 17:53 现场）当成起步点，
+    /// **刚重定位收敛时可以短暂等一帧**（[`DEPARTURE_POSE_WAIT`]，调用方按要不要真的
+    /// 等传 `wait`）：`1401` 现场约 2 Hz，收敛后才到的第一帧正常位姿通常 0.5 s 内就到；
+    /// 直接拿缓存会把载图期间那帧 `(0,0)`（地图原点，2026-12-08 17:53 现场）当成起步点，
     /// 任务跑完「返回起点」就往地图原点开。等不到才退回 P1（不再无限等：派单链路
     /// 本来就在赶时间，且退回 P1 是可控的旧行为，日志会写明）。
-    async fn departure_pose(&self) -> Option<Pose> {
+    ///
+    /// `wait = 0` 时只读缓存：不返起点时它只用来算「起点→P1 多远」（第一段预算），
+    /// 拿不到就退回 `180 s/点` 的地板，不值得为它拖慢派单。
+    async fn departure_pose(&self, wait: Duration) -> Option<Pose> {
         let state = {
             let guard = self.state.lock().await;
             guard.clone()
         }?;
-        let deadline = Instant::now() + DEPARTURE_POSE_WAIT;
+        let deadline = Instant::now() + wait;
         loop {
             let pose = {
                 let guard = state.lock().await;
@@ -325,7 +338,8 @@ impl RouteRunner {
             };
             if let Some((pose, age)) = pose {
                 info!(
-                    "记下起步位姿（{:.0}s 前的 1401）x={:.2} y={:.2} yaw={:.0}°：结束后「返回起点」用它",
+                    "记下起步位姿（{:.0}s 前的 1401）x={:.2} y={:.2} yaw={:.0}°：\
+                     第一段预算按它到 P1 的距离算，结束后「返回起点」也用它",
                     age.as_secs_f64(),
                     pose.position.x,
                     pose.position.y,
@@ -334,10 +348,10 @@ impl RouteRunner {
                 return Some(pose);
             }
             if Instant::now() >= deadline {
-                warn!(
-                    "等 {}s 也没拿到可信的起步位姿（定位未收敛 / 载图期间推的 (0,0) 不算），\
-                     结束后「返回起点」退回路线 P1",
-                    DEPARTURE_POSE_WAIT.as_secs_f32()
+                // 只是参考点，拿不到就退回路线 P1（不无限等）
+                debug!(
+                    "没拿到可信的起步位姿（定位未收敛 / 载图期间推的 (0,0) 不算）：\
+                     第一段预算退回 180 s 地板，结束后「返回起点」也退回路线 P1"
                 );
                 return None;
             }
@@ -684,11 +698,17 @@ impl RouteRunner {
             if task.progress.is_some() {
                 seen_progress = task.progress;
             }
-            // 「真的在走」的判据是 progress / 里程 / 到点下标，不是阶段串：
+            // 「真的在走」的判据是 progress / 里程 / 到点下标，加上 1315 的「多久没动」
+            // 在段内变小过（→ 又动了一次），不是阶段串：
             // 本体受理后第一帧就是 `lifecycle=running stage=navigation.navigating`，
             // 拿它当「已起步」就什么都看不出来（见 [`MotionWatch`]）。
-            let moved =
-                motion.observe(task.progress, self.body_odometer().await, task.detail_index);
+            let still = self.body_still_for().await;
+            let moved = motion.observe(
+                task.progress,
+                self.body_odometer().await,
+                task.detail_index,
+                still,
+            );
             // 起步看门狗（精简版）：已受理但一直停在排队 / 载图定位，就当场给结论，
             // 不要对着一条没开始的任务等到 180s/点 的段预算用完（巡检那边会补
             // 5004→5006，导航段干脆直接报，减少与本体状态机的互相干扰）。
@@ -755,12 +775,40 @@ impl RouteRunner {
             // 现在 grace 内一点没动 → 先对齐控制权、再补一次「暂停 → 继续」（现场人工
             // 验证过的解法）；还不动就当场给结论（文案带 ctrl_source / 模式 / progress）。
             //
-            // 只在 `ctrl_source` **已知且不是 3**（3 = 本体内部任务，正常）时才判：
-            // 那种固件上 `progress` 可能是「到点数」口径，一段一个目标时永远是 0，
-            // 拿它判死会把健康任务错杀。
+            // 只在「该在走的阶段」判（[`is_travel_stage`]）：到点停留 / 段尾作业时狗本来就
+            // 站着不动，拿它算「没驱动底盘」会打断真实作业（AI / 拍照 / 测温）。
+            //
+            // 看门狗的「卡住」有两个来源，任一成立就动手：
+            // ① `ctrl_source` 已知且不是 3（3 = 本体内部任务）——老口径；
+            // ② **1315 说它确实一直没动**（`still_for` ≥ grace）：一段一个目标时 `progress`
+            //    可能整段是 `None`、`mile_data` 恒 0，光靠 ① 会漏掉「`ctrl_source=3` 但
+            //    根本没驱动底盘」这一大类 —— 2026-12-10 `TK-1208-34` 起步点一动不动 3 分钟，
+            //    看门狗整段沉默，最后只能等 180s 预算到期被判「没驱动底盘」→ 重启
+            //    `dog_task`（现场看到「变蓝灯、直接趴下、约 1 分钟才站起来继续走」），
+            //    而现场人工点一次「暂停 → 继续」立刻就走了。
+            //
+            // ② 要排除「本体自己在跑、只是规划器拒绝出轨迹」：那种情况故障码
+            // （[`PLANNING_FAULT_CODES`]）每 5s 一条，补暂停/恢复不但没用，还会顺带切一次
+            // 导航模式（重置已收敛的定位，可能白载一份 6.5~8.8 GB 的图）。
             if !starting && !moved && !task.is_terminal() && !clock.is_paused() {
                 let (ctrl_source, robot_mode) = self.body_control().await;
-                if ctrl_source.is_some_and(|source| source != 3) {
+                // 段内一厘米没动多久（与「本段要求它动多久」取小，见 `body_still_for`）
+                let stood_still_for = still.map(|still| still.min(accepted_at.elapsed()));
+                let stood_still = stood_still_for.is_some_and(|still| still >= stall_grace);
+                let blocked = if stood_still && ctrl_source == Some(3) {
+                    // 本体自己在跑、规划器却一直报规划类故障：那是「这个点进不去」
+                    // （见 [`waypoint_stall_reason`]），不是底盘没被驱动
+                    self.client
+                        .recent_fault_codes(stall_grace)
+                        .await
+                        .iter()
+                        .any(|code| PLANNING_FAULT_CODES.contains(code))
+                } else {
+                    false
+                };
+                let should_watch = is_travel_stage(&task.stage)
+                    && ((stood_still && !blocked) || ctrl_source.is_some_and(|source| source != 3));
+                if should_watch {
                     let waited = accepted_at.elapsed();
                     if waited >= stall_timeout {
                         return Err(nav_stall_message(
@@ -777,13 +825,17 @@ impl RouteRunner {
                         nudged = true;
                         warn!(
                             "导航段起步卡住：{}s 内底盘一点没动（lifecycle={} stage={} \
-                             progress={:?} {} 模式={:?}）：强制拿控制权，再补一次「暂停 → 继续」",
+                             progress={:?} {} 模式={:?}，1315 已 {}s 没动）：强制拿控制权，\
+                             再补一次「暂停 → 继续」",
                             waited.as_secs(),
                             task.lifecycle,
                             task.stage,
                             task.progress,
                             describe_ctrl_source(ctrl_source),
-                            robot_mode
+                            robot_mode,
+                            stood_still_for
+                                .map(|still| still.as_secs().to_string())
+                                .unwrap_or_else(|| "未知".to_string()),
                         );
                         self.force_take_control().await;
                         Self::nudge_stalled_start(&self.client, &task_id).await;

@@ -131,6 +131,27 @@ pub(crate) fn return_start_goal(first: &Waypoint, departure: Option<Pose>) -> Wa
     }
 }
 
+/// 本段的「进入腿」：从哪儿出发（只算里程、不算作业，见 [`patrol_timeout_secs_from`]）。
+///
+/// 断点续跑 / 后续段用**上一个航点**；**全量起步的第一段**用**起步位姿**——路线里没有
+/// 「起点」这个点，不算它的话「起点离 P1 很远」的第一段永远只拿到 `180 s` 的地板
+/// （`points` 里只有一个目标，`route_length` 算出的里程是 0）。
+///
+/// 2026-12-10 `TK-1208-34` 现场就是这个：起步点离 P1 一段路，段预算 180 s 先到期，
+/// 狗还没走到就被判「超时 / 没驱动底盘」，接着去重启 `dog_task`
+/// （现场看到的是「变蓝灯、直接趴下、约 1 分钟才站起来继续走」）。
+/// `departure = None`（没拿到可信的 `1401`）时退回地板——宁可给得不够，也不要拖着派单等位姿。
+pub(crate) fn segment_entry<'a>(
+    route: &'a [Waypoint],
+    absolute_start: usize,
+    departure: Option<&'a Waypoint>,
+) -> Option<&'a Waypoint> {
+    absolute_start
+        .checked_sub(1)
+        .and_then(|index| route.get(index))
+        .or(departure)
+}
+
 /// 把「本轮要跑的点」切成若干导航任务段（导航模式 `5000 kind=2`）。
 ///
 /// 为什么要分段：本体同一时刻**只允许一个导航任务**，而一条导航任务的目标点
