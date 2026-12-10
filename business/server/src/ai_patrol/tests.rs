@@ -406,9 +406,36 @@ fn editor_scene_wins_over_keyword_matching() {
     // 编辑器选的模型包优先，即使关键词能命中别的场景
     let scene = resolve_scene(Some(&tasks), "仪表", Some("fire")).expect("scene");
     assert_eq!(scene.task, "fire");
-    // 选错了（模型包已下线）→ 退回关键词匹配，不让窗口直接不跑
-    let scene = resolve_scene(Some(&tasks), "仪表", Some("gone")).expect("fallback");
-    assert_eq!(scene.task, "meter");
+    // 选的模型包已被删除 / 改名：**不许**换成别的模型跑（以前退回关键词 → `meter`，
+    // 现场看到的是「配的 fire、跑的 meter」）。交给 `missing_scene` 让调用方跳过 + 记账。
+    assert!(resolve_scene(Some(&tasks), "仪表", Some("gone")).is_none());
+    assert_eq!(
+        missing_scene(Some(&tasks), Some("gone")).as_deref(),
+        Some("gone")
+    );
+}
+
+/// 模型包被删 / 改名后要能被认出来（路线编辑器与执行期都靠它提醒 / 跳过），
+/// 而「读不到目录」必须当成「不知道」——否则没接背包的部署会把所有 AI 动作停掉。
+#[test]
+fn missing_scene_only_fires_when_the_catalog_says_so() {
+    let tasks = json!({
+        "tasks": [{"task": "fire", "name": "烟火检测", "ok": true, "labels": []}]
+    });
+    // 配了且在目录里（大小写 / 空白不影响）
+    assert!(missing_scene(Some(&tasks), Some("fire")).is_none());
+    assert!(missing_scene(Some(&tasks), Some(" FIRE ")).is_none());
+    // 配了但不在目录里 → 就是它
+    assert_eq!(
+        missing_scene(Some(&tasks), Some("model_1207_trash_overflow")).as_deref(),
+        Some("model_1207_trash_overflow")
+    );
+    // 没配场景（老数据靠 `param` 关键词）→ 不归它管
+    assert!(missing_scene(Some(&tasks), None).is_none());
+    assert!(missing_scene(Some(&tasks), Some("  ")).is_none());
+    // 目录读不到 / 老客户端不带 → 不知道 ≠ 不存在
+    assert!(missing_scene(None, Some("model_1207_trash_overflow")).is_none());
+    assert!(missing_scene(Some(&json!({})), Some("model_1207_trash_overflow")).is_none());
 }
 
 #[test]

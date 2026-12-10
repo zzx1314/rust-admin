@@ -12,6 +12,8 @@ struct ResolvedAction {
     model_task: String,
     /// 随 `ai_start.models` 下发给设备客户端的条目（板端据此起一个推理进程）
     model_json: Value,
+    /// 动作里配的模型包在板端目录里找不到时的那个名字（`Some` = 跳过这个动作 + 记时间线）
+    missing_scene: Option<String>,
 }
 
 /// 解析一个「AI 识别」动作：场景 / 类别 / 阈值 / 数量核对 / 相机。
@@ -85,11 +87,22 @@ fn resolve_action(
         _ => Vec::new(),
     };
 
-    let scene = resolve_scene(tasks, &hint, scene_ref.as_deref());
-    let model_task = scene
-        .as_ref()
-        .map(|item| item.task.clone())
-        .unwrap_or_else(|| hint.clone());
+    // 配了却在板端找不到的模型包：**不换模型跑**（关键词兜底会挑到别的模型，
+    // 告警正文却写着配的那个场景），调用方跳过这个动作并写任务时间线。
+    let missing = missing_scene(tasks, scene_ref.as_deref());
+    let scene = if missing.is_some() {
+        None
+    } else {
+        resolve_scene(tasks, &hint, scene_ref.as_deref())
+    };
+    let model_task = if missing.is_some() {
+        String::new()
+    } else {
+        scene
+            .as_ref()
+            .map(|item| item.task.clone())
+            .unwrap_or_else(|| hint.clone())
+    };
     let labels = scene
         .as_ref()
         .map(|item| scene_labels(tasks, &item.task, &requested_labels))
@@ -136,6 +149,7 @@ fn resolve_action(
             "actionIndex": index,
         }),
         model_task,
+        missing_scene: missing,
         state: ActionState {
             cfg,
             hits: Arc::new(Mutex::new(Vec::new())),
@@ -273,6 +287,8 @@ impl AiPatrol {
         let tasks = payload.tasks.as_ref();
         let mut actions: Vec<ActionState> = Vec::new();
         let mut models: Vec<Value> = Vec::new();
+        // 配了却在板端找不到的模型包（跳过 + 写时间线）
+        let mut missing: Vec<(usize, String, WindowConfig)> = Vec::new();
         for index in 0..total {
             let route_action = route.as_ref().and_then(|point| point.ai_action_at(index));
             let is_start = index == start_index;
@@ -291,6 +307,18 @@ impl AiPatrol {
                 &client_cams,
                 is_start,
             );
+            // 路线里配的模型包在板端目录里找不到：**不换一个模型跑**（以前退回关键词
+            // 匹配，跑的是另一个模型、告警正文却写着被删掉的那个场景），跳过并记账。
+            if let Some(name) = resolved.missing_scene.clone() {
+                warn!(
+                    "航点 AI 识别：任务 {} 第 {} 个动作配的模型包「{name}」不在板端模型目录里\
+                     （已删除 / 改名？），本动作不启动",
+                    payload.task_code,
+                    index + 1
+                );
+                missing.push((index, name, resolved.state.cfg.clone()));
+                continue;
+            }
             // 板端模型名（= 场景 id）为空的动作跳过：板端没法按空 task 起进程
             if resolved.model_task.is_empty() {
                 warn!(
@@ -302,6 +330,21 @@ impl AiPatrol {
             }
             models.push(resolved.model_json.clone());
             actions.push(resolved.state);
+        }
+        // 配了却不存在的模型包必须留痕：否则现场看到的是「任务全绿、这个航点的 AI
+        // 什么也没做」，没人知道是模型包被删了（2026-12 广汇园区二期 v1.1-东区 P3 / P8）。
+        for (index, name, cfg) in &missing {
+            let content = format!(
+                "AI 识别未执行：{}第 {} 个「AI 识别」动作配的模型包「{name}」在板端不存在\
+                 （模型包已删除 / 改名），本{}该动作没有运行；请到路线编辑里重选识别场景",
+                place_label(cfg),
+                index + 1,
+                scope_label(cfg),
+            );
+            info!("任务 {} {content}", payload.task_code);
+            if let Err(error) = insert_task_event(&state.db, cfg, &now(), &content).await {
+                warn!("航点 AI 识别：写任务事件失败: {error}");
+            }
         }
         if actions.is_empty() {
             warn!(

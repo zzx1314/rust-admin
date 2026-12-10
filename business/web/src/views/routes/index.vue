@@ -498,6 +498,72 @@ function isAiActionKind(type?: string) {
   const text = type ?? "";
   return text.toUpperCase().includes("AI") || text.includes("识别");
 }
+
+/** 这个 AI 动作引用的模型包（`scene`）在板端目录里找不到了？→ 返回那个名字 */
+function staleSceneOf(action: { type?: string; scene?: string } | null | undefined) {
+  if (!action || !isAiActionKind(action.type)) return "";
+  const scene = (action.scene ?? "").trim();
+  if (!scene || !aiCatalog.tasks.value.length) return "";
+  return aiCatalog.taskOf(scene) ? "" : scene;
+}
+
+/**
+ * 整条路线里「配的模型包在板端已经不存在」的 AI 识别动作。
+ *
+ * 背景（2026-12 广汇园区二期 v1.1-东区 P3 / P8）：板端把 `model_1207_*` 删了，平台既没
+ * 提示也没拦住，任务照跑 —— 老平台还会退回关键词匹配跑成**另一个**模型，告警正文写的
+ * 却是被删掉的那个场景。现在编辑时就把它们列出来、拦住保存。
+ *
+ * 目录读不到（不在园区 / 板端离线 / 目录为空）时**不猜**：返回空，宁可漏报也不误报。
+ */
+const staleAiActions = computed(() => {
+  const out: {
+    kind: "point" | "leg";
+    index: number;
+    label: string;
+    actionIndex: number;
+    scene: string;
+  }[] = [];
+  const data = draft.value?.data;
+  if (!data || !aiCatalog.tasks.value.length || aiCatalog.error.value) return out;
+  const push = (
+    kind: "point" | "leg",
+    index: number,
+    label: string,
+    actions: { type?: string; scene?: string }[] | undefined
+  ) => {
+    (actions ?? []).forEach((action, actionIndex) => {
+      const scene = staleSceneOf(action);
+      if (scene) out.push({ kind, index, label, actionIndex, scene });
+    });
+  };
+  data.points.forEach((point, index) =>
+    push("point", index, `航点 P${index + 1}「${point.name}」`, point.actions)
+  );
+  data.legs.forEach((leg, index) => {
+    const from = data.points[index]?.name ?? `P${index + 1}`;
+    const to = data.points[index + 1]?.name ?? `P${index + 2}`;
+    push("leg", index, `航段 ${from} → ${to}`, leg.actions);
+  });
+  if (data.returnLeg) {
+    const last = data.points[data.points.length - 1]?.name ?? "终点";
+    push("leg", data.legs.length, `返航段（${last} → 起点）`, data.returnLeg.actions);
+  }
+  return out;
+});
+
+/** 路线里有没有「AI 识别」动作：有才去读板端模型目录（首屏不为它等） */
+function routeHasAiActions(data: RouteData | null | undefined) {
+  if (!data) return false;
+  const any = (actions?: { type?: string }[]) =>
+    (actions ?? []).some(action => isAiActionKind(action.type));
+  return (
+    data.points.some(point => any(point.actions)) ||
+    data.legs.some(leg => any(leg.actions)) ||
+    any(data.returnLeg?.actions)
+  );
+}
+
 /** 目录里选中了场景时，执行参数由场景 + 类别自动生成，不用手填 */
 const aiParamAuto = computed(
   () => isAiAction.value && !!aiCatalog.taskOf(actionForm.scene)
@@ -1087,6 +1153,9 @@ function selectRoute(route: Route, notify = true) {
     maps.value.find(item => item.id === route.mapVersionId)?.filePath
   );
   void loadRaster(route.mapVersionId);
+  // 路线里有「AI 识别」动作就读一份板端模型目录：用来提示「这个模型包已经被删了 /
+  // 改名了」（见 `staleAiActions`）。读不到只影响提示，不影响编辑。
+  if (routeHasAiActions(draft.value?.data)) void aiCatalog.load();
   if (notify) ElMessage.info(`已切换至「${route.routeName}」`);
 }
 
@@ -2359,6 +2428,18 @@ function saveAction() {
     ElMessage.error("「检测数量是否正确」必须填写检查目标数量");
     return;
   }
+  // AI 识别：选的模型包必须还在板端模型目录里 —— 板端删了 / 改名了还照存，任务跑起来
+  // 要么这个点什么都不识别、要么（老平台）悄悄换一个模型跑，现场根本看不出来。
+  // 目录读不到时（`tasks` 为空）不拦：不知道 ≠ 不存在。
+  if (isAiAction.value && aiCatalog.tasks.value.length) {
+    const scene = actionForm.scene.trim();
+    if (scene && !aiCatalog.taskOf(scene)) {
+      ElMessage.error(
+        `模型包「${scene}」在板端已不存在（被删除或改名），请重新选择识别场景`
+      );
+      return;
+    }
+  }
   // 可见光拍照：参数就是「哪一路 + 几张」（列表 / 卡片都读 param）
   const photo = isPhotoAction.value && actionKind.value === "point";
   // 补光：两盏灯一个都没勾就是空动作（板端什么都不做），保存时直接拦住
@@ -3375,6 +3456,21 @@ onBeforeUnmount(() => {
             </button>
           </div>
 
+          <!-- 模型包被删 / 改名：板端不会跑这个动作（老平台甚至会换一个模型跑），
+               所以必须在这里就说清楚是哪几个点，不能等任务跑完才发现。 -->
+          <div v-if="staleAiActions.length" class="rt-hint bad">
+            <b><AppIcon name="warn" />本路线有 {{ staleAiActions.length }} 个「AI 识别」动作
+              引用了板端已不存在的模型包</b>
+            <div style="margin-top: 4px">
+              <div v-for="(item, index) in staleAiActions" :key="`stale-${index}`">
+                {{ item.label }} · {{ item.scene }}
+              </div>
+            </div>
+            <div style="margin-top: 4px">
+              这些动作<b>不会执行</b>（平台不会再拿别的模型顶替），请逐条「修改」重选识别场景。
+            </div>
+          </div>
+
           <div class="rt-prop">
             <template v-if="activeTab === 'point'">
               <template v-if="selectedPoint">
@@ -3515,6 +3611,9 @@ onBeforeUnmount(() => {
                     <div v-if="isAiActionOf(action)">
                       检测类型：<b>{{ actionCheckTypeLabel(action) }}</b>
                     </div>
+                    <div v-if="staleSceneOf(action)" style="color: #b45309">
+                      模型包：<b>{{ staleSceneOf(action) }}</b>（板端已不存在，本动作不会执行）
+                    </div>
                     <div v-if="actionAiCameraLabel(action)">
                       识别相机：<b>{{ actionAiCameraLabel(action) }}</b>
                     </div>
@@ -3596,6 +3695,9 @@ onBeforeUnmount(() => {
                     <div>类型：<b>行进过程中持续执行</b></div>
                     <div v-if="isAiActionOf(action)">
                       识别：<b>整段识别 · {{ actionCheckTypeLabel(action) }}</b>
+                    </div>
+                    <div v-if="staleSceneOf(action)" style="color: #b45309">
+                      模型包：<b>{{ staleSceneOf(action) }}</b>（板端已不存在，本动作不会执行）
                     </div>
                     <div v-if="actionAiCameraLabel(action)">
                       识别相机：<b>{{ actionAiCameraLabel(action) }}</b>

@@ -694,6 +694,9 @@ button{cursor:pointer}
 .act-kv b{color:var(--text-2);font-weight:600}
 .act-add{width:100%;height:32px;border:1px dashed #b9d4e8;background:#f8fcff;color:var(--brand);border-radius:9px;font-size:11.5px;font-weight:600;display:flex;align-items:center;justify-content:center;gap:6px}
 .rt-hint{background:#f0f9ff;border:1px solid #d5ebfa;border-radius:9px;padding:10px 11px;font-size:10.5px;color:#0c6f9c;line-height:1.65;margin-top:12px}
+/* 配置问题（不是提示）：路线里引用了板端已不存在的 AI 模型包 —— 那个动作不会执行，
+   不能跟普通提示一个颜色（现场看漏就会「任务全绿、那个点什么都没识别」）。 */
+.rt-hint.bad{background:#fff7ed;border-color:#fed7aa;color:#b45309}
 .sim-dog{filter:drop-shadow(0 2px 5px rgba(2,132,199,.45))}
 .rt-val-item{display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px dashed var(--line-2);font-size:11.5px}
 .rt-val-item .ic{width:14px;height:14px}

@@ -96,13 +96,16 @@ struct AgentCalls {
 
 const TASKS: &str = r#"{
   "models_dir": "/models",
-  "count": 1,
-  "ready": 1,
+  "count": 2,
+  "ready": 2,
   "note": "测试用",
   "tasks": [
     {"task": "fire", "name": "烟火检测", "desc": "火焰与烟雾", "nc": 2,
      "labels": [{"id": 0, "name": "smoke", "zh": "烟雾"}, {"id": 1, "name": "flame", "zh": "火焰"}],
-     "conf": 0.4, "alarm": ["flame"], "target": "dogcam", "model_size": 1024, "ok": true, "issues": []}
+     "conf": 0.4, "alarm": ["flame"], "target": "dogcam", "model_size": 1024, "ok": true, "issues": []},
+    {"task": "firextinguisher", "name": "灭火器检测", "desc": "灭火器", "nc": 1,
+     "labels": [{"id": 0, "name": "extinguisher", "zh": "灭火器"}],
+     "conf": 0.25, "alarm": [], "target": "dogcam", "model_size": 1024, "ok": true, "issues": []}
   ]
 }"#;
 
@@ -221,7 +224,8 @@ async fn state_with_point_ai(agent: Option<String>, point_ai: &str, dir: PathBuf
 }
 
 /// 插一条「首点带 AI 识别动作」的路线 + 一条引用它的任务，返回任务号
-async fn seed_ai_route(state: &AppState, ai_action: bool) -> String {
+/// `scene` = 动作里配的模型包 id（`None` = 老数据，只有 `param` 关键词）
+async fn seed_ai_route(state: &AppState, ai_action: bool, scene: Option<&str>) -> String {
     let device: (i64, Option<i64>) = sqlx::query_as("SELECT id, park_id FROM devices LIMIT 1")
         .fetch_one(&state.db)
         .await
@@ -240,7 +244,8 @@ async fn seed_ai_route(state: &AppState, ai_action: bool) -> String {
             "must": true,
             "onFail": "跳过继续",
             "actions": if ai_action {
-                json!([{ "type": "AI 识别", "param": "烟火 / 人员", "trigger": "到达即执行",
+                json!([{ "type": "AI 识别", "param": "烟火 / 人员", "scene": scene,
+                         "trigger": "到达即执行",
                          "threshold": "置信度 > 0.8", "retry": 1 }])
             } else {
                 json!([{ "type": "可见光拍照", "param": "1080P", "trigger": "到达即执行",
@@ -341,7 +346,7 @@ async fn ai_action_at_waypoint_starts_detect_and_records_alert() {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
-    let task_code = seed_ai_route(&state, true).await;
+    let task_code = seed_ai_route(&state, true, None).await;
 
     state
         .ai_patrol
@@ -443,7 +448,7 @@ async fn leaving_the_point_stops_detect_in_server_mode() {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(Some(agent), "server", dir).await;
-    let task_code = seed_ai_route(&state, true).await;
+    let task_code = seed_ai_route(&state, true, None).await;
 
     state
         .ai_patrol
@@ -494,7 +499,7 @@ async fn point_without_ai_action_never_starts_detect() {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
-    let task_code = seed_ai_route(&state, false).await;
+    let task_code = seed_ai_route(&state, false, None).await;
 
     state
         .ai_patrol
@@ -526,7 +531,7 @@ async fn missing_agent_does_not_leave_stale_window() {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(None, "server", dir).await;
-    let task_code = seed_ai_route(&state, true).await;
+    let task_code = seed_ai_route(&state, true, None).await;
 
     state
         .ai_patrol
@@ -822,7 +827,7 @@ async fn detect_start_refused_as_already_running_is_recovered() {
     let dir = temp_dir();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
-    let task_code = seed_ai_route(&state, true).await;
+    let task_code = seed_ai_route(&state, true, None).await;
 
     state
         .ai_patrol
@@ -850,6 +855,56 @@ async fn detect_start_refused_as_already_running_is_recovered() {
         state.ai_patrol.status().await["active"],
         json!(true),
         "窗口应当是开着的"
+    );
+    drop(temp);
+}
+
+/// 服务端直连模式下，路线里配的模型包在板端目录里找不到（被删 / 改名）：
+/// **不开窗、不调 `/api/detect/start`**，写一条任务事件点名那个模型包。
+///
+/// 以前这里会退回关键词匹配，跑起来的是另一个模型（`TASKS` 里第一个可用场景），
+/// 而告警正文里的「场景」写的还是被删掉的那个 —— 现场根本看不出识别换了模型
+/// （2026-12 广汇园区二期 v1.1-东区 P3 / P8 引用了已删除的 `model_1207_*`）。
+#[tokio::test]
+async fn missing_scene_in_server_mode_never_starts_detect() {
+    let calls = Arc::new(AgentCalls::default());
+    let agent = spawn_fake_agent(calls.clone()).await;
+    let dir = temp_dir();
+    let temp = TempDb { dir: dir.clone() };
+    let state = state_with_point_ai(Some(agent), "server", dir).await;
+    let task_code = seed_ai_route(&state, true, Some("model_1207_trash_overflow")).await;
+
+    state
+        .ai_patrol
+        .on_progress(
+            &state,
+            "RD-TEST",
+            &arrival(&task_code, "patrol.point_arrived"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(600)).await;
+
+    let status = state.ai_patrol.status().await;
+    assert_eq!(
+        status["active"],
+        json!(false),
+        "配的模型包不存在时不该开窗: {status}"
+    );
+    let log = calls.log.lock().unwrap().clone();
+    assert!(
+        !log.iter().any(|item| item == "start" || item == "config"),
+        "不该拿别的模型顶替着启动识别: {log:?}"
+    );
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id")
+            .fetch_all(&state.db)
+            .await
+            .expect("查任务事件失败");
+    assert!(
+        events
+            .iter()
+            .any(|text| text.contains("model_1207_trash_overflow") && text.contains("板端不存在")),
+        "任务时间线要写清是哪个模型包不存在: {events:?}"
     );
     drop(temp);
 }

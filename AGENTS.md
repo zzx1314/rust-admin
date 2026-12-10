@@ -190,6 +190,20 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 `server tests/ai_client_mode.rs::several_ai_actions_at_one_point_share_one_window`、
 `python3 business/backpack_dashboard/backend/tools/{plan_count,detect_lifecycle}_selftest.py`。
 
+**模型包被删 / 改名后不许「悄悄换一个模型跑」**（2026-12 起）：路线动作存的是 `scene`（模型包 id），
+板端把 `rknn/models/<task>/` 删了以后，`resolve_scene` 以前会退回 `param` 关键词匹配（一个都不像就退回
+列表第一个），于是「配的是 `model_1207_*`、告警正文写的也是它、实际跑的是另一个模型」，数量核对与
+「未检出」结论全是错的，任务还照旧全绿（广汇园区二期 v1.1-东区 P3 / P8）。现在三条口径：
+① 执行期（`ai_patrol::missing_scene`，客户端代调与服务端直连**两条路都判**）→ **跳过这个动作**
+（`ai_start.models` 不带它）、写一条 `task_events`（「…配的模型包「X」在板端不存在…请到路线编辑里
+重选识别场景」），同点别的动作照跑；② 编辑期 `AiActionPicker` **不再把找不到的场景自动换成别的**
+（以前一打开动作框就变成另一个模型，顺手保存就把路线改掉了），属性面板顶部列出整条路线的失效动作、
+动作卡片标出来、保存时拦住；③ `param` 关键词兜底**只留给压根没配 `scene` 的老数据**。
+⚠️ **不知道 ≠ 不存在**：读不到模型目录（没接背包 / 老客户端不带 `tasks`）时一律放行，不能因为读不到
+目录就把现场的 AI 全停掉。回归 `ai_client_mode::missing_scene_is_reported_instead_of_running_another_model`、
+`ai_patrol::tests::missing_scene_only_fires_when_the_catalog_says_so` / `editor_scene_wins_over_keyword_matching`；
+说明见 `business/docs/official-app-parity.md` §5.6。
+
 **「AI 识别」航点 / 航段都能配**（2026-11-27 起，动作库 `kind: "both"`）：航段上的语义与
 航段录像 / 播报 / 灯一致——**起步（离开起点航点、`pending_task` 不算）才开窗，
 到达下一个航点 / 终态 / 取消时收口**，到点不开（那时狗还要跑这个点的作业）。链路复用

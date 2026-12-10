@@ -33,6 +33,19 @@ const current = computed(() => props.tasks.find(item => item.task === scene.valu
 const labelList = computed(
   () => current.value?.labels.filter(label => !label.ignored) ?? []
 );
+/**
+ * 路线里配的模型包在板端目录里找不到（被删 / 改名）→ 返回那个名字。
+ *
+ * 2026-12 现场（广汇园区二期 v1.1-东区 P3 / P8）：板端把 `model_1207_*` 删了，平台
+ * 既没提示也没拦住，任务照跑 —— 而且平台会退回关键词匹配跑**另一个**模型。
+ * 所以这里**绝不**把找不到的场景自动换成别的（旧版就是那样，一打开动作框就变成另一个
+ * 模型，顺手保存就把路线改掉了）：留着这个名字，由父组件拦住保存。
+ */
+const missing = computed(() =>
+  scene.value && props.tasks.length && !props.tasks.some(item => item.task === scene.value)
+    ? scene.value
+    : ""
+);
 /** 当前选中的场景就是实时视频在跑的那个：类别/阈值默认沿用现场那一路 */
 const liveMatch = computed(
   () => !!props.live && props.live.task === scene.value && props.live.labels.length > 0
@@ -43,8 +56,9 @@ let applied = "";
 
 /**
  * 场景与目录的联动：
- * - 目录到位但还没选场景（或选的场景在板端已不存在）→ 优先落到「实时视频」正在识别的
- *   那个模型包，否则第一个可用模型包，与实时视频页开识别时的默认值一致；
+ * - 还没选场景（新动作）→ 优先落到「实时视频」正在识别的那个模型包，否则第一个可用
+ *   模型包，与实时视频页开识别时的默认值一致；
+ * - 选了场景但**板端已经没有它** → 原样留着（不换模型），由父组件提示并拦住保存；
  * - 场景变化 → 类别默认全选 + 阈值取模型包自带的 `conf`；
  * - 选中的就是实时视频在跑的场景 → 类别 / 阈值直接沿用现场勾选的那一套。
  */
@@ -52,7 +66,7 @@ watch(
   [() => props.tasks, () => scene.value, () => props.live],
   ([list, value, live]) => {
     if (!list.length) return;
-    if (!value || !list.some(item => item.task === value)) {
+    if (!value) {
       const preferred =
         (live && list.find(item => item.task === live.task)) ??
         list.find(item => item.ok) ??
@@ -60,6 +74,9 @@ watch(
       if (preferred) scene.value = preferred.task;
       return;
     }
+    // 配了但板端没有：**不许悄悄换成别的模型**（那正是「配的是 1207、跑的是别的」的
+    // 来源）。保留原值、也不动已存的类别 / 阈值。
+    if (!list.some(item => item.task === value)) return;
     if (value === applied) return;
     applied = value;
     const task = list.find(item => item.task === value);
@@ -116,10 +133,19 @@ function clampConf(value: number) {
       <AppIcon name="activity" :size="13" />已沿用「实时视频」当前识别中的场景与类别（{{ labels.length }} 类）。
     </p>
 
+    <p v-if="missing" class="ai-action-note bad">
+      <AppIcon name="warn" :size="13" />
+      模型包「<b>{{ missing }}</b>」在板端已不存在（被删除或改名）。
+      这个动作现在<b>不会执行</b>，请重新选择识别场景后再保存。
+    </p>
+
     <template v-if="tasks.length">
       <div class="field">
         <label for="route-ai-scene">识别场景（模型包）</label>
         <select id="route-ai-scene" v-model="scene" class="select">
+          <option v-if="missing" :value="missing">
+            {{ missing }} · 板端已不存在（请重选）
+          </option>
           <option v-for="item in tasks" :key="item.task" :value="item.task">
             {{ item.name }}（{{ item.nc }} 类）{{ item.ok ? "" : " · 校验未通过" }}
           </option>
@@ -130,7 +156,7 @@ function clampConf(value: number) {
         </p>
       </div>
 
-      <div class="field">
+      <div v-if="!missing" class="field">
         <label class="ai-action-head">
           识别类别
           <span class="muted">（不勾 = 该场景全部类别）</span>
@@ -157,7 +183,7 @@ function clampConf(value: number) {
         </div>
       </div>
 
-      <div class="field">
+      <div v-if="!missing" class="field">
         <label for="route-ai-conf">置信度阈值</label>
         <div class="ai-action-inline">
           <input

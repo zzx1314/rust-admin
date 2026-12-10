@@ -359,6 +359,28 @@ pub(crate) struct Scene {
     pub(crate) conf: f64,
 }
 
+/// 动作里**明确配了**模型包（`scene`），但板端模型目录里没有它 → 返回那个名字。
+///
+/// 为什么不能让它悄悄换成别的模型跑：模型包被删 / 改名之后，关键词兜底会挑一个「最像」
+/// 的（一个都不像就退回列表第一个），现场看到的是「路线里配的是 `model_1207_*`、
+/// 告警正文写的也是它、实际跑的是另一个模型」——数量核对与「未检出」结论全是错的，
+/// 而且从任何界面都看不出来（2026-12 广汇园区二期 v1.1-东区 P3 / P8 引用了已删除的
+/// `model_1207_*`，狗照跑、任务照绿）。调用方拿到 `Some` 时应当**跳过这个动作**并在
+/// 任务时间线留一行，而不是换模型。
+///
+/// `tasks` 读不到（没接背包 / 目录接口失败 / 老客户端不带）时一律返回 `None`：
+/// **不知道 ≠ 不存在**，不能因为读不到目录就把所有 AI 动作停掉。
+pub(crate) fn missing_scene(tasks: Option<&Value>, scene: Option<&str>) -> Option<String> {
+    let wanted = scene.map(str::trim).filter(|value| !value.is_empty())?;
+    let list = tasks?.get("tasks")?.as_array()?;
+    let found = list.iter().any(|item| {
+        item.get("task")
+            .and_then(Value::as_str)
+            .is_some_and(|task| task.eq_ignore_ascii_case(wanted))
+    });
+    if found { None } else { Some(wanted.to_string()) }
+}
+
 /// 把动作参数对到 Agent 的模型场景上。
 ///
 /// 两个来源，优先级从高到低：
@@ -368,6 +390,10 @@ pub(crate) struct Scene {
 /// 2. `hint`（动作 `param`）：历史数据 / 手填的中文提示（「烟火 / 人员 / 仪表读数」）。
 ///    按 `/ 、 , 空格` 切词，匹配 `task` / `name` / `desc` 与每个类别的 `name`、`zh`，
 ///    命中最多者胜；一个都不命中时退回第一个可用场景（并打 WARN），总比「什么都不跑」好排查。
+///
+/// ⚠️ 关键词兜底**只在 `scene` 压根没配时**生效。配了 `scene` 却在目录里找不到时
+/// 返回 `None`（不换模型跑），调用方用 [`missing_scene`] 写任务时间线并跳过这个动作——
+/// 否则现场看到的是「配的 A、跑的 B」。
 pub(crate) fn resolve_scene(
     tasks: Option<&Value>,
     hint: &str,
@@ -399,9 +425,12 @@ pub(crate) fn resolve_scene(
     }
     if let Some(wanted) = wanted {
         warn!(
-            "AI 识别：路线里指定的场景「{wanted}」不在板端模型列表里（模型包可能已更新），\
-             退回关键词匹配，建议到路线编辑里重选场景"
+            "AI 识别：路线里指定的场景「{wanted}」不在板端模型列表里（模型包可能已被删除 /\
+             改名），不再退回关键词匹配（那会跑成另一个模型），请到路线编辑里重选场景"
         );
+        // 配了模型包却没找到：**不许**换成别的模型跑。关键词兜底只留给「压根没配场景」
+        // 的老数据（下面那段），调用方用 [`missing_scene`] 判断要不要写任务时间线。
+        return None;
     }
 
     let tokens: Vec<String> = hint

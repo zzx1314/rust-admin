@@ -171,6 +171,29 @@ pub(crate) async fn run_window(
     let tasks_json = backpack::fetch_json(&client, &format!("{base}/api/detect/tasks"))
         .await
         .ok();
+    // 路线里配的模型包在板端目录里找不到（被删 / 改名）：**不许**退回关键词匹配跑
+    // 别的模型 —— 告警正文写着配的那个场景、实际跑的是另一个，数量核对与「未检出」
+    // 结论全是错的。跳过本窗口并写任务时间线，让现场在「执行记录」里看得到。
+    if let Some(missing) = missing_scene(tasks_json.as_ref(), config.scene.as_deref()) {
+        warn!(
+            "AI 识别：任务 {} {}「{}」配的模型包「{missing}」不在板端模型目录里\
+             （已删除 / 改名？），跳过本窗口",
+            config.task_code,
+            scope_label(&config),
+            config.point_name
+        );
+        let content = format!(
+            "AI 识别未执行：{}配的模型包「{missing}」在板端不存在（模型包已删除 / 改名），\
+             本{}该动作没有运行；请到路线编辑里重选识别场景",
+            place_label(&config),
+            scope_label(&config)
+        );
+        if let Err(error) = insert_task_event(&state.db, &config, &now(), &content).await {
+            warn!("AI 识别：写任务事件失败: {error}");
+        }
+        stop_if_current(&state, &stop).await;
+        return;
+    }
     let status = backpack::fetch_json(&client, &format!("{base}/api/detect/status"))
         .await
         .ok();

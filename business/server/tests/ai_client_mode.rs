@@ -6,7 +6,8 @@
 //!
 //! 这里用真实 TCP + WebSocket 扮演设备客户端，锁住四件容易回归的事：
 //! 1. `ai_point` → `ai_start`：场景/类别/阈值/窗口秒数解析正确（`scene` 精确命中优先，
-//!    `param` 关键词兜底），窗口秒数按 `dwell` 收敛到 [10, 30]；
+//!    **配了但板端没有的模型包直接跳过 + 写任务时间线**；只有压根没配 `scene` 的老数据
+//!    才用 `param` 关键词兜底），窗口秒数按 `dwell` 收敛到 [10, 30]；
 //! 2. `ai_detect` → `alerts` + `task_events`：低于阈值不写，同一类别只写一次；
 //! 3. `ai_end` → 窗口态清空 + 任务事件留痕；
 //! 4. 任务终态 → 服务端主动下发 `ai_stop`（否则板端 NPU 会一直占着）；
@@ -720,15 +721,20 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
     );
 }
 
-/// 场景对不上时退回 `param` 关键词匹配（老路线 / 模型包改名），
-/// 类别只保留该场景真实存在的。
+/// 路线里配的模型包被删 / 改名后：**不换模型跑**，在任务时间线里说清楚。
+///
+/// 现场背景（2026-12 广汇园区二期 v1.1-东区 P3 / P8）：板端把 `model_1207_*` 删了，
+/// 平台仍照旧开窗，并且因为 `scene` 匹配不上而退回关键词匹配 —— 跑起来的是**另一个**
+/// 模型，而告警正文里的「场景」写的还是被删掉的那个，任务照旧全绿，谁也不知道
+/// 这个航点到底识别了什么。现在：不下发 `ai_start`，写一条 `task_events` 点名那个模型包。
 #[tokio::test]
-async fn unknown_scene_falls_back_to_keyword_and_filters_labels() {
+async fn missing_scene_is_reported_instead_of_running_another_model() {
     let (state, _temp) = test_state("client").await;
+    // 路线里存的是一个已经不在板端目录里的模型包（`TASKS` 只有 fire / firextinguisher）
     let task_code = seed_ai_route(
         &state,
-        Some("extinguisher"),
-        &["extinguisher", "nope"],
+        Some("model_1207_trash_overflow"),
+        &["overflow"],
         Some("exist"),
         None,
     )
@@ -739,15 +745,16 @@ async fn unknown_scene_falls_back_to_keyword_and_filters_labels() {
     ws.send(Message::Text(ai_point(&task_code, true).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
-    let start = &start["payload"];
-    // 板端在识别（操作员手动开的）：只热更新，别硬停人家的会话
-    assert_eq!(start["action"], "config", "{start}");
-    assert_eq!(start["wasRunning"], true);
-    // `scene=extinguisher` 不在模型列表里 → 关键词「灭火器」命中 firextinguisher
-    assert_eq!(start["task"], "firextinguisher", "{start}");
-    // 不存在的类别被过滤掉，只留下真实的 extinguisher
-    assert_eq!(start["labels"], json!(["extinguisher"]), "{start}");
+    // 关键词「灭火器」能命中 firextinguisher，以前就是它悄悄替上去了
+    assert_no_msg(&mut ws, "ai_start", Duration::from_secs(2)).await;
+
+    let events = event_descriptions(&state).await;
+    assert!(
+        events
+            .iter()
+            .any(|text| text.contains("model_1207_trash_overflow") && text.contains("板端不存在")),
+        "任务时间线要写清是哪个模型包不存在: {events:?}"
+    );
     state.ai_patrol.stop("用例结束").await;
 }
 
