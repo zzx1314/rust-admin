@@ -130,19 +130,10 @@ const platformFields = [
   { key: "coordinate_system", label: "坐标系统", type: "select", options: COORDINATE_SYSTEMS }
 ];
 
+// 这几个开关（alert_push / task_timeout_notice / wecom_alert_push /
+// wecom_alert_repeat_push）按现场反馈不再在页面展示：它们仍留在库里起作用，
+// 保存时随 settings 原值提交，不会被页面改写。
 const switches = [
-  { key: "alert_push", title: "设备异常告警推送", desc: "告警中心站内提示的总开关（企业微信推送也受它约束）" },
-  { key: "task_timeout_notice", title: "任务超时提醒", desc: "任务超时 / 卡住判异常时的站内提示总开关" },
-  {
-    key: "wecom_alert_push",
-    title: "企业微信 · 设备异常告警",
-    desc: "执行计划期间（设备有执行中的任务）产生的告警推送到企业微信群；掉线、控制权抢占、页面手动新建的告警只落库，不进群（低电量例外：一次放电只推一条，充电后自动结案）"
-  },
-  {
-    key: "wecom_alert_repeat_push",
-    title: "企业微信 · 重复告警也推（跟单）",
-    desc: "同一问题已挂在在办工单上时仍每条都推（每次任务执行都算一次告警）；关掉则 24 小时内同一问题只推第一条"
-  },
   {
     key: "wecom_alert_image",
     title: "企业微信 · 告警证据图",
@@ -235,7 +226,13 @@ onMounted(async () => {
 
 <template>
   <div>
-    <PageHeader title="系统设置" subtitle="平台参数、告警策略与通知偏好" />
+    <PageHeader title="系统设置" subtitle="平台参数、告警策略与通知偏好">
+      <template #actions>
+        <button class="btn primary" :disabled="saving" @click="save">
+          <AppIcon name="check" />{{ saving ? "保存中…" : "保存配置" }}
+        </button>
+      </template>
+    </PageHeader>
 
     <div class="grid row-2b">
       <div class="card">
@@ -275,12 +272,6 @@ onMounted(async () => {
               </span>
             </div>
           </div>
-          <div class="divider" />
-          <div style="display: flex; justify-content: flex-end">
-            <button class="btn primary" :disabled="saving" @click="save">
-              <AppIcon name="check" />{{ saving ? "保存中…" : "保存配置" }}
-            </button>
-          </div>
         </div>
       </div>
 
@@ -318,7 +309,7 @@ onMounted(async () => {
               方便排查「本体确实报过」）。逗号分隔，直接填数字即可；留空 = 全部告警照旧。
               默认压掉两条高频噪音：<code>12608</code> RS 与 lidar 时间不同步（每 ~90s 一条）、
               <code>13440</code> 导航指令非法（跟着 13897 能力占用出现，处理根因那条就行）。
-              改完点左侧「保存配置」立即生效（无需重启）。
+              改完点右上角「保存配置」立即生效（无需重启）。
             </span>
           </div>
         </div>
