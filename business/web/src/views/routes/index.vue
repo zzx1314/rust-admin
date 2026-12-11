@@ -3646,10 +3646,6 @@ onBeforeUnmount(() => {
                 >
                   <AppIcon name="file" />复制上一点任务（{{ draft.data.points[selIdx - 1].actions.length }} 项）
                 </button>
-                <div class="rt-hint">
-                  点动作在到达该航点后按序执行；阈值超限时自动创建告警并关联本航点编号，便于回溯定位。
-                  相邻航点要做同一套作业时，用上面的「复制上一点任务」（深拷贝，改一个点不影响另一个）。
-                </div>
               </template>
               <div v-else class="empty-box">请在画布中点选一个航点</div>
             </template>
