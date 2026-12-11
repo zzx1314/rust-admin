@@ -29,6 +29,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
 import ProgressBar from "@/components/ProgressBar.vue";
 import TaskLiveMonitor from "@/components/TaskLiveMonitor.vue";
+import TaskHoldCountdown from "@/components/TaskHoldCountdown.vue";
 import FoldSection from "@/components/FoldSection.vue";
 import {
   END_ACTIONS,
@@ -2399,6 +2400,8 @@ onBeforeUnmount(() => {
               <AppIcon name="chevron-right" />
             </button>
           </div>
+          <!-- 当前航点停留倒计时（口径见 components/TaskHoldCountdown.vue） -->
+          <TaskHoldCountdown :task="detailTask" :route="detailRoute" :events="detailEvents" />
           <div v-if="detailEvents.length" class="rail-list">
             <div v-for="event in detailEvents" :key="event.id" class="rail-item">
               <div class="rail-item-top">

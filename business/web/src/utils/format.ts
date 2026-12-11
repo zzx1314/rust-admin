@@ -140,6 +140,8 @@ const STAGE_LABELS: Record<string, string> = {
   "mapping.saved": "地图已保存",
   "navigation.localizing": "定位中",
   "navigation.navigating": "前往航点",
+  "navigation.goal_arrived": "已到达航点",
+  "navigation.settling": "到达后收尾中",
   "patrol.navigating": "前往航点",
   "patrol.point_arrived": "已到达航点",
   "patrol.waiting": "航点停留",
@@ -156,6 +158,66 @@ const STAGE_LABELS: Record<string, string> = {
 export function robotStageLabel(stage?: string | null): string {
   if (!stage) return "—";
   return STAGE_LABELS[stage] ?? stage;
+}
+
+/**
+ * 「狗停在航点上做作业」的阶段（与后端 `ai_patrol::is_point_stage`、客户端
+ * `actions::ai_patrol::is_point_stage` 同一份白名单）。
+ *
+ * 任务详情靠它判断「此刻是不是停在某个航点」——只有停在点上才谈得上停留倒计时。
+ */
+export const POINT_STAGES = [
+  "patrol.point_arrived",
+  "patrol.waiting",
+  "patrol.photographing",
+  "patrol.point_completed",
+  "navigation.goal_arrived",
+  "navigation.settling",
+  "navigation.succeeded"
+] as const;
+
+export function isPointStage(stage?: string | null): boolean {
+  return !!stage && (POINT_STAGES as readonly string[]).includes(stage);
+}
+
+/** 点阶段在事件流里可能出现的文本：客户端的中文 message + 原始阶段名 */
+const POINT_STAGE_MESSAGES = new Set<string>([
+  ...POINT_STAGES,
+  ...POINT_STAGES.map(stage => STAGE_LABELS[stage]).filter(
+    (label): label is string => !!label
+  )
+]);
+
+/**
+ * 任务事件流里的 `description` 是不是「停在航点上」。
+ *
+ * 进度事件的描述是**客户端给的 message**（「已到达航点」/「航点停留」…，与
+ * `robotStageLabel` 同一份文案），老客户端 / 未知阶段则可能是原始阶段名，两者都认。
+ *
+ * 用途：事件流按时间倒序，当前这次停留的到达时刻就是这一串点阶段事件里**最早那条**
+ * 的 `createdAt`（平台只在阶段 / 进度变化时写事件）。它比「前端第一次看到这个阶段」准：
+ * 详情打开时狗可能已经站了十几秒。
+ */
+export function isPointStageMessage(text?: string | null): boolean {
+  return !!text && POINT_STAGE_MESSAGES.has(text);
+}
+
+/**
+ * 一次航点停留要等多久（秒）：`max(停留时长, 录像时长)`。
+ *
+ * 与客户端 `hold_at_point` 同一口径的**下界**：板端单模型、一个点配了多个「AI 识别」
+ * 动作时会按动作数把停留拉长（`node_hold_secs`），平台算不出来。所以倒计时走完只代表
+ * 「配置的停留已满」，狗还要把 AI 识别 / 拍照 / 录像收尾，页面显示「作业收尾中」而不是
+ * 「已离开」。
+ */
+export function pointHoldSeconds(point: RoutePoint): number {
+  const dwell = Math.max(0, Number(point.dwell) || 0);
+  const record = (point.actions ?? []).reduce((longest, action) => {
+    if (action.type !== "录像采集") return longest;
+    const seconds = Number(action.recordSeconds);
+    return Number.isFinite(seconds) ? Math.max(longest, seconds) : longest;
+  }, 0);
+  return Math.max(dwell, record);
 }
 
 export function timeOnly(value?: string | null): string {
