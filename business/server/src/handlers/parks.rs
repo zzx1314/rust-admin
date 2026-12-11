@@ -2,6 +2,7 @@ use crate::app::AppState;
 use crate::core::auth::{self, Claims};
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
+use crate::core::status;
 use crate::domain::models::{Park, ParkQuery, ParkRequest};
 use axum::Extension;
 use axum::Json;
@@ -212,13 +213,28 @@ pub async fn delete_park(
     if !claims.is_admin && park.created_by.map(|uid| uid != claims.sub).unwrap_or(true) {
         return Err(AppError::NotFound("园区不存在".to_string()));
     }
-    // 删园区要先把所有指向它的引用清干净，否则 SQLite 的外键（`work_orders.park_id` /
-    // `shifts.park_id` 是真外键）会直接 `FOREIGN KEY constraint failed` ——
-    // 现场表现是「删 test 园区报数据库操作失败」，而 test 园区下面有 16 条工单。
+    // **先校验关联关系，不能「顺手」把它们摘掉**：园区下面还挂着设备 / 路线 /
+    // 未结束的任务 / 排班 / 绑定地图时直接拒删，由运维先把它们移到别的园区
+    // （或删除 / 取消绑定）。以前这几样是被静默清空 `park_id` 的：设备退化成
+    // 「待绑定」、排班和路线丢了园区、正在跑的任务和园区对不上，现场只看到
+    // 「园区已删除」，事后谁都说不清那些东西原本归哪。
+    let relations = park_relations(&state, id, park.map_version_id.is_some()).await?;
+    if let Some(reason) = relations.blocking_reason() {
+        return Err(AppError::BadRequest(format!(
+            "园区「{}」还有 {}，请先解除关联后再删除：把设备 / 路线 / 未结束的任务 / 排班\
+             改到其它园区（或删除），并在园区编辑里取消地图绑定。",
+            park.park_name, reason
+        )));
+    }
+    // 通过校验后就只剩「园区专属」与「历史 / 审计」两类数据：
     //
-    // 口径：**园区专属的（区域）删掉，跨园区的业务数据（设备 / 任务 / 路线 / 告警 /
-    // 工单 / 排班 / 地图 / 录像 / 照片）保留，只把 `park_id` 清空**——这些是历史与
-    // 审计数据，跟着园区一起删掉等于把现场记录抹了；清空后它们退化成「未归属园区」。
+    // - **园区专属的（区域、地图绑定）删掉**；
+    // - **跨园区的历史数据（已完成任务 / 告警 / 工单 / 地图归属 / 录像 / 照片）
+    //   保留，只把 `park_id` 清空**——跟着园区一起删等于把现场记录抹了，
+    //   清空后它们退化成「未归属园区」。
+    //
+    // 清空这一步同时也是外键要求：`work_orders.park_id` / `shifts.park_id` 是真外键，
+    // 不清就会 `FOREIGN KEY constraint failed`（现场「删 test 园区报数据库操作失败」）。
     let mut transaction = state.db.begin().await?;
     sqlx::query("DELETE FROM zones WHERE park_id = ?1")
         .bind(id)
@@ -250,6 +266,88 @@ pub async fn delete_park(
     transaction.commit().await?;
     tracing::info!("园区 {id} 已删除（关联数据的园字段已清空，历史记录保留）");
     Ok(ApiResponse::ok(result.rows_affected() > 0))
+}
+
+/// 园区下还挂着哪些**不能跟着园区消失、也不该被悄悄摘掉**的数据。
+///
+/// 只有「园区专属」与「历史 / 审计」两类可以随删随清：区域属于园区本身，
+/// 已完成任务 / 告警 / 工单 / 录像 / 照片 / 地图归属是历史记录。设备、路线、
+/// 未结束的任务、排班、绑定地图都还在使用中，摘掉 `park_id` 等于把它们变成
+/// 「未归属园区」，现场也不会收到任何提示——所以删园区前必须先处理掉。
+#[derive(Debug, Default)]
+struct ParkRelations {
+    devices: i64,
+    routes: i64,
+    unfinished_tasks: i64,
+    shifts: i64,
+    bound_maps: i64,
+}
+
+impl ParkRelations {
+    /// 还挂着关联数据时返回一句「有什么、各几个」，全部处理干净返回 `None`。
+    fn blocking_reason(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if self.devices > 0 {
+            parts.push(format!("{} 台设备", self.devices));
+        }
+        if self.routes > 0 {
+            parts.push(format!("{} 条路线", self.routes));
+        }
+        if self.unfinished_tasks > 0 {
+            parts.push(format!("{} 条未结束的任务", self.unfinished_tasks));
+        }
+        if self.shifts > 0 {
+            parts.push(format!("{} 条排班", self.shifts));
+        }
+        if self.bound_maps > 0 {
+            parts.push(format!("{} 张绑定地图", self.bound_maps));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("、"))
+        }
+    }
+}
+
+/// 统计园区当前还引用着哪些需要先处理的数据（见 [`ParkRelations`]）。
+///
+/// `has_baseline_map` 是 `parks.map_version_id`：老数据的默认基线可能还没有写进
+/// `park_map_bindings`，所以两者都没有才算「没有地图绑定」。
+async fn park_relations(
+    state: &AppState,
+    park_id: i64,
+    has_baseline_map: bool,
+) -> Result<ParkRelations, AppError> {
+    let (devices, routes, unfinished_tasks, shifts, bindings): (i64, i64, i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT
+                (SELECT COUNT(*) FROM devices WHERE park_id = ?1),
+                (SELECT COUNT(*) FROM routes WHERE park_id = ?1),
+                (SELECT COUNT(*) FROM tasks
+                  WHERE park_id = ?1 AND task_status IN (?2, ?3, ?4)),
+                (SELECT COUNT(*) FROM shifts WHERE park_id = ?1),
+                (SELECT COUNT(*) FROM park_map_bindings WHERE park_id = ?1)",
+        )
+        .bind(park_id)
+        .bind(status::PENDING)
+        .bind(status::RUNNING)
+        .bind(status::PAUSED)
+        .fetch_one(&state.db)
+        .await?;
+    Ok(ParkRelations {
+        devices,
+        routes,
+        unfinished_tasks,
+        shifts,
+        bound_maps: if bindings > 0 {
+            bindings
+        } else if has_baseline_map {
+            1
+        } else {
+            0
+        },
+    })
 }
 
 /// 非管理员只能操作自己创建的资源。返回 `NotFound` 而非 `Forbidden`，

@@ -395,9 +395,17 @@ async function savePark() {
 }
 
 async function removePark(park: Park) {
-  await ElMessageBox.confirm(`确定删除园区「${park.parkName}」及其区域吗？`, "删除园区", {
-    type: "warning"
-  });
+  try {
+    await ElMessageBox.confirm(
+      `确定删除园区「${park.parkName}」及其巡检区域吗？\n` +
+        "园区下还有设备 / 路线 / 未结束的任务 / 排班 / 绑定地图时不能删除：" +
+        "请先把它们改到其它园区（或删除），并在园区编辑里取消地图绑定。",
+      "删除园区",
+      { type: "warning", confirmButtonText: "删除", cancelButtonText: "取消" }
+    );
+  } catch {
+    return; // 点了取消
+  }
   await parkApi.remove(park.id);
   ElMessage.success("园区已删除");
   await load();

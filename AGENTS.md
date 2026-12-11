@@ -703,15 +703,23 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 `import-backend` 由人确认园区）。回归：`tests/map_publish_align.rs`、
 `dog_map::business_sync::tests::only_published_robot_maps_are_aligned`。
 
-**删园区要把指向它的引用清干净（2026-11-29 现场：删 `test` 园区报「数据库操作失败」）**：
-`work_orders.park_id` / `shifts.park_id` 是**真外键**，`delete_park` 以前只清
-`zones` / `devices` / `tasks` / `park_map_bindings`，园区下面还有 16 条工单时 SQLite 直接
-`FOREIGN KEY constraint failed`（前端只看到「数据库操作失败」，看不出原因）。现在口径：
-**园区专属的（zones、`park_map_bindings`）删掉；跨园区的业务数据保留、只把 `park_id`
-清空**（devices / tasks / routes / alerts / work_orders / shifts / map_versions /
-task_recordings / task_photos）——那是历史与审计数据，不能跟着园区消失。另外
+**删园区先校验关联关系，只剩「园区专属 + 历史数据」才允许删（2026-12 起；此前是静默摘引用）**：
+`park_relations()` 先数一遍园区上还挂着什么，**设备 / 路线 / 未结束的任务（`待执行` /
+`执行中` / `已暂停`）/ 排班 / 绑定地图** 任何一样 > 0 就 `400` 拒删，文案点名各几个 +
+下一步（「把设备 / 路线 / 未结束的任务 / 排班改到其它园区（或删除），并在园区编辑里
+取消地图绑定」）。⛔ 别再退回「静默清空 `park_id`」：以前删园区会把设备刷成「待绑定」、
+路线和排班丢掉园区、正在跑的任务和园区对不上，现场只看到「园区已删除」，事后没人说得清
+那些东西原本归哪。校验通过后：**园区专属的（zones、`park_map_bindings`）删掉；历史 /
+审计数据保留、只把 `park_id` 清空**（已完成任务 / alerts / work_orders / map_versions /
+task_recordings / task_photos）——跟着园区一起删等于把现场记录抹了。清空这一步也是外键要求：
+`work_orders.park_id` / `shifts.park_id` 是**真外键**，不清就 `FOREIGN KEY constraint
+failed`（2026-11-29 现场「删 `test` 园区报数据库操作失败」就是这么来的）。另外
 `error.rs` 里外键冲突不再当 500：`is_foreign_key_violation()` → 400「仍被其它数据引用，
-请先处理引用它的记录」。回归：`tests/park_delete.rs`。
+请先处理引用它的记录」。前端（`views/parks/index.vue::removePark`）在确认框里写同一条口径，
+取消要 `catch` 掉（`ElMessageBox.confirm` 取消是 reject）。回归：`tests/park_delete.rs`
+（`deleting_a_park_with_relations_is_rejected_with_a_readable_reason` /
+`a_device_bound_to_the_park_blocks_deletion_until_it_is_unbound` /
+`deleting_a_cleared_park_keeps_history_instead_of_failing`）。
 
 **一个园区可以绑多张地图（2026-11-29 起，迁移 042 `park_map_bindings`）**：
 `parks.map_version_id` 仍是**默认基线**（路线没显式指定地图时 `resolve_route_map` 用它兜底，
