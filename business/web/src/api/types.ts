@@ -137,7 +137,13 @@ export interface BodyPath {
   navTaskId: string | null;
   global: BodyPathTrack;
   local: BodyPathTrack;
-  /** 执行期位姿：比心跳（默认 10s）新得多 */
+  /**
+   * 执行期位姿：比心跳（默认 10s）新得多。
+   *
+   * ⚠️ `yaw` 是**地图系**弧度：+X 为 0、逆时针为正（栅格 y 轴向上）。画到画布上
+   * （y 轴向下、SVG `rotate()` 顺时针为正）必须经
+   * `utils/coords.ts::mapYawToCanvas` 翻符号，不能直接喂 `rotate()`。
+   */
   pose: { x: number; y: number; yaw: number; at: string | null } | null;
 }
 

@@ -190,7 +190,11 @@ impl BodyPathReporter {
         let position = pose.get("position")?;
         let x = number(position.get("x"))?;
         let y = number(position.get("y"))?;
-        let yaw = pose.get("orientation").map(yaw_of).unwrap_or(0.0);
+        // 朝向缺字段 / 四元数全零（协议 §2.4.1 里表示「这一帧没有位姿」）→ **这一帧不发**：
+        // 拿到上一次的值继续画，比画成「朝地图 +X」强一大截 —— 那种帧会让任务监控地图
+        // 上的箭头突然扥回正东，现场看到的则是「狗在动的时候朝向有时候不对」
+        // （与 `state.rs::quaternion_of` 同一套口径）。
+        let yaw = yaw_of(pose.get("orientation")?)?;
         self.last_pose = Some(Sent { at_ms: now, sig: 0 });
 
         Some(json!({
@@ -308,13 +312,18 @@ fn number(value: Option<&Value>) -> Option<f64> {
         .filter(|value| value.is_finite())
 }
 
-/// 四元数 → 偏航角（弧度）：地图米制下的朝向，前端直接当角度画
-fn yaw_of(orientation: &Value) -> f64 {
-    let x = number(orientation.get("x")).unwrap_or(0.0);
-    let y = number(orientation.get("y")).unwrap_or(0.0);
-    let z = number(orientation.get("z")).unwrap_or(0.0);
-    let w = number(orientation.get("w")).unwrap_or(1.0);
-    (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z))
+/// 四元数 → 偏航角（弧度）：地图米制下的朝向，前端直接当角度画。
+///
+/// 四个分量必须齐、必须是有限数，**全零** 时返回 `None`（协议 §2.4.1：零四元数表示
+/// 「这一帧没有位姿」，不是「朝向 +X」）。以前缺字段 / 零四元数都当 `0.0` 发下去，
+/// 地图上那只狗的箭头会突然指正东。
+fn yaw_of(orientation: &Value) -> Option<f64> {
+    let read = |key: &str| number(orientation.get(key));
+    let (x, y, z, w) = (read("x")?, read("y")?, read("z")?, read("w")?);
+    if x == 0.0 && y == 0.0 && z == 0.0 && w == 0.0 {
+        return None;
+    }
+    Some((2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)))
 }
 
 #[cfg(test)]
@@ -612,6 +621,28 @@ mod tests {
         );
         assert!(reporter.on_pose(&frame, 1_400, Some(&active)).is_none());
         assert!(reporter.on_pose(&frame, 2_200, Some(&active)).is_some());
+    }
+
+    #[test]
+    fn a_pose_without_a_usable_heading_is_not_reported() {
+        // 零四元数 = 协议里的「这一帧没有位姿」；缺 `orientation` 同理。
+        // 以前这两帧都会被当成「朝向 +X」发下去，地图上的箭头会突然指正东。
+        let mut reporter = BodyPathReporter::default();
+        let active = task("TK-1");
+        let good = json!({
+            "pose": {"position": {"x": 1.5, "y": 2.5, "z": 0.0},
+                     "orientation": {"x": 0.0, "y": 0.0, "z": 0.707, "w": 0.707}},
+        });
+        let zero = json!({
+            "pose": {"position": {"x": 1.5, "y": 2.5, "z": 0.0},
+                     "orientation": {"x": 0.0, "y": 0.0, "z": 0.0, "w": 0.0}},
+        });
+        let missing = json!({"pose": {"position": {"x": 1.5, "y": 2.5, "z": 0.0}}});
+
+        assert!(reporter.on_pose(&zero, 1_000, Some(&active)).is_none());
+        assert!(reporter.on_pose(&missing, 1_500, Some(&active)).is_none());
+        // 坏帧不占节流窗口：下一帧好数据立即发
+        assert!(reporter.on_pose(&good, 1_600, Some(&active)).is_some());
     }
 
     #[test]

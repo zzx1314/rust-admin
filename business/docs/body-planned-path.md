@@ -45,7 +45,7 @@
 | `server/src/device/gateway/mod.rs` | `path` / `body_pose` 两条消息的路由（**不落库**）；设备断连时清缓存 |
 | `server/src/device/gateway/tasks.rs` | 任务终态（完成 / 异常 / 取消）清缓存（`已暂停` **不清**，暂停后还要继续跑） |
 | `server/src/handlers/devices.rs` | `GET /api/devices/{id}/path?taskCode=…` |
-| `web/src/components/TaskLiveMap.vue` | 全局路径常显图层 + 局部路径调试图层；狗的点位优先用执行期位姿 |
+| `web/src/components/TaskLiveMap.vue` | 全局路径常显图层 + 局部路径调试图层；狗的点位优先用执行期位姿（朝向经 `mapYawToCanvas` 翻符号） |
 | `web/src/components/TaskLiveMonitor.vue` | 「规划 N 点」chip + 「局部路径（调试）」开关 + 未上报原因 |
 | `web/src/views/tasks/index.vue` | 监控 / 详情弹窗打开且任务在跑时，**2 s** 轮询一次这条接口 |
 
@@ -100,7 +100,25 @@ grep -c '"type":1405' /tmp/frames.jsonl
 （只在导航任务中按「规划更新」推，与协议一致）。所以「返回起点回起步位姿」这类
 **待命期就要位姿**的功能在现网可用（它只依赖 `1401`，见 `task/state.rs::standstill_pose`）。
 
-## 5. 回归
+## 5. 狗的朝向：地图系 yaw 与画布旋转**差一个符号**
+
+`body_pose` 的 `yaw`（来自 `1401 pose.orientation` 四元数）是**地图系**的：+X 为 0°、
+**逆时针**为正（栅格图 map y 轴向上）。而画布（`mapToCanvas` 之后的 SVG）y 轴向下、
+`rotate()` 顺时针为正 —— 所以 `web/src/utils/coords.ts::mapYawToCanvas` 要取负，
+与路线编辑器画航点朝向是同一套口径（`views/routes/index.vue` 的 `rotate(-headingOf(...))`）。
+
+⚠️ 2026-12 现场反馈「计划管理里看详情，狗在运动时朝向有时候不对」就是这里少了个负号：
+直接把 `pose.yaw`（度）喂给 `rotate()`，等于把狗画成**镜像方向** —— 朝北（+90°）显示成
+朝南、往前走显示成往后退；而往 ±X 方向走（yaw ≈ 0 / 180°）时又碰巧是对的，所以看着像
+“有时候”不对。另外心跳退回分支（`devices.position` 相邻两帧推的 `atan2(-dy, dx)`）本来
+就是画布角度，两个分支口径不一致时会让箭头每隔两三秒翻一次方向。
+
+⚠️ **四元数不可用时不要发 `yaw`**：协议 §2.4.1 里全零四元数表示「这一帧没有位姿」，
+以前客户端缺字段 / 读不全就 `unwrap_or(0.0)` → 地图上的箭头会突然指正东。现在
+`client/src/task/body_path.rs::yaw_of` 返回 `Option`，不可用就**这一帧不发**（保留上一次的
+位置与朝向），与 `state.rs::quaternion_of` 同一套判据。
+
+## 6. 回归
 
 ```bash
 cd business/client && cargo test body_path          # 解析 / 节流 / 去重 / 保活 / 降采样 / 位姿
@@ -111,5 +129,8 @@ cd business/web && npx vue-tsc --noEmit
 客户端保活两条用例：`an_unchanged_plan_is_kept_alive_so_the_platform_does_not_expire_it`
 （形状不变满 20 s 必重发）、`the_latest_frame_is_not_lost_when_it_lands_inside_the_throttle_window`
 （节流窗口里的最后一条由节拍补发）、`a_new_task_never_reuses_the_previous_pending_path`。
+瞄向相关：`pose_is_throttled_to_one_per_second`（四元数 90° → `yaw ≈ π/2`）、
+`a_pose_without_a_usable_heading_is_not_reported`（零四元数 / 缺 `orientation` 不发，
+且坏帧不占节流窗口）。
 服务端用例覆盖：全局路径 + 位姿能查到、任务号对不上返回空、任务终态清掉、设备断连清掉、
 不发路径的老客户端返回空数组。

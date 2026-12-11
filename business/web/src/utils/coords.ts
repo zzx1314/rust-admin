@@ -133,6 +133,20 @@ export function mapToCanvas(frame: MapFrame, x: number, y: number) {
   return { x: rectX + fx * drawW, y: rectY + fy * drawH };
 }
 
+/**
+ * 地图系偏航角（弧度，+X 为 0°、**逆时针**为正）→ 画布旋转角（度，SVG
+ * `rotate()` 直接用：屏幕 y 轴向下，顺时针为正）。
+ *
+ * 两者**差一个符号**：栅格是「图像 y 向下、地图 y 向上」（见 `mapToCanvas` 里的
+ * `fy = 1 - …`），所以在 `mapToCanvas` 之后画朝向必须取负。
+ * 少这个负号，朝北（+90°）会画成朝南 —— 现场看到的就是「狗在动的时候朝向有时候不对」
+ * （往 ±X 方向走时又碰巧对得上）。路线编辑器里航点朝向存的是度，用的是同一套口径
+ * （`views/routes/index.vue` 的 `rotate(-headingOf(...))`）。
+ */
+export function mapYawToCanvas(radians: number): number {
+  return (-radians * 180) / Math.PI;
+}
+
 /** 地图覆盖范围（米） */
 export function frameExtents(frame: MapFrame) {
   return {

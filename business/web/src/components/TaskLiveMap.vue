@@ -6,6 +6,7 @@ import {
   CANVAS_WIDTH,
   frameOf,
   mapToCanvas,
+  mapYawToCanvas,
   parseMapPosition
 } from "@/utils/coords";
 import { parseRouteData } from "@/utils/format";
@@ -232,14 +233,23 @@ watch(
 /**
  * 当前用来画狗的点位：任务执行期的 `body_pose`（1Hz，还带朝向）优先，
  * 否则退回心跳里的 `devices.position`（10s 一次，朝向靠相邻两帧推）。
+ *
+ * `screenAngle` 是**画布坐标系**的旋转角（度，SVG `rotate()` 直接吃：顺时针为正），
+ * 两条来源必须换算到同一个口径，否则「有 body_pose 时朝南、退回心跳时朝北」。
+ *
+ * ⚠️ `body_pose` 的 `yaw` 是**地图系**的（+X 为 0°、逆时针为正，栅格 y 轴向上），
+ * 必须经 [`mapYawToCanvas`] 翻符号（与路线编辑器 `rotate(-heading)` 同一套口径）。
+ * 以前直接 `rotate(pose.yaw)`，等于把狗画成镜像方向：朝北（yaw = +90°）显示成朝南、
+ * 往前走显示成往后退 —— 现场看到的就是「狗在动的时候朝向有时候不对」
+ * （往 ±X 方向走时又碰巧是对的，所以看着像“有时候”）。
  */
 const liveFix = computed(() => {
   const pose = props.path?.pose;
   if (pose) {
-    return { x: pose.x, y: pose.y, yaw: (pose.yaw * 180) / Math.PI };
+    return { x: pose.x, y: pose.y, screenAngle: mapYawToCanvas(pose.yaw) };
   }
   const fix = parseMapPosition(props.device?.position);
-  return fix ? { x: fix.x, y: fix.y, yaw: null } : null;
+  return fix ? { x: fix.x, y: fix.y, screenAngle: null } : null;
 });
 
 const dog = computed(() => {
@@ -249,7 +259,8 @@ const dog = computed(() => {
   return {
     x,
     y,
-    bearing: fix.yaw ?? bearing.value,
+    // 心跳那条 `bearing` 已经是画布角度（`atan2(-dy, dx)`），这里只补 body_pose 转换后的
+    bearing: fix.screenAngle ?? bearing.value,
     label: props.label || props.device?.deviceId || "",
     // 留 8px 容差：贴在边缘的点位仍然画出来
     offMap:
