@@ -4,7 +4,7 @@ import { useRouter } from "vue-router";
 import type { EChartsOption } from "echarts";
 import { ElMessage } from "element-plus";
 import { dashboardApi, mapApi } from "@/api/ops";
-import type { DashboardSummary, MapRaster, MapVersion } from "@/api/types";
+import type { DashboardSummary, Device, MapRaster, MapVersion } from "@/api/types";
 import PageHeader from "@/components/PageHeader.vue";
 import KpiCard from "@/components/KpiCard.vue";
 import EChart from "@/components/EChart.vue";
@@ -201,6 +201,58 @@ const eventTone = (type: string) => {
   return "";
 };
 
+/** 设备最后一次上报的时刻（毫秒）；没有可用时间时返回 0 */
+function stampOf(device: Device): number {
+  const raw = device.lastHeartbeat ?? device.updatedAt;
+  const ts = raw ? Date.parse(raw) : Number.NaN;
+  return Number.isFinite(ts) ? ts : 0;
+}
+
+/**
+ * 首次进入时默认选哪个园区：**设备最近所在的园区**。
+ *
+ * 以前一律用 `parks[0]`（后端按名字 / 创建时间排），一个账号管多个园区时，
+ * 打开驾驶舱看到的多半是已经几个月没跑过车的那个，每次还得手动切。现在按
+ * 「谁最后一次上报」推：
+ * 1. 心跳（`lastHeartbeat`，没有就退 `updatedAt`）最新的那台设备所在的园区；
+ * 2. 全都没心跳时间（老数据 / 纯模拟）→ 设备最多的园区；
+ * 3. 再不行 → 第一个。
+ *
+ * ⚠️ 只在「当前选中的园区不在了」（首次进入 / 园区被删或取消分配）时重挑一次；
+ * 10s 一轮的自动刷新不会因为「另一台车刚上报」就把画面切走 —— 操作员正盯着某台车
+ * 的时候地图突然换园区，比一开始选错园区更烦。
+ */
+function pickDefaultParkId(): number | null {
+  const parks = parkOptions.value;
+  if (!parks.length) return null;
+  const allowed = new Set(parks.map(park => park.id));
+  const devices = (summary.value?.mapDevices ?? []).filter(
+    device => device.parkId !== null && allowed.has(device.parkId)
+  );
+  if (devices.length) {
+    const latest = devices.reduce((best, device) =>
+      stampOf(device) > stampOf(best) ? device : best
+    );
+    if (stampOf(latest) > 0) return latest.parkId ?? null;
+    // 没有任何心跳时间：退回「设备最多」的园区
+    const counts = new Map<number, number>();
+    for (const device of devices) {
+      if (device.parkId === null) continue;
+      counts.set(device.parkId, (counts.get(device.parkId) ?? 0) + 1);
+    }
+    let bestId: number | null = null;
+    let bestCount = -1;
+    for (const [parkId, count] of counts) {
+      if (count > bestCount) {
+        bestCount = count;
+        bestId = parkId;
+      }
+    }
+    if (bestId !== null) return bestId;
+  }
+  return parks[0]?.id ?? null;
+}
+
 async function loadRaster(map: MapVersion | null) {
   const token = ++rasterToken;
   // 机器人建图回传的地图（robot-mapping）也有地图包，同样能渲染栅格底图；
@@ -242,10 +294,10 @@ async function load(silent = false) {
   } catch {
     // 地图列表只是态势图底图，失败时保留上一次结果，不影响驾驶舱主数据
   }
-  // 保持用户当前的园区选择；园区被删除 / 取消分配后自动回落到第一个
+  // 保持用户当前的园区选择；园区被删除 / 取消分配后按「设备最近所在的园区」重挑
   const stillExists = parkOptions.value.some(park => park.id === selectedParkId.value);
   if (!stillExists) {
-    selectedParkId.value = parkOptions.value[0]?.id ?? null;
+    selectedParkId.value = pickDefaultParkId();
   }
 }
 
@@ -315,6 +367,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
               v-model.number="selectedParkId"
               class="select park-select"
               aria-label="选择园区"
+              title="默认显示设备最近所在的园区（最后一次上报的那台设备所在园区）"
             >
               <option v-for="park in parkOptions" :key="park.id" :value="park.id">
                 {{ park.parkName }}
