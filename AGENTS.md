@@ -1263,6 +1263,18 @@ resolve_route_map` 同样要放行「别园区的图」（否则园区能绑图�
 `api_smoke::route_can_use_a_map_shared_with_another_park` /
 `api_smoke::reclaiming_another_park_map_requires_device_access`。
 
+**路线换地图基线：只有「草稿」能换，且必须清空航点与动作**（2026-12-10 起，
+`handlers/routes.rs::update_route` + 路线编辑器「编辑路线基础信息」）：航点存的是**冻结那张图**的
+米制坐标（`x/y` 按该版本的 resolution / origin 换算，`utils/coords.ts::frameOf`），换图 =
+换坐标系，旧航点会整体错位，所以 ① `status != 草稿` → **400**（发布即冻结引用：历史任务 /
+录像 / 照片都指着那张图；要换先把状态改回草稿，或新建路线）；② 草稿换图时请求里必须**已经清空**
+航点与各航段 / 返航段任务（`has_map_bound_work`，否则 400「请先清空航点再换基线」）；③ 同一个
+`mapVersionId` 的自动保存不受影响（编辑器每次 `persist` 都带它）。前端在下拉保存时先
+`ElMessageBox.confirm`（写明会清空 N 个航点 / M 个动作、有多少计划引用），确认后
+`applyMapBaseline` 换 `newRouteData()`、**清撤销栈**（旧坐标不能 Ctrl+Z 回来）、复位视图并切
+「添加航点」；换基线会写一条 `task_events(event_type='route')`。别把清空只做在弹窗层：API 直调
+带着旧航点换图就是坐标静默错位。回归：`cargo test --test route_map_baseline`。
+
 **中台「发布」= 已发布，业务平台跟着同步**（2026-11-24 起）。以前 `dog_map` 发布对
 「部分标定」的图只记 `publish_time`、状态不变，现场点了发布看到页面还是部分标定，
 以为没生效；现在 `backend/src/business/dog/map/service.rs::publish` 把草稿 / 部分标定

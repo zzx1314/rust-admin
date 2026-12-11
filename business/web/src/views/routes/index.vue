@@ -761,26 +761,41 @@ const zonesOfForm = computed(() =>
   zones.value.filter(zone => zone.parkId === routeForm.parkId)
 );
 
-/** 基本信息编辑：路线**当前**用的地图 / 它当时所属的园区（切换园区后不再当候选保留） */
+/** 基本信息编辑：路线**当前**用的地图（编辑态要把它带进候选，见 `mapsOfForm`） */
 const editingMapId = ref<string | null>(null);
-const editingMapParkId = ref<number | null>(null);
 
 /**
  * 这条路线可选的地图 = 园区**绑定**的地图（含共用别园区的）+ 园区当前基线；
  * 编辑已有路线时还要把**它现在用的那张**带上，否则下拉会变成空值（见 `mapsOfPark`）。
+ *
+ * `keepId` 不再管「是否还属于同一个园区」：换园区时那张**冻结的**地图仍要留在候选里，
+ * 否则（草稿换基线这颗下拉）会跟着园区一起跳成别的图，看着像已经换掉了。
  */
-const mapsOfForm = computed(() =>
-  mapsOfPark(
-    routeForm.parkId,
-    editingMapId.value && routeForm.parkId === editingMapParkId.value
-      ? editingMapId.value
-      : null
-  )
-);
+const mapsOfForm = computed(() => mapsOfPark(routeForm.parkId, editingMapId.value));
 
 const draftMap = computed(() =>
   maps.value.find(item => item.id === draft.value?.mapVersionId) ?? null
 );
+
+/**
+ * 地图基线能不能改：**只有草稿**。
+ *
+ * 航点存的是「这张地图的米制坐标」（`x/y` 按该版本的 resolution / origin 换算，见
+ * `utils/coords.ts::frameOf`），换基线就等于换坐标系，旧航点会整体错位；发布后还要为
+ * 历史任务 / 录像 / 照片保留它当时跑的那张图（后端 `update_route` 同样只放行草稿）。
+ */
+const baseMapEditable = computed(() => draft.value?.status === "草稿");
+
+/**
+ * 当前冻结的那张图**不在候选里**时（中台已删 / 已归档，`mapsOfPark` 会滤掉）的 id。
+ * 不补一条 option，换基线下拉会显示成空白（看着像「没有基线」），
+ * 其实路线还引用着它 —— 只是它已经不能当新基线了。
+ */
+const staleBaselineId = computed(() => {
+  const current = draft.value?.mapVersionId ?? "";
+  if (!current) return "";
+  return mapsOfForm.value.some(map => map.id === current) ? "" : current;
+});
 
 const raster = ref<MapRaster | null>(null);
 const rasterVisible = ref(false);
@@ -2114,7 +2129,6 @@ function openNewRoute() {
   const park = preferredPark();
   const parkId = park?.id ?? 1;
   editingMapId.value = null;
-  editingMapParkId.value = null;
   Object.assign(routeForm, {
     routeName: "",
     parkId,
@@ -2189,10 +2203,8 @@ async function deleteRoute(route: Route) {
 
 function openBaseDialog() {
   if (!draft.value) return;
-  // 记住路线当前用的地图：它可能已经不在园区绑定里（老园区 / 绑定被改过），
-  // 候选里留着才不会把引用清空；换了园区就自然不再保留
+  // 记住路线当前用的地图：它可能已经不在园区绑定里（老园区 / 绑定被改过）
   editingMapId.value = draft.value.mapVersionId ?? null;
-  editingMapParkId.value = draft.value.parkId ?? null;
   Object.assign(routeForm, {
     routeName: draft.value.routeName,
     parkId: draft.value.parkId ?? parks.value[0]?.id ?? 1,
@@ -2205,17 +2217,93 @@ function openBaseDialog() {
   baseDialog.value = true;
 }
 
+/**
+ * 换地图基线前的确认：航点存的是**旧地图**的米制坐标（resolution / origin 都变了），
+ * 换图后无法沿用 —— 保存时会清空航点与全部动作，现场要明确知道「换完得重新编排」。
+ */
+async function confirmMapBaselineSwap(mapId: string) {
+  if (!draft.value) return false;
+  const map = maps.value.find(item => item.id === mapId) ?? null;
+  const data = draft.value.data;
+  const actionCount =
+    data.points.reduce((sum, point) => sum + (point.actions?.length ?? 0), 0) +
+    data.legs.reduce((sum, leg) => sum + (leg.actions?.length ?? 0), 0) +
+    (data.returnLeg?.actions?.length ?? 0);
+  const detail = data.points.length
+    ? `当前 ${data.points.length} 个航点${actionCount ? `、${actionCount} 个动作` : ""}（含各航段 / 返航段任务）`
+    : "当前路线还没有航点";
+  try {
+    await ElMessageBox.confirm(
+      `换成「${map?.mapName ?? mapId}」后坐标系整体变了（分辨率 / 原点都来自地图），` +
+        `${detail}会全部清空，需要在新地图上重新编排。` +
+        (draft.value.usedTaskCount > 0
+          ? `还有 ${draft.value.usedTaskCount} 个计划引用这条路线，清空后它们下发会缺航点。`
+          : "") +
+        `确定换基线吗？`,
+      "修改地图基线",
+      { type: "warning", confirmButtonText: "清空并换基线", cancelButtonText: "取消" }
+    );
+    return true;
+  } catch {
+    return false; // 点了取消 / 关了弹窗
+  }
+}
+
+/**
+ * 真正换上新的地图基线：航点 / 航段任务 / 返航段任务全部作废（确认框里已说明）。
+ *
+ * 撤销栈也一起清掉 —— 里面存的是**旧地图**的坐标，按 Ctrl+Z 回退就又把错位的航点写回来了。
+ */
+function applyMapBaseline(mapId: string | null) {
+  if (!draft.value) return;
+  const map = maps.value.find(item => item.id === mapId) ?? null;
+  withoutAutoSave(() => {
+    if (!draft.value) return;
+    stopSimulation();
+    history.value = [];
+    draft.value.mapVersionId = map?.id ?? null;
+    draft.value.mapStatus = map?.status ?? null;
+    draft.value.data = newRouteData(draft.value.data.loop);
+    selType.value = "point";
+    selIdx.value = 0;
+    activeTab.value = "point";
+    insertPreview.value = null;
+    hoverIdx.value = null;
+    resetView();
+    rasterVisible.value = Boolean(map?.filePath);
+    void loadRaster(map?.id ?? null);
+    // 换完就是一张空白图：直接切到「添加航点」，与新建路线后的行为一致
+    mode.value = "add";
+  });
+}
+
 async function saveBaseInfo() {
   if (!draft.value) return;
-  snapshot();
+  const previousMap = draft.value.mapVersionId ?? "";
+  const nextMap = routeForm.mapVersionId ?? "";
+  const mapChanged = nextMap !== previousMap;
+  if (mapChanged) {
+    // 已发布时这个下拉根本不渲染（见 `baseMapEditable`），这里再兜一道，
+    // 免得以后改模板时把冻结的引用悄悄换掉
+    if (!baseMapEditable.value || !(await confirmMapBaselineSwap(nextMap))) {
+      routeForm.mapVersionId = previousMap; // 取消：下拉回滚，弹窗不关，让人改回去
+      return;
+    }
+  }
+  // 换图那一下不记快照（旧坐标进撤销栈只会把人坑回去）
+  if (!mapChanged) snapshot();
   draft.value.routeName = routeForm.routeName || draft.value.routeName;
   draft.value.parkId = routeForm.parkId;
   draft.value.zoneId = routeForm.zoneId;
   draft.value.defaultSpeed = Number(routeForm.defaultSpeed) || 1.2;
   draft.value.status = routeForm.status;
   draft.value.routeDescription = routeForm.routeDescription;
+  if (mapChanged) applyMapBaseline(nextMap || null);
   baseDialog.value = false;
   await persist(false);
+  if (mapChanged) {
+    ElMessage.success("地图基线已切换，航点与动作已清空，请在新地图上重新添加航点");
+  }
 }
 
 /** 从阈值文案里还原置信度（`置信度 ≥ 0.35` → 0.35），改 AI 动作时回填滑杆 */
@@ -3828,15 +3916,41 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>地图基线（冻结引用）</label>
-          <div style="display: flex; align-items: center; gap: 10px; min-height: 34px">
+          <label>
+            地图基线
+            <em v-if="baseMapEditable">*</em>
+            <span v-else class="muted">（冻结引用）</span>
+          </label>
+          <!-- 只有草稿能换基线：换图 = 换坐标系，旧航点不能沿用，保存时会确认后清空重排。
+               已发布（以及其它非草稿状态）只显示冻结的那张，要换先把状态改回草稿。 -->
+          <template v-if="baseMapEditable">
+            <select v-model="routeForm.mapVersionId" class="select">
+              <option value="">该园区无可用基线 · 需先完成建图标定</option>
+              <option v-if="staleBaselineId" :value="staleBaselineId">
+                {{ draftMap?.mapName ?? staleBaselineId }} · {{ staleBaselineId }} · 已不在园区候选里
+              </option>
+              <option v-for="map in mapsOfForm" :key="map.id" :value="map.id">
+                {{ map.mapName }} · {{ map.id }} · {{ map.status }}
+                {{ map.sourceId ? ` · 中台 #${map.sourceId}` : "" }}
+              </option>
+            </select>
+            <div class="rt-hint" style="margin: 6px 0 0">
+              <b>只有草稿能换基线</b>：换图等于换坐标系，保存时会先确认、再<b>清空航点与全部动作</b>，
+              然后在新地图上重新编排；发布后引用冻结。
+            </div>
+            <div v-if="!mapsOfForm.length" class="rt-hint" style="margin: 6px 0 0">
+              该园区还没有绑定任何地图，换不了基线：请先到「园区管理 → 编辑园区 → 地图基线绑定」勾上。
+            </div>
+          </template>
+          <div v-else style="display: flex; align-items: center; gap: 10px; min-height: 34px">
             <MapChip
               :map-id="draft?.mapVersionId ?? null"
               :status="draftMap?.status"
               :fallback="draft?.mapStatus ?? null"
             />
             <span class="muted" style="font-size: 11px">
-              创建后引用冻结，不随园区当前基线变化
+              已发布后引用冻结，不随园区当前基线变化；要换基线请先把下方状态改回「草稿」保存，
+              再回来修改（会清空航点重排）。
             </span>
           </div>
         </div>

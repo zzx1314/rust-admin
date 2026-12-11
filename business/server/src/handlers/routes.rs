@@ -152,18 +152,44 @@ pub async fn update_route(
     crate::domain::waypoint::normalize_on_fail(&mut route_data);
     let metrics = route_metrics(&route_data, speed);
     let park_id = payload.park_id.or(existing.park_id);
-    let map_version_id = if let Some(requested) = payload.map_version_id.as_deref() {
-        if requested.trim().is_empty() {
-            None
-        } else if Some(requested.trim().to_string()) == existing.map_version_id {
-            existing.map_version_id.clone()
-        } else {
-            resolve_route_map(&state, park_id, Some(requested))
-                .await?
-                .map(|item| item.0)
+    // 换地图基线 = 换坐标系（`resolution` / `origin` / 尺寸全来自地图版本），同一个
+    // 米制数值在新图上是另一个位置。所以两条口径：
+    // ① **只有草稿能换**（发布即冻结引用，历史任务 / 录像 / 照片都指着那张图）；
+    // ② 换时**必须先把航点与动作清空**——前端确认后清空再提交，这里再兜一次，
+    //    免得脚本 / 老前端带着旧航点换了图，坐标静默错位。
+    // `None` = 请求里没带这个字段（只改别的字段的老前端 / 脚本），`Some("")` = 显式解绑。
+    let requested_map = payload.map_version_id.as_deref().map(str::trim);
+    let map_changed = match requested_map {
+        None => false,
+        Some("") => existing.map_version_id.is_some(),
+        Some(requested) => Some(requested) != existing.map_version_id.as_deref(),
+    };
+    if map_changed {
+        if existing.status != "草稿" {
+            return Err(AppError::BadRequest(format!(
+                "路线「{}」当前是「{}」，地图基线引用冻结、不能修改；要换基线请先把状态改回\
+                 「草稿」（换图会按新地图重新编排航点），或者新建一条路线",
+                existing.route_name, existing.status
+            )));
         }
-    } else {
-        existing.map_version_id.clone()
+        if has_map_bound_work(&route_data) {
+            return Err(AppError::BadRequest(
+                "修改地图基线会换掉坐标系，旧航点与动作不能沿用；\
+                 请先清空航点（以及各航段 / 返航段任务）再换基线"
+                    .to_string(),
+            ));
+        }
+    }
+    let map_version_id = match requested_map {
+        None => existing.map_version_id.clone(),
+        // 显式传空串 = 解绑（老接口行为，保留）
+        Some("") => None,
+        Some(requested) if Some(requested) == existing.map_version_id.as_deref() => {
+            existing.map_version_id.clone()
+        }
+        Some(requested) => resolve_route_map(&state, park_id, Some(requested))
+            .await?
+            .map(|item| item.0),
     };
 
     sqlx::query(
@@ -190,11 +216,27 @@ pub async fn update_route(
     .bind(metrics.distance_m)
     .bind(metrics.duration_s)
     .bind(metrics.battery_pct)
-    .bind(map_version_id)
+    .bind(&map_version_id)
     .bind(now())
     .bind(id)
     .execute(&state.db)
     .await?;
+    // 换基线是「推倒重排」级别的事，时间线上留一条：谁在什么时候把哪张图换成了哪张。
+    if map_changed {
+        sqlx::query(
+            "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
+             VALUES ('route', ?1, ?2, NULL, NULL, ?3)",
+        )
+        .bind(format!("{} 更换地图基线", existing.route_code))
+        .bind(format!(
+            "地图基线 {} → {}（草稿期换图，航点与动作已清空，需要按新地图重新编排）",
+            existing.map_version_id.as_deref().unwrap_or("未绑定"),
+            map_version_id.as_deref().unwrap_or("未绑定")
+        ))
+        .bind(now())
+        .execute(&state.db)
+        .await?;
+    }
     Ok(ApiResponse::ok(fetch_route(&state, id).await?))
 }
 
@@ -600,6 +642,22 @@ pub async fn optimize_route(
 
 fn parse_route_data(raw: &str) -> Value {
     serde_json::from_str(raw).unwrap_or_else(|_| empty_route_data("闭环"))
+}
+
+/// 路线里是否还留着「属于旧地图的东西」：航点，或航段 / 返航段上的任务。
+///
+/// 换地图基线必须先是空的：航点坐标是地图米制（`x/y` + 该版本的 resolution / origin），
+/// 航段任务绑在「从一个航点走向下一个航点」上，两者换了图都会指到别的地方。
+fn has_map_bound_work(data: &Value) -> bool {
+    let has_items = |value: &Value| value.as_array().is_some_and(|items| !items.is_empty());
+    if data.get("points").is_some_and(has_items) {
+        return true;
+    }
+    let leg_has_actions = |leg: &Value| leg.get("actions").is_some_and(has_items);
+    data.get("legs")
+        .and_then(Value::as_array)
+        .is_some_and(|legs| legs.iter().any(leg_has_actions))
+        || data.get("returnLeg").is_some_and(leg_has_actions)
 }
 
 fn empty_route_data(loop_mode: &str) -> Value {
