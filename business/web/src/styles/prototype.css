@@ -286,9 +286,10 @@ button{cursor:pointer}
 .map-stage{position:relative;background:#f7fafc;border-radius:0 0 var(--r) var(--r);overflow:hidden}
 .map-stage > svg{display:block;width:100%;height:auto}
 .map-stage .ic{width:14px;height:14px}
-.map-legend{position:absolute;left:14px;bottom:14px;background:rgba(255,255,255,.9);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:9px;padding:9px 12px;display:flex;gap:14px;font-size:10.5px;color:var(--text-2);box-shadow:var(--shadow)}
+.map-legend{position:absolute;left:14px;bottom:14px;background:rgba(255,255,255,.9);backdrop-filter:blur(6px);border:1px solid var(--line);border-radius:9px;padding:9px 12px;display:flex;flex-wrap:wrap;max-width:62%;gap:14px;font-size:10.5px;color:var(--text-2);box-shadow:var(--shadow)}
 .map-legend span{display:flex;align-items:center;gap:6px}
 .map-legend i{width:9px;height:9px;border-radius:50%;display:block}
+.map-legend .lg-note{color:var(--muted);border-left:1px solid var(--line);padding-left:12px}
 .map-badge{position:absolute;right:14px;top:14px;background:rgba(255,255,255,.92);border:1px solid var(--line);border-radius:9px;padding:8px 11px;font-size:11px;color:var(--text-2);display:flex;align-items:center;gap:8px;box-shadow:var(--shadow)}
 .map-devices{display:flex;gap:9px;padding:13px 18px;border-top:1px solid var(--line-2);overflow-x:auto;flex-wrap:wrap}
 .map-chip{display:flex;align-items:center;gap:8px;background:#f7fafc;border:1px solid var(--line);border-radius:9px;padding:7px 11px;font-size:11.5px;cursor:pointer;transition:.15s;white-space:nowrap}

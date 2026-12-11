@@ -396,6 +396,7 @@ onBeforeUnmount(() => window.clearInterval(timer));
             <span><i style="background: #f59e0b" />充电中</span>
             <span><i style="background: #ef4444" />故障</span>
             <span><i style="background: #94a3b8" />离线</span>
+            <span class="lg-note">箭头 = 最近移动朝向</span>
           </div>
         </div>
         <div class="map-devices">

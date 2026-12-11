@@ -9,6 +9,13 @@ import AppIcon from "./AppIcon.vue";
  *
  * 只读：设备点位 + ROS 栅格底图（没有底图时画示意底图），点设备跳设备页。
  *
+ * **移动朝向**：心跳只带 `x, y`（`1401` 的偏航角没进心跳，见 `client/task/state.rs`），
+ * 所以朝向由**相邻两帧位置**推（`atan2(-dy, dx)`，地图 y 向上、画布 y 向下要翻符号）。
+ * 两条口径：位移 ≥ 0.25 m 才更新（定位抖动 10s 一次也能差出几十厘米）；
+ * 90s 没动过 / 离线就不画箭头——“车停着”不该有个方向。
+ * 想要更准的朝向（本体真偏航，含原地转身）得让心跳带上 yaw 或改用
+ * `GET /devices/{id}/path` 的 `body_pose`，那是另一件事。
+ *
  * **缩放 / 拖动**（2026-12 起，与任务监控（`TaskLiveMap`）、路线编辑器同一套交互）：
  * 滚轮以光标为中心放大（1x~8x）、双击放大、放大后左键拖动平移，右下角有
  * ＋ / － / 100% / 全图。首页卡片本身不高（430 内容高），园区一大设备就挤在一起，
@@ -114,9 +121,34 @@ function normalizedProjector(points: Array<{ x: number; y: number }>) {
   };
 }
 
+// ─── 移动朝向 ──────────────────────────────────────────────
+//
+// 心跳只有 `"x, y"`（`1401` 的偏航没进心跳），朝向只能靠**相邻两帧位置**推。
+// 10s 一次心跳下这套东西只有两个前提：位移够大才算真的在走、停了就别再指方向。
+
+/** 位移超过这个（米）才更新朝向：定位抖动 10s 也能差几十厘米 */
+const HEADING_MIN_MOVE_M = 0.25;
+/** 这么久没动过就不画箭头（车停着 / 充电中不该有个方向） */
+const HEADING_STALE_MS = 90_000;
+
+interface Heading {
+  x: number;
+  y: number;
+  /** 画布坐标系的角度（度，顺时针为正，SVG `rotate()` 直接吃） */
+  angle: number;
+  /** 最近一次「真的移动过」的时刻；0 = 还没移动过 */
+  movedAt: number;
+}
+
+const headings = new Map<number, Heading>();
+/** 每次收到新的设备列表就跳一下，让 `markers` 重算「箭头是否过期」 */
+const nowMs = ref(Date.now());
+
 const markers = computed(() => {
   const frame = frameOf(props.map);
   const layout = frameLayout(frame);
+  // 挂一下 `nowMs`：没有新位移的设备也需要在每次心跳轮询后重算「箭头是否过期」
+  const stamp = nowMs.value;
   const parsed = props.devices
     .map(device => ({ device, point: parsePosition(device.position) }))
     .filter((item): item is { device: Device; point: { x: number; y: number } } =>
@@ -143,9 +175,57 @@ const markers = computed(() => {
         y: VIEW_H / 2 + Math.sin(angle) * 80
       };
     }
-    return { ...device, ...position };
+    return { ...device, ...position, heading: headingOf(device, stamp) };
   });
 });
+
+// 每收到一帧设备列表就推进一次朝向状态：位移够大才改角度，否则只挪位置
+watch(
+  () => props.devices,
+  devices => {
+    const stamp = Date.now();
+    nowMs.value = stamp;
+    const alive = new Set<number>();
+    for (const device of devices) {
+      const point = parsePosition(device.position);
+      if (!point) continue;
+      alive.add(device.id);
+      const prev = headings.get(device.id);
+      if (!prev) {
+        headings.set(device.id, { x: point.x, y: point.y, angle: 0, movedAt: 0 });
+        continue;
+      }
+      const dx = point.x - prev.x;
+      const dy = point.y - prev.y;
+      if (Math.hypot(dx, dy) >= HEADING_MIN_MOVE_M) {
+        // 地图 y 向上、画布 y 向下：屏幕角度取反（与 TaskLiveMap / 路线编辑器同一口径）
+        headings.set(device.id, {
+          x: point.x,
+          y: point.y,
+          angle: (Math.atan2(-dy, dx) * 180) / Math.PI,
+          movedAt: stamp
+        });
+      } else {
+        // 没动（或只是定位抖）：位置跟着更新，角度和「最后移动时刻」保留
+        headings.set(device.id, { ...prev, x: point.x, y: point.y });
+      }
+    }
+    // 设备被删 / 换了园区：不要攒没用的记录
+    for (const id of [...headings.keys()]) {
+      if (!alive.has(id)) headings.delete(id);
+    }
+  },
+  { immediate: true }
+);
+
+/** 这台设备此刻该不该画朝向箭头：离线 / 没动过 / 停了 90s 以上都不画 */
+function headingOf(device: Device, stamp: number): number | null {
+  if (device.status === "离线") return null;
+  const heading = headings.get(device.id);
+  if (!heading || !heading.movedAt) return null;
+  if (stamp - heading.movedAt > HEADING_STALE_MS) return null;
+  return heading.angle;
+}
 
 const rasterRect = computed(() => {
   const raster = props.raster;
@@ -403,6 +483,17 @@ onBeforeUnmount(() => {
           @click="onDeviceClick(device)"
         >
           <title>{{ tooltip(device) }}</title>
+          <!-- 移动朝向：贴在点位外侧的箭头，跟着「最近一次真的移动」的方向转。
+               画在 `markerScale` 里面，所以放大只拉开间距、箭头大小不变。 -->
+          <g v-if="device.heading !== null" :transform="`rotate(${device.heading})`">
+            <path
+              d="M19 0 L12.8 -5 L12.8 5 Z"
+              :fill="toneOf(device)"
+              stroke="#fff"
+              stroke-width="1.1"
+              stroke-linejoin="round"
+            />
+          </g>
           <circle
             r="14"
             :fill="toneOf(device)"
@@ -411,7 +502,9 @@ onBeforeUnmount(() => {
           />
           <circle r="11" fill="#fff" :stroke="toneOf(device)" stroke-width="2" />
           <circle r="5" :fill="toneOf(device)" />
-          <g transform="translate(-23,-38)">
+          <!-- 编号标签抬高 6 个单位：给朝上的箭头（tip 在 -19）留出空隙，
+               否则箭头会被标签框盖住一半 -->
+          <g transform="translate(-23,-44)">
             <rect width="48" height="17" rx="5" :fill="labelColor(device)" opacity=".9" />
             <text x="24" y="12" font-size="9.5" fill="#fff" text-anchor="middle" font-weight="600">
               {{ device.deviceId }}
