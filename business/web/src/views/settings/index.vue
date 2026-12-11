@@ -131,8 +131,8 @@ const platformFields = [
 ];
 
 // 这几个开关（alert_push / task_timeout_notice / wecom_alert_push /
-// wecom_alert_repeat_push）按现场反馈不再在页面展示：它们仍留在库里起作用，
-// 保存时随 settings 原值提交，不会被页面改写。
+// wecom_alert_repeat_push / daily_report_mail / night_silent）按现场反馈不再在页面
+// 展示：它们仍留在库里起作用，保存时随 settings 原值提交，不会被页面改写。
 const switches = [
   {
     key: "wecom_alert_image",
@@ -154,9 +154,7 @@ const switches = [
     title: "只为执行计划期间的告警建单 + 推群",
     desc: "开启（默认）：只有设备正在执行任务时产生的告警才自动建工单、推到企业微信群；掉线、控制权抢占、手动新建等只落库（告警中心照常可见）。关闭则退回「所有告警都建单 + 推群」的老口径。低电量不受此开关影响，始终建单 + 推群"
   },
-  { key: "low_battery_recharge", title: "低电量自动回充", desc: "电量低于 20% 时自动下发回充任务" },
-  { key: "daily_report_mail", title: "巡检日报邮件", desc: "每日 18:00 发送运行日报至运维组邮箱" },
-  { key: "night_silent", title: "夜间静音模式", desc: "22:00 - 07:00 暂停非紧急告警声音提示" }
+  { key: "low_battery_recharge", title: "低电量自动回充", desc: "电量低于 20% 时自动下发回充任务" }
 ];
 
 /** 中继默认档位：改完立即生效（平台随 `video_start` 下发 / 保存时广播 `video_config`）。
