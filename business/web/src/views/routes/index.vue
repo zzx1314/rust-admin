@@ -3487,7 +3487,7 @@ onBeforeUnmount(() => {
                   <input v-model="selectedPoint.name" class="input" />
                 </div>
                 <div class="rt-field">
-                  <label>航点坐标（地图米）</label>
+                  <label>航点坐标</label>
                   <input v-model.number="selectedPoint.x" class="input mono" type="number" step="0.05" />
                   <input v-model.number="selectedPoint.y" class="input mono" type="number" step="0.05" />
                 </div>
