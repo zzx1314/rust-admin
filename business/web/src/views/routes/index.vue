@@ -113,7 +113,10 @@ const showSkeleton = ref(false);
 const loading = ref(true);
 let skeletonTimer = 0;
 const routeQuery = ref("");
-const mode = ref<"add" | "select">("add");
+// 进页面默认「选择」：点航点 / 航段只是看属性、拖空白是平移，不会因为误点
+// 画布就多出一个航点（以前默认「添加航点」，一进页面点哪儿都在加点）。
+// 要加航点由操作员自己切到「添加航点」（新建路线后仍会自动切过去）。
+const mode = ref<"add" | "select">("select");
 const snap = ref(true);
 const selType = ref<"point" | "leg">("point");
 const selIdx = ref(0);
@@ -2907,14 +2910,8 @@ onBeforeUnmount(() => {
                现在只有「模式」是实心的，开关型图标用浅底蓝字，动作类全是图标 + 悬停气泡。 -->
           <div ref="toolbarRef" class="rt-toolbar">
             <div class="rt-seg" role="group" aria-label="编辑模式">
-              <button
-                :class="{ on: mode === 'add' }"
-                data-tip="添加航点：点空白追加 · 点航段中间插点 · 拖拽移动"
-                aria-label="添加航点"
-                @click="mode = 'add'"
-              >
-                <AppIcon name="plus" /><span class="rt-btn-label">添加航点</span>
-              </button>
+              <!-- 「选择」排在前面（与进页面默认模式一致）：默认状态下高亮的那一档
+                   在左端，操作员一眼就知道现在点画布不会加点。 -->
               <button
                 :class="{ on: mode === 'select' }"
                 data-tip="选择：点航点 / 航段编辑属性 · 拖空白平移"
@@ -2922,6 +2919,14 @@ onBeforeUnmount(() => {
                 @click="mode = 'select'"
               >
                 <AppIcon name="eye" /><span class="rt-btn-label">选择</span>
+              </button>
+              <button
+                :class="{ on: mode === 'add' }"
+                data-tip="添加航点：点空白追加 · 点航段中间插点 · 拖拽移动"
+                aria-label="添加航点"
+                @click="mode = 'add'"
+              >
+                <AppIcon name="plus" /><span class="rt-btn-label">添加航点</span>
               </button>
             </div>
 
@@ -3328,7 +3333,7 @@ onBeforeUnmount(() => {
                     fill="#94a3b8"
                     text-anchor="middle"
                   >
-                    点击画布添加第一个航点
+                    {{ mode === 'add' ? '点击画布添加第一个航点' : '还没有航点：先切到「添加航点」再点画布' }}
                   </text>
 
                   <g v-if="simActive && simDog" :transform="`translate(${simDog.x},${simDog.y})`" class="sim-dog">
