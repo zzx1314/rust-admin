@@ -2161,6 +2161,102 @@ async fn several_models_are_started_together_and_hits_keep_their_action() {
     );
 }
 
+/// 多模型**并行**识别：一个航点的整帧存证全落在同一个 `pt<n>/`，每个模型只能拿
+/// **自己那份**。
+///
+/// 2026-12-14 现场 AL-2426 / AL-2427（航点 P2「新航点 3」，灭火器 + 垃圾桶两个模型
+/// 同时跑）：整帧图当时还没带模型前缀，客户端扫点目录取最新一张，`garbage_bin` 那条
+/// 告警配的是灭火器那张图（两张图看着一样，正文却是两个类别）。
+#[tokio::test]
+async fn parallel_models_never_borrow_each_others_whole_frame() {
+    let root = temp_jobs_dir("parallel-frame");
+    let point_dir = root.join("TK-1").join("pt0");
+    std::fs::create_dir_all(&point_dir).expect("建存证目录失败");
+    let fire = point_dir.join("model_a__dogcam_20261214_162618.jpg");
+    let trash = point_dir.join("model_b__dogcam_20261214_162620.jpg");
+    let fire_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x41];
+    let trash_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x42];
+    std::fs::write(&fire, fire_bytes).expect("写灭火器整帧图失败");
+    // 后写的更新：不带前缀过滤的话两个窗口都会挑到它（真实现场就是这个顺序）
+    std::fs::write(&trash, trash_bytes).expect("写垃圾桶整帧图失败");
+
+    let events = concat!(
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"model_a\",",
+        "\"boxes\":[{\"label\":\"fire_extinguisher\",\"zh\":\"灭火器\",\"conf\":0.9}]}\n\n",
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"model_b\",",
+        "\"boxes\":[{\"label\":\"garbage_bin\",\"zh\":\"垃圾桶\",\"conf\":0.8}]}\n\n"
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent =
+        spawn_agent_with_status(calls, events.to_string(), None, None, MULTI_STATUS).await;
+    let mut patrol = AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    );
+    patrol.set_settle_grace(Duration::ZERO);
+    let ai = Arc::new(patrol);
+    let (tx, mut rx) = mpsc::channel(32);
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-11",
+        "action": "start",
+        "task": "model_a",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "planId": "TK-1",
+        "checkType": "exist",
+        "labels": ["fire_extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 2,
+        "wasRunning": false,
+        "models": [
+            {"task": "model_a", "labels": ["fire_extinguisher"], "conf": 0.35,
+             "checkType": "exist", "actionIndex": 0},
+            {"task": "model_b", "labels": ["garbage_bin"], "conf": 0.35,
+             "checkType": "exist", "actionIndex": 1}
+        ],
+    }))
+    .expect("构造多模型开窗指令失败");
+    assert!(start.model_views().len() == 2);
+
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "两个模型各一条检出: {messages:?}");
+    let find = |label: &str| {
+        detects
+            .iter()
+            .find(|payload| payload["label"] == label)
+            .unwrap_or_else(|| panic!("缺 {label} 的检出: {messages:?}"))
+    };
+    use base64::Engine as _;
+    let decode = |payload: &Value| {
+        base64::engine::general_purpose::STANDARD
+            .decode(payload["evidenceImage"].as_str().expect("要带图字节"))
+            .expect("证据图应是合法 base64")
+    };
+    assert_eq!(
+        find("fire_extinguisher")["evidence"].as_str().unwrap_or_default(),
+        fire.to_string_lossy(),
+        "灭火器要带自己那张"
+    );
+    assert_eq!(decode(find("fire_extinguisher")), fire_bytes);
+    assert_eq!(
+        find("garbage_bin")["evidence"].as_str().unwrap_or_default(),
+        trash.to_string_lossy(),
+        "垃圾桶不能拿灭火器那张"
+    );
+    assert_eq!(decode(find("garbage_bin")), trash_bytes);
+}
+
 /// 板端不支持同时识别（老板端没有 `multi_model`）：同一个窗口里**按切片依次跑**，
 /// 每个切片用的是自己的模型（`models` 只有一项），停留时长不变。
 #[tokio::test]

@@ -1367,7 +1367,15 @@ class DetectManager:
         count_ok = None if expect is None else (found_count == expect)
         frame = st.get("best_frame") or {}
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
-        fname = "%s_%s.jpg" % (cam, time.strftime("%Y%m%d_%H%M%S"))
+        # 多模型同时识别时各模型的整帧存证也落在**同一个** `pt<n>/` 里：文件名必须带
+        # 模型前缀，否则①同一秒两个模型互相覆盖，②客户端「拿不到 `plan_hit.evidence`
+        # 时扫点目录取最新一张」会把另一个模型的画面挂到这一类的告警上
+        # （2026-12-14 AL-2426 / AL-2427：garbage_bin 的告警配的是灭火器那张）。
+        prefix = ""
+        with self._lock:
+            if len(self.plans) > 1:
+                prefix = self._evidence_file_prefix(plan.get("task") or "")
+        fname = "%s%s_%s.jpg" % (prefix, cam, time.strftime("%Y%m%d_%H%M%S"))
         out = os.path.join(out_dir, fname)
         evidence_path = None
         evidence_error = ""

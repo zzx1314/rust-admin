@@ -289,22 +289,31 @@ async fn newest_evidence_file_skips_stale_and_picks_freshest() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("dogcam_1.jpg"), [0xFF_u8, 0xD8, 0xFF, 0x00]).unwrap();
+    std::fs::write(dir.join("model_b__dogcam_2.jpg"), [0xFF_u8, 0xD8, 0xFF, 0x01]).unwrap();
     std::fs::write(dir.join("notes.txt"), b"not an image").unwrap();
 
     // 窗口开始时间在未来（= 这些文件都是「上一轮的」）→ 不带图
     let future = SystemTime::now() + Duration::from_secs(60);
-    assert!(newest_evidence_file(&dir, future).await.is_none());
+    assert!(newest_evidence_file(&dir, future, None).await.is_none());
 
     // 正常窗口：取到那张 jpg（非图片后缀直接忽略）
     let past = SystemTime::now() - Duration::from_secs(60);
-    let picked = newest_evidence_file(&dir, past)
+    let picked = newest_evidence_file(&dir, past, None)
         .await
         .expect("应扫到命中帧");
-    assert!(picked.ends_with("dogcam_1.jpg"), "{picked}");
+    assert!(picked.ends_with(".jpg"), "{picked}");
+
+    // 多模型并行：只认自己那个模型的文件（`<模型>__`）；别的模型的整帧图不能顶上来
+    let own = newest_evidence_file(&dir, past, Some("model_b__"))
+        .await
+        .expect("自己的整帧图在");
+    assert!(own.ends_with("model_b__dogcam_2.jpg"), "{own}");
+    let other = newest_evidence_file(&dir, past, Some("model_c__")).await;
+    assert!(other.is_none(), "别的模型的文件不能当证据: {other:?}");
 
     // 目录不存在（客户端不在板端 / 板端换了目录）：安静返回 None
     assert!(
-        newest_evidence_file(&dir.join("nope"), past)
+        newest_evidence_file(&dir.join("nope"), past, None)
             .await
             .is_none()
     );

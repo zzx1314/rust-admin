@@ -459,6 +459,12 @@ pub struct AiStart {
     /// 这个窗口属于节点上的第几个「AI 识别」动作（老平台 / 单模型 = 0）。
     /// 只用于回传 `ai_detect` / `ai_alert` / `ai_count` 时标明「归哪个动作」。
     pub action_index: i64,
+    /// 这个窗口是不是「板端**同时**跑多个模型」（`run_window` 按 `multi_model` 决定，
+    /// `model_views` 往下带到每个视图上）。
+    ///
+    /// 只有并行时点目录里的整帧存证才按 `<模型>__` 前缀分（`whole_frame_prefix`）：
+    /// 切片降级 / 单模型时几个模型是**先后**跑的，扫目录不会串到别人身上。
+    pub models_parallel: bool,
 }
 
 impl AiStart {
@@ -602,6 +608,8 @@ impl AiStart {
                 .get("actionIndex")
                 .and_then(Value::as_i64)
                 .unwrap_or(0),
+            // 由 `run_window` 按板端能不能并行识别决定，平台不下发
+            models_parallel: false,
         })
     }
 
@@ -1643,10 +1651,18 @@ async fn dir_last_touch(dir: &Path) -> Option<SystemTime> {
     newest
 }
 
-/// 存证目录里「本轮写下的」最新一张图（JPG/PNG）。///
+/// 存证目录里「本轮写下的」最新一张图（JPG/PNG）。
+///
 /// 只认 mtime ≥ `since` 的文件：同一航点每轮巡检覆盖同名文件，不卡时间就会把
 /// **上一轮**的图当成这一帧的证据发给群里（比没图更糟）。
-async fn newest_evidence_file(dir: &Path, since: SystemTime) -> Option<String> {
+///
+/// `prefix` = 只认这个文件名前缀（并行识别时是 `<模型>__`，见
+/// [`whole_frame_prefix`]）；`None` = 不按名字过滤（单模型 / 切片降级 / 老文件）。
+async fn newest_evidence_file(
+    dir: &Path,
+    since: SystemTime,
+    prefix: Option<&str>,
+) -> Option<String> {
     let mut entries = tokio::fs::read_dir(dir).await.ok()?;
     let mut best: Option<(SystemTime, String)> = None;
     while let Ok(Some(entry)) = entries.next_entry().await {
@@ -1656,6 +1672,11 @@ async fn newest_evidence_file(dir: &Path, since: SystemTime) -> Option<String> {
             .map(|name| name.to_string_lossy().to_lowercase())
             .unwrap_or_default();
         if !(name.ends_with(".jpg") || name.ends_with(".jpeg") || name.ends_with(".png")) {
+            continue;
+        }
+        if let Some(prefix) = prefix
+            && !name.starts_with(prefix)
+        {
             continue;
         }
         let Ok(meta) = entry.metadata().await else {
@@ -1675,6 +1696,21 @@ async fn newest_evidence_file(dir: &Path, since: SystemTime) -> Option<String> {
         }
     }
     best.map(|(_, path)| path)
+}
+
+/// 多模型**并行**识别时，这个窗口的整帧存证文件名前缀（`<模型>__`）。
+///
+/// 一个航点同时识别多个模型时，板端把各自的整帧存证写进**同一个** `pt<n>/`
+/// （`detect.py::_plan_write`，2026-12-14 起带模型前缀）。不按前缀过滤就会把另一个
+/// 模型的画面挂到这一类的告警上（2026-12-14 AL-2426 / AL-2427：`garbage_bin` 的告警
+/// 配的是灭火器那张图）。
+///
+/// 单模型 / 切片降级（几个模型先后跑）返回 `None`：老文件名没有前缀，也串不到别人身上。
+pub(crate) fn whole_frame_prefix(start: &AiStart) -> Option<String> {
+    if !start.models_parallel {
+        return None;
+    }
+    safe_label(&start.task).map(|task| format!("{task}__"))
 }
 
 /// 从 SSE 缓冲里取出完整事件（以空行分隔），残留部分留在缓冲里等下一块

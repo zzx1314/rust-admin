@@ -1858,6 +1858,16 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 `old_board_without_label_evidence_falls_back_to_the_frame` /
 `late_evidence_is_filled_per_label_when_the_window_closes`。
+⚠️ **一个航点同时识别多个模型时，整帧存证也按模型分**（2026-12-14 现场 AL-2426 /
+AL-2427，航点 P2：灭火器与垃圾桶两个模型同时跑，「检出 garbage_bin」那条告警配的却是
+灭火器那张图）。整帧图落在**同一个** `pt<n>/` 里，所以：① 板端 `_plan_write` 的文件名
+在多模型时带 `<模型>__` 前缀（与 `labels/` / 媒体归档 / `result.<模型>.json` 一致，
+否则两个模型同一秒互相覆盖）；② 客户端并行识别时扫点目录只认自己那个模型的前缀
+（`whole_frame_prefix` / `newest_evidence_file` 的 `prefix`）——**没前缀的整帧图一律
+不认**（宁可少一张图，也不能把别人的画面挂到这一类告警上）。切片降级（几个模型先后跑）
+不带前缀，按老口径扫整个点目录。回归 `plan_count_selftest`（多模型整帧存证那段）、
+`client ai_patrol::agent_flow::parallel_models_never_borrow_each_others_whole_frame` /
+`ai_patrol::tests::newest_evidence_file_skips_stale_and_picks_freshest`。
 ⚠️ **「信息 + 图片」要贴着发：卡片先发、图几十秒后才补，群里就读成「信息、信息、图片、图片」**
 （2026-12-03 现场 AL-1717 / AL-1718，航段 2→3：卡片 11:03:25、图 11:03:43）。所以两条都
 不能退回去：① 板端按类别**第一次出现就写图**（等 3 帧采样时，航段上只露一两帧的目标

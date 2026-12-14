@@ -29,12 +29,20 @@ impl AiPatrol {
         cancelled: Arc<AtomicBool>,
     ) {
         // 这个窗口要同时识别哪几个模型（新平台下发 `models`；老平台 = 单模型自己）
-        let views = start.model_views();
+        let mut views = start.model_views();
         let multi = views.len() > 1;
         // 板端能不能同时跑多个模型（`/api/detect/status` 的 `multi_model`）。
         // 老/单模型板端只能一次跑一个：同一个窗口里按切片依次跑（降级），
         // 停留时长不变，只是每个模型分到的时间少一些。
         let parallel = multi && self.ensure_parallel().await;
+        if parallel {
+            // 并行时几个模型的整帧存证写进同一个 `pt<n>/`（文件名带 `<模型>__` 前缀）：
+            // 视图上打标， `consume` / `finish` 扫目录时只认自己那个模型的文件，
+            // 否则会把别人的画面挂到这一类的告警上（见 [`whole_frame_prefix`]）。
+            for view in &mut views {
+                view.models_parallel = true;
+            }
+        }
         if multi && !parallel {
             warn!(
                 "航点 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
@@ -895,7 +903,8 @@ impl AiPatrol {
             let dir = Path::new(&root)
                 .join(plan)
                 .join(format!("pt{}", start.point_index));
-            let Some(path) = newest_evidence_file(&dir, since).await else {
+            let prefix = whole_frame_prefix(start);
+            let Some(path) = newest_evidence_file(&dir, since, prefix.as_deref()).await else {
                 continue;
             };
             if let Some(image) = evidence_image_from_path(&path).await {

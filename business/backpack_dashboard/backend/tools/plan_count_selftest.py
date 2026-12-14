@@ -373,6 +373,21 @@ def main():
               bool(hit_a.get("result_json"))
               and os.path.basename(hit_a["result_json"]) == "result.model_a.json",
               str(hit_a.get("result_json")))
+    if hit_a and hit_b:
+        # 整帧存证也是写在**同一个** `pt<n>/` 里：文件名必须带模型前缀，否则
+        # ① 同一秒两个模型互相覆盖；② 客户端「拿不到 plan_hit.evidence 时扫点目录
+        # 取最新一张」会把另一个模型的画面挂到这一类的告警上
+        # （2026-12-14 AL-2426 / AL-2427：garbage_bin 的告警配的是灭火器那张）。
+        frame_a = os.path.basename(hit_a.get("evidence") or "")
+        frame_b = os.path.basename(hit_b.get("evidence") or "")
+        check("多模型：整帧存证文件名为按模型前缀分开",
+              frame_a.startswith("model_a__") and frame_b.startswith("model_b__")
+              and hit_a.get("evidence") != hit_b.get("evidence"),
+              str([hit_a.get("evidence"), hit_b.get("evidence")]))
+        check("多模型：两份整帧存证都落盘（没互相覆盖）",
+              os.path.isfile(hit_a.get("evidence") or "")
+              and os.path.isfile(hit_b.get("evidence") or ""),
+              str([hit_a.get("evidence"), hit_b.get("evidence")]))
 
     # 收尾：model_b 已经有结论；再建一个新计划，只让 model_a 命中 → model_b 未命中
     manager.set_plan("SELFTEST-MULTI2", 1, None, None, models=[
