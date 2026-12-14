@@ -1839,6 +1839,33 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 `battery_equal_to_the_threshold_is_not_low`）、`business/client` 的
 `state::battery_tests` 与 `zhpro::route::tests::low_battery_guard_*`。
 
+**执行中低电要停下任务并返航（2026-12-15 起，导航模式）**：下发前那道低电守卫只在**整条
+路线开始前**判一次，跑起来以后电量继续掉就再没人看 —— 而导航形态（`5000 kind=2`）的载荷
+里**没有** `min_recharge_battery`（那是巡检 `kind=4` 的字段），本体只会按它自己的配置走，
+现场就是「电量 20% 了还在跑，跑到自己趴下」。现在客户端在执行期也判：
+`RouteRunner::low_battery_abort`（`code.rs::LOW_BATTERY_ABORT_GRACE` = 5 s）读
+`RobotState` 的**可信**读数（`battery_fresh`，双电池取较低那节），段内每帧 5009、段与段
+之间、以及**航点停留**（`sleep_checked`）里都看；命中就 `5002` 停掉本体任务，然后按计划的
+结束动作返航：`返回充电点` → `5014`（召回充电），其余（返回起点 / 闭环 / **原地待命**）→
+再发一段单目标 `5000` 回**起步位姿**（低电时「原地待命」没意义，狗必须回到能补电的地方）。
+结论文案固定是**异常** + 「低电中断：…」（`LOW_BATTERY_ABORT_MARKER`）：平台
+`domain::waypoint::is_untouchable_failure` 认「低电」这个词，所以**不自动重派**（否则
+20 s 后又派出去跑，电白烧）；正文里**绝不能**拼进「定位 / 急停」这类词，否则会被当成
+定位失效按计划级预算重派。四条边界：只认可信读数（重连后 `power1=power2=0` 不是没电）、
+`min_recharge_battery <= 0` 关掉守卫、充电 / 暂停中不判、**返航段本身不判**。
+⚠️ **返航段是「静默」的**（`navigate_home(…, report=false)` + `is_quiet_return` 不绑
+`active.nav_*`）：返程帧的 `waypointIndex` 是**最后一个航点**，平台对 `patrol.returning*`
+放行前跳 → `last_waypoint_index` 被推到末尾、`resume_index` 变 NULL ——「补完电从断点
+继续」就再也点不动（还会被当成「返程失败」）。代价是返航途中平台显示的进度停在中断那
+一刻，回来后才落「异常 · 已返航」。
+巡检形态（`kind=4`）**不需要这条**：阈值随载荷交给了本体 ALG，它低于阈值会自己中断巡检
+回起点；客户端再去抢着 `5002` 反而会把它打断在半路（取消后狗停在原地、不再返程）。
+两个阈值通常不一样：客户端中断用 `[robot] min_recharge_battery`（默认 25），平台告警/建单
+用 `settings.battery_threshold`（默认 20）——想让群里先收到低电告警，就把平台阈值调到 ≥
+客户端阈值。回归：`zhpro::route::tests::low_battery_abort_needs_fresh_sustained_readings` /
+`low_battery_mid_task_stops_the_body_and_returns_to_start` /
+`low_battery_with_return_to_charge_sends_the_recall_command`。
+
 告警**证据图**（AI 识别**检出** / **数量核对不一致**时的板端抓拍）走企业微信
 `msgtype=image`，作为 markdown 卡片之后的**第二条**消息：板端图在
 `detect_jobs/<plan>/pt<n>/*.jpg`，平台读不到，所以由客户端（与 Agent 同机）读盘后上报 ——

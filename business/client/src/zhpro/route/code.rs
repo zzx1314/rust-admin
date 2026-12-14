@@ -53,6 +53,21 @@ pub const START_STALL_TIMEOUT: Duration = Duration::from_secs(150);
 /// 「暂停 → 恢复」之间的间隔：给本体受理 `5004` 的时间，再发 `5006`。
 pub const START_NUDGE_GAP: Duration = Duration::from_millis(500);
 
+/// 任务**执行中**读到「电量不高于阈值」要连续持续这么久才动手（见
+/// [`crate::zhpro::route::RouteRunner::low_battery_abort`]）。
+///
+/// 1315 的电量是 1 Hz 读数，偶发一帧抖动（双电池切换 / BMS 重算）不该把一条正在跑的
+/// 巡检掐断；5 s 约等于 5 帧，既挡得住抖动，也不会让狗在真的快没电时多跑出几百米。
+/// 坏帧 / 过期读数根本不进这个计时（`RobotState::battery_fresh` 为假 = 不知道）。
+pub const LOW_BATTERY_ABORT_GRACE: Duration = Duration::from_secs(5);
+
+/// 执行中低电中断的结论前缀。
+///
+/// ⚠️ 里面必须带「低电」：平台 `domain::waypoint::is_untouchable_failure` 认这个词，
+/// 命中就**不套**航点异常策略 / 计划级定位重试 —— 低电重派只会再被客户端下发前的
+/// 低电守卫拦一次（白烧电），而且狗可能刚起步就又被掐断。
+pub const LOW_BATTERY_ABORT_MARKER: &str = "低电中断";
+
 /// 本体链路断了（`control` / `bulkdata` 任一关闭）时给平台的结论。
 ///
 /// 断链之后**重连会换一个新的 `ZhProClient`**，还在跑的 `RouteRunner` 握着旧 client：

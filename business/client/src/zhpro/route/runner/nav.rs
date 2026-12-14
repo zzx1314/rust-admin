@@ -11,6 +11,7 @@ use super::RouteRunner;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::protocol::*;
 use serde_json::{Value, json};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use std::time::Instant;
 use tracing::{debug, info, warn};
@@ -157,6 +158,12 @@ impl RouteRunner {
             if self.is_cancelled() {
                 return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
             }
+            // 段与段之间也要看一眼电量：路线上常有 300s 级的停留（AI / 录像 /
+            // 播报），上一段起步时满电、走到这里可能已经低于阈值了。段**内**的判定在
+            // `create_navigation_task` 的 5009 循环里（每帧一次）。
+            if self.low_battery_abort().await {
+                return Ok(self.low_battery_return(plan, total, departure).await);
+            }
             if self.body_link_lost() {
                 return Err(BODY_LINK_LOST.to_string());
             }
@@ -242,12 +249,24 @@ impl RouteRunner {
                         if self.is_cancelled() {
                             return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
                         }
+                        // 停留期间（AI / 拍照 / 录像）电量掉到阈值以下：剩下的作业不做了，
+                        // 电要留着回家（`hold_at_point` 每 200ms 看一眼，这里是收口）。
+                        if self.low_battery_abort().await {
+                            return Ok(self.low_battery_return(plan, total, departure).await);
+                        }
                     }
                 }
                 Err(e) => {
                     self.abort_task().await;
                     if self.is_cancelled() {
                         return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
+                    }
+                    // 低电中断：**不是**航点作业失败。报成「航点 P{n} 执行失败」的话，
+                    // 平台会按那个点的 `跳过继续` 把整点作业静默跳掉（2026-12-04
+                    // `TK-1203-29` 就是这么跳过 P1 的）；低电要的是「到此为止 + 返航」。
+                    if e.contains(LOW_BATTERY_ABORT_MARKER) {
+                        info!("导航段因低电中断（{e}）：停止当前任务并返航");
+                        return Ok(self.low_battery_return(plan, total, departure).await);
                     }
                     let failed = seg_points.last();
                     let name = failed.map(|point| point.name.as_str()).unwrap_or("");
@@ -357,7 +376,8 @@ impl RouteRunner {
         }
     }
 
-    /// 返起点：再发一段单目标导航任务。
+    /// 返起点：再发一段单目标导航任务（正常结束后的收尾，等价
+    /// [`Self::navigate_home`] 的 `report=true`）。
     ///
     /// ⚠️ **「起点」= 本体起步时站的那个点**（`departure`，起步前从 `1401` 实测的位姿），
     /// 与巡检 `end_task=1` 由本体 `capture_origin_pose` 采的起点位姿同一口径——
@@ -375,25 +395,69 @@ impl RouteRunner {
         total: usize,
         departure: Option<Pose>,
     ) -> Result<(), String> {
+        self.navigate_home(plan, route_points, total, departure, true)
+            .await
+    }
+
+    /// 返起点（[`Self::navigate_back_to_start`] 的本体，多一个 `report`）。
+    ///
+    /// `report=false` 是**执行中低电**用的：那一段 `5000` 不写 `active.nav_*`、不绑
+    /// 本体任务号（[`Self::is_quiet_return`]），平台侧看到的进度停在中断那一刻。
+    /// 为什么必须静默：返程帧里的 `waypointIndex` 是**最后一个航点**，平台
+    /// `accept_waypoint_index` 对 `patrol.returning*` 放行前跳 →
+    /// `tasks.last_waypoint_index` 被推到末尾 → `resume_index` 变 NULL，
+    /// 「补完电从断点继续」直接 400（所有航点都走过了），也会把这次中断误当成
+    /// 「返程失败」。断点必须留在**真正中断的那个点**上。
+    pub(crate) async fn navigate_home(
+        &self,
+        plan: &FlightPlan,
+        route_points: &[Waypoint],
+        total: usize,
+        departure: Option<Pose>,
+        report: bool,
+    ) -> Result<(), String> {
         let Some(first) = route_points.first().cloned() else {
             return Ok(());
         };
         let target = return_start_goal(&first, departure);
         match departure {
             Some(_) => info!(
-                "航线结束（导航模式），返回起步点 x={:.2} y={:.2} yaw={:.0}°（目标「{}」，\
+                "{}（导航模式），返回起步点 x={:.2} y={:.2} yaw={:.0}°（目标「{}」，\
                  路线 P1「{}」在 x={:.2} y={:.2}，去那边是过去的旧行为）",
-                target.x, target.y, target.heading, target.name, first.name, first.x, first.y
+                if report {
+                    "航线结束"
+                } else {
+                    "低电中断"
+                },
+                target.x,
+                target.y,
+                target.heading,
+                target.name,
+                first.name,
+                first.x,
+                first.y
             ),
             None => info!(
-                "航线结束（导航模式），返回起点 {}（x={:.2} y={:.2}）：没收到可用的 1401 \
+                "{}（导航模式），返回起点 {}（x={:.2} y={:.2}）：没收到可用的 1401 \
                  位姿，退回路线 P1",
-                first.name, first.x, first.y
+                if report {
+                    "航线结束"
+                } else {
+                    "低电中断"
+                },
+                first.name,
+                first.x,
+                first.y
             ),
         }
-        let last_index = (total.saturating_sub(1)) as i64;
-        self.mark_active_nav(plan, last_index, total as i64, true, true)
-            .await;
+        if report {
+            let last_index = (total.saturating_sub(1)) as i64;
+            self.mark_active_nav(plan, last_index, total as i64, true, true)
+                .await;
+        } else {
+            // 低电静默返航：只告诉平台「正在回起步点」（见 `mark_returning_quietly`）
+            self.mark_returning_quietly(plan).await;
+        }
         // 返程段也是 `5000 kind=2` 导航段，发之前必须和正段一样先对齐控制权。
         // 2026-12-14 `TK-1208-34` 现场：P3 到点后本体把控制权交回 APP
         // （`ctrl_source` 3 → 1、`mode=remote`），这里直接发「返回起步点」5000 ——
@@ -427,6 +491,73 @@ impl RouteRunner {
                 Ok(())
             }
         }
+    }
+
+    /// 执行中低电：当前任务已经停下，按计划的结束动作**返航**，返回「异常」结论。
+    ///
+    /// 为什么是这里而不是平台：只有客户端看得到 1315 的实时电量与 5009 的本体任务，
+    /// 平台要等心跳（10s 一次）而且还得再下发一条指令才能停狗（见 `business/README.md`
+    /// 「低电量」一节：平台只负责告警 + 建单，不动任务）。
+    ///
+    /// 去向按计划的结束动作定：
+    /// - `返回充电点` → `5014`（召回充电）——低电时这是最贴切的去处；
+    /// - 其余（返回起点 / 闭环 / 原地待命）→ 再发一段单目标导航回**起步位姿**。
+    ///   原地待命在低电场景下没意义（狗必须回到能补电的地方），所以不跟随它。
+    ///
+    /// 结论固定是「异常」（剩的航点没跑），文案带「低电」，平台据此**不自动重派**
+    /// （`domain::waypoint::is_untouchable_failure`），并且保留断点——补完电可以
+    /// 「从断点继续」。⚠️ 正文里**不能**拼进返航失败的原始错误串：里面可能带
+    /// 「定位 / 急停」这类词，会把低电失败分流成定位失效 → 平台自动重派 → 狗合上电
+    /// 又被派出去跑。
+    pub(crate) async fn low_battery_return(
+        &self,
+        plan: &FlightPlan,
+        total: usize,
+        departure: Option<Pose>,
+    ) -> ExecutionOutcome {
+        let note = self.low_battery_note().await;
+        let message = match plan.end_task() {
+            EndTask::ReturnToCharge => {
+                // 5014 的 `map_id` 是本体目录名（与正常结束那条同一口径）
+                match self
+                    .client
+                    .call(
+                        T_RETURN_TO_CHARGE,
+                        json!({ "map_id": plan.robot_map_dir() }),
+                    )
+                    .await
+                {
+                    Ok(_) => {
+                        info!("低电中断：已下发「返回充电点」（5014）");
+                        format!("{note}；已停止当前任务并返回充电点，请补电后从断点继续")
+                    }
+                    Err(e) => {
+                        warn!("低电返航：「返回充电点」（5014）没送出去: {e}");
+                        format!("{note}；已停止当前任务，但「返回充电点」指令没送出去，请人工处理")
+                    }
+                }
+            }
+            _ => {
+                // 静默返航：不报给 5009 pump，平台的断点才留在真中断的那个点上
+                // （见 [`Self::navigate_home`]）
+                self.quiet_return.store(true, Ordering::SeqCst);
+                let result = self
+                    .navigate_home(plan, &plan.waypoints, total, departure, false)
+                    .await;
+                self.quiet_return.store(false, Ordering::SeqCst);
+                match result {
+                    Ok(()) => {
+                        info!("低电中断：已返航（返回起步点）");
+                        format!("{note}；已停止当前任务并返航（返回起步点），请补电后从断点继续")
+                    }
+                    Err(e) => {
+                        warn!("低电返航（返回起步点）失败: {e}");
+                        format!("{note}；已停止当前任务，但返航（返回起步点）没走成，请人工处理")
+                    }
+                }
+            }
+        };
+        self.outcome(false, message, total).await
     }
 
     /// 段尾停留：把「停留时长」与「录像时长」里更长的那个等完（与巡检路径点的
@@ -467,6 +598,8 @@ impl RouteRunner {
                 "逐模型依次识别"
             }
         );
+        // 不能直接 `sleep`：停留期间也要能被「取消」与**执行中低电**打断。
+        // 一段 300s 的录像点干等满分，电就留给路上趴下的狗了（见 `sleep_checked`）。
         self.sleep_checked(Duration::from_secs(hold)).await;
     }
 
@@ -509,6 +642,11 @@ impl RouteRunner {
             if self.body_link_lost() {
                 return Err(BODY_LINK_LOST.to_string());
             }
+            // 执行中低电：这一段的 `5000` 还没发（或刚被拒）就先停下来，
+            // 别让它再白跑一整段（结论文案带 [`LOW_BATTERY_ABORT_MARKER`]）。
+            if self.low_battery_abort().await {
+                return Err(self.low_battery_note().await);
+            }
             self.wait_body_idle(IDLE_WAIT).await;
             let error = match self
                 .create_navigation_task(plan, &data, absolute_start, total, round_points, budget)
@@ -550,6 +688,11 @@ impl RouteRunner {
                 }
                 continue;
             }
+            // 低电中断的文案要原样往上传：`run_navigation` 靠它决定「返航」而不是
+            // 「报航点作业失败」（后者会被平台的「跳过继续」把整点作业跳掉）。
+            if error.contains(LOW_BATTERY_ABORT_MARKER) {
+                return Err(error);
+            }
             return Err(format!(
                 "导航任务失败: {error}（map={} 目标 {} 个，第 {} 点起）",
                 plan.robot_map_dir(),
@@ -584,8 +727,15 @@ impl RouteRunner {
             return Err("导航任务未返回 task_id".to_string());
         }
         *self.nav_task_id.lock().await = Some(task_id.clone());
-        // 5009 跟随（航点作业 / 段终态判定）要先有本体任务号
-        self.bind_active_nav_task(plan, &task_id).await;
+        // 5009 跟随（航点作业 / 段终态判定）要先有本体任务号。
+        //
+        // ⚠️ 低电返航段**不绑**（见 [`RouteRunner::navigate_home`]）：返程帧里的
+        // `waypointIndex` 是**最后一个航点**，平台对 `patrol.returning*` 放行前跳，
+        // 会把 `tasks.last_waypoint_index` 推到末尾，`resume_index` 变 NULL —— 充完电
+        // 再点「从断点继续」就是 400「所有航点都走过了」。断点必须留在真中断的那个点。
+        if !self.is_quiet_return() {
+            self.bind_active_nav_task(plan, &task_id).await;
+        }
         info!(
             "导航任务已受理: {task_id}（第 {} 点起，路线共 {total} 个航点）",
             absolute_start + 1
@@ -653,6 +803,12 @@ impl RouteRunner {
         loop {
             if self.is_cancelled() {
                 return Err("任务已取消".to_string());
+            }
+            // 执行中低电（每帧看一眼）：狗已经在路上，电量掉到阈值以下就当场中断，
+            // 由 `run_navigation` 收尾成「低电中断 · 已返航」。判据见
+            // [`RouteRunner::low_battery_abort`]（可信读数 + 持续 grace）。
+            if self.low_battery_abort().await {
+                return Err(self.low_battery_note().await);
             }
             if let Some(paused_for) = clock.sync(self.is_paused()) {
                 accepted_at += paused_for;

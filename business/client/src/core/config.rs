@@ -479,7 +479,11 @@ pub struct RobotSection {
     pub task_mode: Option<String>,
     /// 巡检路径名前缀：写进本体 `nav_paths/<前缀>-<task_code>`，默认 `平台`
     pub patrol_path_prefix: Option<String>,
-    /// 巡检任务返充电量阈值（`min_recharge_battery`），默认 25.0
+    /// 任务低电阈值（`min_recharge_battery`），默认 25.0。
+    ///
+    /// 两个用处：① 下发给巡检（`5000 kind=4`）让本体 ALG 低于阈值就中断巡检回起点；
+    /// ② 客户端**任务执行中**的低电中断（导航模式没有这个载荷字段，见
+    /// `zhpro::route::RouteRunner::low_battery_abort`）。`0` = 关掉客户端这道守卫。
     pub min_recharge_battery: Option<f64>,
 }
 
@@ -741,7 +745,9 @@ pub fn print_help() {
                          写成本体 nav_paths/<前缀>-<任务号>，请求只带 map_id+path_id，
                          航点/到点动作/返程都由本体执行；厂商无 kind=4 文档）
   --patrol-path-prefix <P> 巡检路径名前缀 (默认: 平台)，落在本体 nav_paths/<前缀>-<任务号>
-  --min-recharge-battery <N> 巡检返充电量阈值 min_recharge_battery (默认: 25)
+  --min-recharge-battery <N> 任务低电阈值 min_recharge_battery (默认: 25；0 = 关闭)
+                         低于它：巡检由本体 ALG 中断回起点，导航模式由客户端停任务并
+                         返航（按计划结束动作：返回充电点 → 5014，其余 → 回起步位姿）
   --road-network <MODE>  5000 的 map_type/goal_type: off|auto|on
                          off(默认)=强制 1(2D 栅格)；on=强制 3(路网)；
                          auto=服务端判这张图有路网（mapType=3）且本体地图有 map.geojson 时才用 3
@@ -796,7 +802,7 @@ pub struct Config {
     pub task_mode: DispatchMode,
     /// 巡检路径名前缀（本体 `nav_paths/<前缀>-<task_code>`）
     pub patrol_path_prefix: String,
-    /// 巡检任务返充电量阈值
+    /// 任务低电阈值（下发前守卫 + 巡检载荷 + 执行中低电中断，见 `RobotSection`）
     pub min_recharge_battery: f64,
     pub heartbeat_interval: u64,
     pub battery: i64,

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tokio::sync::Mutex;
-use tracing::warn;
+use tracing::{debug, warn};
 
 mod body;
 mod nav;
@@ -63,6 +63,16 @@ pub struct RouteRunner {
     min_recharge_battery: Mutex<f64>,
     /// 本体可用电量（双电池取较低那节，%）。`None` = 未知 / 坏帧 / 过期，低电守卫不据此拒发
     battery_percent: Mutex<Option<i64>>,
+    /// 执行中低电中断是否已经触发（见 [`Self::low_battery_abort`]）
+    low_battery_tripped: AtomicBool,
+    /// 连续读到「不高于阈值」的起点：持续 [`LOW_BATTERY_ABORT_GRACE`] 才动手
+    low_battery_since: Mutex<Option<std::time::Instant>>,
+    /// 触发那一刻的电量（%）：结论文案用它（之后读数可能变了 / 读不到了）
+    low_battery_reading: Mutex<Option<i64>>,
+    /// 执行中低电的判定窗（默认 [`LOW_BATTERY_ABORT_GRACE`]；回归用例可以调小）
+    low_battery_grace: Mutex<Duration>,
+    /// 正在「低电返航」：这一段 `5000` **不**报给 5009 pump（见 [`Self::navigate_home`]）
+    quiet_return: AtomicBool,
     /// 本体链路监视（`true` = control / bulkdata 已断）
     ///
     /// 断链后重连会换一个新的 `ZhProClient`，本 runner 里的 `client` 就永久死了：
@@ -113,6 +123,11 @@ impl RouteRunner {
             active: Mutex::new(None),
             min_recharge_battery: Mutex::new(25.0),
             battery_percent: Mutex::new(None),
+            low_battery_tripped: AtomicBool::new(false),
+            low_battery_since: Mutex::new(None),
+            low_battery_reading: Mutex::new(None),
+            low_battery_grace: Mutex::new(LOW_BATTERY_ABORT_GRACE),
+            quiet_return: AtomicBool::new(false),
             body_down,
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
             segment_control: Mutex::new(SegmentControl::default()),
@@ -251,6 +266,111 @@ impl RouteRunner {
     /// 不是真的没电（见 `state::RobotState::battery_fresh`），拿它去拦会把整轮巡检误杀。
     pub async fn set_battery_percent(&self, percent: Option<i64>) {
         *self.battery_percent.lock().await = percent.filter(|value| *value > 0);
+    }
+
+    /// 执行中低电守卫：读到**可信**读数且持续 [`LOW_BATTERY_ABORT_GRACE`] 都不高于
+    /// `min_recharge_battery`，就返回 `true`（只置位一次，之后一直为真）。
+    ///
+    /// 为什么需要它：下发前那道低电守卫（[`low_battery_check`]）只在**整条路线**开始前
+    /// 判一次，跑起来以后电量继续掉就再没人看。而导航形态（`5000 kind=2`）的载荷里
+    /// **没有** `min_recharge_battery` 字段（见 `payload::navigation_task_payload`），本体
+    /// 只会按它自己的配置走 —— 现场就是「电量 20% 了还在跑，跑到自己趴下」。所以这里补一条
+    /// 执行期守卫：低电就停掉当前任务并返航（见 `nav::RouteRunner::low_battery_return`）。
+    ///
+    /// ⚠️ **巡检形态（`kind=4`）不需要这条**：阈值随载荷交给了本体 ALG（`min_recharge_battery`），
+    /// 它低于阈值会自己中断巡检回起点。客户端再去抢着 `5002` 反而会把它打断在半路
+    /// （取消后狗就停在原地，不再返程）。
+    ///
+    /// 四条边界：
+    /// - 只认**可信**读数（`RobotState::battery_fresh`）：重连后第一帧 `power1=power2=0`
+    ///   不是没电（2026-11-27 18:10 的假低电告警就是它），未知一律不判；
+    /// - `min_recharge_battery <= 0` = 关掉守卫（与下发前那道同一口径）；
+    /// - 正在充电 / 已暂停不判：充电时本来就低，暂停是操作员明确要求「别动」；
+    /// - 正在低电返航（`quiet_return`）不判：已经在回家路上，再中断就停在原地了。
+    pub(crate) async fn low_battery_abort(&self) -> bool {
+        // 返航段 / 暂停中不判：返航段已经在回家的路上（再中断就停在原地了），
+        // 暂停是操作员明确要求「别动」。两者都要先于「已触发」判定——否则
+        // 低电返航的那一段会被自己的触发标记当场打断。
+        if self.quiet_return.load(Ordering::SeqCst) || self.is_paused() {
+            return false;
+        }
+        if self.low_battery_tripped.load(Ordering::SeqCst) {
+            return true;
+        }
+        let threshold = *self.min_recharge_battery.lock().await;
+        if threshold <= 0.0 {
+            return false;
+        }
+        // 没装状态源（纯模拟 / 部分回归）：不知道电量，不判
+        let Some(state) = self.state.lock().await.clone() else {
+            return false;
+        };
+        let reading = {
+            let guard = state.lock().await;
+            (guard.battery_fresh() && !guard.charging).then_some(guard.battery_min)
+        };
+        let Some(battery) = reading.filter(|value| *value > 0) else {
+            // 读不到 / 充电中：从头计时（宁可晚 5 s，也不要拿坏帧掐任务）
+            *self.low_battery_since.lock().await = None;
+            return false;
+        };
+        if (battery as f64) > threshold {
+            *self.low_battery_since.lock().await = None;
+            return false;
+        }
+        let grace = *self.low_battery_grace.lock().await;
+        let elapsed = {
+            let mut since = self.low_battery_since.lock().await;
+            since.get_or_insert_with(std::time::Instant::now).elapsed()
+        };
+        if elapsed < grace {
+            debug!(
+                "任务执行中电量 {battery}% 不高于阈值 {threshold:.0}%：已持续 {}ms，\
+                 够 {}ms 才中断（挡坏帧 / 瞬时抖动）",
+                elapsed.as_millis(),
+                grace.as_millis()
+            );
+            return false;
+        }
+        if !self.low_battery_tripped.swap(true, Ordering::SeqCst) {
+            *self.low_battery_reading.lock().await = Some(battery);
+            warn!(
+                "任务执行中电量 {battery}% 不高于阈值 {threshold:.0}%（min_recharge_battery，\
+                 已持续 {}s）：停止当前任务并返航，剩余航点不再执行",
+                elapsed.as_secs()
+            );
+        }
+        true
+    }
+
+    /// 低电中断的结论文案（带 [`LOW_BATTERY_ABORT_MARKER`]）。
+    ///
+    /// 只写「低电 + 电量读数 + 阈值」，**不能**夹带「定位 / 急停 / 离线」这些词：
+    /// 平台按文案分流（`is_untouchable_failure` / `is_localization_failure`），
+    /// 混进定位类词会让低电失败被当成定位失效，按计划级预算自动重派 —— 正是要避免的。
+    pub(crate) async fn low_battery_note(&self) -> String {
+        let threshold = *self.min_recharge_battery.lock().await;
+        match *self.low_battery_reading.lock().await {
+            Some(battery) => format!(
+                "{LOW_BATTERY_ABORT_MARKER}：本体可用电量 {battery}% 不高于任务低电阈值 \
+                 {threshold:.0}%（min_recharge_battery，双电池取较低那节）"
+            ),
+            None => format!(
+                "{LOW_BATTERY_ABORT_MARKER}：本体可用电量不高于任务低电阈值 {threshold:.0}%\
+                 （min_recharge_battery）"
+            ),
+        }
+    }
+
+    /// 正在「低电返航」（这一段 `5000` 不报给 5009 pump，见 [`Self::navigate_home`]）
+    pub(super) fn is_quiet_return(&self) -> bool {
+        self.quiet_return.load(Ordering::SeqCst)
+    }
+
+    /// 改「执行中低电」的判定窗（联调 / 回归用；现场不需要动）。
+    #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+    pub async fn set_low_battery_grace(&self, grace: Duration) {
+        *self.low_battery_grace.lock().await = grace;
     }
 
     /// 巡检相关参数：本体路径名前缀、返充电量阈值
@@ -428,6 +548,32 @@ impl RouteRunner {
         task.holding_point = false;
     }
 
+    /// 低电静默返航：只把「狗正在回起步点」写给业务上下文，**不动**段起点 / 进度。
+    ///
+    /// 两个目的：① 5 s 进度上报的文案与阶段变成「返回起步点」（否则一整段回程在平台
+    /// 上都显示成「已完成 N/N 个航点」）；② 平台看到非点阶段（`patrol.returning`）会
+    /// 把点级 AI 窗口收掉，不会把回程沿途的画面当成那个航点的目标。
+    ///
+    /// ⚠️ **不能**改成 [`Self::mark_active_nav`]：那个会把 `nav_offset` 改成最后一个
+    /// 航点、并绑上返航段的本体任务号，平台就把「最后一个航点都到过了」记进
+    /// `tasks.last_waypoint_index`，`resume_index` 变 NULL（补完电点「从断点继续」直接
+    /// 400，还会被当成「返程失败」）。同样地，这里把 `nav_task_id` 清空：返航段的帧
+    /// 一帧都不许进 pump 的进度换算，断点必须停在真正中断的那个点。
+    pub(crate) async fn mark_returning_quietly(&self, plan: &FlightPlan) {
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        if let Some(task) = guard.as_mut()
+            && task.task_code == plan.task_code
+        {
+            task.nav_return_trip = true;
+            task.holding_point = false;
+            task.nav_task_id = None;
+            task.stage = Some("patrol.returning".to_string());
+        }
+    }
+
     /// 把新的本体任务号绑到业务任务上下文（5009 跟随的前提，见 `state::bind_nav_task`）。
     pub(crate) async fn bind_active_nav_task(&self, plan: &FlightPlan, task_id: &str) {
         let Some(active) = self.active.lock().await.clone() else {
@@ -448,10 +594,14 @@ impl RouteRunner {
         }
     }
 
-    /// 分片 sleep：取消后尽快退出（不要睡满 300 s 的录像/停留）
+    /// 分片 sleep：取消 / **执行中低电**都尽快退出（不要睡满 300 s 的录像 / 停留，
+    /// 电要留着返航）。低电判定见 [`Self::low_battery_abort`]。
     pub(crate) async fn sleep_checked(&self, duration: Duration) {
         let deadline = tokio::time::Instant::now() + duration;
-        while tokio::time::Instant::now() < deadline && !self.is_cancelled() {
+        while tokio::time::Instant::now() < deadline
+            && !self.is_cancelled()
+            && !self.low_battery_abort().await
+        {
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }

@@ -2316,3 +2316,225 @@ async fn clearing_a_task_the_body_never_had_is_a_no_op() {
         "已经不在了就不该再走阶梯：{log:?}"
     );
 }
+
+/// 测试用本体状态：1315 刚推过一帧**可信**的低电读数（`battery_min` = 双电池较低那节）。
+async fn robot_state_with_battery(
+    percent: i64,
+) -> crate::task::state::Shared<crate::task::state::RobotState> {
+    let state = robot_state();
+    {
+        let mut guard = state.lock().await;
+        guard.body_status_at = Some(std::time::Instant::now());
+        guard.battery = percent;
+        guard.battery_min = percent;
+        guard.battery_known = true;
+        guard.battery_at = Some(std::time::Instant::now());
+        guard.charging = false;
+    }
+    state
+}
+
+/// 执行中低电守卫：只认**可信**读数、要持续够久，充电 / 暂停 / 阈值 0 都不动手。
+///
+/// 下发前那道低电守卫（`run_navigation` / `run_patrol` 的开头）只判一次；跑起来以后
+/// 导航形态的载荷里**没有** `min_recharge_battery`，本体只会按它自己的配置走 ——
+/// 现场就是「电量 20% 了还在跑，跑到自己趴下」。所以补这条执行期守卫。
+#[tokio::test]
+async fn low_battery_abort_needs_fresh_sustained_readings() {
+    let host = crate::body::mock_body::start(0, Duration::from_millis(100), vec![], true)
+        .await
+        .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_patrol_options("平台", 25.0).await;
+    runner
+        .set_low_battery_grace(Duration::from_millis(100))
+        .await;
+
+    // 没装状态源 = 不知道电量：不判（宁可晚一点，也不要拿未知读数掐任务）
+    assert!(!runner.low_battery_abort().await);
+
+    runner.set_state(robot_state_with_battery(8).await).await;
+    // 阈值 0 = 关掉守卫（与下发前那道同一口径）
+    runner.set_patrol_options("平台", 0.0).await;
+    assert!(
+        !runner.low_battery_abort().await,
+        "min_recharge_battery = 0 时不许中断"
+    );
+    runner.set_patrol_options("平台", 25.0).await;
+
+    // 充电中不判：那时电量本来就低，而且狗没在跑
+    {
+        let state = robot_state_with_battery(8).await;
+        state.lock().await.charging = true;
+        runner.set_state(state).await;
+    }
+    assert!(!runner.low_battery_abort().await, "充电中不许中断任务");
+
+    runner.set_state(robot_state_with_battery(8).await).await;
+    // 暂停中不判：操作员明确要求「别动」，别替他决定返航
+    runner.control(Control::Pause).await.expect("暂停只置标记");
+    assert!(!runner.low_battery_abort().await, "暂停中不许中断任务");
+    runner.control(Control::Resume).await.ok();
+
+    // 第一帧只记账，持续够久才动手（挡双电池切换那类瞬时抖动）
+    assert!(!runner.low_battery_abort().await, "第一帧不许立刻动手");
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    assert!(runner.low_battery_abort().await, "持续低电必须触发");
+    assert!(
+        runner.low_battery_abort().await,
+        "触发之后一直为真（只置位一次，不反复打日志）"
+    );
+
+    let note = runner.low_battery_note().await;
+    assert!(
+        note.contains(LOW_BATTERY_ABORT_MARKER) && note.contains("8%") && note.contains("25%"),
+        "结论要带「低电中断」+ 实测电量 + 阈值: {note}"
+    );
+    assert!(
+        !crate::zhpro::route::is_localization_failure(&note),
+        "低电结论不能被当成定位失效（平台会按定位预算自动重派，狗合上电又被派出去）: {note}"
+    );
+    assert!(
+        note.contains("低电"),
+        "平台 `is_untouchable_failure` 认「低电」这个词：命中才不会套航点异常策略 / 自动重派: {note}"
+    );
+}
+
+/// 执行中低电：停掉当前任务并返航，结论带「低电中断」。
+///
+/// 三条一起回归（原来只判下发前那一次，所以三段里只有第一段开头会看电量）：
+/// 1. 本体的导航任务要**停掉**（`5002`），不是让它继续跑到趴下；
+/// 2. 停掉之后还要**再发一段**单目标导航回起步点（`5000 kind=2`）——这就是「返航」；
+/// 3. 返航段**静默**发（`mark_returning_quietly`）：只报「正在回起步点」，不绑本体任务号、
+///    不改 `nav_offset`。返程帧的 `waypointIndex` 是最后一个航点，一旦被 5009 pump 采纳，
+///    平台会把 `tasks.last_waypoint_index` 推到末尾、`resume_index` 变 NULL，
+///    「补完电从断点继续」就再也点不动了。
+#[tokio::test]
+async fn low_battery_mid_task_stops_the_body_and_returns_to_start() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_patrol_options("平台", 25.0).await;
+    runner
+        .set_low_battery_grace(Duration::from_millis(10))
+        .await;
+    runner.set_state(robot_state_with_battery(9).await).await;
+
+    let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+        Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+            task_code: "TK-1".to_string(),
+            ..Default::default()
+        })));
+    runner.set_active(active.clone()).await;
+
+    let mut p = plan("往返");
+    p.end_task = "返回起点".to_string();
+    runner.prepare(p).await;
+
+    let out = tokio::time::timeout(Duration::from_secs(30), runner.run())
+        .await
+        .expect("低电中断不能挂死")
+        .expect("低电中断是正常收尾（异常结论），不是报错");
+    assert!(!out.success, "低电中断的任务不能算成功: {out:?}");
+    assert!(
+        out.message.contains(LOW_BATTERY_ABORT_MARKER),
+        "结论必须带「低电中断」: {}",
+        out.message
+    );
+    assert!(
+        out.message.contains("返航"),
+        "要说清已经返航，而不是只留一句「异常」: {}",
+        out.message
+    );
+    assert!(
+        !crate::zhpro::route::is_localization_failure(&out.message),
+        "文案里不许出现定位类词: {}",
+        out.message
+    );
+
+    let log = events.lock().await.clone();
+    let create = log
+        .iter()
+        .position(|event| event == "5000:2")
+        .unwrap_or_else(|| panic!("任务本身要先发下去：{log:?}"));
+    let cancel = log
+        .iter()
+        .position(|event| event.starts_with("5002"))
+        .unwrap_or_else(|| panic!("低电必须把本体上的任务停掉（5002）：{log:?}"));
+    assert!(cancel > create, "先下发、后停掉：{log:?}");
+    assert!(
+        log.iter().skip(cancel + 1).any(|event| event == "5000:2"),
+        "停掉之后还要再发一段回起步点的导航任务（返航）：{log:?}"
+    );
+    // 返航的目标是起步点（没装状态源 → 退回路线 P1「A」在 0,0），只有这一个目标
+    let goals = last_goals(&log);
+    assert_eq!(goals.len(), 1, "返航段只有一个目标：{goals:?}");
+    assert!(
+        goals[0]["position"]["x"].as_f64().unwrap().abs() < 1e-6,
+        "返航要去起步点 / 路线 P1，不是别的点：{goals:?}"
+    );
+
+    let guard = active.lock().await;
+    let task = guard.as_ref().expect("active 上下文还在");
+    assert!(
+        task.nav_return_trip,
+        "平台要看到「正在回起步点」（点级 AI 窗口也跟着收掉）"
+    );
+    assert_eq!(
+        task.nav_offset, 0,
+        "返航段不许把段起点改成最后一个航点：平台会把「都到过了」记成断点，\
+         `resume_index` 变 NULL，「补完电从断点继续」就点不动了"
+    );
+    assert!(
+        task.nav_task_id.is_none(),
+        "返航段的本体任务号不许绑进业务上下文（返程帧会把 waypointIndex 推到末尾）"
+    );
+}
+
+/// 计划配置「返回充电点」时，低电中断走 `5014`（召回充电）而不是发返程导航段。
+#[tokio::test]
+async fn low_battery_with_return_to_charge_sends_the_recall_command() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_patrol_options("平台", 25.0).await;
+    runner
+        .set_low_battery_grace(Duration::from_millis(10))
+        .await;
+    runner.set_state(robot_state_with_battery(9).await).await;
+
+    let mut p = plan("往返");
+    p.end_task = "返回充电".to_string();
+    runner.prepare(p).await;
+
+    let out = tokio::time::timeout(Duration::from_secs(30), runner.run())
+        .await
+        .expect("低电中断不能挂死")
+        .expect("低电中断是正常收尾");
+    assert!(!out.success, "{out:?}");
+    assert!(
+        out.message.contains("返回充电点"),
+        "计划配了返充就该走返充: {}",
+        out.message
+    );
+
+    let log = events.lock().await.clone();
+    assert!(
+        log.iter().any(|event| event == "5014"),
+        "返回充电点要走 5014（召回充电）：{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|event| *event == "5000:2").count(),
+        1,
+        "走返充就不该再发一段回起点的导航任务：{log:?}"
+    );
+}

@@ -258,6 +258,12 @@ mod tests {
             "巡检任务拒绝下发: 电量 12% 低于阈值 20%"
         )));
         assert!(is_untouchable_failure(Some("急停未解除")));
+        // 客户端「执行中低电中断 · 已返航」的结论（`LOW_BATTERY_ABORT_MARKER`）：
+        // 不能套航点策略、也不能按定位预算自动重派——补电之前派出去只会再被拦一次。
+        assert!(is_untouchable_failure(Some(
+            "低电中断：本体可用电量 9% 不高于任务低电阈值 25%（min_recharge_battery，\
+             双电池取较低那节）；已停止当前任务并返航（返回起步点），请补电后从断点继续（0）"
+        )));
         assert!(is_untouchable_failure(Some("本体链路已断")));
         assert!(is_untouchable_failure(Some("任务已取消")));
         // 客户端「本体忙」门禁的文案前缀：这条任务根本没下发下去，重派一定再撞

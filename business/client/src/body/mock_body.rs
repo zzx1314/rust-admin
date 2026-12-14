@@ -1146,6 +1146,8 @@ async fn run_control<S>(
             }),
             T_TASK_PAUSE => Some("5004".to_string()),
             T_TASK_RESUME => Some("5006".to_string()),
+            // 召回充电：低电中断按计划结束动作走 5014 时回归用例要能看到
+            T_RETURN_TO_CHARGE => Some("5014".to_string()),
             _ => None,
         };
         if let Some(event) = recorded {
