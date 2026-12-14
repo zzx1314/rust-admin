@@ -823,7 +823,8 @@ pub(crate) async fn handle_heartbeat(
         if !online && payload.mode.as_deref() != Some("sim") {
             let _ = sqlx::query(
                 "UPDATE devices SET sdk_node_available = NULL, estop_software = NULL,
-                        motion_status = NULL, ctrl_source = 0, ctrl_owner = NULL, updated_at = ?1
+                        motion_status = NULL, ctrl_source = 0, ctrl_owner = NULL,
+                        ctrl_source_since = NULL, ctrl_preempt = 0, updated_at = ?1
                   WHERE device_id = ?2",
             )
             .bind(&timestamp_clone)
@@ -954,6 +955,18 @@ pub(crate) async fn ctrl_preempt_guidance(db: &SqlitePool, device_id: &str) -> S
     }
 }
 
+/// 任务刚结束后，本体仍报 `ctrl_source = 3` 的宽限窗口（秒）。
+///
+/// 背景与判定见 `record_control_source_change` 的文档：跑我们自己的导航任务时
+/// `ctrl_source` 就是 3（导航能力在本体手里），任务收尾 / 返回起点后它还要过一阵才
+/// 释放回 1/2；心跳 10s 一帧，这段时间里落告警、控制台弹「控制权不在平台」，看起来
+/// 就像刚被遥控器抢走（2026-12 现场「执行任务返回起点以后，有时候会报控制权等于 3」）。
+///
+/// ⚠️ **返回起点这一段没有精确读数**（只知「有时候」撞上心跳）：下发起初的 3
+/// 实测约 10~20s（`deploy/robodog-body.md` §4.1），先取 60s 留余量。每次离开 3 时
+/// 日志都会写 `ctrl_source=3 持续约 Ns 后回到 X`，现场攒几轮就能把这个常量调准。
+pub(crate) const CTRL_PREEMPT_RELEASE_GRACE_SECS: i64 = 60;
+
 /// 控制源（1315 `ctrl_source`）：写库 + 只在变化时留痕。
 ///
 /// 心跳是 1Hz，每帧都写事件会把事件流刷爆，所以事件只记「进 3 / 出 3」。但**告警
@@ -961,6 +974,13 @@ pub(crate) async fn ctrl_preempt_guidance(db: &SqlitePool, device_id: &str) -> S
 /// （导航能力在本体手里），任务结束 / 暂停后它仍然报 3——这时真有人拿遥控器接管，
 /// 「变成 3 才告警」的边沿判据永远看不到（2026-12 现场「有时候遥控器接管了平台不弹」）。
 /// 所以 `source == 3` 时每帧都重新判一次（`has_running_task` + 未处理告警去重）。
+///
+/// ⚠️ **「3」不等于「抢占」**，两种常态要放过（`ctrl_preempt = 0`）：
+/// ① 我们自己的任务在跑（`has_running_task`）；
+/// ② 任务刚结束 / 刚返回起点（`CTRL_PREEMPT_RELEASE_GRACE_SECS` 内）——本体还在
+///    收尾、没把导航能力交回来，这时弹窗只是每轮任务结束都闪一次。
+/// 超过宽限仍是 3（或本来就没有任务在跑）才落 `AL-CTRL-*` 并把 `ctrl_preempt` 置 1，
+/// 前端（`OpsLayout.vue` / 设备列表）只按这个结论弹提示。
 pub(crate) async fn record_control_source_change(
     state: &crate::app::AppState,
     device_id: &str,
@@ -975,16 +995,66 @@ pub(crate) async fn record_control_source_change(
             .await
             .ok()
             .flatten();
-
-    let _ =
-        sqlx::query("UPDATE devices SET ctrl_source = ?1, updated_at = ?2 WHERE device_id = ?3")
-            .bind(source)
-            .bind(timestamp)
+    let previous_since: Option<String> =
+        sqlx::query_scalar("SELECT ctrl_source_since FROM devices WHERE device_id = ?1")
             .bind(device_id)
-            .execute(db)
-            .await;
+            .fetch_optional(db)
+            .await
+            .ok()
+            .flatten();
 
-    if previous != Some(source) {
+    let changed = previous != Some(source);
+    // 只在值变化时重写起点：每帧都刷等于没有「3 从什么时候开始」这个信息
+    let since = if changed {
+        timestamp.to_string()
+    } else {
+        previous_since
+            .clone()
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| timestamp.to_string())
+    };
+
+    // 结论（`ctrl_preempt`）先算：`ctrl_source` 本身仍是原始读数，
+    // 绕障 / 遥控 / 下发门禁照旧按它拦，只有「弹不弹提示 / 落不落告警」看结论。
+    // `release` = 该把旧的抢占告警结掉（已经不在 3，或这次 3 被解释成「本体自己的任务」）。
+    let mut preempt = false;
+    let mut release = false;
+    if source != 3 {
+        release = true;
+    } else if has_running_task(db, device_id).await {
+        // 任务在跑：3 是「导航能力在本体手里」，属正常；旧告警也不动
+        // （与以前一样，任务期间不碰告警状态）。
+        debug!("设备 {device_id} ctrl_source=3 出现在任务执行期间，按正常情况处理");
+    } else if let Some(age) = last_task_end_age_secs(db, device_id, timestamp).await
+        && age < CTRL_PREEMPT_RELEASE_GRACE_SECS
+    {
+        // 任务刚结束：本体还在收尾 / 返回起点，还没把导航能力交回来——这是
+        // 每轮任务都会遇到的常态，不能当抢占（否则控制台每轮都闪一次）。
+        debug!(
+            "设备 {device_id} ctrl_source=3 出现在任务结束 {}s 内，\
+             等本体释放控制源（宽限 {}s，不按抢占告警）",
+            age.max(0),
+            CTRL_PREEMPT_RELEASE_GRACE_SECS
+        );
+        release = true;
+    } else {
+        preempt = true;
+    }
+
+    let _ = sqlx::query(
+        "UPDATE devices SET ctrl_source = ?1, ctrl_source_since = ?2, ctrl_preempt = ?3,
+                updated_at = ?4
+          WHERE device_id = ?5",
+    )
+    .bind(source)
+    .bind(&since)
+    .bind(i64::from(preempt))
+    .bind(timestamp)
+    .bind(device_id)
+    .execute(db)
+    .await;
+
+    if changed {
         let from = previous.map_or_else(|| "未上报".to_string(), |value| value.to_string());
         info!("设备 {device_id} 控制源变化: ctrl_source {from} → {source}");
 
@@ -1012,19 +1082,52 @@ pub(crate) async fn record_control_source_change(
         }
     }
 
-    if source == 3 {
-        // 我们自己下发的任务在跑：本体报 3 是"导航能力在本体手里"，属正常，
-        // 不落抢占告警（否则每次下发任务都弹一次「控制权不在平台」）。
-        // 任务结束 / 暂停后 `has_running_task` 不再成立，下一次心跳就会补上
-        // 这条被边沿判据漏掉的抢占。
-        if has_running_task(db, device_id).await {
-            debug!("设备 {device_id} ctrl_source=3 出现在任务执行期间，按正常情况处理");
-        } else {
-            open_control_preempt_alert(state, device_id, timestamp).await;
-        }
-    } else if previous == Some(3) {
+    if preempt {
+        open_control_preempt_alert(state, device_id, timestamp).await;
+    } else if release {
+        // 已经离开 3 / 这次 3 被解释成「任务在跑」或「任务刚结束的宽限」：
+        // 不该再挂着「控制权被抢占」。以前只在这条是「3 → 非 3」时收口，
+        // 任务结束后的正常 3 会留一条永不结案的告警（控制台一直弹）。
         resolve_control_preempt_alert(db, device_id, timestamp).await;
     }
+
+    // 离开 3 时把「3 持续了多久」写进日志：现场排查 / 收数据都靠它，
+    // 不然只剩一句「控制权已收回」，判断不了这次 3 是收尾还是真抢占。
+    if previous == Some(3) && source != 3 {
+        let held: Option<i64> =
+            sqlx::query_scalar("SELECT CAST((julianday(?1) - julianday(?2)) * 86400 AS INTEGER)")
+                .bind(timestamp)
+                .bind(&since)
+                .fetch_optional(db)
+                .await
+                .ok()
+                .flatten();
+        info!(
+            "设备 {device_id} ctrl_source=3 持续约 {}s 后回到 {source}",
+            held.unwrap_or(0).max(0)
+        );
+    }
+}
+
+/// 这台设备最近一条**已结束**的任务距今多少秒（`None` = 从来没跑过任务）。
+///
+/// 用来给「任务刚结束、本体还没把控制源交回来」留宽限窗口。
+/// 只看终态（已完成 / 已取消 / 异常 / 已暂停）：执行中 / 待执行的不算结束。
+async fn last_task_end_age_secs(db: &SqlitePool, device_id: &str, timestamp: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        "SELECT CAST((julianday(?1) - julianday(t.updated_at)) * 86400 AS INTEGER)
+           FROM tasks t JOIN devices d ON d.id = t.device_id
+          WHERE d.device_id = ?2
+            AND t.task_status IN ('已完成', '已取消', '异常', '已暂停')
+          ORDER BY t.updated_at DESC
+          LIMIT 1",
+    )
+    .bind(timestamp)
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten()
 }
 
 /// RoamerX 控制权归属（`1205` / `1523` 广播的 `client_id`）：写库 + 变化时留痕。

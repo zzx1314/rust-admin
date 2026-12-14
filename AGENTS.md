@@ -2222,13 +2222,23 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 （官方 App / 另一个平台）时固件可能仍报 `ctrl_source=1`（APP），平台根本看不到 3。现在：
 - **`ctrl_source == 3` 改成按状态判**（`record_control_source_change` 每帧判，
   `has_running_task` 期间照旧不报），任务结束后的下一帧心跳（10s）就会补上；
+  ⚠️ **但「任务刚结束还是 3」不算抢占**（2026-12 现场「执行任务返回起点以后，有时候业务
+  系统报控制权等于 3」）：本体收尾 / 返回起点后还要过一阵才把导航能力交回来（下发起初的 3
+  实测约 10~20s，返回起点这段没有精确读数），
+  心跳正好撞在这段里就每轮任务结束闪一次。所以服务端先算结论 `devices.ctrl_preempt`
+  （迁移 049；`ctrl_source` 仍是原始读数，遥控 / 下发的门禁照旧按它拦）：非 3 / 有执行中任务 /
+  最近一条任务结束在 `CTRL_PREEMPT_RELEASE_GRACE_SECS`（60s）内 → 0，其余 → 1 才落
+  `AL-CTRL-*`；结论变 0 时自动结案。`ctrl_source_since` 记 3 的起点，离开 3 时日志写
+  「持续约 Ns」，现场能分清收尾与真抢占。前端（`OpsLayout.vue` 弹窗、设备列表徽标、
+  设备抽屉「控制源」）只按 `ctrlPreempt` 展示，不再直接拿原始 3 判；
 - **RoamerX owner 单独上报**：客户端把 `1205` / `1523` 里「owner 不是本端」的 `client_id`
   随心跳带成 `controlOwner`（`ZhProClient::external_control_owner`，0 = 本端 / 无人 / 未知），
   服务端写 `devices.ctrl_owner`（迁移 047）并落 `ctrl:<设备>:owner` 的 `AL-CTRL-*`，
   **任务执行期间也弹**（那才是真抢占）。控制权回到本端 / 释放 / 本体掉线时自动结案。
   ⚠️ 心跳是 10s 一次：**短于 10s 的抢权仍可能错过**（物理遥控器硬件通道不走 1205，只能靠
   `ctrl_source=3`）；设备列表徽标同时显示「控制权被接管（owner=client_id=N）」。
-回归：`business/server/tests/control_source.rs::ctrl_source_still_three_after_the_task_ends_still_alerts` /
+回归：`business/server/tests/control_source.rs::ctrl_source_three_right_after_the_task_ends_waits_for_the_release_grace` /
+`ctrl_source_still_three_after_the_grace_still_alerts` /
 `external_roamerx_owner_alerts_even_during_a_task` / `body_offline_clears_the_external_owner`、
 `business/client/src/zhpro/client/tests.rs::external_control_owner_only_reports_someone_else`。
 

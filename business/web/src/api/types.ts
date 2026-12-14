@@ -100,6 +100,12 @@ export interface Device {
    * null = 本端持有 / 无人持有 / 还没收到通知。与 `ctrlSource` 互补：
    * 官方 App 走 control 通道抢权时固件可能仍报 1，平台按 ctrlSource=3 看不到。 */
   ctrlOwner: number | null;
+  /** 控制权**确实像**被外部抢占（服务端结论，心跳每帧重算）：
+   * 我们自己的任务在跑、或任务刚结束 / 刚返回起点（本体还没把导航能力交回来，
+   * 60s 宽限）时也会报 ctrlSource=3，但 ctrlPreempt=false。
+   * 前端只按这个字段弹「控制权不在平台」/ 标「控制权被占用」；
+   * ctrlSource 仍是原始读数（遥控 / 下发的门禁照旧按它拦）。 */
+  ctrlPreempt: boolean;
   /** 强制接管中：遥控器断电但本体仍报 ctrlSource=3，二次确认后跳过了这条门禁 */
   teleopForce: boolean;
   /** 运动状态：1315 `motion_status`（卧倒时摇杆走不动） */

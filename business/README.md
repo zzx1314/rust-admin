@@ -1709,6 +1709,25 @@ POST /api/devices/{id}/teleop/take
 暂停后它仍然报 3——这时真被遥控器接管，边沿判据永远等不到那一次。所以 `source == 3`
 **每帧都重新判**（`has_running_task` 期间照旧不报），任务结束后的下一帧心跳就会补上。
 
+⚠️ **但「看起来还是 3」也不一定是抢占**（2026-12 现场「执行任务返回起点以后，有时候
+业务系统报控制权等于 3」）：本体收尾 / 返回起点后还要过一阵才把导航能力交回来，心跳
+10s 一帧正好撞在这段里，控制台就每轮任务结束都闪一次「控制权不在平台」。所以结论是
+`devices.ctrl_preempt`（心跳每帧重算），规则：
+
+- `ctrl_source ≠ 3` → `0`；
+- 这台设备有**执行中**任务 → `0`（本体自己占着导航能力）；
+- 最近一条任务结束（`已完成` / `已取消` / `异常` / `已暂停`）在
+  `CTRL_PREEMPT_RELEASE_GRACE_SECS`（60s）内 → `0`（等本体自己释放）；
+- 其余（一直没任务却报 3，或结束超过宽限仍是 3）→ `1`，落 `AL-CTRL-*`。
+
+`ctrl_source` 始终是原始读数——遥控 / 下发 / 强制接管的门禁照旧按它拦；只有
+「弹不弹提示 / 设备列表标不标红」看结论（`ctrl_preempt`）。告警改为 `0` 时自动结案，
+不会再出现「任务正常跑完却挂着一条一直到本体释放才消失的告警」。
+`ctrl_source_since` 记这个读数从什么时候开始连续；离开 3 时日志会写
+`ctrl_source=3 持续约 Ns 后回到 X`，现场判断「这次是收尾还是真抢占」有据可查。
+回归：`tests/control_source.rs`（`…right_after_the_task_ends_waits_for_the_release_grace` /
+`…still_three_after_the_grace_still_alerts`）。
+
 **RoamerX owner 是另一条判据**（`1205` / `1523`）：别人走 control 通道发 `1204`
 （官方 App / 另一个平台）时，固件可能仍报 `ctrl_source=1`（APP），按上面那条根本看不到。
 客户端把「owner 不是本端」的 `client_id` 随心跳上报成 `controlOwner`，服务端写

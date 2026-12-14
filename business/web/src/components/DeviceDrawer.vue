@@ -56,9 +56,20 @@ const healthIssue = computed(() => {
   if (device.estopSoftware === true) return "本体软件急停已触发";
   return "";
 });
-/** 控制源与运动状态：判断「是否真的完全接管」的两个硬指标 */
-const ctrlMeta = computed(() => ctrlSourceMeta(props.device?.ctrlSource));
+/** 原始读数：`ctrl_source=3`（门禁照旧按它拦） */
 const ctrlByOther = computed(() => props.device?.ctrlSource === 3);
+/** 服务端结论：确实像被外部抢占（任务在跑 / 刚结束的宽限里为 false） */
+const ctrlPreempt = computed(() => !!props.device?.ctrlPreempt);
+/** 控制源与运动状态：判断「是否真的完全接管」的两个硬指标 */
+const ctrlMeta = computed(() => {
+  const device = props.device;
+  // 原始读数 3，但服务端算「不是抢占」（任务刚结束 / 返回起点的 60s 宽限）：
+  // 只改展示口径，门禁（`ctrlByOther` / `controlIssue`）仍按原始 3 拦。
+  if (device?.ctrlSource === 3 && !ctrlPreempt.value) {
+    return { label: "其他控制源（本体任务收尾）", tone: "info" };
+  }
+  return ctrlSourceMeta(device?.ctrlSource);
+});
 /** 平台强制接管中（跳过了 ctrl_source 门禁） */
 const forceHeld = computed(() => !!props.device?.teleopForce);
 /** 控制权不在平台且没有强制接管时才拦遥控 */
@@ -434,7 +445,7 @@ async function emergencyStop() {
           <span v-if="device.estopSoftware" class="tag orange">软件急停</span>
           <span v-else-if="device.sdkNodeAvailable === false" class="tag orange">SDK未就绪</span>
           <span
-            v-if="ctrlByOther"
+            v-if="ctrlPreempt"
             class="tag orange"
             :title="`1315 ctrl_source=3：控制权不在平台（遥控器 / 第三方 App / 本体内部残留任务），平台摇杆与任务下发会失效${forceHeld ? '（当前为强制接管）' : ''}`"
           >
@@ -677,6 +688,11 @@ async function emergencyStop() {
                 已强制接管，但本体仍报控制权不在平台：平台已跳过这条门禁，摇杆照常下发。
                 若摇杆无效，说明外部控制（遥控器 / 第三方 App）仍在，请断开后重新点「接管」
                 （或先「释放」）。
+              </p>
+              <p v-else-if="ctrlByOther && !ctrlPreempt" class="diag-tip">
+                <AppIcon name="info" />
+                本体刚结束任务（返回起点 / 收尾中），控制源还报 3：服务端会等本体自己把导航
+                能力交回来（宽限 60s），这段时间不按「控制权被抢占」告警。
               </p>
               <p v-else-if="ctrlByOther" class="diag-tip">
                 <AppIcon name="warn" />

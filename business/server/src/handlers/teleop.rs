@@ -792,6 +792,7 @@ mod tests {
             active_map_id: None,
             ctrl_source: 0,
             ctrl_owner: None,
+            ctrl_preempt: false,
             motion_status: None,
             estop_software: None,
             sdk_node_available: None,

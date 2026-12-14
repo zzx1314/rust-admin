@@ -211,6 +211,16 @@ async fn ctrl_source_of(state: &AppState) -> i64 {
         .expect("设备应在台账里")
 }
 
+/// 服务端对「控制权确实像被抢占」的结论（`devices.ctrl_preempt`）。
+async fn ctrl_preempt_of(state: &AppState) -> bool {
+    sqlx::query_scalar::<_, i64>("SELECT ctrl_preempt FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
+        .await
+        .expect("设备应在台账里")
+        != 0
+}
+
 /// 该设备的控制源抢占告警（`ctrl_source=3`，去重键 `ctrl:<设备>`）：返回 (总数, 未处理数)
 async fn preempt_alerts(state: &AppState) -> (i64, i64) {
     let total: i64 = sqlx::query_scalar(
@@ -862,10 +872,10 @@ async fn owner_alerts(state: &AppState) -> (i64, i64) {
 }
 
 /// 2026-12 现场：本体跑我们自己的导航任务时 `ctrl_source` 本来就是 3，任务结束 /
-/// 暂停后它仍然报 3。以前只有「变成 3」才判抢占，这一次真被遥控器接管就永远
-/// 弹不出来（控制台看着「在线待命」，摇杆却不动）。现在 `source == 3` 每帧都判。
+/// 返回起点后它还要过一阵才把导航能力交回来。这段宽限里不能弹「控制权不在平台」
+/// （以前 `source == 3` 每帧都判，任务刚跑完就闪一次，看着像被遥控器抢了）。
 #[tokio::test]
-async fn ctrl_source_still_three_after_the_task_ends_still_alerts() {
+async fn ctrl_source_three_right_after_the_task_ends_waits_for_the_release_grace() {
     let (state, _db) = test_state().await;
     let port = spawn_server(state.clone()).await;
     let mut ws = register_device(port, DEVICE_CODE).await;
@@ -888,22 +898,72 @@ async fn ctrl_source_still_three_after_the_task_ends_still_alerts() {
     // 任务期间：3 是本体自己拿着导航能力，不告警
     heartbeat(&mut ws, 3).await;
     assert_eq!(preempt_alerts(&state).await, (0, 0));
+    assert!(!ctrl_preempt_of(&state).await, "任务期间的 3 不是抢占");
 
-    // 任务结束（暂停 / 异常）后心跳仍然是 3：没有「0→3」的跳变，也要告警
-    sqlx::query("UPDATE tasks SET task_status = '已暂停' WHERE task_code = 'TK-RUN-2'")
-        .execute(&state.db)
+    // 任务刚结束（返回起点 / 正常完成）后心跳仍是 3：宽限窗口内不落告警
+    sqlx::query(
+        "UPDATE tasks SET task_status = '已完成', updated_at = datetime('now', 'localtime')
+          WHERE task_code = 'TK-RUN-2'",
+    )
+    .execute(&state.db)
+    .await
+    .unwrap();
+    heartbeat(&mut ws, 3).await;
+    assert_eq!(
+        preempt_alerts(&state).await,
+        (0, 0),
+        "任务刚结束的 3 是本体还没释放控制源，不能当成遥控器抢占"
+    );
+    assert!(!ctrl_preempt_of(&state).await);
+
+    // 宽限里再报一帧：仍然不报
+    heartbeat(&mut ws, 3).await;
+    assert_eq!(preempt_alerts(&state).await, (0, 0));
+}
+
+/// 任务结束很久之后还是 3：这才是真抢占（边沿判据漏掉的那一次要补上）。
+///
+/// 历史口径：本体跑我们自己的导航任务时 `ctrl_source` 本来就是 3。以前只有
+/// 「变成 3」才判抢占，这一种「一直是 3 / 任务结束后还是 3」永远弹不出来
+/// （控制台看着「在线待命」，摇杆却不动）。
+#[tokio::test]
+async fn ctrl_source_still_three_after_the_grace_still_alerts() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port, DEVICE_CODE).await;
+    let pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+        .bind(DEVICE_CODE)
+        .fetch_one(&state.db)
         .await
-        .unwrap();
+        .expect("设备应在台账里");
+    sqlx::query(
+        "INSERT INTO tasks (task_code, task_name, device_id, task_status, progress,
+            created_at, updated_at)
+         VALUES ('TK-RUN-2', '任务已结束', ?1, '已暂停', 10,
+            datetime('now', 'localtime', '-10 minutes'),
+            datetime('now', 'localtime', '-10 minutes'))",
+    )
+    .bind(pk)
+    .execute(&state.db)
+    .await
+    .expect("插入已结束任务");
+
     heartbeat(&mut ws, 3).await;
     assert_eq!(
         preempt_alerts(&state).await,
         (1, 1),
-        "任务结束后仍报 3 = 真抢占，边沿判据漏掉的那一次要补上"
+        "任务结束 10 分钟仍报 3 = 真抢占，边沿判据漏掉的那一次要补上"
     );
+    assert!(ctrl_preempt_of(&state).await, "服务端结论要置成抢占");
 
     // 下一帧还是 3：只保留一条未处理，不刷屏
     heartbeat(&mut ws, 3).await;
     assert_eq!(preempt_alerts(&state).await, (1, 1));
+
+    // 控制源回到 1：自动结案，结论清零
+    heartbeat(&mut ws, 1).await;
+    assert_eq!(preempt_alerts(&state).await, (1, 0));
+    assert!(!ctrl_preempt_of(&state).await);
 }
 
 /// `1205` / `1523` 的 owner 变成别的 client_id：即使 `ctrl_source` 还是 1（官方 App），

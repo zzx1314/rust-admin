@@ -201,9 +201,10 @@ function renewOnVisible() {
  * 1. `ctrlOwner`：`1205` / `1523` 广播里的 RoamerX owner 是**别的 client_id**
  *    （官方 App / 另一个平台）。它可能仍报 `ctrl_source=1`，而且任务执行期间也要弹
  *    （那才是真抢占）；
- * 2. `ctrlSource === 3`：物理遥控器 / 本体内部残留任务。本体跑**我们自己的**任务时
- *    也会报 3，那段不弹；任务结束 / 暂停后仍报 3 就是真抢占——所以这里**按当前状态**
- *    判，不按「变化」判（边沿判据会漏掉「一直是 3」的那一次）。
+ * 2. `ctrlPreempt`（服务端按 `ctrlSource===3` 算的结论）：物理遥控器 / 本体内部残留任务。
+ *    本体跑**我们自己的**任务、以及任务刚结束 / 刚返回起点（宽限 60s，本体还没把
+ *    导航能力交回来）时也会报 3，这两种服务端会算成 `false`，不弹；超过宽限仍报 3
+ *    才是真抢占——所以这里**按当前状态**判，不按「变化」判。
  *
  * 文案不写死「遥控器」：`3` 是「其他控制源」，本体内部残留任务占着导航能力时
  * 固件同样报 3（现场更常见，伴随 13897 capability busy）。
@@ -222,6 +223,8 @@ function desiredControlNotice(device: {
   deviceId: string;
   status: string;
   ctrlSource: number;
+  /** 服务端结论：确实像被外部抢占（任务刚结束的宽限里为 false） */
+  ctrlPreempt?: boolean;
   ctrlOwner: number | null;
 }): { key: string; title: string; message: string } | null {
   if (device.status === "离线") return null;
@@ -236,9 +239,12 @@ function desiredControlNotice(device: {
         "可在设备抽屉「强制接管」（客户端会重新发 1204 抢回 owner）。点此查看设备。"
     };
   }
-  // 本体在跑我们下发的任务时也会报 ctrl_source=3（导航能力在本体手里），这不算抢占
+  // 本体在跑我们下发的任务时也会报 ctrl_source=3（导航能力在本体手里），任务刚结束 /
+  // 刚返回起点的那几十秒也一样（本体还没释放）——服务端把它们都算成 ctrlPreempt=false
   if (device.status === "执行任务") return null;
-  if (device.ctrlSource === 3) {
+  // `ctrlPreempt` 才是「确实像外部抢占」的结论；老服务端不带这个字段时退回看原始读数
+  const preempt = device.ctrlPreempt ?? device.ctrlSource === 3;
+  if (preempt) {
     return {
       key: "source:3",
       title: "控制权不在平台（ctrl_source=3）",

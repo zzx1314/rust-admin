@@ -190,6 +190,13 @@ pub struct Device {
     /// 与 `ctrl_source` 互补：别人走 control 通道拿 1204 时固件可能仍报
     /// `ctrl_source=1`；我们自己的任务在跑时又会常驻 3，边沿判据看不出来。
     pub ctrl_owner: Option<i64>,
+    /// 控制权**确实像**被外部抢占（服务端结论，心跳每帧重算）。
+    ///
+    /// `ctrl_source = 3` 本身不是结论：我们自己的任务在跑、或者任务刚结束 /
+    /// 刚返回起点（本体还没把导航能力交回来，宽限 `CTRL_PREEMPT_RELEASE_GRACE_SECS`）
+    /// 时也会报 3。前端只按这个字段弹「控制权不在平台」/ 标「控制权被占用」，
+    /// `ctrl_source` 仍是原始读数（遥控 / 下发的门禁照旧按它拦）。
+    pub ctrl_preempt: bool,
     /// 运动状态：1315 `motion_status`（卧倒时摇杆不走）
     pub motion_status: Option<String>,
     /// 1315 `estop.software`：软件急停是否按下；true 时禁止遥控/任务

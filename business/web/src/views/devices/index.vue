@@ -490,7 +490,7 @@ onBeforeUnmount(() => {
               <td>
                 <StatusBadge :status="device.status" />
                 <div
-                  v-if="device.status !== '离线' && device.ctrlSource === 3"
+                  v-if="device.status !== '离线' && device.ctrlPreempt"
                   class="cell-sub"
                   style="margin-top: 4px"
                   title="1315 ctrl_source=3：控制权不在平台（遥控器 / 第三方 App / 本体内部残留任务），平台摇杆与任务下发会失效"
