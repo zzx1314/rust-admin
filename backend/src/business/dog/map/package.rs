@@ -779,11 +779,16 @@ pub fn set_forbidden_areas(bytes: &[u8], areas: &[MapForbiddenArea]) -> Result<V
         .get("forbidden_areas")
         .and_then(|items| serde_json::from_value(items.clone()).ok())
         .unwrap_or_default();
-    let keep: std::collections::HashSet<i64> = areas.iter().map(|area| area.id).collect();
 
-    // 删掉的区域：按建图原图还原（含旋转，逐像素取原值）
+    // 删掉的、以及**同 id 被拖动 / 缩放过**的区域：先按建图原图还原旧位置。
+    //
+    // 只还原「id 不在新列表里」的会留下幽灵块：整表提交里同一条记录改了中心 /
+    // 宽高（现在支持在图上拖动 / 拖把手缩放），旧位置那些 0 没人清，导航会绕着
+    // 一块看不见的禁行区走。几何没变的跳过（不做无用还原）。
     for area in &previous {
-        if keep.contains(&area.id) {
+        if let Some(next) = areas.iter().find(|item| item.id == area.id)
+            && next.same_geometry(area)
+        {
             continue;
         }
         let width = raster.width;
@@ -1976,6 +1981,37 @@ mod tests {
         assert_eq!(raster.pixels[8 + 4], FORBIDDEN_VALUE);
         assert_eq!(raster.pixels[7 * 8 + 4], FORBIDDEN_VALUE);
         assert_eq!(raster.pixels[3 * 8 + 1], 254, "横条的位置现在不该被占");
+    }
+
+    /// 同一条区域被拖动 / 缩放过（id 不变）：旧位置必须按建图原图还原，
+    /// 否则栅格上会留下一块看不见的「幽灵占据区」，导航会绕着它走。
+    #[test]
+    fn moving_a_forbidden_area_clears_the_old_pixels() {
+        // 先在左上角画一块 2×2（像素 1..3, 1..3）
+        let first = forbidden_area(9, 2.0, 2.0, 2.0, 2.0, 0.0);
+        let with_area = set_forbidden_areas(&forbidden_package(), &[first.clone()]).unwrap();
+        assert_eq!(raster_of(&with_area).pixels[8 + 1], FORBIDDEN_VALUE);
+
+        // 同一条记录整体飘到右下角
+        let moved = forbidden_area(9, 6.0, 6.0, 2.0, 2.0, 0.0);
+        let after_move = set_forbidden_areas(&with_area, std::slice::from_ref(&moved)).unwrap();
+        let raster = raster_of(&after_move);
+        assert_eq!(
+            raster.pixels[8 + 1], 128,
+            "旧位置要按建图原图还原（这里原本是未知 128）"
+        );
+        assert_eq!(raster.pixels[6 * 8 + 5], FORBIDDEN_VALUE, "新位置要刷成占据");
+        assert_eq!(read_forbidden_areas(&after_move).len(), 1, "还是同一条记录");
+
+        // 再把同一条放大：右边界从 7 推到 8（旧区域的 (5,5) 仍在，新增 (7,7)）
+        let bigger = forbidden_area(9, 6.5, 6.5, 4.0, 4.0, 0.0);
+        let after_resize = set_forbidden_areas(&after_move, std::slice::from_ref(&bigger)).unwrap();
+        let raster = raster_of(&after_resize);
+        assert_eq!(raster.pixels[6 * 8 + 5], FORBIDDEN_VALUE, "未动到的部分保持占据");
+        assert_eq!(raster.pixels[8 * 8 - 1], FORBIDDEN_VALUE, "放大后的新边界也要刷上");
+        let areas = read_forbidden_areas(&after_resize);
+        assert_eq!(areas.len(), 1);
+        assert_eq!(areas[0].width, 4.0, "宽高按新几何落库");
     }
 
     #[test]

@@ -26,6 +26,9 @@
  * - 右侧列表行 hover / 点击 → 对应矩形高亮并平移到视口中心，反过来点图上的矩形
  *   也会高亮对应行；
  * - 列表显示**米制**尺寸 / 面积 / 中心坐标（与路线坐标系同一套换算）；
+ * - 「禁止区域」工具里点已有的框 = 选中：按住框内拖动 = 整体挪位置，拖四角 / 四边
+ *   中点的白色把手 = 改大小（移动 / 缩放都是**改同一条记录**，不会变成删一个加一个；
+ *   每次拖动 / 缩放各算一步「撤销」）；点空白仍是拖出新矩形。
  * - 「删区域」工具：在图上点哪块删哪块，删掉的可以用「撤销」找回。
  *
  * 标注点位（垃圾桶 / 消防栓 / 灭火器 / 其他）是**平台独有**的提示信息：
@@ -129,6 +132,15 @@ const savedAreas = ref<MapForbiddenArea[]>([]);
 const pendingAreas = ref<MapForbiddenArea[]>([]);
 /** 本次要撤销的已有区域 id */
 const removedAreaIds = ref<number[]>([]);
+/**
+ * 已保存区域的**几何签名**快照（加载时 / 保存成功后记一次）。
+ * 已有区域现在可以在图上拖动 / 拖把手缩放，整表提交，所以几何变一下也算「有未保存改动」。
+ */
+const savedAreasSnapshot = ref("");
+/** 已保存区域的深拷贝（加载时 / 保存成功后记一次）：「放弃」按它整体退回 */
+const savedAreasOrig = ref<MapForbiddenArea[]>([]);
+/** 区域几何改动的撤销栈（每步一份整表快照：拖动 / 缩放一次 = 一步） */
+const areaHistory = ref<string[]>([]);
 /** 正在拖拽的矩形（**画布坐标**，屏幕上看着轴对齐；落库时再换算成栅格 + 角度） */
 const draftingRect = ref<{
   x0: number;
@@ -259,9 +271,16 @@ const activeAreas = computed<MapForbiddenArea[]>(() => [
   ...savedAreas.value.filter(area => !removedAreaIds.value.includes(area.id!)),
   ...pendingAreas.value
 ]);
-const areaDirty = computed(
-  () => pendingAreas.value.length > 0 || removedAreaIds.value.length > 0
-);
+/**
+ * 禁止区域有没有改动：新增 / 删除，或者**已有区域被拖动 / 缩放过**。
+ * 拖动时只改 `center` / `width` / `height`（还是同一条记录），只能按几何签名比对。
+ */
+const areaDirty = computed(() => {
+  if (pendingAreas.value.length || removedAreaIds.value.length) return true;
+  return (
+    savedAreas.value.map(areaSignature).join(",") !== savedAreasSnapshot.value
+  );
+});
 /** 标注有没有改动：整表 JSON 比对（新增 / 删除 / 改名都算） */
 const markerDirty = computed(
   () => JSON.stringify(markers.value) !== markersSnapshot.value
@@ -289,6 +308,23 @@ const dirtyText = computed(() => {
 /** 列表行的稳定键：已保存的用 id，本次新画的用下标（与保存时的排序无关） */
 function areaKey(area: MapForbiddenArea, index: number) {
   return area.id ? `id-${area.id}` : `new-${index}`;
+}
+
+/**
+ * 区域**几何签名**：只包含 id + 中心 + 宽高 + 角度。
+ * 「已有区域被拖动 / 缩放过」靠它和加载快照比对（整表提交，没有单独的 "modified" 列表）。
+ */
+function areaSignature(area: MapForbiddenArea) {
+  const round = (value: number, scale = 100) =>
+    Math.round(value * scale) / scale;
+  return [
+    area.id ?? 0,
+    round(area.center.x),
+    round(area.center.y),
+    round(area.width),
+    round(area.height),
+    round(area.rotation ?? 0, 10000)
+  ].join("|");
 }
 
 function formatLength(value: number) {
@@ -365,9 +401,25 @@ function markerCoordText(marker: MapMarker) {
 
 /** 画布光标：「标注」工具下悬在圆标上 = move（可拖）、拖动中 = grabbing */
 const canvasCursor = computed(() => {
-  if (tool.value !== "marker") return undefined;
-  if (draggingMarker.value) return "grabbing";
-  return markerHovering.value ? "move" : "crosshair";
+  if (tool.value === "marker") {
+    if (draggingMarker.value) return "grabbing";
+    return markerHovering.value ? "move" : "crosshair";
+  }
+  // 「禁止区域」：拖动中 / 悬在区域上 / 悬在把手上各有光标（现场能看出可以拖、可以改大小）
+  if (tool.value === "forbidden" && canEdit.value) {
+    if (areaDrag) {
+      return areaDrag.mode === "resize" && areaDrag.handle
+        ? resizeCursorAt(areaHandleAngle(areaDrag.handle))
+        : "grabbing";
+    }
+    if (areaHover.value) {
+      return areaHover.value.mode === "resize" && areaHover.value.handle
+        ? resizeCursorAt(areaHandleAngle(areaHover.value.handle))
+        : "move";
+    }
+    return "crosshair";
+  }
+  return undefined;
 });
 
 const brushStyle = computed(() => {
@@ -386,9 +438,15 @@ function resetState() {
   strokes = [];
   dirty.value = false;
   savedAreas.value = [];
+  savedAreasOrig.value = [];
+  savedAreasSnapshot.value = "";
+  areaHistory.value = [];
   pendingAreas.value = [];
   removedAreaIds.value = [];
   activeAreaKey.value = null;
+  areaHover.value = null;
+  areaDrag = null;
+  areaDragHistoryPushed = false;
   markers.value = [];
   markersSnapshot.value = "[]";
   markerHistory.value = [];
@@ -442,9 +500,16 @@ async function load() {
       height: data.height
     };
     savedAreas.value = data.forbiddenAreas ?? [];
+    savedAreasOrig.value = savedAreas.value.map(area => ({
+      ...area,
+      center: { ...area.center }
+    }));
+    savedAreasSnapshot.value = savedAreas.value.map(areaSignature).join(",");
+    areaHistory.value = [];
     pendingAreas.value = [];
     removedAreaIds.value = [];
     activeAreaKey.value = null;
+    areaHover.value = null;
     markers.value = data.markers ?? [];
     markersSnapshot.value = JSON.stringify(markers.value);
     markerHistory.value = [];
@@ -684,6 +749,8 @@ function render() {
   paintDraftingRect(ctx);
   // 序号画在最上层（视图坐标，旋转时不歪）
   paintAreaLabels(ctx);
+  // 选中区域的缩放把手画在最上面（也是视图坐标，屏幕上恒定大小）
+  paintAreaHandles(ctx);
   // 标注图标也画在视图坐标里：圆形 + 单字，旋转后依然正着看
   paintMarkers(ctx);
 }
@@ -1070,6 +1137,297 @@ function removeAreaAt(event: PointerEvent) {
   message(`已删除区域 ${row.no}（点「保存」后栅格才会还原）`, { type: "info" });
 }
 
+// ---- 禁止区域：选中后可拖动 / 拖把手缩放 -------------------------------
+//
+// 全部在「禁止区域」工具里做（浏览工具的按住拖动是平移地图，两者不能抢）：
+// - 点空白 = 继续拖出一个新矩形（老行为不变）；
+// - 点已有区域内部 = 选中并**就地拖动**（只改 `center`，保存时还是同一条记录）；
+// - 选中后四角 / 四边中点出现把手，拖把手 = 改宽高（对面那条边不动）。
+//
+// 两套坐标：几何改动（位移 / 宽高）都在**栅格坐标系**里算；把手**命中判定**按
+// **屏幕像素**（8px）——栅格可能被 zoom 缩到 2%，按栅格像素判现场根本点不中。
+
+type AreaHandle = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+const AREA_HANDLES: AreaHandle[] = ["nw", "n", "ne", "e", "se", "s", "sw", "w"];
+/** 把手边长（屏幕像素）：屏幕上恒定大小，不随 zoom 变。 */
+const AREA_HANDLE_SCREEN_PX = 8;
+/** 区域最小边长（栅格像素）：拖到 0 会把区域拖没，后端也不认。 */
+const AREA_MIN_SIZE = 2;
+
+/** 「禁止区域」工具下鼠标悬在区域上（换 move / 缩放光标） */
+const areaHover = ref<{
+  mode: "move" | "resize";
+  handle?: AreaHandle;
+} | null>(null);
+/**
+ * 正在拖动 / 缩放的区域。只记**下标 + 起始快照**：拖动过程中数组会被整体替换，
+ * 每帧都从起始快照重算（不用累加），拖回原位就能回到原值。
+ */
+let areaDrag: {
+  key: string;
+  index: number;
+  mode: "move" | "resize";
+  handle?: AreaHandle;
+  pointerId: number;
+  startPointer: { x: number; y: number };
+  start: MapForbiddenArea;
+} | null = null;
+/** 本次拖动是否已经压过撤销快照（只点一下不动 = 不占用一步撤销） */
+let areaDragHistoryPushed = false;
+
+function roundPoint(point: { x: number; y: number }) {
+  return {
+    x: Math.round(point.x * 100) / 100,
+    y: Math.round(point.y * 100) / 100
+  };
+}
+
+/** 把栅格坐标夹到地图范围内（区域中心不能拖出图外）。 */
+function clampRasterPoint(point: { x: number; y: number }) {
+  return {
+    x: Math.min(Math.max(point.x, 0), meta.value.width),
+    y: Math.min(Math.max(point.y, 0), meta.value.height)
+  };
+}
+
+/** 8 个把手在旋转后画布里的位置（绕 `center` 按 `rotation` 旋转，与绘制同一套）。 */
+function areaHandlesInCanvas(area: MapForbiddenArea) {
+  const rad = area.rotation ?? 0;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  return AREA_HANDLES.map(handle => {
+    const sx = handle.includes("w") ? -1 : handle.includes("e") ? 1 : 0;
+    const sy = handle.includes("n") ? -1 : handle.includes("s") ? 1 : 0;
+    const lx = (sx * area.width) / 2;
+    const ly = (sy * area.height) / 2;
+    return {
+      handle,
+      point: rasterToCanvas({
+        x: area.center.x + lx * cos - ly * sin,
+        y: area.center.y + lx * sin + ly * cos
+      })
+    };
+  });
+}
+
+/** 命中当前选中区域的把手（画布坐标；没选中 / 没命中返回 null）。 */
+function areaHandleAt(point: { x: number; y: number }) {
+  const rows = areaRows.value;
+  const index = rows.findIndex(row => row.key === activeAreaKey.value);
+  if (index < 0) return null;
+  const area = rows[index].area;
+  const limit = AREA_HANDLE_SCREEN_PX / Math.max(zoom.value, 0.0001);
+  for (const item of areaHandlesInCanvas(area)) {
+    if (Math.hypot(item.point.x - point.x, item.point.y - point.y) <= limit) {
+      return { index, key: rows[index].key, area, handle: item.handle };
+    }
+  }
+  return null;
+}
+
+/** 命中区域本体（画布坐标，后画在上，倒着找）；没命中返回 null。 */
+function areaBodyAt(point: { x: number; y: number }) {
+  const raster = canvasToRasterRaw(point);
+  if (!inRaster(raster)) return null;
+  const rows = areaRows.value;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    if (pointInArea(raster, rows[index].area)) {
+      return { index, key: rows[index].key, area: rows[index].area };
+    }
+  }
+  return null;
+}
+
+/** 一次区域几何改动 = 一步撤销（整表快照，新增 / 删除的栈不掺和）。 */
+function pushAreaHistory() {
+  areaHistory.value.push(
+    JSON.stringify({
+      saved: savedAreas.value,
+      pending: pendingAreas.value,
+      removed: removedAreaIds.value
+    })
+  );
+  if (areaHistory.value.length > 30) areaHistory.value.shift();
+}
+
+/**
+ * 按 `activeAreas` 的下标改写区域：前半段是已保存的（过滤掉撤销的），后半段是新画的。
+ * 已保存的**原地改**（id 不变），保存时整表提交就是「改这一块」而不是「删一个加一个」。
+ */
+function applyAreaAt(index: number, next: MapForbiddenArea) {
+  const visibleSaved = savedAreas.value.filter(
+    area => !removedAreaIds.value.includes(area.id!)
+  );
+  if (index < visibleSaved.length) {
+    const target = visibleSaved[index];
+    const at = savedAreas.value.indexOf(target);
+    if (at < 0) return;
+    const list = savedAreas.value.slice();
+    list[at] = next;
+    savedAreas.value = list;
+    return;
+  }
+  const pendingIndex = index - visibleSaved.length;
+  pendingAreas.value = pendingAreas.value.map((area, at) =>
+    at === pendingIndex ? next : area
+  );
+}
+
+/** 拖动 = 整体平移（宽高 / 角度不变，中心夹在图内）。 */
+function moveAreaBy(
+  start: MapForbiddenArea,
+  pointer: { x: number; y: number },
+  origin: { x: number; y: number }
+): MapForbiddenArea {
+  const center = clampRasterPoint({
+    x: start.center.x + (pointer.x - origin.x),
+    y: start.center.y + (pointer.y - origin.y)
+  });
+  return { ...start, center: roundPoint(center) };
+}
+
+/**
+ * 拖把手 = 改宽高：先把鼠标换算到矩形**自身坐标系**（绕中心反向旋转），
+ * 只动把手那一侧的边（对面那条边固定），再把新的中心转回栅格坐标。
+ */
+function resizeAreaBy(
+  start: MapForbiddenArea,
+  pointer: { x: number; y: number },
+  handle: AreaHandle
+): MapForbiddenArea {
+  const rad = start.rotation ?? 0;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = pointer.x - start.center.x;
+  const dy = pointer.y - start.center.y;
+  const localX = dx * cos + dy * sin;
+  const localY = -dx * sin + dy * cos;
+  let left = -start.width / 2;
+  let right = start.width / 2;
+  let top = -start.height / 2;
+  let bottom = start.height / 2;
+  if (handle.includes("w")) left = Math.min(localX, right - AREA_MIN_SIZE);
+  if (handle.includes("e")) right = Math.max(localX, left + AREA_MIN_SIZE);
+  if (handle.includes("n")) top = Math.min(localY, bottom - AREA_MIN_SIZE);
+  if (handle.includes("s")) bottom = Math.max(localY, top + AREA_MIN_SIZE);
+  const width = right - left;
+  const height = bottom - top;
+  const centerLocal = { x: (left + right) / 2, y: (top + bottom) / 2 };
+  const center = clampRasterPoint({
+    x: start.center.x + centerLocal.x * cos - centerLocal.y * sin,
+    y: start.center.y + centerLocal.x * sin + centerLocal.y * cos
+  });
+  return {
+    ...start,
+    center: roundPoint(center),
+    width: Math.round(width * 100) / 100,
+    height: Math.round(height * 100) / 100
+  };
+}
+
+/** 按下：优先接把手（缩放），其次区域本体（拖动），都不是才去画新矩形。 */
+function startAreaDrag(
+  event: PointerEvent,
+  hit:
+    | { index: number; key: string; area: MapForbiddenArea; handle: AreaHandle }
+    | { index: number; key: string; area: MapForbiddenArea }
+) {
+  const canvas = canvasRef.value;
+  if (!canvas) return;
+  const handle = "handle" in hit ? hit.handle : undefined;
+  activeAreaKey.value = hit.key;
+  panelTab.value = "areas";
+  areaDrag = {
+    key: hit.key,
+    index: hit.index,
+    mode: handle ? "resize" : "move",
+    handle,
+    pointerId: event.pointerId,
+    startPointer: canvasToRasterRaw(toCanvasPoint(event)),
+    start: { ...hit.area, center: { ...hit.area.center } }
+  };
+  areaDragHistoryPushed = false;
+  canvas.setPointerCapture(event.pointerId);
+  render();
+  // 从画布点中的行可能在列表可视区外：滚到最近处（不抢页面滚动）
+  nextTick(() => {
+    areaRowsRef.value
+      ?.querySelector(`[data-key="${hit.key}"]`)
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  });
+}
+
+/** 拖动中：每帧都从起始快照重算（不累加），拖回原位就是原值。 */
+function updateAreaDrag(event: PointerEvent) {
+  if (!areaDrag) return;
+  if (!areaDragHistoryPushed) {
+    pushAreaHistory();
+    areaDragHistoryPushed = true;
+  }
+  const pointer = canvasToRasterRaw(toCanvasPoint(event));
+  const drag = areaDrag;
+  const next =
+    drag.mode === "resize" && drag.handle
+      ? resizeAreaBy(drag.start, pointer, drag.handle)
+      : moveAreaBy(drag.start, pointer, drag.startPointer);
+  applyAreaAt(drag.index, next);
+  activeAreaKey.value = drag.key;
+  render();
+}
+
+/** 拖动结束：释放指针捕获（几何改动已经落在 savedAreas / pendingAreas 里） */
+function endAreaDrag(event?: PointerEvent) {
+  if (!areaDrag) return;
+  areaDrag = null;
+  areaDragHistoryPushed = false;
+  areaHover.value = null;
+  if (event) canvasRef.value?.releasePointerCapture?.(event.pointerId);
+  render();
+}
+
+/** 屏幕坐标下把手方向角（度）：把本地方向先转栅格、再叠视图角度。 */
+function areaHandleAngle(handle: AreaHandle) {
+  const rows = areaRows.value;
+  const area = rows.find(row => row.key === activeAreaKey.value)?.area;
+  if (!area) return 45;
+  const sx = handle.includes("w") ? -1 : handle.includes("e") ? 1 : 0;
+  const sy = handle.includes("n") ? -1 : handle.includes("s") ? 1 : 0;
+  const rad = (area.rotation ?? 0) + (rotation.value * Math.PI) / 180;
+  const x = sx * Math.cos(rad) - sy * Math.sin(rad);
+  const y = sx * Math.sin(rad) + sy * Math.cos(rad);
+  return (Math.atan2(y, x) * 180) / Math.PI;
+}
+
+/** 按方向角选缩放光标（屏幕坐标 y 向下，45° = 左上到右下） */
+function resizeCursorAt(deg: number) {
+  const angle = ((deg % 180) + 180) % 180;
+  if (angle < 22.5 || angle >= 157.5) return "ew-resize";
+  if (angle < 67.5) return "nwse-resize";
+  if (angle < 112.5) return "ns-resize";
+  return "nesw-resize";
+}
+
+/**
+ * 画选中区域的 8 个缩放把手（视图坐标：屏幕上恒定大小、不随视图旋转歪掉）。
+ * 已发布 / 已归档不可编辑，就不画。
+ */
+function paintAreaHandles(context: CanvasRenderingContext2D) {
+  if (!canEdit.value) return;
+  const row = areaRows.value.find(item => item.key === activeAreaKey.value);
+  if (!row) return;
+  const size = AREA_HANDLE_SCREEN_PX / Math.max(zoom.value, 0.0001);
+  const half = size / 2;
+  context.save();
+  context.lineWidth = Math.max(1 / Math.max(zoom.value, 0.0001), 0.4);
+  for (const item of areaHandlesInCanvas(row.area)) {
+    context.fillStyle = "rgba(255, 255, 255, 0.95)";
+    context.strokeStyle = "rgba(220, 38, 38, 0.95)";
+    context.fillRect(item.point.x - half, item.point.y - half, size, size);
+    context.strokeRect(item.point.x - half, item.point.y - half, size, size);
+  }
+  context.restore();
+}
+
 /** 画正在拖拽的矩形（画布坐标，屏幕上一定是轴对齐的）。 */
 function paintDraftingRect(context: CanvasRenderingContext2D) {
   const rect = draftingRect.value;
@@ -1278,9 +1636,20 @@ function onPointerDown(event: PointerEvent) {
   if (tool.value === "forbidden") {
     const canvas = canvasRef.value;
     if (!canvas) return;
-    // 旋转后画布四角是空的：在空区起手不画框
+    // 旋转后画布四角是空的：在空区起手什么都不做
     const view = toCanvasPoint(event);
     if (!inRaster(canvasToRasterRaw(view))) return;
+    // ① 选中区域的把手 = 缩放；② 区域内部 = 选中并拖动；③ 都不是才画新矩形
+    const handleHit = areaHandleAt(view);
+    if (handleHit) {
+      startAreaDrag(event, handleHit);
+      return;
+    }
+    const bodyHit = areaBodyAt(view);
+    if (bodyHit) {
+      startAreaDrag(event, bodyHit);
+      return;
+    }
     canvas.setPointerCapture(event.pointerId);
     draftingRect.value = {
       x0: view.x,
@@ -1319,6 +1688,10 @@ function onPointerMove(event: PointerEvent) {
     updateMarkerDrag(event);
     return;
   }
+  if (areaDrag) {
+    updateAreaDrag(event);
+    return;
+  }
   const view = toCanvasPoint(event);
   const point = canvasToRaster(view);
   cursor.value = {
@@ -1330,6 +1703,18 @@ function onPointerMove(event: PointerEvent) {
   // 「标注」工具：悬在已有圆标上时换 move 光标，告诉现场「这个可以拖」
   markerHovering.value =
     tool.value === "marker" && markerIndexAtCanvasPoint(view) >= 0;
+  // 「禁止区域」工具：悬在把手 / 区域上时换成缩放 / 拖动光标
+  if (tool.value === "forbidden" && canEdit.value) {
+    const handleHit = areaHandleAt(view);
+    if (handleHit) {
+      areaHover.value = { mode: "resize", handle: handleHit.handle };
+    } else {
+      const bodyHit = areaBodyAt(view);
+      areaHover.value = bodyHit ? { mode: "move" } : null;
+    }
+  } else {
+    areaHover.value = null;
+  }
   if (tool.value === "forbidden" && draftingRect.value) {
     draftingRect.value = {
       ...draftingRect.value,
@@ -1375,6 +1760,11 @@ function onPointerUp(event: PointerEvent) {
     }
     return;
   }
+  // 拖动 / 缩放禁止区域的收尾要排在画新矩形前面（两者共用一个指针释放）
+  if (areaDrag) {
+    endAreaDrag(event);
+    return;
+  }
   if (tool.value === "forbidden" && draftingRect.value) {
     const rect = draftingRect.value;
     draftingRect.value = null;
@@ -1383,6 +1773,8 @@ function onPointerUp(event: PointerEvent) {
     if (area) {
       pendingAreas.value.push(area);
       panelTab.value = "areas";
+      // 画完就选中：四角 / 四边中点直接出现把手，现场不用再点一下才能改大小
+      activeAreaKey.value = areaKey(area, activeAreas.value.length - 1);
     }
     render();
     return;
@@ -1403,6 +1795,7 @@ function onPointerUp(event: PointerEvent) {
 function onPointerLeave() {
   cursor.value.visible = false;
   markerHovering.value = false;
+  areaHover.value = null;
 }
 
 /** 拖动平移（浏览模式）/ 手动旋转视图（旋转模式） */
@@ -1447,7 +1840,22 @@ function undo() {
     render();
     return;
   }
-  // 优先撤销还没保存的禁止区域，再撤销「刚删掉的已有区域」，最后撤销笔画
+  // 优先撤销还没保存的禁止区域几何改动（拖动 / 缩放），再撤销新区域 / 刚删掉的旧区域，最后撤销笔画
+  if (areaHistory.value.length) {
+    const previous = areaHistory.value.pop();
+    if (previous) {
+      const state = JSON.parse(previous) as {
+        saved?: MapForbiddenArea[];
+        pending?: MapForbiddenArea[];
+        removed?: number[];
+      };
+      savedAreas.value = state.saved ?? [];
+      pendingAreas.value = state.pending ?? [];
+      removedAreaIds.value = state.removed ?? [];
+    }
+    render();
+    return;
+  }
   if (pendingAreas.value.length) {
     pendingAreas.value.pop();
     render();
@@ -1511,6 +1919,12 @@ function discard() {
     .then(() => {
       strokes = [];
       dirty.value = false;
+      // 已保存区域可能被拖动 / 缩放过：按加载时的深拷贝整体退回
+      savedAreas.value = savedAreasOrig.value.map(area => ({
+        ...area,
+        center: { ...area.center }
+      }));
+      areaHistory.value = [];
       pendingAreas.value = [];
       removedAreaIds.value = [];
       markers.value = JSON.parse(markersSnapshot.value) as MapMarker[];
@@ -1556,6 +1970,14 @@ async function save() {
           return;
         }
         savedAreas.value = data.forbiddenAreas ?? [];
+        savedAreasOrig.value = savedAreas.value.map(area => ({
+          ...area,
+          center: { ...area.center }
+        }));
+        savedAreasSnapshot.value = savedAreas.value
+          .map(areaSignature)
+          .join(",");
+        areaHistory.value = [];
         pendingAreas.value = [];
         removedAreaIds.value = [];
         activeAreaKey.value = null;
@@ -1724,11 +2146,12 @@ defineExpose({ open });
 
         <el-tooltip
           v-if="tool === 'forbidden'"
-          content="在图上按住左键拖出一个矩形 = 禁止区域（栅格会被刷成「占据」，导航规划绕开它）。在图上点已有的红框可以选中它（与右侧列表联动）。保存后点「下发到狗体」写回本体，遥控器上也会看到这块红色区域。"
+          content="在图上按住左键拖出一个矩形 = 禁止区域（栅格会被刷成「占据」，导航规划绕开它）。点已有的红框 = 选中它：按住框中拖动可以整体挪位置，拖四角 / 四边中点的白色把手可以改大小（都在「保存」后才会写回地图包）。选中后与右侧列表联动。保存后点「下发到狗体」写回本体，遥控器上也会看到这块红色区域。"
           placement="top"
         >
           <span class="forbidden-hint">
-            拖拽画矩形 · 已有 {{ activeAreas.length }} 块
+            拖拽画矩形 · 点中可拖动 / 拖把手缩放 · 已有
+            {{ activeAreas.length }} 块
           </span>
         </el-tooltip>
 
@@ -1799,7 +2222,7 @@ defineExpose({ open });
 
         <div v-if="activeAreas.length" class="forbidden-count">
           禁止区域 {{ activeAreas.length }} 块（画布上标着序号，右侧可定位 /
-          删除）
+          删除；选中的那块可拖动 / 拖把手缩放）
         </div>
 
         <div class="spacer" />
@@ -2023,7 +2446,8 @@ defineExpose({ open });
 
           <div class="area-panel-foot">
             <template v-if="panelTab === 'areas'">
-              删除后需点「保存」才会按建图原图还原该块栅格；没保存可用「放弃」整体退回。
+              点图上的红框可选中：拖动框内 = 挪位置，拖四角 / 四边中点的白点 =
+              改大小（已保存的也是同一条记录，不会变成删一个加一个）。需点「保存」才写回地图包；删除后需点「保存」才会按建图原图还原该块栅格，没保存可用「放弃」整体退回。
             </template>
             <template v-else>
               在图上按住圆标可拖到别的位置（坐标变了才算修改）；标注只存在平台（dog_map_marker），不改地图包

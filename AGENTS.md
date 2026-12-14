@@ -1423,13 +1423,21 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 中心坐标按 `resolution` + `origin` 换成米（`y = origin[1] + (height-1-row)*res`，与
 `clearance.rs::cell` 同一套翻转，别只用像素，现场对不上）。另有「删区域」工具：在图上点
 哪块删哪块（`activeAreas` 摘掉 → 走 `removedAreaIds` 整表提交），删错了用「撤销」找回、
-「清空」整批删。⚠️ **删掉的区域在点「保存」前那块栅格仍是 `0`**（撤销只去掉红色覆盖层，
+「清空」整批删。**「禁止区域」工具里点已有矩形 = 选中后可拖动 / 拖把手缩放**（四角 + 四边
+中点 8 个白色把手，屏幕 8px 恒定、命中判定也按屏幕像素，栅格缩到 2% 时按栅格像素判点不中）：
+框内拖动 = 改 `center`，拖把手 = 改 `width/height`（对面那条边不动，先把鼠标换算到矩形
+自身坐标系再算）；都是**改同一条记录**（id 不变，保存时整表提交），每次手势一步「撤销」
+（`areaHistory`），几何签名与加载快照一致才算「没改」（`areaDirty`）。⚠️ 后端必须跟着改：
+`package.rs::set_forbidden_areas` 以前只按「id 不在新列表里」还原旧像素，同 id 改了几何会
+在旧位置留下**看不见的幽灵占据区**（导航绕着它走）；现在按 `same_geometry` 判定，几何变了
+先把旧位置按建图原图还原再刷新的。⚠️ **删掉的区域在点「保存」前那块栅格仍是 `0`**（撤销只去掉红色覆盖层，
 还原是后端按建图原图逐像素做的），现场看到「删了还是黑的」就是这个中间态；另外还原用的是
 根图原值、不看 `edit_info` 的擦除圆，所以和擦成 254 的区域重叠时会把那部分擦除一起撤回。
 ⚠️ 设备客户端对 `forbidden_areas` 是**整表以中台包为准**（与擦除圆的“只追加”不同）：
 平台是这张图禁止区域的管理方。所以**在遥控器上新画的禁止区域，要先「同步地图」再下发**，
 否则会被平台的列表覆盖掉。回归：`package::tests::forbidden_area_is_painted_occupied_and_recorded` /
-`removing_forbidden_area_restores_pixels_from_original` / `rotated_forbidden_area_rotates_around_center`、
+`removing_forbidden_area_restores_pixels_from_original` / `rotated_forbidden_area_rotates_around_center` /
+`moving_a_forbidden_area_clears_the_old_pixels`、
 `mapupload::tests::merge_edit_info_replaces_forbidden_list`。
 
 **地图预览的旋转是「只转显示」，且支持任意角度（2026-11-26 起）**：`frontend/src/views/dog/map/MapEditorDialog.vue`

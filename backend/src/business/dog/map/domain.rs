@@ -304,6 +304,22 @@ fn default_forbidden_kind() -> String {
 }
 
 impl MapForbiddenArea {
+    /// 几何是否一模一样（中心 / 宽高 / 角度）。
+    ///
+    /// 整表替换时靠它分辨「这块区域还是原样」和「这块被拖动 / 缩放过」：
+    /// 后者要先把**旧位置**的像素按建图原图还原，否则栅格上会留下一块
+    /// 看不见的「幽灵占据区」（导航会绕着它走）。前端只舍入到 0.01 px /
+    /// 0.0001 rad，这里的容差要比它小。
+    pub fn same_geometry(&self, other: &Self) -> bool {
+        const EPS_PX: f64 = 0.005;
+        const EPS_RAD: f64 = 1e-5;
+        (self.center.x - other.center.x).abs() <= EPS_PX
+            && (self.center.y - other.center.y).abs() <= EPS_PX
+            && (self.width - other.width).abs() <= EPS_PX
+            && (self.height - other.height).abs() <= EPS_PX
+            && (self.rotation - other.rotation).abs() <= EPS_RAD
+    }
+
     /// 校验尺寸 / 坐标（像素坐标，必须落在栅格内由调用方再判）。
     pub fn validate(&self) -> Result<(), AppError> {
         if !self.center.x.is_finite() || !self.center.y.is_finite() {
