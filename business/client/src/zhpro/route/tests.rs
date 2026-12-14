@@ -1996,6 +1996,66 @@ async fn navigation_return_trip_targets_the_departure_pose() {
     );
 }
 
+/// 断点续跑（自动重派 / 「从断点继续」）：**返回起点仍回整条任务最初起步的位置**。
+///
+/// 现场 2026-12：任务在 P4 失败（配了「跳过继续」），平台 20s 后带 `startIndex` 重派；
+/// 新一轮 runner 起步时站的位姿就是 P4 附近（异常点），拿它当「返回起点」的目标，
+/// 跑完整条路线后狗回到了**异常点**，而不是任务一开始出发的停车位。
+#[tokio::test]
+async fn a_resumed_run_returns_to_the_original_start_not_the_abnormal_point() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+
+    let mut p = plan("往返");
+    p.task_code = "TK-RESUME-ORIGIN".to_string();
+    p.end_task = "返回起点".to_string();
+    // 整条任务最初起步在 (30, 40)：首轮已落盘，重派这一轮要沿用它
+    let original = Pose::new(30.0, 40.0, 0.0);
+    crate::task::start_pose::remember(&p.task_code, &p.robot_map_dir(), original);
+    // 断点续跑：从 P2 开始（P1 已被跳过 / 异常）
+    p.start_index = 1;
+
+    let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+        Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+            task_code: p.task_code.clone(),
+            ..Default::default()
+        })));
+    runner.set_active(active).await;
+
+    // 狗此刻站在异常点 (7.5, -2.5)：**不能**拿它当返程目标
+    let state = robot_state();
+    {
+        let mut guard = state.lock().await;
+        guard.on_status_snapshot(true, "boot-1", 100, None);
+        guard.apply_pose(&json!({
+            "pose": {
+                "position": { "x": 7.5, "y": -2.5, "z": 0.0 },
+                "orientation": { "x": 0.0, "y": 0.0, "z": 0.0, "w": 1.0 }
+            }
+        }));
+    }
+    runner.set_state(state).await;
+
+    runner.prepare(p).await;
+    let out = runner.run().await.expect("断点续跑的导航模式应该能跑完");
+    assert!(out.success, "导航模式应该成功: {}", out.message);
+
+    let log = events.lock().await.clone();
+    let goals = last_goals(&log);
+    assert_eq!(goals.len(), 1, "返程只有目标一个点：{goals:?}");
+    let position = &goals[0]["position"];
+    assert!(
+        (position["x"].as_f64().unwrap() - 30.0).abs() < 1e-6
+            && (position["y"].as_f64().unwrap() - 40.0).abs() < 1e-6,
+        "返程要回整条任务最初起步的 (30, 40)，不是异常点 (7.5, -2.5)，也不是路线 P1 (0, 0)：{goals:?}"
+    );
+}
+
 /// 「返回起点」目标点的选取：起步位姿优先；拿不到 / 与 P1 重合时用路线 P1。
 #[test]
 fn return_start_goal_prefers_the_departure_pose() {

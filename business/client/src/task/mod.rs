@@ -6,4 +6,5 @@ pub mod dispatch;
 pub mod move_probe;
 pub mod pump;
 pub mod report;
+pub mod start_pose;
 pub mod state;

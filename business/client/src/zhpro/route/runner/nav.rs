@@ -121,23 +121,59 @@ impl RouteRunner {
         // （handler 里 `report_progress(已完成/异常)` + `finish_*` 收口）；
         // 只有返程段（`navigate_back_to_start`）才标 `final=true`。
         let return_to_start = ends_at_start(plan);
-        // 「返回起点」的目标：本体**起步时站的那个点**（与巡检 `end_task=1` 的
-        // `capture_origin_pose` 同一口径）。必须在发第一条 `5000` 之前采：
-        // 等整条路线跑完再读位姿，那时狗已经站在最后一个航点上了。
-        // 拿不到 = 退回路线 P1（`navigate_back_to_start` 里处理）。
+        // 本轮起步时站的位姿：只用于「第一段预算的进入腿」，以及新一轮（`startIndex=0`）
+        // 落盘成「整条任务最初起步的位置」。
         //
-        // 它同时是**第一个航段的「进入腿」**：路线里没有「起步点」这个点，
-        // 不算它的话「起点离 P1 很远」的第一段永远只拿到 `180 s` 的下界
-        // （2026-12-10 `TK-1208-34`：段预算先到期，狗还在半路就被判超时，
+        // **不管要不要返起点都要等它**（最多 `DEPARTURE_POSE_WAIT`，通常缓存命中 0ms）：
+        // 路线里没有「起步点」这个点，不算它的话「起点离 P1 很远」的第一段永远只拿到
+        // `180 s` 的地板（2026-12-10 `TK-1208-34`：段预算先到期，狗还在半路就被判超时，
         // 平台按「跳过继续」把 P1 整个跳掉）。
-        //
-        // 所以**不管要不要返起点都要等它**（最多 `DEPARTURE_POSE_WAIT`，通常缓存命中 0ms）：
-        // 2026-12-10 15:56 那次就是「不返起点 → 不等」拿到 `None`，第一段退回 180s 地板，
-        // 而那一腿实际要 ~360s。
-        let departure = self.departure_pose(DEPARTURE_POSE_WAIT).await;
-        let departure_start = departure
+        let current = self.departure_pose(DEPARTURE_POSE_WAIT).await;
+        let departure_start = current
             .as_ref()
             .map(|pose| Waypoint::at_pose("起步点", pose));
+        // 「返回起点」的目标：**整条任务最初起步的位置**，不是「重派那一刻站的异常点」。
+        //
+        // - 新一轮（`startIndex = 0`）：就是本轮此刻站的位姿，顺手记到本地；
+        // - 断点续跑 / 自动重派（`startIndex > 0`）：狗此刻站在**异常航点 / 起点被跳过**
+        //   的位置，拿它当返程目标就会「回到异常点」（2026-12 现场反馈）。所以沿用
+        //   首轮留下的那一份（`task/start_pose.rs`）。
+        //
+        // ⚠️ `departure_start`（第一段进入腿）仍用 `current`：段预算算的是「从现在这个
+        // 位置到本段目标」的腿，不是从最初的起点绕回去。
+        let departure = if plan.start_index == 0 {
+            if let Some(pose) = current {
+                crate::task::start_pose::remember(
+                    &plan.task_code,
+                    &plan.robot_map_dir(),
+                    pose,
+                );
+            }
+            current
+        } else {
+            match crate::task::start_pose::recall(&plan.task_code, &plan.robot_map_dir()) {
+                Some(pose) => {
+                    info!(
+                        "断点续跑（从 P{} 开始）：返回起点沿用整条任务最初起步的位置 \
+                         x={:.2} y={:.2} yaw={:.0}°（本轮此刻在 {:?}，不拿它当返程目标）",
+                        plan.start_index + 1,
+                        pose.position.x,
+                        pose.position.y,
+                        pose.yaw().to_degrees(),
+                        current.map(|p| (p.position.x, p.position.y)),
+                    );
+                    Some(pose)
+                }
+                None => {
+                    warn!(
+                        "断点续跑（从 P{} 开始）但没找到最初的起步位姿（老记录 / 换了地图）：\
+                         返回起点只能退回本轮起步点",
+                        plan.start_index + 1
+                    );
+                    current
+                }
+            }
+        };
         info!(
             "航线执行计划（导航模式 5000 kind=2）: {} 个航点 → {} 段导航任务\
              （本体同一时刻只允许一个导航任务）{}",

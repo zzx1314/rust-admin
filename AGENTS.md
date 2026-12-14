@@ -1128,6 +1128,21 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 `return_start_goal_prefers_the_departure_pose`、
 `state::pose_snapshot_tests::*`。
 
+⚠️ **断点续跑 / 自动重派后，「返回起点」仍要回整条任务最初起步的位置**（2026-12 现场）：
+导航模式失败时平台会 20s 后带 `startIndex` 重派（航点异常策略「跳过继续 / 重试」、人工
+「从断点继续」都是这条路），新 runner 起步时 `departure_pose` 读到的是**狗此刻站着的位置**
+——正是那条异常航点 / 重派起点。以前直接拿它当返程目标，跑完整条路线狗回到了**异常点**，
+而不是任务一开始出发的停车位。现在 `nav::run_navigation` 把两个位姿分开：
+`departure_start`（第一段进入腿）仍用本轮当前位姿（段预算算的是「从现在到本段目标」的腿），
+`departure`（返程目标）在新一轮（`start_index == 0`）用当前位姿并落盘
+（`task/start_pose.rs`，跟 `body_map_state` 同目录、文件名 `task-start-poses.json`），
+续跑（`start_index > 0`）优先**沿用最初那份**（按 `taskCode` + 本体地图目录名认领；
+读不到 / 换了地图才退回本轮位姿）。⛔ 别把落盘放进 `start_index > 0` 的分支：
+那记下的就是异常点，正好是现场反馈的错。回归
+`route::tests::a_resumed_run_returns_to_the_original_start_not_the_abnormal_point`、
+`task::start_pose::tests::*`。巡检形态（`kind=4`）的 origin 由本体 `capture_origin_pose` 采，
+不在客户端控制范围（当前默认形态是导航模式，巡检现场遇到同样问题需另想办法）。
+
 **航线下发形态是配置项（`[robot] task_mode` / `--task-mode` / `ROBODOG_TASK_MODE`），两种都保留**：
 `navigation`（**默认**，`5000 kind=2`：按「到点有作业」切成若干段，每段一条带
 `params.goals` 的导航任务；协议有正式文档 §2.5.1.4 / §2.6.6，平台主用）与
