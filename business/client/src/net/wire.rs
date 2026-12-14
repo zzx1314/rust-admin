@@ -113,6 +113,13 @@ pub(crate) struct TaskProgressPayload {
     pub(crate) waypoint_index: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) message: Option<String>,
+    /// **失败的那个航点**（0 基路线下标），只有 `status = 异常` 的终态上报才带。
+    ///
+    /// 与 `waypoint_index`（最近**到过**的航点）分开：导航模式一段里有多个目标时，狗到过
+    /// P3、在去 P4 的路上失败，`waypoint_index` 仍是 P3，平台光靠它只能「重跑 P3」。
+    /// 平台用这个字段套用失败点自己的 `onFail`（跳过继续 / 重试 / 终止）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) failed_index: Option<i64>,
     /// 智航 5009 的阶段串，便于前端展示执行细节
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) stage: Option<String>,

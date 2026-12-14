@@ -893,6 +893,23 @@ failed`（2026-11-29 现场「删 `test` 园区报数据库操作失败」就是
 只写一行说明。重试预算在同一个点上累加、换点归零，人工下发 / 拖回待执行 / 已完成清零；用完只留
 「重试已用完」不再重派。回归 `cargo test --test task_waypoint_strategy`、`cargo test --lib waypoint`。
 
+⚠️ **「失败的是哪个点」必须由客户端 `failedIndex` 明确上报，不能拿 `waypointIndex` 顶**
+（2026-12-09 `TK-1209-36` 现场）：`waypointIndex` 的语义是「最近**到过**的航点」，而导航模式
+一段里可以有多个目标（`plan_segments` 在「到点有作业」的点切开，中间的点只是路过）。狗到过
+P3（下标 2）、在去 P4（下标 3，段尾作业点）的路上失败时：终态异常是客户端 runner 一次性报的
+（`report_abnormal` 的 `stage` / `waypointIndex` 都是 `None`），平台拿 `stored_last = P3` 一算
+断点就是 P3，于是套用了 **P3** 的 `onFail`（默认终止），现场配在 P4 上的「跳过继续」一次都没
+生效，任务停在异常、后面的点全不跑（现场看到的是「P3 已经过了，卡在 P4，却跳过不了 P4」）。
+现在客户端终态上报带 `failedIndex`（0 基，失败的那个点；`RouteRunner::failed_index`），平台
+`handle_task_progress` 优先用它算 `resume_index`（越界不采信、退回老口径），再走
+`maybe_auto_retry_waypoint` 套**失败点自己**的策略。设置点：导航段失败取段尾作业点（
+`run_navigation`）/「航点进不去」的精确 `target`（`create_navigation_task` 的 stall）、巡检取
+`stalled_target` 或终点。⛔ 不要把 `failedIndex` 当成「到过了」写进 `last_waypoint_index`；
+也不要反过来把 `waypointIndex` 改成失败点——那会让 AI 窗口 / 断点 / 5s 摘要全部错位。
+回归 `task_waypoint_strategy::failure_on_a_later_goal_of_a_segment_skips_that_goal` /
+`out_of_range_failed_index_falls_back_to_the_old_rule`、
+`client zhpro::route::tests::a_blocked_waypoint_fails_fast_with_the_point_name`。
+
 ⚠️ **「跳过」跳掉的是作业，页面必须说出来**（迁移 045 `tasks.skipped_waypoints`，2026-12-04）：
 狗从下一个点接着跑，跑完平台照样写「已完成」——卡片 / 列表 / 看板全是绿的，而那个航点的
 AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能点进「执行记录」一行行翻才发现，

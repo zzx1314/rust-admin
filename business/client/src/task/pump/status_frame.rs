@@ -354,6 +354,7 @@ pub(crate) async fn handle_status_frame(
         point_index: arrived,
         waypoint_index: arrived,
         message: Some(message),
+        failed_index: None,
         // 段终态在平台看来仍是「停在段尾航点」：`navigation.goal_arrived` 是
         // `is_point_stage`，平台据此保留 AI 窗口，等下一段起步（`navigation.navigating`）
         // 再收口；报 `navigation.succeeded` 会让它当场把窗口关掉（数量结论还没出）。

@@ -159,6 +159,8 @@ pub(super) async fn run(
                 0,
                 None,
                 Some("localization"),
+                // 定位未就绪不是某个航点的作业失败，没有失败点
+                None,
             )
             .await;
             clear_active_task(deps.active, deps.state).await;

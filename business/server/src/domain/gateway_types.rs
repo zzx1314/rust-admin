@@ -144,6 +144,16 @@ pub struct TaskProgressPayload {
     #[serde(default)]
     pub waypoint_index: Option<i64>,
     pub message: Option<String>,
+    /// **失败的那个航点**（0 基路线下标），只有 `status = 异常` 时有意义。
+    ///
+    /// 与 [`Self::waypoint_index`]（最近**到过**的航点）分开：导航模式一段里有多个目标时，
+    /// 狗到过 P3、在去 P4 的路上失败，`waypointIndex` 仍然是 P3，光靠它 + `stage` 只能
+    /// 算出「重跑 P3」。客户端终态上报（`report_abnormal`）会明确带上失败点，平台据此
+    /// 套用**那个点**的 `onFail`（`跳过继续` / `重试 N 次`）。
+    ///
+    /// 老客户端不发这个字段，平台退回「`waypointIndex` + `stage`」的老口径（行为不变）。
+    #[serde(default)]
+    pub failed_index: Option<i64>,
     /// 智航 Pro 本体侧任务标识（客户端从 5009 快照中取得）
     #[serde(default)]
     pub robot_task_id: Option<String>,

@@ -282,8 +282,46 @@ async fn insert_route(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
     .last_insert_rowid()
 }
 
-async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
-    let device_pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+/// 六个航点，只有 P4（下标 3，段尾作业点）是「跳过继续」：
+/// 用来复现「导航模式一段多个目标、在去 P4 的路上失败」时一定要跳掉 **P4**，
+/// 而不是拿上一个到过的点（P3）的策略。
+async fn insert_route_p4_skip(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
+    let point = |name: &str, x: f64, y: f64, on_fail: &str| {
+        json!({"name": name, "x": x, "y": y, "dwell": 0, "heading": 0, "onFail": on_fail,
+               "actions": []})
+    };
+    let data = json!({
+        "schemaVersion": 3,
+        "coordFrame": "map",
+        "loop": "往返",
+        "points": [
+            point("P1", -10.0, -10.0, "终止任务"),
+            point("P2", -5.0, -5.0, "终止任务"),
+            point("P3", 0.0, 0.0, "终止任务"),
+            point("P4", 5.0, 5.0, "跳过继续"),
+            point("P5", 8.0, 8.0, "终止任务"),
+            point("P6", 12.0, 12.0, "终止任务"),
+        ],
+        "legs": [{"mode": "沿道路", "speed": 1.2, "avoid": "标准", "actions": []}],
+        "returnLeg": null
+    });
+    sqlx::query(
+        "INSERT INTO routes (route_code, route_name, park_id, status, version, loop_mode,
+            default_speed, route_data, point_count, distance_m, duration_s, battery_pct,
+            map_version_id, created_at, updated_at, created_by)
+         VALUES (?1, 'P4 跳过路线', 1, '已发布', 'v1.0', '往返', 1.2, ?2, 6, 18.0,
+            18, 0, ?3, '2026-11-01 00:00:00', '2026-11-01 00:00:00', 1)",
+    )
+    .bind(ROUTE_CODE)
+    .bind(data.to_string())
+    .bind(map_id)
+    .execute(pool)
+    .await
+    .unwrap()
+    .last_insert_rowid()
+}
+
+async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {    let device_pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
         .bind(DEVICE_CODE)
         .fetch_one(pool)
         .await
@@ -950,4 +988,122 @@ async fn skipped_waypoints_stay_visible_after_completion_and_reset_next_round() 
         0,
         "新一轮不该带着上一轮的跳过计数"
     );
+}
+
+/// 导航模式一段多个目标：到过 P3、在去 P4 的路上失败 → 必须跳掉 **P4**。
+///
+/// 现场 2026-12-09 `TK-1209-36`：客户端一次性报的终态异常**不带 `stage` / `waypointIndex`**
+/// （`report_abnormal` 里那两个字段就是 `None`），而 5009 驱动的「最近到过的航点」还是 P3
+/// （下标 2）——平台光靠它只能算出「重跑 P3」，于是套用了 P3 的 `onFail`（默认终止），
+/// 现场配在 P4 上的「跳过继续」一次都没生效，任务停在异常、后面的点全不跑。
+///
+/// 修法：客户端终态上报带 `failedIndex`（失败的是哪个点，0 基），平台优先用它算断点。
+#[tokio::test]
+async fn failure_on_a_later_goal_of_a_segment_skips_that_goal() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route_p4_skip(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // ① 到过 P3（下标 2）：5009 驱动的「已到达航点」，平台据此把 last_waypoint_index 记成 2
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+            "pointIndex": 3, "waypointIndex": 2, "stage": "navigation.goal_arrived",
+            "message": "已到达航点",
+        }),
+    )
+    .await;
+
+    // ② 客户端终态异常（与 `report_abnormal` 一致：没有 stage / waypointIndex），
+    //    但明确带 `failedIndex = 3`（P4）——段里第 3 点起 2 个目标，卡在第 4 个点
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 100,
+            "failedIndex": 3,
+            "message": "航点 P4「新航点 39」执行失败: 导航任务失败: 导航失败: \
+                        [step AwaitArrival] navigation aborted: robot reported Failed\
+                        （map=2026_11_27_09_54_17 目标 2 个，第 3 点起）\
+                        （导航模式 5000 kind=2，第 3/6 点起 2 个目标）（0）",
+        }),
+    )
+    .await;
+
+    let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("P4 配了「跳过继续」，失败后应自动从 P5（下标 4）重派");
+    assert_eq!(
+        frame["payload"]["startIndex"],
+        json!(4),
+        "跳过的是 P4（下标 3），从 P5 继续：{frame}"
+    );
+    let (status, resume, round_start, _, retry_count, skipped, skipped_idx) =
+        task_row(&state).await;
+    assert_eq!(status, "执行中");
+    assert_eq!(resume, Some(4), "断点落在 P5（0 基下标 4）");
+    assert_eq!(round_start, 4, "本轮起点跟着前进，否则跳过会原地打转");
+    assert_eq!(retry_count, 0);
+    assert_eq!(skipped, 1, "跳过的作业要记账");
+    assert_eq!(
+        skipped_idx.as_deref(),
+        Some("3"),
+        "记住跳掉的是 P4（0 基下标 3），不是 last_waypoint_index 的 P3"
+    );
+    let note = latest_event_title(&state, id, "%已跳过%").await;
+    assert!(
+        note.as_deref()
+            .is_some_and(|text| text.contains("第 4 个航点") && text.contains("P5")),
+        "时间线要写清跳过的是 P4、从 P5 继续：{note:?}"
+    );
+}
+
+/// 越界的 `failedIndex` 不采信：退回「waypointIndex + stage」的老口径。
+#[tokio::test]
+async fn out_of_range_failed_index_falls_back_to_the_old_rule() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 到过 P3，但上报的失败点远超航点数（路线被改短 / 客户端算错）：不能拿来跳点
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+            "pointIndex": 3, "waypointIndex": 2, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 50,
+            "failedIndex": 99,
+            "waypointIndex": 2, "stage": "patrol.point_completed",
+            "message": "巡检任务失败: 到点拍照失败（path=/x map=/y）",
+        }),
+    )
+    .await;
+    // P3（下标 2）是「重试 2 次」：退回老口径 → 从 P3 重跑（startIndex=2）
+    let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+        .await
+        .expect("越界的失败点不采信，按老口径重派");
+    assert_eq!(frame["payload"]["startIndex"], json!(2), "{frame}");
 }

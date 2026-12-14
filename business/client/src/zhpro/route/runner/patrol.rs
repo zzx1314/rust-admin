@@ -504,6 +504,8 @@ impl RouteRunner {
                         "巡检任务 {task_id} 判定航点 P{} 到不了: {reason}",
                         target + 1
                     );
+                    // 精确记下「进不去的是哪个点」：终态上报带给平台，套的是这个点的 `onFail`
+                    *self.failed_index.lock().await = Some(target as i64);
                     return Err(reason);
                 }
             }
@@ -524,6 +526,7 @@ impl RouteRunner {
                     final_point_stall_reason(total, absolute, stalled_for, &faults)
                 {
                     warn!("巡检任务 {task_id} 判定终点不可达: {reason}");
+                    *self.failed_index.lock().await = Some(total as i64 - 1);
                     return Err(reason);
                 }
             }
@@ -583,6 +586,16 @@ impl RouteRunner {
                 };
                 if result.is_ok() {
                     *self.nav_task_id.lock().await = None;
+                } else if let Some(index) = absolute {
+                    // 失败的是哪个点：行进中断 = 目标点（最近到过的 +1），到点作业中断 = 当前点。
+                    // `waypointIndex` 只表示「最近到过」，单靠它套 `onFail` 会退到上一个点
+                    // （与导航模式同一个问题，见 `RouteRunner::failed_index`）。
+                    let failed = if is_travel_stage(&task.stage) {
+                        index + 1
+                    } else {
+                        index
+                    };
+                    *self.failed_index.lock().await = Some(failed.clamp(0, total as i64 - 1));
                 }
                 return result;
             }

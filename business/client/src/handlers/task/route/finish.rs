@@ -83,17 +83,28 @@ pub(super) fn spawn(deps: &Deps<'_>, runner: Arc<RouteRunner>, code: String, tot
             Ok(o) => ("异常", format!("{}（{}）", o.message, o.skipped)),
             Err(e) => ("异常", format!("执行失败: {e}")),
         };
+        // 本轮**失败的那个航点**（0 基路线下标）：导航模式一段多个目标时，
+        // `waypointIndex` 只是「最近到过」的点，平台光靠它会套错 `onFail`
+        // （2026-12-09 `TK-1209-36`：到过 P3、卡在 P4，本该跳过 P4）。
+        let failed_index = if status == "异常" {
+            runner.failed_index().await
+        } else {
+            None
+        };
         // 定位类失败：只发一条带 `failureKind` 的异常上报，平台据此按计划级
         // 「定位重试」预算自动从断点重派（见服务端
         // `gateway::tasks::is_localization_failure`）。老平台忽略这个字段。
-        if status == "异常" && crate::zhpro::route::is_localization_failure(&message) {
+        if status == "异常" {
+            let failure_kind =
+                crate::zhpro::route::is_localization_failure(&message).then_some("localization");
             report_abnormal(
                 &out,
                 &code,
                 message,
                 100,
                 Some(total_points),
-                Some("localization"),
+                failure_kind,
+                failed_index,
             )
             .await;
         } else {

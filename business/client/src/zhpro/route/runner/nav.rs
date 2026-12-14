@@ -274,6 +274,16 @@ impl RouteRunner {
                     // 航点名不跟着增删点重编号，只写名字时现场会把「第 2 个点」读成别的点
                     // （2026-12-04 `TK-1203-29`：三个点叫新航点 2 / 新航点 3 / 新航点 3）。
                     let failed_no = range.end + offset;
+                    // 失败点（0 基）：交给终态上报（`failedIndex`），平台据此套**这个点**的
+                    // `onFail`。导航模式一段多个目标时，`waypointIndex` 只是「最近到过」
+                    // 的那一点（2026-12-09 `TK-1209-36`：到过 P3、卡在 P4）。
+                    // 「航点进不去」那条错误已经精确记过 target（见 `create_navigation_task`），
+                    // 这里只补一个兜底（段尾作业点）。
+                    let mut slot = self.failed_index.lock().await;
+                    if slot.is_none() {
+                        *slot = Some(failed_no as i64 - 1);
+                    }
+                    drop(slot);
                     return Ok(self
                         .outcome(
                             false,
@@ -1110,6 +1120,8 @@ impl RouteRunner {
                         absolute_start + 1,
                         target + 1
                     );
+                    // 精确记下「进不去的是哪个点」：段里可能有多个目标，拿段尾兜底会错
+                    *self.failed_index.lock().await = Some(target as i64);
                     return Err(reason);
                 }
             }

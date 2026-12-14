@@ -49,6 +49,13 @@ pub struct RouteRunner {
     total: Mutex<usize>,
     completed: Mutex<usize>,
     skipped: Mutex<usize>,
+    /// 本轮**失败的那个航点**（0 基路线下标，`None` = 不是航点作业失败）。
+    ///
+    /// 与 5009 上报的 `waypointIndex`（「最近到过」）分开：导航模式一段里有多个目标时，
+    /// 狗到过 P3、在去 P4 的路上失败——终态上报带上 P4，平台才会套 P4 自己的 `onFail`
+    /// （`跳过继续` / `重试 N 次`），否则会用 P3 的策略（即默认「终止」）把任务停在异常。
+    /// 2026-12-09 `TK-1209-36` 现场（第 3 点起 2 个目标，P4 是段尾作业点）。
+    failed_index: Mutex<Option<i64>>,
     /// 巡检路径名前缀（本体 `nav_paths/<前缀>-<task_code>`）
     patrol_path_prefix: Mutex<String>,
     /// 任务下发形态：巡检 `kind=4`（默认）/ 导航 `kind=2`（配置见 [`DispatchMode`]）
@@ -118,6 +125,7 @@ impl RouteRunner {
             total: Mutex::new(0),
             completed: Mutex::new(0),
             skipped: Mutex::new(0),
+            failed_index: Mutex::new(None),
             patrol_path_prefix: Mutex::new("平台".to_string()),
             mode: Mutex::new(DispatchMode::default()),
             active: Mutex::new(None),
@@ -495,9 +503,18 @@ impl RouteRunner {
         // 不管从哪条分支返回（未准备 / 低电 / 超时 / 取消 / 终态失败）都必须复位，
         // 否则「设备正在执行任务」会一直挂在那里，直到客户端重启。
         self.mark_running(true);
+        // 本轮从零开始：失败点不能沿用上一轮的（同名任务「从断点继续 / 重新下发」很常见）
+        *self.failed_index.lock().await = None;
         let outcome = self.run_prepared().await;
         self.mark_running(false);
         outcome
+    }
+
+    /// 本轮失败的那个航点（0 基路线下标）：终态上报把它带给平台（`failedIndex`）。
+    ///
+    /// `None` = 不是航点作业失败（取消 / 低电 / 断链 / 部署阶段），平台走老口径。
+    pub(crate) async fn failed_index(&self) -> Option<i64> {
+        *self.failed_index.lock().await
     }
 
     pub(crate) async fn run_prepared(&self) -> Result<ExecutionOutcome, String> {

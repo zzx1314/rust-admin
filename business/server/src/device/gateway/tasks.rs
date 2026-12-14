@@ -376,13 +376,25 @@ pub(crate) async fn handle_task_progress(
         .filter(|index| *index >= 0)
         .filter(|index| accept_waypoint_index(stored_last, *index, payload.stage.as_deref()));
     let resume_index = if status == crate::core::status::ABNORMAL {
-        // 客户端一次性报的「异常」往往不带 stage / waypointIndex，用库里最后一次到点兜底
-        let last = waypoint_index.or(stored_last);
-        resume_point_index(
-            last,
-            payload.stage.as_deref(),
-            route_point_count(db, &payload.task_code).await,
-        )
+        let total = route_point_count(db, &payload.task_code).await;
+        // 客户端明确报了「失败的是哪个点」（`failedIndex`，0 基）时直接用它。
+        //
+        // runner 的终态上报不带 `stage` / `waypointIndex`（后者是「最近**到过**的航点」
+        // 语义），平台光靠它只能算出「重跑最后一个到过的点」。导航模式一段里有多个目标
+        // 时，狗到过 P3、在去 P4 的路上失败，`stored_last` 还是 P3 —— 套用 P3 的 `onFail`
+        // 等于「P4 没配策略」，现场配了「跳过继续」却停在异常（2026-12-09 `TK-1209-36`：
+        // P4 是段尾作业点，P3 只是路过）。
+        //
+        // 越界（路线被改短 / 客户端算错）不采信，退回老口径。
+        let explicit = payload.failed_index.filter(|index| *index >= 0);
+        match explicit {
+            Some(failed) if total.is_none_or(|total| (failed as usize) < total) => Some(failed),
+            _ => {
+                // 客户端一次性报的「异常」往往不带 stage / waypointIndex，用库里最后一次到点兜底
+                let last = waypoint_index.or(stored_last);
+                resume_point_index(last, payload.stage.as_deref(), total)
+            }
+        }
     } else {
         None
     };

@@ -430,6 +430,7 @@ pub(crate) async fn run_client(
                                     "任务下发中：地图 / 定位准备（已 {}s）",
                                     elapsed.as_secs()
                                 )),
+                                failed_index: None,
                                 stage: task.stage.clone(),
                                 robot_task_id: None,
                                 total_points: None,
@@ -462,6 +463,7 @@ pub(crate) async fn run_client(
                     point_index: None,
                     waypoint_index: task.point_index,
                     message: None,
+                    failed_index: None,
                     stage: task.stage.clone(),
                     robot_task_id: runner_nav_task.or_else(|| task.nav_task_id.clone()),
                     total_points: None,

@@ -1414,6 +1414,13 @@ async fn a_blocked_waypoint_fails_fast_with_the_point_name() {
         reason.contains("跳过继续"),
         "要告诉现场平台的异常策略会怎么处理: {reason}"
     );
+    // 失败点要带给平台（`failedIndex`）：导航模式一段多个目标时，
+    // `waypointIndex` 只是「最近到过」，平台套错 `onFail` 就会停在异常。
+    assert_eq!(
+        runner.failed_index().await,
+        Some(1),
+        "卡住的是 P2（0 基下标 1），终态上报要带这个点"
+    );
 }
 
 /// 上一个航点停留 / 作业一动不动，**不能**算进「要求它为这个点动」的时钟。

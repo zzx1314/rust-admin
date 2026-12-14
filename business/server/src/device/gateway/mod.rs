@@ -644,6 +644,7 @@ async fn on_task_progress(ctx: &ConnectionCtx<'_>, device: &str, payload: Value)
             point_index: None,
             waypoint_index: None,
             message: None,
+            failed_index: None,
             robot_task_id: None,
             stage: None,
             total_points: None,
