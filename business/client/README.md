@@ -949,6 +949,10 @@ P9→P10 直线 **80.8 m**，两段预算都是 180 s（按 0.4 m/s 估 80.8 m �
 1. **每段 5000 前对齐控制权**（`ensure_segment_control`）：段与段之间本体会把控制权交回
    APP（`ctrl_source` 3 → 1），这时本地「持有 RoamerX」的缓存会让 `ensure_control` 直接
    返回、不发 `1204`；现在只要 `ctrl_source` 不是 3 就作废本地标记并重发 `1204`。
+   **返程段（`navigate_back_to_start`）也算一段**：2026-12-14 `TK-1208-34` 返程段漏了这
+   一步，P3 到点后控制权交回 APP，「返回起步点」5000 被受理但底盘 60 s 没动，才被看门狗
+   用 `1204 + 1302 cmd=62 + 5004/5006` 踢起来；那对暂停/恢复让平台进度里冒出一条
+   「任务已暂停」（100%），现场以为是谁点了暂停。
 2. **`MotionWatch` 判「到底有没有在走」**：`progress` 涨够 3 点 / 1315 里程涨够 0.5 m /
    到点下标 ≥ 1 三个信号任一成立才算真的起步（不看阶段串）。grace（`START_STALL_GRACE`，
    默认 60 s）内一点没动 → 对齐控制权 + 补一次 `5004` → `5006`；还不动到
@@ -960,7 +964,8 @@ P9→P10 直线 **80.8 m**，两段预算都是 180 s（按 0.4 m/s 估 80.8 m �
 回归：`zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` /
 `navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
 `navigation_segment_owned_by_the_body_is_never_nudged` /
-`motion_watch_needs_real_movement_not_the_stage_string`
+`motion_watch_needs_real_movement_not_the_stage_string` /
+`navigation_return_trip_aligns_control_before_the_5000`
 （假本体 `MockOptions::stall_navigation` / `ctrl_source` 复刻这个症状；健康任务跑起来时
 假本体的 1315 里程也跟着涨，否则看门狗会把它判成「没动」）。
 

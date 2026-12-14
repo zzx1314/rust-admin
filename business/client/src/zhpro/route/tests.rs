@@ -1776,6 +1776,54 @@ async fn navigation_mode_returns_to_start_as_a_separate_segment() {
     );
 }
 
+/// 返程段也是 `5000 kind=2` 导航段：发之前必须和正段一样先对齐控制权。
+///
+/// 2026-12-14 `TK-1208-34` 现场：P3 到点后本体把控制权交回 APP（`ctrl_source` 3 → 1、
+/// `mode=remote`），客户端直接发「返回起步点」5000 —— 本体受理了但 nav2 的 `cmd_vel`
+/// 全被丢掉，狗原地停了 60s，直到起步看门狗补 `1204 + 1302 cmd=62 + 5004/5006` 才走；
+/// 那对暂停/恢复让平台进度里冒出一条「任务已暂停」（100%）。返程段漏了
+/// `ensure_segment_control`，回归这里（正段一直有，见 `run_navigation` 的段循环）。
+#[tokio::test]
+async fn navigation_return_trip_aligns_control_before_the_5000() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    // 段与段之间本体会把控制权交回 APP（现场 10:12:34 的 3 → 1、mode=remote）：
+    // 1204 拿回 owner 也不会把 1315 的 ctrl_source 拉回 3，所以必须再补 1302 cmd=62。
+    runner.set_state(robot_state_with(1, 0.0).await).await;
+
+    let mut p = plan("往返");
+    p.end_task = "返回起点".to_string();
+    runner.prepare(p).await;
+    let out = runner.run().await.expect("导航模式应该能跑完");
+    assert!(out.success, "导航模式应该成功: {}", out.message);
+
+    let log = events.lock().await.clone();
+    let creates: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter_map(|(index, event)| (event == "5000:2").then_some(index))
+        .collect();
+    assert_eq!(creates.len(), 2, "正段一段 + 返程一段：{log:?}");
+    let (first, ret) = (creates[0], creates[1]);
+    for frame in ["1204", "1302:62"] {
+        let at = (first + 1..ret)
+            .rev()
+            .find(|index| log[*index] == frame)
+            .unwrap_or_else(|| {
+                panic!("返程 5000 之前必须补 {frame}（控制权不在本体任务里）：{log:?}")
+            });
+        assert!(
+            at < ret,
+            "顺序：{frame} 要在返程 5000 之前，否则底盘不会开动：{log:?}"
+        );
+    }
+}
+
 /// 导航模式「返回起点」的目标是**本体起步时站的那个点**（与巡检 `capture_origin_pose`
 /// 同一口径），不是路线 P1：现场狗经常停在 P1 之外的停车位 / 建图原点 / 断点继续的位置。
 #[tokio::test]

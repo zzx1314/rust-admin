@@ -1096,7 +1096,11 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 旧的起步看门狗（只认 `pending` / `navigation.localizing`）永远不会触发 —— 现场那次狗在 P9
 上一厘米没动（本体停在 `remote`、`ctrl_source=1` APP 占着控制权，nav2 的 `cmd_vel` 全被
 丢掉），客户端只能等满 180 s 报一句「导航任务超时」。现在每段 `5000` 前先对齐控制权
-（`ensure_segment_control`：`ctrl_source` ≠ 3 就作废本地标记 + 重发 `1204`），并用
+（`ensure_segment_control`：`ctrl_source` ≠ 3 就作废本地标记 + 重发 `1204`；**返程段
+（`navigate_back_to_start`）也算一段**——2026-12-14 `TK-1208-34` 返程段漏了这一发，
+P3 到点后控制权交回 APP（3 → 1 / `mode=remote`），「返回起步点」5000 被受理但底盘
+60 s 没动，才被看门狗用 `1204 + 1302 cmd=62 + 5004/5006` 踢起来；那对暂停/恢复让平台
+进度里冒出一条「任务已暂停（100%）」，现场以为是谁点了暂停），并用
 `MotionWatch`（`progress` +3 点 / 1315 里程 +0.5 m / 到点下标 ≥ 1）判「到底有没有在走」：
 60 s 没动就补一次 `5004` → `5006`，150 s 还不动就给出带 `progress` / `ctrl_source` / 模式的
 结论。只在 `ctrl_source` **已知且 ≠ 3** 时才判（3 = 本体内部任务；那种固件的 `progress`
@@ -1105,7 +1109,8 @@ P9→P10 直线 80.8 m 也只给 180 s；上一腿 P8→P9 的 114 m 实际跑�
 `navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
 `navigation_segment_owned_by_the_body_is_never_nudged` /
 `navigation_budget_counts_the_leg_into_the_segment` /
-`motion_watch_needs_real_movement_not_the_stage_string`。
+`motion_watch_needs_real_movement_not_the_stage_string` /
+`navigation_return_trip_aligns_control_before_the_5000`。
 **强制恢复阶梯（现场口径 2026-12-03，`[body] force_control` / `auto_restart` 默认都开）**：
 「起步不动 + 平台没有完整控制权（`ctrl_source != 3`）」时不许只报结论，要按强度逐级上手段：
 ① 60s 没动 → `1204` + **`1302 cmd=62`（切导航模式）** + `5004`→`5006`（`force_take_control`；

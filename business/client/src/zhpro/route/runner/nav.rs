@@ -394,6 +394,15 @@ impl RouteRunner {
         let last_index = (total.saturating_sub(1)) as i64;
         self.mark_active_nav(plan, last_index, total as i64, true, true)
             .await;
+        // 返程段也是 `5000 kind=2` 导航段，发之前必须和正段一样先对齐控制权。
+        // 2026-12-14 `TK-1208-34` 现场：P3 到点后本体把控制权交回 APP
+        // （`ctrl_source` 3 → 1、`mode=remote`），这里直接发「返回起步点」5000 ——
+        // 本体受理了但 nav2 的 `cmd_vel` 全被丢掉，狗原地停了 60s，才被起步看门狗用
+        // `1204 + 1302 cmd=62 + 5004/5006` 踢起来；平台进度里因此冒出一条
+        // 「任务已暂停」（100%），现场看着像任务被谁暂停了。正段走
+        // [`RouteRunner::ensure_segment_control`]（见 `run_navigation` 的段循环），
+        // 返程段以前漏了这一发。
+        self.ensure_segment_control().await;
         match self
             .run_navigation_segment(
                 plan,
