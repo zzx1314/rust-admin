@@ -888,6 +888,7 @@ mod tests {
             robot_task_id: None,
             robot_stage: None,
             robot_updated_at: None,
+            route_snapshot: None,
             schedule_days: None,
             last_dispatched_on: None,
             publish_status: PUBLISHED.to_string(),

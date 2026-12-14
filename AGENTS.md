@@ -452,6 +452,18 @@ WS `path`（还有 `body_pose`：`1401` 执行期位姿 1Hz，心跳 10s 太粗�
 （`TaskLiveMap` 的 `showPlanLegs` / `planLegs` / `planEndsAtLastPoint`，
 `TaskLiveMonitor` 的 `showPlanLegs` 复选框；判定口径与原因见
 `business/docs/body-planned-path.md` §3.6）
+⚠️ **地图上的航点坐标来自「下发时冻结」的那份（迁移 048 `tasks.route_snapshot`）**：
+真正发 `task_dispatch` 前（REST 下发与心跳补发两处）把 `{routeId, routeCode, routeName,
+mapVersionId, routeData, frozenAt}` 写进任务（`dispatch::freeze_route_snapshot`，写失败只记日志、
+绝不影响下发）。`GET /tasks/{id}` 返回它，**列表不带**（`/tasks` 不分页，几十 KB 的
+`routeData` × N 条会把接口撑成几 MB；前端打开监控 / 详情时 `loadRouteSnapshot` 单独取一次，
+取不到就退回当前路线）。原因是路线发布后还能继续拖点 / 换朝向 / 重排，而规划线、狗点位、
+`skipped_waypoint_indexes` 都是按下发时的坐标算的 —— 2026-12-14 现场路线 39 在 11:29:45
+被改过（旧 P1 `17.43,-78.40` → 新 `11.582,-76.85`，差 6.3 m），回看 11:15 那轮就成了
+「规划线停在半路、狗不在航点图标上」，而本体到的正是它收到的坐标。前端 `routeOf(task,
+snapshot)` / `mapOf(task, snapshot)` 优先用快照（闭环判定 `detailLoopMode` 也从快照的
+`routeData.loop` 读，不用路线行上的冗余 `loopMode`）。回归：
+`cargo test --test task_route_snapshot`（下发后有快照 / 改路线后仍返回旧坐标 / 未下发为空）。
 ⑥ **形状没变也要保活重发**（2026-12-04 现场「1405 轨迹有时候会丢」）：协议里 `1405` /
 `1407` 是**「规划更新时」推送**（不是 1Hz 流），全局规划在长直道 / 到点停留 / 暂停期间
 可能整段都不重算，而平台侧 `STALE_MS`=60s 没更新就不返回——线上的线会在任务跑到一半

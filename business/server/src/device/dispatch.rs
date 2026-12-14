@@ -213,6 +213,53 @@ pub async fn build_dispatch_payload(
     })
 }
 
+/// 把这次**真正下发**的路线冻结进任务（`tasks.route_snapshot`，迁移 048）。
+///
+/// 必须在 [`build_dispatch_payload`] 之后、发帧之前调：它内部已经按 `auto` 朝向 / 地图
+/// 校验重算过一遍，快照要跟客户端收到的**同一份坐标**一致。
+///
+/// 为什么要冻结：`routes.route_data` 是「现在这份路线」，发布后还能拖点 / 换朝向 /
+/// 重排；而任务地图上的规划线、狗的点位、`skipped_waypoint_indexes` 都是按下发时的坐标
+/// 算的。2026-12-14 现场（路线 39 在 11:29:45 改过，旧 P1 17.43,-78.40 → 现在
+/// 11.582,-76.85），回看 11:15 那轮就是一条停在「半路」的规划线 + 狗不在航点图标上。
+///
+/// 写失败只记日志：快照只影响回看，绝不能让一次下发失败。
+pub async fn freeze_route_snapshot(db: &SqlitePool, task: &Task, dispatch: &TaskDispatchPayload) {
+    let Some(route_data) = dispatch.route_data.as_ref() else {
+        // 临时路径 / 没绑路线：没有可冻结的坐标（任务地图也没航点可画）
+        return;
+    };
+    let snapshot = json!({
+        "routeId": task.route_id,
+        "routeCode": task.route_code,
+        "routeName": task.route_name,
+        "mapVersionId": dispatch.map.as_ref().map(|map| map.map_id.clone()),
+        "routeData": route_data,
+        "frozenAt": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+    });
+    let text = match serde_json::to_string(&snapshot) {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(
+                "task {} 路线快照序列化失败（不影响下发）：{error}",
+                task.task_code
+            );
+            return;
+        }
+    };
+    if let Err(error) = sqlx::query("UPDATE tasks SET route_snapshot = ?1 WHERE id = ?2")
+        .bind(text)
+        .bind(task.id)
+        .execute(db)
+        .await
+    {
+        tracing::warn!(
+            "task {} 路线快照写入失败（不影响下发，回看时会退回当前路线）：{error}",
+            task.task_code
+        );
+    }
+}
+
 /// 断点续跑起点：`tasks.resume_index` → 载荷 `startIndex`。
 ///
 /// 校验放在下发前，而不是在设置 `resume_index` 时：航点数会随路线编排变化，
@@ -730,6 +777,7 @@ mod tests {
             robot_task_id: None,
             robot_stage: None,
             robot_updated_at: None,
+            route_snapshot: None,
             created_at: String::new(),
             updated_at: String::new(),
             created_by: None,

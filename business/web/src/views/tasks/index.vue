@@ -18,6 +18,7 @@ import type {
   MapVersion,
   Park,
   Route,
+  RouteSnapshot,
   Task,
   TaskEvent,
   TaskPhoto,
@@ -137,6 +138,15 @@ const WEEKDAYS = [
 const isPeriodic = computed(() => taskForm.executeMode === "周期任务");
 const detailVisible = ref(false);
 const detailTask = ref<Task | null>(null);
+/**
+ * 打开监控 / 详情时单独取的**路线快照**（下发时冻结，迁移 048）。
+ *
+ * 为什么不放在任务列表里：`/tasks` 不分页，一条任务的 `routeData` 几 KB~几十 KB
+ * （含每个航点的动作参数），几十条就上 MB；快照只在**新下发**时才变，打开弹窗取一次
+ * 单条任务就够。取不到（老任务 / 网络抖动）时为 `null`，地图退回当前路线（老行为）。
+ */
+const detailSnapshot = ref<RouteSnapshot | null>(null);
+const monitorSnapshot = ref<RouteSnapshot | null>(null);
 /** 任务事件流：定位未就绪、下发失败等可读原因都在这里 */
 const detailEvents = ref<TaskEvent[]>([]);
 /**
@@ -646,6 +656,9 @@ watch(
 
 async function openDetail(task: Task) {
   detailTask.value = task;
+  detailSnapshot.value = null;
+  // 路线快照不在列表里（见 `loadRouteSnapshot`）：打开时取一次单条任务
+  void loadRouteSnapshot("detail", task.id);
   detailEvents.value = [];
   detailPhotos.value = [];
   stopRecordingPullPoll();
@@ -1065,10 +1078,17 @@ function editFromDetail() {
   openEdit(task);
 }
 
-const detailRoute = computed(() => {
-  const routeId = detailTask.value?.routeId;
-  if (!routeId) return null;
-  return routes.value.find(route => route.id === routeId) ?? null;
+const detailRoute = computed(() => routeOf(detailTask.value));
+
+/**
+ * 闭环与否以**下发时那份 `routeData`** 为准。
+ *
+ * `Route.loopMode` 是路线行上的冗余字段：路线被改过 / 被删后，用它会把历史任务的
+ * 「跑完去哪」算成当前路线（2026-12-14 现场就是改过路线后回看旧任务）。
+ */
+const detailLoopMode = computed(() => {
+  const route = detailRoute.value;
+  return route ? parseRouteData(route.routeData).loop : "";
 });
 
 /**
@@ -1095,9 +1115,68 @@ function deviceOf(task: Task | null): Device | null {
   return devices.value.find(device => device.id === task.deviceId) ?? null;
 }
 
-function routeOf(task: Task | null): Route | null {
-  if (!task?.routeId) return null;
-  return routes.value.find(route => route.id === task.routeId) ?? null;
+/**
+ * 取一条任务的路线快照（单条任务接口，`/tasks/{id}`）。
+ *
+ * 只在打开监控 / 详情时调：列表里没有这一列（见 `detailSnapshot` 的注释）。
+ * 快照冻结的是**下发时那份坐标**，所以打开弹窗期间不用轮询。
+ */
+async function loadRouteSnapshot(target: "detail" | "monitor", taskId: number) {
+  let snapshot: RouteSnapshot | null = null;
+  try {
+    const fresh = await taskApi.get(taskId, { silent: true });
+    snapshot = fresh.routeSnapshot ?? null;
+  } catch {
+    // 取不到不影响地图：退回当前路线，别为一条展示数据弹错
+  }
+  // 打开期间又切了别的任务：晚到的响应不能盖掉现在这条
+  if (target === "detail") {
+    if (detailTask.value?.id === taskId) detailSnapshot.value = snapshot;
+  } else if (monitorTaskId.value === taskId) {
+    monitorSnapshot.value = snapshot;
+  }
+}
+
+function routeOf(task: Task | null, snapshotOverride?: RouteSnapshot | null): Route | null {
+  if (!task) return null;
+  const current = task.routeId
+    ? (routes.value.find(route => route.id === task.routeId) ?? null)
+    : null;
+  const snapshot = snapshotOverride ?? task.routeSnapshot;
+  // 没有快照（老任务 / 临时路径）/ 快照里没坐标 → 照旧用当前那份路线
+  if (!snapshot?.routeData) return current;
+  const base: Route = current ?? {
+    id: snapshot.routeId ?? 0,
+    routeCode: snapshot.routeCode ?? "",
+    routeName: snapshot.routeName ?? task.taskName,
+    parkId: task.parkId ?? null,
+    parkName: null,
+    zoneId: null,
+    zoneName: null,
+    status: "",
+    version: "",
+    loopMode: "",
+    defaultSpeed: 1,
+    routeDescription: null,
+    routeData: null,
+    pointCount: 0,
+    distanceM: 0,
+    durationS: 0,
+    batteryPct: 0,
+    publishedAt: null,
+    mapVersionId: snapshot.mapVersionId ?? null,
+    mapStatus: null,
+    createdAt: "",
+    updatedAt: "",
+    usedTaskCount: 0
+  };
+  // ⚠️ 坐标以快照为准：路线发布后还能拖点 / 换朝向 / 重排，地图不能跟着变
+  // （2026-12-14 现场：路线 11:29 改过，回看 11:15 那轮就像「规划只到半路」）。
+  return {
+    ...base,
+    routeData: JSON.stringify(snapshot.routeData),
+    mapVersionId: snapshot.mapVersionId ?? base.mapVersionId
+  };
 }
 
 /**
@@ -1105,11 +1184,15 @@ function routeOf(task: Task | null): Route | null {
  *
  * 优先路线地图：下发到本体的航点坐标就是按这张图换算的，拿别的图会把点位画歪。
  */
-function mapOf(task: Task | null): MapVersion | null {
+function mapOf(
+  task: Task | null,
+  snapshot?: RouteSnapshot | null
+): MapVersion | null {
   if (!task) return null;
   const park = parks.value.find(item => item.id === task.parkId);
   const candidates = [
-    routeOf(task)?.mapVersionId,
+    snapshot?.mapVersionId ?? null,
+    routeOf(task, snapshot)?.mapVersionId,
     deviceOf(task)?.activeMapId,
     park?.mapVersionId
   ];
@@ -1129,6 +1212,8 @@ const monitorTask = computed(
 function openMonitor(task: Task) {
   monitorTaskId.value = task.id;
   monitorVisible.value = true;
+  monitorSnapshot.value = null;
+  void loadRouteSnapshot("monitor", task.id);
   void refreshPath();
 }
 
@@ -1157,7 +1242,7 @@ const detailSequence = computed(() => {
       actions: point.actions.map(action => action.type).join(" / ") || "无动作",
       leg: leg
         ? leg.actions.map(action => action.type).join(" / ") || "静默通行"
-        : route.loopMode === "闭环"
+        : data.loop === "闭环"
           ? "闭环返航"
           : "—"
     };
@@ -2060,7 +2145,7 @@ onBeforeUnmount(() => {
             :task="detailTask"
             :device="deviceOf(detailTask)"
             :route="detailRoute"
-            :map="mapOf(detailTask)"
+            :map="mapOf(detailTask, detailSnapshot)"
             :path="livePath"
             :refreshed-at="lastRefreshed"
           />
@@ -2078,7 +2163,7 @@ onBeforeUnmount(() => {
           <span>任务类型 / 模式</span><b>{{ detailTask.taskType }} / {{ detailTask.executeMode }}</b>
         </div>
         <div class="kv">
-          <span>跑完去哪</span><b>{{ endActionLabel(detailTask.endTask, detailRoute?.loopMode) }}</b>
+          <span>跑完去哪</span><b>{{ endActionLabel(detailTask.endTask, detailLoopMode) }}</b>
         </div>
         <div class="kv kv-wide">
           <span>自动开灯</span>
@@ -2599,8 +2684,8 @@ onBeforeUnmount(() => {
         <TaskLiveMonitor
           :task="monitorTask"
           :device="deviceOf(monitorTask)"
-          :route="routeOf(monitorTask)"
-          :map="mapOf(monitorTask)"
+          :route="routeOf(monitorTask, monitorSnapshot)"
+          :map="mapOf(monitorTask, monitorSnapshot)"
           :path="livePath"
           :refreshed-at="lastRefreshed"
         />

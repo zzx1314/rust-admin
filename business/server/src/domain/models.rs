@@ -309,6 +309,17 @@ pub struct Task {
     /// 智航 Pro 执行阶段（mapping.* / navigation.* / patrol.* / recharge.* …）
     pub robot_stage: Option<String>,
     pub robot_updated_at: Option<String>,
+    /// **下发时**的路线快照（迁移 048；老任务为 `None`）。
+    ///
+    /// 形状：`{routeId, routeCode, routeName, mapVersionId, routeData, frozenAt}`。
+    /// 任务地图 / 事件文案要画的是「这条任务收到的那份坐标」，不是 `routes` 里现在
+    /// 那份：路线可以在发布后继续拖点 / 换朝向 / 重排，而历史任务的规划线、狗点位、
+    /// 跳过航点下标都是按下发时的坐标算的。只用它展示，**不参与下发**
+    /// （下发读 `routes.route_data`，要带断点 / 结束动作等任务级字段）。
+    ///
+    /// 2026-12-14 现场：路线 39 在 11:29:45 被改过，回看 11:15 那轮就成了一条停在
+    /// 「半路」的规划线 + 狗不在航点图标上（旧 P1 17.43,-78.40 → 现在 11.582,-76.85）。
+    pub route_snapshot: Option<serde_json::Value>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<i64>,
@@ -458,6 +469,9 @@ impl From<TaskRow> for Task {
             robot_task_id: row.robot_task_id,
             robot_stage: row.robot_stage,
             robot_updated_at: row.robot_updated_at,
+            // 路线快照只在**单条任务**里带（`fetch_task` 单独查一次）：任务列表不分页，
+            // 几十 KB 的 `routeData` × N 条会把列表撑大（迁移 048）。
+            route_snapshot: None,
             created_at: row.created_at,
             updated_at: row.updated_at,
             created_by: row.created_by,

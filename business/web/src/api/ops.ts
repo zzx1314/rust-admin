@@ -207,7 +207,12 @@ export const taskApi = {
       undefined,
       options
     ),
-  get: (id: number) => get<Task>(`/tasks/${id}`),
+  /**
+   * 单条任务。比列表多一个 `routeSnapshot`（下发时冻结的路线坐标，迁移 048）：
+   * 列表不分页、带不动这条数据，监控 / 详情弹窗打开时单独取一次。
+   */
+  get: (id: number, options?: RequestOptions) =>
+    get<Task>(`/tasks/${id}`, undefined, options),
   events: (id: number, options?: RequestOptions) =>
     get<TaskEvent[]>(`/tasks/${id}/events`, undefined, options),
   create: (data: object) => post<Task>("/tasks", data),

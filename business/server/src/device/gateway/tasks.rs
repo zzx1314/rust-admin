@@ -1394,6 +1394,9 @@ pub(crate) async fn dispatch_pending_tasks(
         return Ok(());
     }
 
+    // 冻结这次真下发的坐标（与 `push_task_dispatch` 同一口径）：心跳补发也是一轮新执行，
+    // 路线在这期间被改过的话，任务地图得用这一轮收到的坐标。
+    crate::device::dispatch::freeze_route_snapshot(db, &task, &dispatch).await;
     if tx
         .send(PendingCommand {
             cmd_type: "task_dispatch".to_string(),

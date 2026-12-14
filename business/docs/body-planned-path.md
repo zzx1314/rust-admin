@@ -88,6 +88,14 @@
    判：终点就是路线最后一点 → 让位（同旧行为）；不是 → 剩下没被盖住的航段照常画成
    蓝色虚线（压暗一档 `planLegsFaded`，避免抢靛蓝线的戏）。返程段（终点是起步位姿，
    不一定是路线上任何一点）同理走「不是最后一点」这条路。
+7. **航点坐标用「下发时冻结」的那份**（迁移 048 `tasks.route_snapshot`）：`push_task_dispatch`
+   与心跳补发发帧前把 `{routeId, routeCode, routeName, mapVersionId, routeData, frozenAt}`
+   写进任务（`device::dispatch::freeze_route_snapshot`；写失败只记日志）。`GET /tasks/{id}`
+   返回、`/tasks` 列表**不带**（不分页，会把列表撑成几 MB），前端打开监控 / 详情时取一次。
+   不冻结的话，路线一改（拖点 / 换朝向 / 重排），历史任务的规划线 / 狗点位 / 跳过航点标号
+   就和当前路线图标整体错位 —— 2026-12-14 现场路线 39 在 11:29:45 改过（旧 P1
+   `17.43,-78.40` → 新 `11.582,-76.85`，差 6.3 m），回看 11:15 那轮看着像「只规划到半路」。
+   回归：`cargo test --test task_route_snapshot`。
 
 ## 4. 现场怎么确认固件到底推不推
 

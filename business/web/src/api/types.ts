@@ -315,6 +315,16 @@ export interface Task {
   /** 智航 Pro 执行阶段（mapping.* / navigation.* / patrol.* / recharge.* …） */
   robotStage: string | null;
   robotUpdatedAt: string | null;
+  /**
+   * **下发时**的路线快照（服务端在真正发 `task_dispatch` 前冻结，迁移 048）。
+   *
+   * 地图 / 事件文案要画的是「这条任务收到的那份坐标」，不是 `routes` 里现在那份：
+   * 路线可以在发布后继续拖点 / 换朝向 / 重排，而任务的规划线、狗点位、跳过航点下标
+   * 都是按下发时的坐标算的（2026-12-14 现场：路线 11:29 改过，回看 11:15 那轮就像
+   * 「规划只到半路 / 狗没走到航点」——其实旧 P1 与新 P1 差了 6.3 m）。
+   * `null` = 老任务 / 临时路径（没绑路线），前端退回当前路线。
+   */
+  routeSnapshot?: RouteSnapshot | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -592,6 +602,23 @@ export interface RoutePoint {
 export interface RouteLeg {
   speed: number;
   actions: RoutePointAction[];
+}
+
+/**
+ * 任务下发时冻结的路线快照（`tasks.route_snapshot`，迁移 048）——服务端在真正发
+ * `task_dispatch` 前写入，和客户端收到的 `routeData` 是同一份坐标。
+ *
+ * 任务地图 / 事件文案用它，**不用** `routes` 里现在那份：路线发布后还能继续编辑。
+ */
+export interface RouteSnapshot {
+  routeId?: number | null;
+  routeCode?: string | null;
+  routeName?: string | null;
+  /** 下发时绑定的业务地图 ID（`ROS-MAP-…@v1.1`）：地图米制坐标就是按它换算的 */
+  mapVersionId?: string | null;
+  /** 下发并重算过 `auto` 朝向的路线数据 */
+  routeData?: unknown;
+  frozenAt?: string;
 }
 
 export interface RouteData {

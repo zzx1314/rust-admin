@@ -655,6 +655,9 @@ pub(crate) async fn push_task_dispatch(
         return Err(AppError::BadRequest(reason));
     }
 
+    // 冻结「这次真正下发的坐标」：任务地图 / 事件文案回看时用它（迁移 048）。
+    // 要在置执行态之后写：同一个事务语义下「没真正下发」的快照没意义（下次会覆盖）。
+    crate::device::dispatch::freeze_route_snapshot(&state.db, task, &dispatch).await;
     if !gateway::dispatch_task_to_device(&state.device_connections, &device_code, &dispatch).await {
         // 没发出去：回滚成下发前的状态。带上「仍是执行中且进度为 0」的条件，
         // 客户端如果已经回报了异常/已完成，就不要覆盖真实结果。
@@ -1542,12 +1545,24 @@ impl super::parks::OwnerCheck for Task {
 
 pub(crate) async fn fetch_task(state: &AppState, id: i64) -> Result<Task, AppError> {
     let sql = format!("{TASK_SELECT} WHERE t.id = ?1");
-    sqlx::query_as::<_, crate::domain::models::TaskRow>(&sql)
+    let mut task = sqlx::query_as::<_, crate::domain::models::TaskRow>(&sql)
         .bind(id)
         .fetch_optional(&state.db)
         .await?
         .map(Task::from)
-        .ok_or_else(|| AppError::NotFound("任务不存在".to_string()))
+        .ok_or_else(|| AppError::NotFound("任务不存在".to_string()))?;
+    // 路线快照只在这里（单条任务）查：任务列表不分页，把几十 KB 的 `routeData`
+    // 塞进每一行会把列表接口撑成几 MB（前端监控 / 详情弹窗打开时会单独取一次详情）。
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT route_snapshot FROM tasks WHERE id = ?1")
+            .bind(id)
+            .fetch_optional(&state.db)
+            .await?;
+    task.route_snapshot = raw
+        .flatten()
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok());
+    Ok(task)
 }
 
 async fn record_event(
