@@ -18,8 +18,9 @@ import AppIcon from "./AppIcon.vue";
  *
  * 用「路线地图版本」的米制坐标系把三样东西画在同一张图上：
  * 1. ROS 栅格底图（有地图包时）；
- * 2. 路线航点 / 航段（已走过 = 绿色实线，待执行 = 蓝色虚线；本体上报了规划路径时
- *    直连航段默认不画 —— 那是计划的连线，不是狗实际走的路，见 `showPlanLegs`）；
+ * 2. 路线航点 / 航段（已走过 = 绿色实线，待执行 = 蓝色虚线；本体上报的规划路径**盖住
+ *    整条路线**时直连航段默认不画 —— 那是计划的连线，不是狗实际走的路，见
+ *    `showPlanLegs`；导航模式是**按段**规划，规划只到本段目标，剩下的航段照常画）；
  * 3. **本体自己规划的路径**（`1405` 局部 / `1407` 全局）：我们下发的航点只是计划，
  *    狗实际绕开墙 / 走廊障碍怎么走，只有它的规划器知道；全局常显（靛蓝细实线），
  *    局部只在「显示局部路径（调试）」打开时画（它每帧都在重算，常显是一团毛刺）；
@@ -184,14 +185,65 @@ const globalPlan = computed(() => polylineOf(props.path?.global));
 /** 局部规划路径（排障时打开） */
 const localPlan = computed(() => (props.showLocalPath ? polylineOf(props.path?.local) : ""));
 
+/** 规划终点离一个航点多近才算「就是去这个航点」（米）：航点点位本身有围栏 / 容差，放宽一些 */
+const PLAN_END_MATCH_M = 2;
+
+/**
+ * 本体的全局规划终点落在路线的哪个航点上（下标）；认不出来返回 `-1`。
+ *
+ * 为什么按航点距离而不是直接比较坐标：导航模式一段一个目标，`1407` 的末点就是
+ * **本段目标**（P1 / P2 / P3），拿它和「最后一点」比坐标永远差几米，判不准；
+ * 先找它最接近哪个航点，再看那个航点是不是最后一个。
+ */
+const planEndIndex = computed(() => {
+  const track = props.path?.global;
+  if (!track || track.frame !== "map" || track.points.length < 2) return -1;
+  const data = parseRouteData(props.route?.routeData);
+  if (data.coordFrame !== "map" || data.points.length < 2) return -1;
+  const [px, py] = track.points[track.points.length - 1];
+  let best = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  data.points.forEach((point, index) => {
+    const distance = Math.hypot(px - point.x, py - point.y);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  });
+  return bestDistance <= PLAN_END_MATCH_M ? best : -1;
+});
+
+/** 本体的全局规划是不是一直规划到路线最后一点（巡检 `kind=4` / 导航模式的最后一段） */
+const planEndsAtLastPoint = computed(() => {
+  const data = parseRouteData(props.route?.routeData);
+  return planEndIndex.value >= 0 && planEndIndex.value === data.points.length - 1;
+});
+
 /**
  * 计划直连航段（航点 → 航点直线）要不要画。
  *
- * 默认「有本体规划路径就不画」：全局规划才是它打算怎么走，两条线叠在地图上时
- * 运维分不清哪条是真的。勾上「计划直连」才两条都画；本体没上报规划路径时
+ * 默认「本体规划路径盖住了整条路线就不画」：全局规划才是它打算怎么走，两条线叠在
+ * 地图上时运维分不清哪条是真的。勾上「计划直连」才两条都画；本体没上报规划路径时
  * 必须画（那是唯一能说明任务去哪的线）。
+ *
+ * ⚠️ **导航模式是按段下发的**（`5000 kind=2`，一段一个目标），本体的 `1407`
+ * 也就只从当前位置规划到**本段目标**——一条 3 点路线在「前往 P1」时，靛蓝线止于
+ * P1。以前只要 `globalPlan` 存在就整组直连航段不画，地图上就成了一条停在半路的
+ * 线、P1 之后的航段全没了（2026-12-14 现场反馈「规划只到半路」）。现在只有规划**真
+ * 的到路线最后一点**时才让位：按「规划终点离哪个航点最近」判（米制，容差 2 m），
+ * 不是最后一点就照常把剩下的航段画成蓝色虚线。
  */
-const planLegs = computed(() => props.showPlanLegs || !globalPlan.value);
+const planLegs = computed(
+  () => props.showPlanLegs || !globalPlan.value || !planEndsAtLastPoint.value
+);
+
+/**
+ * 直连航段画的是「当前规划没覆盖到的部分」时压暗一档。
+ *
+ * 有靛蓝规划线时，它才是本体此刻的打算；后面那些蓝色虚线只是「这条路线还要去」。
+ * 两条都不压暗的话，图上分不清哪条是本体真在走的（就是当初「有规划就不画直连」的初衷）。
+ */
+const planLegsFaded = computed(() => Boolean(globalPlan.value) && !props.showPlanLegs);
 
 /** 本体规划路径给的坐标系不是地图：那一条画不了，得说清楚原因 */
 const foreignFrame = computed(() => {
@@ -587,13 +639,21 @@ const note = computed(() => {
             vector-effect="non-scaling-stroke"
             opacity=".8"
           >
-            <title>全局规划路径（本体绕障后打算走的路线）</title>
+            <title>
+              {{
+                planEndsAtLastPoint
+                  ? "全局规划路径（本体绕障后打算走的路线）"
+                  : "全局规划路径：导航模式按段规划，靛蓝线到本段目标为止；其余航段是蓝色虚线的计划直连"
+              }}
+            </title>
           </polyline>
         </g>
 
         <!-- 路线：已走过 = 绿色实线，待执行 = 蓝色虚线。
-             `planLegs` = 假时（本体已上报规划路径、且没勾「计划直连」）整组直连航段
-             连箭头一起不画，只留航点圆点 —— 规划路径才是狗实际怎么走。 -->
+             `planLegs` = 假时（本体规划已盖住整条路线、且没勾「计划直连」）整组直连航段
+             连箭头一起不画，只留航点圆点 —— 规划路径才是狗实际怎么走。
+             导航模式一段一规划（靛蓝线到本段目标为止）时，剩下没被盖住的航段照常画，
+             但压暗一档：此刻的打算是那条靛蓝线，蓝色虚线只是「后面还要去」。 -->
         <g v-if="points.length">
           <template v-if="planLegs">
             <template v-for="(point, index) in points" :key="`leg-${index}`">
@@ -606,7 +666,7 @@ const note = computed(() => {
                 :stroke="legDone(index) ? '#10b981' : '#0284c7'"
                 :stroke-width="legDone(index) ? 3.4 : 3"
                 :stroke-dasharray="legDone(index) ? '' : '9 7'"
-                :opacity="legDone(index) ? 0.95 : 0.85"
+                :opacity="planLegsFaded ? 0.45 : legDone(index) ? 0.95 : 0.85"
                 vector-effect="non-scaling-stroke"
               />
             </template>
@@ -622,7 +682,7 @@ const note = computed(() => {
               :stroke-width="mark.legArrowStroke"
               stroke-linecap="round"
               stroke-linejoin="round"
-              opacity=".8"
+              :opacity="planLegsFaded ? 0.4 : 0.8"
               :transform="`translate(${arrow.x},${arrow.y}) rotate(${arrow.angle}) scale(${markerScale * mark.legArrowScale})`"
             />
             <line
@@ -635,7 +695,7 @@ const note = computed(() => {
               stroke-width="2.4"
               stroke-dasharray="4 7"
               vector-effect="non-scaling-stroke"
-              opacity=".85"
+              :opacity="planLegsFaded ? 0.45 : 0.85"
             />
           </template>
 

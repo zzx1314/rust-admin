@@ -177,13 +177,13 @@ const pathNote = computed(() => {
       <span
         class="tlmon-chip"
         :class="{ warn: isLive && planPoints === 0 }"
-        :title="`本体自己规划的路径（全局 ${planPoints} 点 / 局部 ${localPoints} 点）`"
+        :title="`本体自己规划的路径（全局 ${planPoints} 点 / 局部 ${localPoints} 点）。导航模式按段下发 5000，全局路径只从当前位置规划到本段目标，比如「前往 P2」时就止于 P2。`"
       >
         <AppIcon name="route" />规划 {{ planPoints ? `${planPoints} 点` : "未上报" }}
       </span>
       <label
         class="tlmon-chip tlmon-toggle"
-        title="计划的航点直连（相邻航点之间的直线）：本体上报了规划路径时默认不画，勾上才两条一起看"
+        title="计划的航点直连（相邻航点之间的直线）：本体规划到最后一站时默认不画（两条线叠在一起分不清）；导航模式一段一规划，没覆盖到的航段仍会照常显示，勾上则两条一起看"
       >
         <input v-model="showPlanLegs" type="checkbox" />
         计划直连
