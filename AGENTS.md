@@ -223,8 +223,17 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 （背包四路 USB，`dog-ipcam` 红外不参与 AI），**最多 5 路、空 = 不指定**。链路
 `路线动作 aiCameras → ai_point.aiCameras（客户端上报）→ ai_start.cams →
 client AiStart.cams → /api/detect/start|config 的 cams`；板端 `detect.py` 本来就支持
-多路（`_norm_cams` + NPU 分时轮询，每路帧率 ≈ `DETECT_FPS / 路数`），也支持运行中热切换
-（`cams` 变了重启抓帧 + 重起 OSD），所以「同时开多路」不用改板端。编辑器写 `aiCameras`
+多路（`_norm_cams`；**每轮先取全部相机的当前帧再逐路推理**，同一轮的多路是同一时刻、
+帧龄 ≤ ~125ms，每路帧率仍 ≈ `DETECT_FPS / 路数`），也支持运行中热切换
+（`cams` 变了重启抓帧 + 重起 OSD）。⚠️ **不要退回「每 tick 只轮询一路」**：2026-12-14
+现场 `TK-1209-36` P9 / P10 右前 / 右后证据帧差 0.7~3s、告警时间线差 4s 就是它。
+**每个动作可以有自己的相机**：平台把解析后的 `cams` 同时写进 `ai_start.models[*].cams`
+（顶层 `cams` 仍是主动作，老客户端只认它），客户端拼 `/api/detect/*` 时按模型带上；
+板端 `_detect_all(path, cam)` 只跑包含这一路的模型（空 = 不限），所以「右前一个模型 /
+右后一个模型」真的各看各的，不再都跑主动作那几路。**数量任务不再锁第一路**：同一 tick的
+右前 / 右后命中都推进同一个采样，结论帧 / `found_cam` 跟 `best_cam`，证据文件名用抓帧时刻
+（`_evidence_stamp`，不是写盘时间）。回归 `plan_count_selftest` /
+`detect_lifecycle_selftest` §7 §8、`cargo test --test ai_client_mode`。编辑器写 `aiCameras`
 数组，同时把首路写回老字段 `aiCamera`（老客户端 / 老平台只认单路）；读的时候数组优先。
 ⚠️ **没配就一律不下发 `cams`**（`ai_patrol::resolve_cameras` 返回空 `Vec` 时连字段都不带）：
 以前平台拿 `/api/detect/status.default_cam`（环境变量 `DETECT_DEFAULT_CAM` = `dogcam`，

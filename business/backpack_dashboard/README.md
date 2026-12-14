@@ -586,7 +586,10 @@ python3 uvc_snapshot.py --shutter --video /dev/video121 --outdir /tmp/shots
 
 ### ① 五路可多选（恢复多路分时）
 - AI 识别目标从「五路单选」改回**五路可多选**（左前/右前/右后/左后 + 机器狗前置），红外不参与。默认仍选 `dogcam`。
-- **NPU 是单模型串行**，多路在 `_sched_loop()` 里分时轮询，不是真并发：每路实际帧率 ≈ `DETECT_FPS ÷ 路数`。5 路、总 6fps 时每路约 1.2fps。
+- **NPU 是单模型串行**：`_sched_loop()` 每轮（tick）先把**全部选中相机**的当前帧取下来、再逐路推理，
+  同一轮的多路是同一时刻（帧龄 ≤ ~125ms），每路实际帧率仍 ≈ `DETECT_FPS ÷ 路数`。
+  （2026-12-14 前是「每 tick 只轮询一路」，右前 / 右后证据帧能差 0.7~3s，已改；别退回去。）
+  每个模型还可以有自己的 `models[*].cams`（路线动作 `aiCameras`），一个航点两个动作各看各的路。
 - `DETECT_SINGLE_CAM=1` 可退回单选（前端改回 radio）；默认 `0` 为多选。常驻识别与任务下发共用同一组勾选。
 
 ### ② 任务化识别下发（`POST /api/detect/job`）

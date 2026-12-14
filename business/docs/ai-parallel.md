@@ -127,3 +127,47 @@ cd business/server && cargo test --test ai_client_mode
    两者任一先升级都能工作（矩阵见 §2）。
 3. 升级后现场自查：`GET /api/detect/status` 有 `multi_model: true`、
    `models` 长度 = 该航点配置的动作数；`GET /api/backpack/ai-window` 的 `models[]`。
+
+## 9. 多路相机：同一 tick 取帧 + 每个动作自己的路（2026-12-14）
+
+现场（`TK-1209-36` RT-036 P9 / P10）：「航点用背包右前 + 右后识别，两个相机的证据图
+实际差 3~4s」。板端事件流核对后分成两层：
+
+1. **抓帧**：旧 `_sched_loop` 每 tick 只轮询**一路**相机（`cams[i % len]`），右前这一轮
+   推理完，右后要等下一轮（3 路 + 2 模型时每路约 1.3s 才轮到一次）。两路第一帧差 0.7s，
+   数量任务还要连采 3 帧（`DETECT_PLAN_COUNT_SAMPLE`），结论帧可能再晚 2s。
+2. **文件名 / 上报时间**：证据图一直用 `time.strftime()`（**写盘时间**），`exist` 第一次
+   命中就写、`count` 等 3 帧采样完才写；平台 `created_at` 又是到达时间（客户端等
+   `plan_hit.evidence` / base64 再发）。于是文件名差 4s，实际帧差只有 0.7s。
+3. **每条动作的相机没生效**：`ai_start.cams` 以前只取主动作，同一航点第二个动作的
+   `aiCameras` 被忽略 —— 配了 `dogcam` 的灭火器动作实际在 `cam2` 出证据。
+
+现在：
+
+- `detect.py::_sched_loop` **每 tick 先取全部 `cfg["cams"]` 的当前帧**（各自抓帧线程
+  8~12fps，帧龄 ≤ ~125ms），再逐路推理。同一 tick 的右前 / 右后就是同一时刻；每路帧率
+  仍是 `DETECT_FPS / 路数`（总量不变，只是把「隔 tick 轮询」改成「同 tick 一起过」）。
+- `_plan_frame` **不再锁第一个命中的相机**（旧代码 `st["cam"] != cam → st = None`）：
+  同一 tick 两路命中都推进同一个采样，结论帧 / `found_cam` 跟着 `best_cam`，媒体归档
+  文件名用每帧自己的 `cam` + `ts`。
+- 证据图文件名统一走 `_evidence_stamp(ts)`（**抓帧时刻**）；`plan_hit` 多一个
+  `captured_ts`（epoch），排查「图到底差几秒」别再拿 `created_at` / 文件名当帧时刻。
+- **`models[*].cams`**：平台 `resolve_action` 把每个动作解析后的相机写进 `ai_start`
+  的 `models[]`（顶层 `cams` 仍是主动作，老客户端只认它）；客户端 `AiModel.cams` →
+  `/api/detect/start|config` 的 `models[*].cams`；板端 `_norm_models` 收进
+  `slot["cams"]`，`_detect_all(path, cam)` 只跑包含这一路的模型（空 = 不限，老平台
+  行为不变）。一个航点「模型 A 右前 / 模型 B 右后」终于各看各的。
+- `configure()` 比较模型时**连 `cams` 一起比**，相机变了才重建（抓帧路 = 各模型相机并集）。
+
+回归：
+
+```bash
+python3 business/backpack_dashboard/backend/tools/plan_count_selftest.py      # 多路混采 / 文件名用抓帧时刻
+python3 business/backpack_dashboard/backend/tools/detect_lifecycle_selftest.py # §7 每模型相机、§8 同 tick 全路
+cd business/client && cargo test ai_patrol::   # ai_models_carry_their_own_cameras
+cd business/server && cargo test --test ai_client_mode several_ai_actions_at_one_point_share_one_window
+```
+
+边界：目标物理上只在右后可见时，右前当然不会出框（不是丢帧）；每路帧率仍受 NPU 限制，
+别把 5 路同时开满还指望每路 6fps。多路证据图只按类别写一张（同一类别不因两路命中重复写），
+`ai_detect` 的 `cam/camTitle` 仍是「这一帧是哪一路」。

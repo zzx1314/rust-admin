@@ -2162,6 +2162,12 @@ AI 可对除红外外的五路开启，画框方式二选一：
   「实际检出 0 个」、证据图一起丢（2026-11-20 13:38 现场）。
   链路与排查见 [`docs/official-app-parity.md`](docs/official-app-parity.md) §5.6、
   [`docs/backpack-video-integration.md`](docs/backpack-video-integration.md)。
+- **多路相机（`aiCameras`）不是「同时拍」**：板端只有一个 NPU，每轮先取全部相机的
+  当前帧、再逐路推理（同一轮的多路是同一时刻、每路帧率 ≈ `DETECT_FPS / 路数`）；
+  每个动作自己的相机随 `models[*].cams` 下发，一个航点两个 AI 动作可以「右前一个模型 /
+  右后一个模型」各看各的。证据图文件名是**抓帧时刻**（`_evidence_stamp`），`plan_hit` 也带
+  `captured_ts`——排查「两路差几秒」不要拿平台 `created_at`（那是到达时间）当帧时刻。
+  详见 [`docs/ai-parallel.md`](docs/ai-parallel.md) §9。
 - **正式环境的航点 AI 由设备客户端代调**（`[backpack] point_ai` / `ROBODOG_POINT_AI`）：
   业务平台在公网、Agent 只在现场内网，服务端直连必然超时——现场表现就是「路线里配了
   AI 识别，跑完却一条告警都没有」。客户端与 Agent 同机（`127.0.0.1:8000`），所以：

@@ -147,6 +147,10 @@ fn resolve_action(
             "alertWhenMissing": alert_when_missing,
             "notifyWhenCountOk": notify_when_count_ok,
             "actionIndex": index,
+            // 这个动作自己的识别相机（路线动作 `aiCameras`）：同一航点两个
+            // 「AI 识别」动作可以各配右前 / 右后，板端只跑自己那一路。
+            // 顶层 `cams`（主动作）只为老客户端 / 老板端保留。
+            "cams": cameras,
         }),
         model_task,
         missing_scene: missing,

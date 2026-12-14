@@ -255,6 +255,82 @@ def main():
     m.stop()
     check("多模型 stop 把进程全收掉", slot_of(m) is None, str(m.status()))
 
+    print("== 7. 每个模型自己的识别相机（models[*].cams）：各看各的路 ==")
+    m = new_manager()
+    models = [
+        {"task": "model_a", "conf": 0.3, "cams": ["cam1"]},
+        {"task": "model_b", "conf": 0.3, "cams": ["cam2"]},
+    ]
+    r = m.start(models=models)
+    check("分路模型 start 成功", r.get("ok") is True, str(r))
+    st = m.status()
+    check("窗口抓帧路 = 各模型相机的并集",
+          st.get("cams") == ["cam1", "cam2"], str(st.get("cams")))
+    check("status.models[*].cams 回读",
+          {x["task"]: x.get("cams") for x in st.get("models") or []}
+          == {"model_a": ["cam1"], "model_b": ["cam2"]}, str(st.get("models")))
+
+    def tasks_on(cam):
+        return [slot["task"] for slot, _ in m._detect_all(
+            os.path.join(config.DETECT_FRAME_DIR, "x.jpg"), cam=cam)]
+
+    check("cam1 只跑配了右前的模型", tasks_on("cam1") == ["model_a"], str(tasks_on("cam1")))
+    check("cam2 只跑配了右后的模型", tasks_on("cam2") == ["model_b"], str(tasks_on("cam2")))
+    check("不限路（cam=None）仍跑全部模型",
+          sorted(tasks_on(None)) == ["model_a", "model_b"], str(tasks_on(None)))
+    # 每个模型的相机变了 → 重建（抓帧路也要跟着变）
+    before = len(calls)
+    r = m.configure(models=[
+        {"task": "model_a", "conf": 0.3, "cams": ["cam0"]},
+        {"task": "model_b", "conf": 0.3, "cams": ["cam2"]},
+    ])
+    check("模型相机变了要重建抓帧",
+          r.get("ok") is True and len(calls) > before, "%s / calls=%d" % (r, len(calls)))
+    check("重建后 cam0 归 model_a", tasks_on("cam0") == ["model_a"], str(tasks_on("cam0")))
+    m.stop()
+    check("分路模型 stop 把进程全收掉", slot_of(m) is None, str(m.status()))
+
+    print("== 8. 调度：同一 tick 取全部相机的当前帧（不再隔 tick 轮询）==")
+    m = new_manager()
+    seen = []
+
+    def fake_detect_all(path, cam=None):
+        seen.append(cam)
+        return []
+
+    m._detect_all = fake_detect_all
+    now = time.time()
+    m._grabbers = {cam: {"frame": b"\xff\xd8stub", "ts": now}
+                   for cam in ("cam1", "cam2")}
+    m.cfg["cams"] = ["cam1", "cam2"]
+    m.cfg["fps"] = 20          # 目标 50ms 一轮，0.4s 至少跑出两轮
+    m.state = "running"
+    m._stop_evt = threading.Event()
+    sched = threading.Thread(target=m._sched_loop, daemon=True)
+    sched.start()
+    time.sleep(0.45)
+    m._stop_evt.set()
+    sched.join(timeout=2)
+    check("一轮内先 cam1 再 cam2（同一时刻的两路）",
+          seen[:2] == ["cam1", "cam2"], str(seen[:6]))
+    check("至少跑了完整两轮", seen.count("cam1") >= 2 and seen.count("cam2") >= 2,
+          str(seen))
+    check("两路帧数一致（不偏一路）", seen.count("cam1") == seen.count("cam2"),
+          str(seen))
+
+    # 某一路断流（帧过期）：不能拿最后一帧反复推理（会反复命中旧画面）
+    seen.clear()
+    m._grabbers["cam2"]["ts"] = time.time() - detect.FRAME_STALE_SECS - 1
+    m._stop_evt = threading.Event()
+    sched = threading.Thread(target=m._sched_loop, daemon=True)
+    sched.start()
+    time.sleep(0.25)
+    m._stop_evt.set()
+    sched.join(timeout=2)
+    check("断流那一路被跳过（只推 cam1）",
+          seen and all(cam == "cam1" for cam in seen), str(seen[:8]))
+    m._grabbers = {}
+
     print()
     if failures:
         print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))

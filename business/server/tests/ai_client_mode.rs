@@ -409,6 +409,37 @@ async fn set_route_ai_cameras(state: &AppState, task_code: &str, cameras: &[&str
     .expect("更新路线失败");
 }
 
+/// 给第 `index` 个动作单独配识别相机（一个航点两个 AI 动作各看各的路）。
+async fn set_action_ai_cameras(
+    state: &AppState,
+    task_code: &str,
+    index: usize,
+    cameras: &[&str],
+) {
+    let route_data: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("查路线失败");
+    let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
+    data["points"][0]["actions"][index]["aiCameras"] = json!(cameras);
+    if let Some(first) = cameras.first() {
+        data["points"][0]["actions"][index]["aiCamera"] = json!(first);
+    }
+    sqlx::query(
+        "UPDATE routes SET route_data = ?1
+         WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
+    )
+    .bind(data.to_string())
+    .bind(task_code)
+    .execute(&state.db)
+    .await
+    .expect("更新路线失败");
+}
+
 /// 客户端上报的「到点开窗」请求（含板端模型目录，服务端据此解析场景）
 fn ai_point(task_code: &str, agent_running: bool) -> Value {
     ai_point_with_dwell(task_code, 100, agent_running)
@@ -3001,6 +3032,9 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     )
     .await;
     add_second_ai_action(&state, &task_code).await;
+    // 两个动作各配自己的识别相机（右前 / 右后）：板端按 `models[*].cams` 各跑各的。
+    set_action_ai_cameras(&state, &task_code, 0, &["cam1"]).await;
+    set_action_ai_cameras(&state, &task_code, 1, &["cam2"]).await;
     let port = spawn_server(state.clone()).await;
     let (mut ws, _device) = register_device(port).await;
 
@@ -3027,6 +3061,12 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     assert_eq!(models[1]["labels"], json!(["flame"]));
     assert_eq!(models[1]["checkType"], "exist");
     assert_eq!(models[1]["alertWhenMissing"], true);
+    // 每个动作自己的识别相机：一个模型看右前、另一个看右后（不再都跑主动作那几路）
+    assert_eq!(models[0]["cams"], json!(["cam1"]), "{start}");
+    assert_eq!(models[1]["cams"], json!(["cam2"]), "{start}");
+    // 顶层 `cams` / `cam` 仍是主动作（老客户端 / 老板端只认它们）
+    assert_eq!(start["cams"], json!(["cam1"]), "{start}");
+    assert_eq!(start["cam"], "cam1", "{start}");
     // 老字段 = 主动作（老客户端只认它们）
     assert_eq!(start["task"], "firextinguisher");
     assert_eq!(start["checkType"], "count");

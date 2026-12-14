@@ -20,6 +20,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND = os.path.dirname(HERE)
@@ -61,19 +62,19 @@ def _box(i=0):
             "count": 1, "text": "灭火器 1处 0.90"}
 
 
-def _run(manager, cam, total, events):
+def _run(manager, cam, total, events, ts=None):
     """推一帧命中（`total` 个框），返回本次新增的 plan_hit（可能没有）。"""
     before = len(events)
     boxes = [_box(i) for i in range(total)]
     manager._plan_frame(cam, RAW_JPEG, boxes,
-                        {"extinguisher": total}, {"w": 640, "h": 360})
+                        {"extinguisher": total}, {"w": 640, "h": 360}, ts=ts)
     hits = [e for e in events[before:] if e.get("type") == "plan_hit"]
     return hits[0] if hits else None
 
 
-def _run_boxes(manager, cam, boxes, counts):
+def _run_boxes(manager, cam, boxes, counts, ts=None):
     """推一帧指定框（多类别用），返回本次新增的 plan_hit（可能没有）。"""
-    manager._plan_frame(cam, RAW_JPEG, boxes, counts, {"w": 640, "h": 360})
+    manager._plan_frame(cam, RAW_JPEG, boxes, counts, {"w": 640, "h": 360}, ts=ts)
 
 
 def _sample(manager, cam, total, events):
@@ -420,6 +421,34 @@ def main():
           and manager.plans["model_b"]["check_type"] == "exist"
           and manager.plans["model_b"]["expect_count"] is None,
           str([(k, v["check_type"], v["expect_count"]) for k, v in manager.plans.items()]))
+    # ---- 多路同 tick：右前 / 右后都进同一个采样，不再锁「先命中的那一路」----
+    #
+    # 2026-12-14 现场 TK-1209-36 P9：右前和右后同一 tick 都命中，旧逻辑只认
+    # 先命中的一路（`st["cam"] != cam` 就丢），数量结论 / 结论图可能来自另一路，
+    # 文件名又是写盘时间 —— 群里看着两路差 3~4s。现在：任何一路的命中都能推进
+    # 同一个采样，结论帧跟着 `best_cam`，文件名用帧的抓帧时刻。
+    cap1, cap2, cap3 = 1700000000.0, 1700000000.4, 1700000000.8
+    manager.set_plan("SELFTEST-MULTICAM", 5, 3, "count")
+    _run(manager, "cam1", 1, events, ts=cap1)      # 右前先命中 1 个
+    _run(manager, "cam2", 3, events, ts=cap2)      # 同 tick 右后 3 个（最多）
+    hit = _run(manager, "cam1", 2, events, ts=cap3)  # 第 3 帧 → 出结论
+    check("多路混采：任何一路都能推进采样（出 plan_hit）", hit is not None, str(hit))
+    if hit:
+        check("多路混采：结论用检出最多的那一帧（右后 3 个）",
+              hit.get("found_cam") == "cam2" and hit.get("found_count") == 3
+              and hit.get("count_ok") is True,
+              str((hit.get("found_cam"), hit.get("found_count"), hit.get("count_ok"))))
+        check("多路混采：结论帧的抓帧时刻随帧走",
+              abs(float(hit.get("captured_ts") or 0) - cap2) < 0.01,
+              str(hit.get("captured_ts")))
+        stamp = time.strftime("%Y%m%d_%H%M%S", time.localtime(cap2))
+        check("多路混采：整帧存证文件名用抓帧时刻（不是写盘时刻）",
+              os.path.basename(hit.get("evidence") or "") == "cam2_%s.jpg" % stamp,
+              str(hit.get("evidence")))
+        labels = hit.get("evidence_by_label") or {}
+        check("多路混采：类别证据图也用抓帧时刻",
+              all(os.path.basename(p).endswith("_%s.jpg" % stamp)
+                  for p in labels.values()), str(labels))
     manager.set_plan(None)
 
     listed = manager.list_jobs()["count"]

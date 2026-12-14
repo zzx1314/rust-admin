@@ -553,6 +553,10 @@ async def detect_start(request: Request):
     给了计划 id 后，命中就把证据图 + result.json 落到 `detect_jobs/<plan_id>/pt<下标>/`；
     数量任务还会核对数量，不一致在 `plan_hit` 里带 `count_alert`，窗口结束未命中的
     数量任务发 `plan_miss`（同样是 `count_alert`）。
+
+    `cams` = 窗口级相机（主动作）；`models[*].cams` 是每个模型自己的识别路
+    （路线动作 `aiCameras`，空 = 不限路）。板端每轮先取全部相机的当前帧再逐路推理，
+    同一轮的多路是同一时刻（帧龄 ≤ ~125ms）。
     """
     b = await _detect_body(request)
     r = await asyncio.to_thread(

@@ -290,7 +290,7 @@ impl AiPatrol {
         let models: Vec<Value> = views
             .iter()
             .map(|view| {
-                json!({
+                let mut item = json!({
                     "task": view.task,
                     "labels": if view.labels.is_empty() {
                         Value::Null
@@ -302,7 +302,13 @@ impl AiPatrol {
                     "expectCount": view.expect_count,
                     "notifyWhenCountOk": view.notify_when_count_ok,
                     "actionIndex": view.action_index,
-                })
+                });
+                // 每个模型自己的识别相机（右前 / 右后各看各的）：板端按它过滤，
+                // `models[*].cams` 缺省（空）时仍跑窗口级 `cams`（老行为）。
+                if !view.cams.is_empty() {
+                    item["cams"] = json!(view.cams);
+                }
+                item
             })
             .collect();
         let mut body = json!({

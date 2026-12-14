@@ -409,6 +409,12 @@ pub struct AiModel {
     pub expect_count: Option<i64>,
     pub alert_when_missing: bool,
     pub notify_when_count_ok: bool,
+    /// 这个动作自己的识别相机（`models[*].cams`，路线动作 `aiCameras`）。
+    ///
+    /// 空 = 平台没给（老平台）/ 只按窗口 `cams`（主动作）跑，行为与以前一致；
+    /// 非空时板端只跑这几路 —— 同一航点两个动作「右前识别 / 右后识别」各看各的，
+    /// 不再把两个模型都摧到主动作那几路上（2026-12-14 现场 P9）。
+    pub cams: Vec<String>,
 }
 
 /// 平台下发的开窗指令（`ai_start`）
@@ -599,6 +605,7 @@ impl AiStart {
                                     .get("notifyWhenCountOk")
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
+                                cams: parse_ai_cameras(item.get("cams"), item.get("cam")),
                             })
                         })
                         .collect()
@@ -629,6 +636,11 @@ impl AiStart {
                 view.expect_count = model.expect_count;
                 view.notify_when_count_ok = model.notify_when_count_ok;
                 view.action_index = model.action_index;
+                // 每个动作自己的识别相机：平台给了就用它（右前 / 右后各看各的）；
+                // 老平台没有 `models[*].cams` 时保持窗口的主相机（改动前行为）。
+                if !model.cams.is_empty() {
+                    view.cams = model.cams.clone();
+                }
                 // 单模型视图：`models` 只留自己（下游拼 `/api/detect` 的载荷时用）
                 view.models = vec![model.clone()];
                 view

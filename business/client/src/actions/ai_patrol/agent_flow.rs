@@ -559,6 +559,80 @@ async fn ai_start_without_a_camera_leaves_the_board_on_its_own_stream() {
     }
 }
 
+/// 一个航点多个「AI 识别」动作各配自己的相机（右前 / 右后）：板端载荷里
+/// `models[*].cams` 各带各的，顶层 `cams` 仍是主动作（老板端 / 老板端照旧）。
+#[tokio::test]
+async fn ai_models_carry_their_own_cameras() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls.clone()).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+
+    let mut payload = exist_start_payload_secs(1);
+    payload.cams = vec!["dogcam".to_string()];
+    payload.models = vec![
+        AiModel {
+            action_index: 0,
+            task: "model_a".to_string(),
+            labels: vec!["extinguisher".to_string()],
+            conf: 0.3,
+            check_type: "exist".to_string(),
+            expect_count: None,
+            alert_when_missing: false,
+            notify_when_count_ok: false,
+            cams: vec!["cam1".to_string()],
+        },
+        AiModel {
+            action_index: 1,
+            task: "model_b".to_string(),
+            labels: vec!["smoke".to_string()],
+            conf: 0.3,
+            check_type: "exist".to_string(),
+            expect_count: None,
+            alert_when_missing: false,
+            notify_when_count_ok: false,
+            cams: vec!["cam2".to_string()],
+        },
+    ];
+    ai.start(&tx, payload).await;
+    let _ = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+
+    let bodies = calls.lock().await.clone();
+    assert!(!bodies.is_empty(), "应至少调用一次 /api/detect/*");
+    // 降级路径的预热只起第一个模型（`start.task`，不带队计划），不带 `models[*].cams`；
+    // 真正分模型带相机的是登记计划 / 并行那几条 `config`。
+    let mut saw_a = false;
+    let mut saw_b = false;
+    for (kind, body) in &bodies {
+        // `/api/detect/stop` 只有空对象，不带 models
+        let Some(models) = body.get("models").and_then(Value::as_array) else {
+            continue;
+        };
+        for model in models {
+            let task = model.get("task").and_then(Value::as_str).unwrap_or_default();
+            match task {
+                "model_a" => {
+                    assert_eq!(model.get("cams"), Some(&json!(["cam1"])), "{kind}: {body}");
+                    saw_a = true;
+                }
+                "model_b" => {
+                    assert_eq!(model.get("cams"), Some(&json!(["cam2"])), "{kind}: {body}");
+                    saw_b = true;
+                }
+                _ => {}
+            }
+        }
+        // 顶层 `cams` 在并行 / 预热里是主动作那份；降级切片里是该片模型自己的
+        // （一片只跑一个模型）。两种都不能丢 / 不能被别的模型改掉。
+        assert!(
+            matches!(body.get("cams"), Some(value) if value == &json!(["dogcam"])
+                || value == &json!(["cam1"]) || value == &json!(["cam2"])),
+            "{kind}: {body}"
+        );
+    }
+    assert!(saw_a && saw_b, "两个模型都应带自己的 cams: {bodies:?}");
+}
+
 #[tokio::test]
 async fn window_starts_agent_streams_hits_and_stops_it() {
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));

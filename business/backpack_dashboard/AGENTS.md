@@ -485,10 +485,18 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
   否则源 15fps 会被 `fps=30` 补重复帧白耗编码。2026-11-19 线上已设 15，见
   `deploy/backpack-246.md` §4.1。
 - **NPU 单模型串行**：`DETECT_FPS_MAX=12` 是上限；多路不是真并发，而是在
-  `_sched_loop` 里**分时轮询**（每路实际帧率 ≈ `DETECT_FPS / 路数`）。
-  `/api/detect/start|config` 接受 `cams` 数组（`_norm_cams` 保留全部合法路），
-  路线动作 `aiCameras` 多选经平台/客户端下发；不要把轮询改成多进程真并发
-  （NPU 抢不到、抓帧也会把 CMA 吃光）。
+  `_sched_loop` 里**每轮（tick）先取全部相机的当前帧、再逐路推理**：同一轮的多路画面
+  是同一时刻（抓帧线程 8~12fps，帧龄 ≤ ~125ms），每路实际帧率仍 ≈ `DETECT_FPS / 路数`。
+  ⛔ 不要退回「每 tick 只轮询一路」：2026-12-14 现场右前 / 右后证据图差 0.7~3s、
+  告警时间线差 4s 就是它（`TK-1209-36` P9 / P10）。
+  `/api/detect/start|config` 接受 `cams` 数组（`_norm_cams` 保留全部合法路），且
+  **每个模型可以有自己的 `models[*].cams`**（路线动作 `aiCameras`；`_detect_all(path, cam)`
+  按 `slot["cams"]` 过滤，空 = 不限）：一个航点两个动作「右前识别 / 右后识别」各看各的，
+  不会都跑主动作那几路。顶层 `cams` = 主动作（老客户端 / 老板端兼容）。
+  **数量任务不再锁「第一个命中的相机」**：同一 tick 右前 / 右后都进同一个采样，
+  结论帧跟着 `st["best_cam"]` 走。文件名的 `_evidence_stamp()` 用**抓帧时刻**，
+  不是写盘时刻（写盘时间会让 `exist` 和 `count` 两张图看起来差几秒）。
+  不要把轮询改成多进程真并发（NPU 抢不到、抓帧也会把 CMA 吃光）。
 - 代码风格沿用现有：4 空格、中文注释/文档字符串、模块顶部写「为什么」；不要引入
   pandas/numpy 这类板端没有的依赖（离线包在 `backend/package/`，已在 `.gitignore`）。
 

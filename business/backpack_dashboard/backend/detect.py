@@ -51,6 +51,10 @@ BIN = config.DETECT_BIN
 FRAME_DIR = config.DETECT_FRAME_DIR
 EVENTS_FILE = config.DETECT_EVENTS_FILE
 SERVE_LOG = os.path.join(FRAME_DIR, "serve.log")
+# 抓帧线程正常 8~12fps；超过这个时长没有新帧 = 那一路卡死 / 断流，
+# 不要再拿它最后一帧反复推理（每 tick 都过全部相机后，旧帧会被反复命中，
+# 数量采样 / 存证都会停在那一帧上）。
+FRAME_STALE_SECS = 2.0
 
 _CACHE = {"sig": None, "data": None}
 _LOCK = threading.Lock()
@@ -296,6 +300,35 @@ def _safe_label(label):
     return (text or "label")[:40]
 
 
+def _norm_model_cams(value):
+    """单个模型自己的「用哪几路」（`models[*].cams`；老字段 `camera` 也认）。
+
+    与窗口级 `cams` 不同：这里**不回落到默认路**。返回空 = 这个模型不限路（跑窗口
+    的每一路，老平台 / 老客户端就是这种行为）；非空 = 只跑这几路（同一航点两个
+    动作各配右前 / 右后时，各模型只看自己那一路，见 `_detect_all` 的过滤）。
+    """
+    seq = value if isinstance(value, (list, tuple)) else ([value] if value else [])
+    out = []
+    for item in seq:
+        cam = str(item or "").strip()
+        if (cam in config.DETECT_ALLOWED_CAMS and cam in config.CAMERAS
+                and cam not in out):
+            out.append(cam)
+    return out
+
+
+def _evidence_stamp(ts=None):
+    """存证文件名里的时间戳：用**抓帧时刻**，不是写盘时刻。
+
+    2026-12-14 现场排「右前 / 右后证据图差 3~4s」时发现：文件名一直是
+    `time.strftime()`（写盘时间），而 `exist` 是第一次命中就写、`count` 要连采
+    3 帧才写，同一个窗口里两张图的文件名能差好几秒，看着像相机差了几秒。
+    改成帧的 `ts` 后文件名就是画面时刻（同一 tick 的多路差 ≤ 抓帧帧龄 ~125ms）。
+    """
+    when = ts or time.time()
+    return time.strftime("%Y%m%d_%H%M%S", time.localtime(when))
+
+
 def _track_label_best(st, cam, record):
     """按类别记一份「该类框最多的那一帧」。
 
@@ -326,6 +359,7 @@ def _track_label_best(st, cam, record):
             "jpg": record.get("jpg") or b"",
             "frame": dict(record.get("frame") or {}),
             "cam": cam,
+            "ts": record.get("ts"),
         }
 
 
@@ -592,14 +626,20 @@ class DetectManager:
             return {"ok": False, "error": "推理服务未运行"}
         return self._request_on(slot, line, timeout=timeout)
 
-    def _detect_all(self, path):
-        """同一帧喂给**所有**模型（并行），返回 [(slot, resp)]。
+    def _detect_all(self, path, cam=None):
+        """同一帧喂给**这个相机可用的所有模型**（并行），返回 [(slot, resp)]。
 
         各进程有自己的 NPU 上下文，互不影响；用线程池让墙钟 ≈ max(单模型耗时)
         而不是 sum（.236 实测 226ms → 183ms）。只有一个模型时直接同步发，不起线程。
+
+        `cam`：路线动作可以给每个模型单独配相机（`models[*].cams`）。不包含
+        这一路的模型不跑 —— 同一点「模型 A 右前 / 模型 B 右后」时各看各的，
+        不再把两个模型都摧到主动作那几路上。`slot["cams"]` 空 = 不限路
+        （老平台 / 模型没配相机，行为与以前一样：每一路都跑）。
         """
         with self._lock:
-            slots = list(self._procs)
+            slots = [s for s in self._procs
+                     if cam is None or not s.get("cams") or cam in s["cams"]]
             pool = self._pool
         if not slots:
             return []
@@ -812,13 +852,11 @@ class DetectManager:
             return None, "抓帧失败（mediamtx 是否已启动？RTSP: %s）" % self._rtsp_url(cam)
         return path, ""
 
-    # ---------- 调度：单线程串行推理，多路分时复用 ----------
+    # ---------- 调度：单线程串行推理，多路「同一 tick 一起取帧」----------
     def _sched_loop(self):
-        i = 0
-        # 上一轮「写帧 + 对所有模型 DETECT + 拿到全部响应」的墙钟耗时。
+        # 上一轮「每路写帧 + 对所有模型 DETECT + 拿到全部响应」的墙钟耗时。
         # 推理本身已经占用了这一轮的时间，节拍里必须把它减掉；
-        # 若再按「推理耗时」额外 sleep 一次，等于把耗时算了两遍：
-        # 单次 120ms 时每轮变成 120+126=246ms，四路只剩约 1fps/路。
+        # 若再按「推理耗时」额外 sleep 一次，等于把耗时算了两遍。
         last_cost = 0.0
         while not self._stop_evt.is_set():
             # 任务模式：先检查是否超过识别时长（超时即结束并通知未命中）
@@ -836,84 +874,103 @@ class DetectManager:
                 continue
             # 补偿式节拍：目标间隔减去上一轮已花掉的时间，只 sleep 剩余部分。
             # 推理慢于目标节拍时 interval=0，直接连跑，不会积压请求。
-            interval = max(0.0, 1.0 / (fps * len(cams)) - last_cost)
+            # 现在一轮要过**全部**相机（每 tick 一遍），所以目标间隔是 1/fps，
+            # 而不是以前的 1/(fps*路数)（以前每 tick 只轮询一路）。
+            interval = max(0.0, 1.0 / fps - last_cost)
             if interval and self._stop_evt.wait(interval):
                 break
             if self._stop_evt.is_set():
                 break
-            cam = cams[i % len(cams)]
-            i += 1
+
+            # 同一 tick 先把**所有**相机的最新帧取下来：每路抓帧线程独立跑
+            # （8~12fps），帧龄最多 ~125ms。右前 / 右后这一轮拿到的是同一时刻
+            # 的画面，不再像以前那样「这一 tick 只看右前、下一 tick 才看右后」
+            # （2026-12-14 现场：两路证据帧差 0.7~3s，根因就是这个轮询）。
+            snapshots = []
+            now = time.time()
             with self._lock:
-                slot = self._grabbers.get(cam)
-                jpg = slot["frame"] if slot else None
-                ts = slot["ts"] if slot else 0
-            if not jpg:
+                for cam in cams:
+                    slot = self._grabbers.get(cam)
+                    jpg = slot["frame"] if slot else None
+                    ts = slot["ts"] if slot else 0
+                    if not jpg:
+                        continue
+                    # 断流 / 抓帧线程卡死：最后一帧不能反复当作当前画面推理
+                    if ts and now - ts > FRAME_STALE_SECS:
+                        continue
+                    snapshots.append((cam, jpg, ts))
+            if not snapshots:
                 self._stop_evt.wait(0.1)   # 没帧时别空转烧 CPU
                 continue
-            path = os.path.join(FRAME_DIR, cam + ".jpg")
+
             t0 = time.monotonic()
-            try:
-                self._write_frame(path, jpg)
-            except Exception:
-                continue
-            # 同一帧喂给所有模型（并行）：一个航点配了几个「AI 识别」就同时识别几个，
-            # 各模型各自出框；不再「SWITCH 切模型、排队各跑一窗」。
-            results = self._detect_all(path)
-            if not results:
-                self._stop_evt.wait(0.1)
-                continue
-            for det, resp in results:
-                if not resp.get("ok"):
-                    err = resp.get("error")
-                    # 任务模式：推理中断也作为任务失败结束，通知前端
-                    if job:
-                        self._finish_job(found=False, error="推理中断: %s" % err)
+            for cam, jpg, ts in snapshots:
+                if self._stop_evt.is_set():
+                    break
+                path = os.path.join(FRAME_DIR, cam + ".jpg")
+                try:
+                    self._write_frame(path, jpg)
+                except Exception:
+                    continue
+                # 同一帧喂给**这个相机可用的**模型（并行）：一个航点配了几个
+                # 「AI 识别」就同时识别几个；每个模型自己的 `cams`（路线动作
+                # `aiCameras`）不包含这一路时就不跑它（右前一个模型 / 右后一个模型）。
+                results = self._detect_all(path, cam=cam)
+                if not results:
+                    continue
+                for det, resp in results:
+                    if not resp.get("ok"):
+                        err = resp.get("error")
+                        # 任务模式：推理中断也作为任务失败结束，通知前端
+                        if job:
+                            self._finish_job(found=False, error="推理中断: %s" % err)
+                            return
+                        self._fail("推理中断: %s" % err)
+                        self.stop()
                         return
-                    self._fail("推理中断: %s" % err)
-                    self.stop()
-                    return
+                osd_boxes = []
+                frame_wh = None
+                first_boxes = None
+                for det, resp in results:
+                    boxes, counts = self._emit(cam, det, resp, ts or time.time())
+                    frame = resp.get("frame") or {}
+                    frame_wh = frame_wh or frame
+                    osd_boxes.extend(boxes)
+                    if first_boxes is None:
+                        first_boxes = (boxes, counts, resp)
+                    # 航点计划模式：命中即采样存证 + 按「检查目标数量」核对（每个模型
+                    # 各有一份计划，见 `_plan_frame` 的 `task`）。`ts` = 抓帧时刻，
+                    # 证据文件名用它（写盘时间不再冒充画面时刻）。
+                    if boxes and det["task"] in self.plans:
+                        self._plan_frame(cam, jpg, boxes, counts, frame,
+                                         task=det["task"], ts=ts)
+                # 板端 OSD 一次画完所有模型的框（`osd.update` 是整表替换，多模型必须合并）
+                if osd_boxes or frame_wh:
+                    osd.update(cam, osd_boxes,
+                               (frame_wh or {}).get("w") or config.CAPTURE_WIDTH,
+                               (frame_wh or {}).get("h") or config.CAPTURE_HEIGHT)
+
+                # 任务模式：按路维护"连续命中"计数（同一路连续 N 帧命中才算找到，
+                # 任一路未命中就清零该路计数），达标即结束并画框存证。
+                # 任务模式（`/api/detect/job`）只跑一个模型（第一个），保持原行为。
+                if job:
+                    boxes, _counts, resp = first_boxes or ([], {}, {})
+                    hit = bool(boxes)
+                    with self._lock:
+                        cur = 0 if not hit else self._job_hits.get(cam, 0) + 1
+                        self._job_hits[cam] = cur
+                        streak = int(job["streak"])
+                    if hit:
+                        self._emit_sse({"type": "job_progress", "job_id": job["id"],
+                                        "cam": cam, "streak": cur, "need": streak,
+                                        "boxes": len(boxes)})
+                        if cur >= streak:
+                            self._finish_job(found=True, cam=cam, boxes=boxes,
+                                             jpg=jpg, frame=resp.get("frame") or {})
+                            return
             # 用墙钟耗时（含 C++ 的 imread / letterbox / 后处理 / 行协议），
             # 而不是只覆盖 detect() 的 infer_ms，否则节拍会被低估。
-            last_cost = min(0.5, max(0.0, time.monotonic() - t0))
-            osd_boxes = []
-            frame_wh = None
-            first_boxes = None
-            for det, resp in results:
-                boxes, counts = self._emit(cam, det, resp, ts or time.time())
-                frame = resp.get("frame") or {}
-                frame_wh = frame_wh or frame
-                osd_boxes.extend(boxes)
-                if first_boxes is None:
-                    first_boxes = (boxes, counts, resp)
-                # 航点计划模式：命中即采样存证 + 按「检查目标数量」核对（每个模型
-                # 各有一份计划，见 `_plan_frame` 的 `task`）
-                if boxes and det["task"] in self.plans:
-                    self._plan_frame(cam, jpg, boxes, counts, frame,
-                                     task=det["task"])
-            # 板端 OSD 一次画完所有模型的框（`osd.update` 是整表替换，多模型必须合并）
-            if osd_boxes or frame_wh:
-                osd.update(cam, osd_boxes,
-                           (frame_wh or {}).get("w") or config.CAPTURE_WIDTH,
-                           (frame_wh or {}).get("h") or config.CAPTURE_HEIGHT)
-
-            # 任务模式：按路维护"连续命中"计数（同一路连续 N 帧命中才算找到，
-            # 任一路未命中就清零该路计数），达标即结束并画框存证。
-            # 任务模式（`/api/detect/job`）只跑一个模型（第一个），保持原行为。
-            if job:
-                boxes, _counts, resp = first_boxes or ([], {}, {})
-                hit = bool(boxes)
-                with self._lock:
-                    cur = 0 if not hit else self._job_hits.get(cam, 0) + 1
-                    self._job_hits[cam] = cur
-                    streak = int(job["streak"])
-                if hit:
-                    self._emit_sse({"type": "job_progress", "job_id": job["id"],
-                                    "cam": cam, "streak": cur, "need": streak,
-                                    "boxes": len(boxes)})
-                    if cur >= streak:
-                        self._finish_job(found=True, cam=cam, boxes=boxes,
-                                         jpg=jpg, frame=resp.get("frame") or {})
-                        return
+            last_cost = max(0.0, time.monotonic() - t0)
 
     def _finish_job(self, found, cam=None, boxes=None, jpg=None, frame=None, error=None):
         """任务收尾：命中则画框存证，未命中/失败只写 result.json + SSE 通知，然后停推理。"""
@@ -1091,6 +1148,9 @@ class DetectManager:
                 "task": task,
                 "labels": spec.get("labels"),
                 "conf": spec.get("conf"),
+                # 这个模型自己的识别相机（空 = 不限路）；只供状态 / 排查看，
+                # 真正的过滤在 `_detect_all`（按 `slot["cams"]`）。
+                "cams": list(spec.get("cams") or []),
                 "point_index": _as_int(point_index),
                 "check_type": mode,
                 "expect_count": expect,
@@ -1136,12 +1196,17 @@ class DetectManager:
     def _evidence_file_prefix(task):
         return _safe_label(task) + "__"
 
-    def _plan_frame(self, cam, jpg, boxes, counts, frame, task=None):
+    def _plan_frame(self, cam, jpg, boxes, counts, frame, task=None, ts=None):
         """计划模式的一帧命中：按类别收证据图 + 采样 `DETECT_PLAN_COUNT_SAMPLE` 帧出结论。
 
         为什么采样：数量核对只看一帧时，遮挡 / 运动模糊少画一个框就会误报
-        「数量不一致」。这里在同一路连采几帧，取检出数量最大的那一帧作为结论
-        （存证图也用那一帧），单帧少框不会影响结论。
+        「数量不一致」。这里连采几帧，取检出数量最大的那一帧作为结论（存证图也用
+        那一帧），单帧少框不会影响结论。
+
+        **多路是同一 tick 一起喂进来的**（`_sched_loop` 每轮取所有相机的当前帧）：
+        采样不再锁「第一个命中的那一路」（2026-12-14 现场：右前先命中就把同 tick
+        右后的框全丢掉，数量只看了一路）；任何一路的命中都能推进同一个采样，
+        结论帧 / `found_cam` 跟着 `best_cam` 走，文件名用帧的 `ts`（不是写盘时间）。
 
         按类别收证据图**不受「结论已经写完」限制**（见 `_track_label_evidence`）：
         航段窗口里第二类命中往往比第一类晚几十秒甚至几分钟，那时 `plan["done"]`
@@ -1166,6 +1231,10 @@ class DetectManager:
                 "counts": dict(counts or {}),
                 "total": total,
                 "frame": dict(frame or {}),
+                # 帧的相机 + 抓帧时刻：多路混在一个采样里后，结论图 / 媒体归档
+                # 都要按「这一帧是哪一路、什么时候」落盘（不再统一用 st["cam"]）。
+                "cam": cam,
+                "ts": ts,
             }
             label_items = _track_label_evidence(plan, record)
             if not plan["done"]:
@@ -1181,23 +1250,26 @@ class DetectManager:
                         "best_boxes": boxes,
                         "best_jpg": jpg,
                         "best_frame": dict(frame or {}),
+                        # 结论帧自己的相机 / 抓帧时刻（可能是后一路的命中帧）
+                        "best_cam": cam,
+                        "best_ts": ts,
                         # 每个类别自己那帧（框数最多的一帧）：证据图按类别各出一份，见
                         # `_track_label_best` / `_plan_write_labels`
                         "best_by_label": {},
                     }
                     plan["sampling"] = st
                     _track_label_best(st, cam, record)
-                elif st["cam"] != cam:
-                    # 另一路的采样还没采完：以先命中的那一路为准，不抢同一份存证
-                    st = None
                 else:
+                    # 多路（右前 / 右后）在同一 tick 一起命中：都算进同一个采样，
+                    # 不因为相机换了就丢掉（以前数量结论只看先命中的那一路）。
                     st["frames"].append(record)
                     del st["frames"][:-save_frames]
                     _track_label_best(st, cam, record)
                     if total >= st["best_total"]:
                         st.update(best_total=total, best_counts=dict(counts or {}),
                                   best_boxes=boxes, best_jpg=jpg,
-                                  best_frame=dict(frame or {}))
+                                  best_frame=dict(frame or {}),
+                                  best_cam=cam, best_ts=ts)
                     st["left"] -= 1
                 if st is not None and st["left"] <= 0:
                     plan["sampling"] = None
@@ -1262,8 +1334,6 @@ class DetectManager:
         # 结论帧（检出数最大）排最前：观看端第一张就是检出最全的那帧
         frames.sort(key=lambda item: int(item.get("total") or 0), reverse=True)
         frames = frames[:limit]
-        cam = st.get("cam") or "cam"
-        stamp = time.strftime("%Y%m%d_%H%M%S")
         # 多模型同时写同一个 `pt<n>/`：文件名必须带模型前缀，否则同一秒互相覆盖
         prefix = ""
         with self._lock:
@@ -1274,7 +1344,9 @@ class DetectManager:
             jpg = item.get("jpg") or b""
             if not jpg:
                 continue
-            name = "%s%s_%02d_%s.jpg" % (prefix, cam, seq, stamp)
+            # 每一帧记自己的相机 / 抓帧时刻（多路混采后 `st["cam"]` 不再代表所有帧）
+            cam = item.get("cam") or st.get("cam") or "cam"
+            name = "%s%s_%02d_%s.jpg" % (prefix, cam, seq, _evidence_stamp(item.get("ts")))
             out = os.path.join(out_dir, name)
             try:
                 evidence.save_raw(jpg, out)
@@ -1358,7 +1430,10 @@ class DetectManager:
 
     def _plan_write(self, plan, st, reason):
         """命中帧画框存证到 `<jobs>/<plan_id>/pt<下标>/`，按数量核对出结论并发 SSE。"""
-        cam = st["cam"]
+        # 结论帧自己的相机 / 抓帧时刻：多路混采后 `st["cam"]` 只是第一个命中的
+        # 那一路，`best_*` 可能是后一路（数量更多）的帧，文件名 / found_cam 要跟它走。
+        cam = st.get("best_cam") or st["cam"]
+        captured_ts = st.get("best_ts")
         boxes = st.get("best_boxes") or []
         counts = st.get("best_counts") or {}
         found_count = int(st.get("best_total") or 0)
@@ -1375,7 +1450,7 @@ class DetectManager:
         with self._lock:
             if len(self.plans) > 1:
                 prefix = self._evidence_file_prefix(plan.get("task") or "")
-        fname = "%s%s_%s.jpg" % (prefix, cam, time.strftime("%Y%m%d_%H%M%S"))
+        fname = "%s%s_%s.jpg" % (prefix, cam, _evidence_stamp(captured_ts))
         out = os.path.join(out_dir, fname)
         evidence_path = None
         evidence_error = ""
@@ -1423,6 +1498,9 @@ class DetectManager:
             "cams": list(self.cfg["cams"]),
             "found_cam": cam,
             "found_cam_title": config.CAMERAS.get(cam, {}).get("title") or cam,
+            # 结论帧的抓帧时刻（epoch 秒）：客户端 / 平台要用它判断「是哪一刻的图」，
+            # 不能用收到事件的时间（`created_at` 晚 1~4s 是采样 / 画框 / WS 的总和）。
+            "captured_ts": round(float(captured_ts), 3) if captured_ts else None,
             "found_count": found_count,
             "counts": dict(counts),
             "expect_count": expect,
@@ -1472,7 +1550,7 @@ class DetectManager:
         """
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
         label_dir = os.path.join(out_dir, "labels")
-        stamp = time.strftime("%Y%m%d_%H%M%S")
+        stamp = _evidence_stamp(item.get("ts"))
         prefix = ""
         with self._lock:
             if len(self.plans) > 1:
@@ -1527,13 +1605,13 @@ class DetectManager:
         except Exception as e:
             print("[detect] 按类别证据图目录创建失败 %s: %s" % (label_dir, e), flush=True)
             return out
-        stamp = time.strftime("%Y%m%d_%H%M%S")
         src = os.path.join(FRAME_DIR, "_plan_best_label.jpg")
         prefix = ""
         with self._lock:
             if len(self.plans) > 1:
                 prefix = self._evidence_file_prefix(plan.get("task") or "")
         for label, item in by_label.items():
+            stamp = _evidence_stamp(item.get("ts"))
             path = os.path.join(label_dir, "%s%s_%s.jpg"
                                 % (prefix, _safe_label(label), stamp))
             try:
@@ -1719,7 +1797,8 @@ class DetectManager:
         规则：
         - 不传 / 空 → 用 `task` + `labels` + `conf` 组成单模型（历史行为）；
         - 每项必须有 `task`，可带自己的 `labels` / `conf` / `check_type` /
-          `expect_count`（航点动作是**按模型**配的，不能互相串）；
+          `expect_count` / `cams`（航点动作是**按模型**配的，不能互相串；
+          `cams` 空 = 不限路，非空 = 只跑这几路，见 `_detect_all`）；
         - 去重（同一个模型只起一个进程）、上限 `DETECT_MAX_MODELS`；
         - 任一模型找不到 / 契约不通过就整体失败（半套模型比没有更坑：用户以为两个
           都在识别）。
@@ -1748,6 +1827,9 @@ class DetectManager:
                 _spec_value(item, "check_type", "checkType", check_type), expect)
             if mode != CHECK_COUNT:
                 expect = None      # 存在性任务不判数量
+            # 每个模型自己的识别相机（路线动作 `aiCameras` → `models[*].cams`）：
+            # 空 = 不限路（老平台 / 没配）；非空 = 只跑这几路（见 `_detect_all`）。
+            item_cams = _norm_model_cams(item.get("cams") or item.get("camera"))
             out.append({
                 "task": name,
                 "labels": list(item_labels) if item_labels else None,
@@ -1755,6 +1837,7 @@ class DetectManager:
                               else (info.get("conf") or config.DETECT_CONF)),
                 "check_type": mode,
                 "expect_count": expect,
+                "cams": item_cams,
                 "info": info,
             })
             if len(out) >= max(1, int(config.DETECT_MAX_MODELS)):
@@ -1775,7 +1858,9 @@ class DetectManager:
                 "reader": None, "model": {}, "warnings": [], "info": spec["info"],
                 "labels": spec["labels"], "conf": spec["conf"],
                 "check_type": spec.get("check_type"),
-                "expect_count": spec.get("expect_count")}
+                "expect_count": spec.get("expect_count"),
+                # 这个模型自己的识别相机（`models[*].cams`）：空 = 不限路
+                "cams": list(spec.get("cams") or [])}
         slot["reader"] = threading.Thread(target=self._reader_loop, args=(slot,),
                                           name="detect-serve-%s" % spec["task"],
                                           daemon=True)
@@ -1856,6 +1941,24 @@ class DetectManager:
             return {"ok": False, "error": self.error}
 
         primary = spawned[0]
+        # 窗口级相机 = 请求的 `cams`（主动作那几路，老平台只认它）∪ 各模型自己的
+        # `cams`：抓帧线程按 union 起（右前 / 右后都要有），每个模型只跑自己的那几路。
+        model_cams = []
+        for spec in specs:
+            for cam in spec.get("cams") or []:
+                if cam not in model_cams:
+                    model_cams.append(cam)
+        if cams:
+            window_cams = self._norm_cams(cams)
+        elif model_cams:
+            # 请求里没带窗口级 cams 时，不能回落到上一轮 / 默认路：否则模型配的
+            # 右前 / 右后以外还会多起几路抓帧（白耗 CPU，还会把旧路线带过来）。
+            window_cams = list(model_cams)
+        else:
+            window_cams = self._norm_cams(self.cfg["cams"])
+        for cam in model_cams:
+            if cam not in window_cams:
+                window_cams.append(cam)
         with self._lock:
             self._procs = spawned
             self._pool = (ThreadPoolExecutor(max_workers=len(spawned))
@@ -1864,10 +1967,12 @@ class DetectManager:
                 "task": primary["task"],
                 "labels": primary["labels"],
                 "conf": primary["conf"],
-                # 单路约束：传多个也只取第一个；默认 dogcam（机器狗前置 RTSP）
-                "cams": self._norm_cams(cams if cams else self.cfg["cams"]),
+                # 窗口级相机（抓帧 / 预览 / 老客户端都看它）；单个模型自己的路在
+                # `models[*].cams`，见 `_detect_all` 的过滤。
+                "cams": window_cams,
                 "fps": max(1, min(config.DETECT_FPS_MAX, int(fps or self.cfg["fps"]))),
-                "models": [{"task": s["task"], "labels": s["labels"], "conf": s["conf"]}
+                "models": [{"task": s["task"], "labels": s["labels"],
+                            "conf": s["conf"], "cams": list(s.get("cams") or [])}
                            for s in spawned],
             })
             self._task_infos = {s["task"]: s["info"] for s in spawned}
@@ -1887,7 +1992,8 @@ class DetectManager:
                        models=[{"task": s["task"], "labels": s["labels"],
                                 "conf": s["conf"],
                                 "check_type": s.get("check_type"),
-                                "expect_count": s.get("expect_count")}
+                                "expect_count": s.get("expect_count"),
+                                "cams": list(s.get("cams") or [])}
                                for s in spawned])
 
         self._start_grabbers()
@@ -2130,9 +2236,10 @@ class DetectManager:
             if want is None:
                 return {"ok": False, "error": err}
             with self._lock:
-                current = [s["task"] for s in self._procs]
-            if [w["task"] for w in want] != current:
-                # 模型集合变了（换航点 / 换模型）→ 重建推理进程。
+                current = [(s["task"], list(s.get("cams") or [])) for s in self._procs]
+            if ([(w["task"], list(w.get("cams") or [])) for w in want]
+                    != current):
+                # 模型集合 / 各模型的识别相机变了（换航点 / 换动作）→ 重建推理进程。
                 # `_lifecycle` 是 RLock，这里可以直接调 stop/start。
                 self.stop()
                 return self._start(task, labels, conf, cams, fps, plan_id,
@@ -2157,7 +2264,9 @@ class DetectManager:
                 self.cfg["labels"] = want[0]["labels"]
                 self.cfg["conf"] = want[0]["conf"]
                 self.cfg["models"] = [{"task": w["task"], "labels": w["labels"],
-                                       "conf": w["conf"]} for w in want]
+                                       "conf": w["conf"],
+                                       "cams": list(w.get("cams") or [])}
+                                      for w in want]
         if plan_id is not None:
             self._plan_set(plan_id, point_index, expect_count, check_type,
                            media_dir=media_dir, save_frames=save_frames,
@@ -2165,7 +2274,8 @@ class DetectManager:
                            models=([{"task": w["task"], "labels": w["labels"],
                                      "conf": w["conf"],
                                      "check_type": w.get("check_type"),
-                                     "expect_count": w.get("expect_count")}
+                                     "expect_count": w.get("expect_count"),
+                                     "cams": list(w.get("cams") or [])}
                                     for w in want] if models is not None else None))
         with self._lock:
             old = dict(self.cfg)
@@ -2201,6 +2311,12 @@ class DetectManager:
             if conf is not None:
                 self.cfg["conf"] = float(conf)
             new_cams = self._norm_cams(cams if cams is not None else old["cams"])
+            # 模型自己的识别相机（`models[*].cams`）必须在抓帧列表里：热更新只带了
+            # 窗口级 cams（老客户端）时，不能把右前 / 右后那几路停掉。
+            for slot in self._procs:
+                for cam in slot.get("cams") or []:
+                    if cam not in new_cams:
+                        new_cams.append(cam)
             new_fps = max(1, min(config.DETECT_FPS_MAX,
                                  int(fps if fps is not None else old["fps"])))
             self.cfg["cams"] = new_cams
@@ -2305,6 +2421,8 @@ class DetectManager:
                 "task": s["task"],
                 "labels": s.get("labels"),
                 "conf": s.get("conf"),
+                # 每个模型自己的识别相机（路线动作 `aiCameras`）；空 = 不限路
+                "cams": list(s.get("cams") or []),
                 "model": dict(s.get("model") or {}),
                 "warnings": list(s.get("warnings") or []),
                 "alive": s.get("proc") is not None and s["proc"].poll() is None,
@@ -2398,6 +2516,7 @@ class DetectManager:
             "point_index": plan.get("point_index"),
             "check_type": plan.get("check_type"),
             "expect_count": plan.get("expect_count"),
+            "cams": list(plan.get("cams") or []),
             "done": bool(plan.get("done")),
             "sampling": bool(plan.get("sampling")),
             "elapsed_s": round(time.monotonic() - plan["t_start"], 2),

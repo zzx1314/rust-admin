@@ -300,8 +300,10 @@ B. client（正式环境：平台在公网、Agent 只在内网，服务端连�
 USB；红外 `dog-ipcam` 不在板端 `DETECT_ALLOWED_CAMS` 里，不参与 AI），**最多 5 路、
 空 = 不指定**。A / B 两条链路都把它透传成 `ai_start.cams`（数组；老平台 / 老客户端
 只认单路时用 `ai_start.cam` = 首路）→ 客户端 `/api/detect/start|config` 的 `cams`
-（板端 `configure()` 支持运行中热切换，抓帧与板端 OSD 一起换路；多路是 NPU 分时
-轮询，每路帧率 ≈ `DETECT_FPS / 路数`）。没配就**不带 `cams`**：板端保持现状
+（板端 `configure()` 支持运行中热切换，抓帧与板端 OSD 一起换路；板端每轮先取全部
+相机的当前帧再逐路推理，同一轮的多路是同一时刻（帧龄 ≤ ~125ms）、每路帧率仍 ≈
+`DETECT_FPS / 路数`；**每个动作自己的相机还会写进 `models[*].cams`**，一个航点两个
+动作「右前识别 / 右后识别」各看各的，不会都跑主动作那几路）。没配就**不带 `cams`**：板端保持现状
 （`DETECT_CAMS`，或操作员在「实时视频」里手动切的那几路）。
 以前两条链路都拿 `/api/detect/status.default_cam`（环境变量
 `DETECT_DEFAULT_CAM` = `dogcam`，**是配置默认值，不是正在跑的那一路**）当默认相机下发，
