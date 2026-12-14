@@ -394,6 +394,7 @@ impl RouteRunner {
                             frame.robot_task_state,
                             frame.loc_status
                         );
+                        self.mark_auto_nudge().await;
                         self.force_take_control().await;
                         Self::nudge_stalled_start(&self.client, &task_id).await;
                     } else if waited >= stall_timeout {

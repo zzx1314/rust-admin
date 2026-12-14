@@ -223,6 +223,8 @@ pub(crate) async fn dispatch(
         nav_return_trip: false,
         // 还没起步，谈不上「停在航点上」（导航段到点后由 runner 置 true）
         holding_point: false,
+        // 本机自动补「暂停 → 继续」的时刻：起步卡住的看门狗写，pump 据此不报「已暂停」
+        nudging_since: None,
         ai_parallel: false,
     });
     state.lock().await.current_task = Some(task_name.clone());

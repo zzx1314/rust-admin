@@ -203,6 +203,15 @@ pub struct MockOptions {
     /// 官方 App 抢走控制权后，19 条补发的 `5002` 全被丢弃，客户端只看到「等待 5003 超时」，
     /// 那条暂停任务一直占着导航能力。
     pub task_frames_require_control: bool,
+    /// `1302 cmd=62` 被固件**丢掉**（`mode` / `ctrl_source` 都不变），只有收到 `5006`
+    /// （恢复）才把控制权切成本体内部任务（`ctrl_source=3`）。
+    ///
+    /// 2026-12-14 `TK-1208-34` 11:15:19 返程段：`1204` 回了 `1205 client_id=4`、`1302 cmd=62`
+    /// 也发了，但 1315 一直 `ctrl_source=1` / `mode=remote`；5000 被受理、进度停在 3.8%，
+    /// 狗 60s 一厘米没动，直到看门狗补的那对 `5004 → 5006` 之后 0.5s 才变 3。
+    /// 前两段（11:14:07 / 11:14:42）同一套帧是受理后 0.1~0.3s 就变 3 —— 所以这不是
+    /// 「客户端漏发」，而是「发了没被采纳」。
+    pub navigation_mode_switch_ignored: bool,
     /// 一上来 RoamerX owner 就是别的客户端（`client_id` 固定成这个值）。
     /// 配 [`Self::task_frames_require_control`] 用：不先发 `1204` 什么都做不了。
     pub owner_client_id: Option<u32>,
@@ -308,6 +317,34 @@ pub async fn start_stalled_navigation(
         MockOptions {
             stall_navigation: StallNavigation::UntilNudge,
             ctrl_source: Some(1),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：导航任务受理后不动、**而且固件不采纳 `1302 cmd=62`**（遥控模式 / `ctrl_source=1`
+/// 一直不变），只有 `5006`（恢复）才真正接手任务。
+///
+/// 2026-12-14 `TK-1208-34` 11:15:19 返程段的复刻：`1204` 拿到 owner、`1302` 也发了，
+/// 5000 受理后 60s 仍 `ctrl_source=1` / `mode=remote`，狗停在原地到看门狗补一对
+/// `5004 → 5006` 才走。用来回归「5000 之后复核 1315，没转过来就别白等 60s」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_stalled_navigation_ignoring_mode_switch(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::UntilNudge,
+            ctrl_source: Some(1),
+            navigation_mode_switch_ignored: true,
             ..Default::default()
         },
     )
@@ -720,6 +757,9 @@ struct MockState {
     /// 载图 / 定位收敛前收到的 `1302 cmd=62` 是否被丢弃
     /// （见 [`MockOptions::mode_switch_requires_localization`]）。
     mode_switch_requires_localization: bool,
+    /// `1302 cmd=62` 是否**永远**被丢弃（见 [`MockOptions::navigation_mode_switch_ignored`]）：
+    /// 只有 `5006` 恢复才把控制权交给本体任务。
+    navigation_mode_switch_ignored: bool,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -758,6 +798,7 @@ impl MockState {
             hijacked: false,
             mode_switch_resets_loc: options.mode_switch_resets_loc,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
+            navigation_mode_switch_ignored: options.navigation_mode_switch_ignored,
         }
     }
 
@@ -1181,12 +1222,16 @@ async fn run_control<S>(
                 if cmd == 62 {
                     // 有些固件在「还没载图 / 没定位」时会把切模式直接丢掉
                     // （见 `MockOptions::mode_switch_requires_localization`）。
-                    let ignored =
-                        guard.mode_switch_requires_localization && guard.loc_status != 100;
+                    // 另一种是无论何时都不采纳（`navigation_mode_switch_ignored`）：
+                    // 遥控器模式下 1204 拿到 owner、1302 也发出去了，本体就是不变 ——
+                    // 只有「暂停 → 继续」那一下能把它拉回任务里（`T_TASK_RESUME`）。
+                    let ignored = (guard.mode_switch_requires_localization
+                        && guard.loc_status != 100)
+                        || guard.navigation_mode_switch_ignored;
                     if ignored {
                         debug!(
-                            "假本体: 1302 cmd=62 在定位就绪前被忽略（mode 保持 {:?}）",
-                            guard.mode
+                            "假本体: 1302 cmd=62 被忽略（mode 保持 {:?}，ctrl_source={}）",
+                            guard.mode, guard.ctrl_source
                         );
                     } else {
                         guard.mode = "navigation".to_string();
@@ -1497,6 +1542,11 @@ async fn run_control<S>(
                 if unstalled {
                     guard.stall_patrol = false;
                     guard.stall_navigation = StallNavigation::Normal;
+                    // 真机现场：补了「暂停 → 继续」之后 5009 的 `ctrl_source` 才变 3
+                    // （2026-12-14 `TK-1208-34` 11:16:20.80，`5006` 之后 0.5s）——
+                    // 切模式那一发（`1302 cmd=62`）在遥控模式下根本不被采纳。
+                    guard.mode = "navigation".to_string();
+                    guard.ctrl_source = 3;
                 }
                 let _ = tx.send(ok_ack(T_TASK_RESUME, msg_id)).await;
             }

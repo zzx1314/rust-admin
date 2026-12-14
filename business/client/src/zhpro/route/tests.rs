@@ -1092,6 +1092,105 @@ async fn navigation_segment_nudges_when_the_body_never_moves() {
     );
 }
 
+/// 段首已经确认「控制权没交给本体任务」时，不许再白等 60s。
+///
+/// 2026-12-14 `TK-1208-34` 11:15:19 返程段现场：`1204` 回了 `1205 client_id=4`、
+/// `1302 cmd=62` 也发了，5000 受理后 1315 60s 一直 `ctrl_source=1` / `mode=remote`，
+/// 狗原地停了整整一个 `START_STALL_GRACE`（60s）才被看门狗用那对 `5004 → 5006` 踢起来。
+#[test]
+fn unaligned_segment_control_shrinks_the_start_watchdog() {
+    // 正常段：不动
+    assert_eq!(
+        start_watchdog_for(
+            START_STALL_GRACE,
+            START_STALL_TIMEOUT,
+            SegmentControl::Ready
+        ),
+        (START_STALL_GRACE, START_STALL_TIMEOUT),
+        "控制权在对的位置时不许改看门狗窗口"
+    );
+    // 段首补过 1204 / 1302：60s → 15s，150s → 90s
+    assert_eq!(
+        start_watchdog_for(START_STALL_GRACE, START_STALL_TIMEOUT, SegmentControl::Sent),
+        (CONTROL_UNALIGNED_GRACE, CONTROL_UNALIGNED_TIMEOUT),
+        "已经知道控制权没转过时，不该对着它白等 60s"
+    );
+    // 联调 / 回归已经把窗口调小：只收紧不放大
+    let small = (Duration::from_millis(300), Duration::from_secs(2));
+    assert_eq!(
+        start_watchdog_for(small.0, small.1, SegmentControl::Sent),
+        small,
+        "用例里调小的窗口不能被这个策略撑回去"
+    );
+}
+
+/// 固件不采纳 `1302 cmd=62`（`ctrl_source` 一直 1）时，5000 受理后要复核 1315，
+/// 确认没转过来就把起步宽限收紧，而不是等到默认的 60s。
+///
+/// 真机现场（2026-12-14 `TK-1208-34` 11:15:19）：前两段（11:14:07 / 11:14:42）
+/// 同一套帧受理后 0.1~0.3s 就变 `ctrl_source=3`；返程段 60s 都没变，直到看门狗补的
+/// `5004 → 5006` 之后 0.5s 才变。假本体按同一个时序复刻：1302 被丢掉、5006 才接手。
+#[tokio::test]
+async fn navigation_segment_rechecks_the_takeover_after_the_5000() {
+    let (host, events) = crate::body::mock_body::start_stalled_navigation_ignoring_mode_switch(
+        0,
+        Duration::from_millis(100),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    // 段与段之间本体会把控制权交回 APP（现场 3 → 1、mode=remote）
+    runner.set_state(robot_state_with(1, 12.4).await).await;
+    runner
+        .set_start_watchdog(Duration::from_millis(300), Duration::from_secs(10))
+        .await;
+
+    let plan = plan("原地待命");
+    let entry = point("A", 0.0);
+    let target = point("B", 80.8);
+    // 段首对齐：1204 拿到 owner，1302 被固件丢掉 —— 所以这一段的 5000 之后要复核
+    runner.ensure_segment_control().await;
+    assert!(
+        runner.segment_control.lock().await.needs_confirm(),
+        "补过 1204 / 1302 的段必须在 5001 之后复核控制权"
+    );
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(20),
+        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+    )
+    .await
+    .expect("复核之后应当很快补「暂停 → 继续」，而不是干等 60s");
+    assert!(
+        outcome.is_ok(),
+        "5006 之后本体接手，这一段应当成功: {outcome:?}"
+    );
+
+    let log = events.lock().await.clone();
+    let create = log
+        .iter()
+        .position(|event| event == "5000:2")
+        .unwrap_or_else(|| panic!("应该发过 5000 kind=2：{log:?}"));
+    let pause = log
+        .iter()
+        .skip(create + 1)
+        .position(|event| event == "5004")
+        .map(|offset| offset + create + 1)
+        .unwrap_or_else(|| panic!("控制权没转过来时必须自动补一次暂停（5004）：{log:?}"));
+    assert!(
+        log.iter().skip(pause + 1).any(|event| *event == "5006"),
+        "暂停之后必须补恢复（5006）：{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|event| *event == "5004").count(),
+        1,
+        "看门狗只该踢一次：{log:?}"
+    );
+}
+
 /// `ctrl_source=3`（本体自己在跑任务）且三个「在走」信号全哑时，看门狗也不能沉默。
 ///
 /// 现场 2026-12-10 `TK-1208-34`：5009 一路 `running / navigation.navigating`、

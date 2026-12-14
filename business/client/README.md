@@ -951,23 +951,41 @@ P9→P10 直线 **80.8 m**，两段预算都是 180 s（按 0.4 m/s 估 80.8 m �
    返回、不发 `1204`；现在只要 `ctrl_source` 不是 3 就作废本地标记并重发 `1204`。
    **返程段（`navigate_back_to_start`）也算一段**：2026-12-14 `TK-1208-34` 返程段漏了这
    一步，P3 到点后控制权交回 APP，「返回起步点」5000 被受理但底盘 60 s 没动，才被看门狗
-   用 `1204 + 1302 cmd=62 + 5004/5006` 踢起来；那对暂停/恢复让平台进度里冒出一条
-   「任务已暂停」（100%），现场以为是谁点了暂停。
+   用 `1204 + 1302 cmd=62 + 5004/5006` 踢起来。
+   **补发 `1204` / `1302` 不等于本体真的接手**：这个固件不回 `1303`，效果只看 1315，而
+   `ctrl_source=3` 是**导航任务被受理那一刻**才出现的。所以 `5000`（`5001` 之后）会再复核
+   一次 1315（`SEGMENT_CONTROL_CONFIRM` = 3 s）：正常段 0.1~0.3 s 就变 3（同日 11:14:07 /
+   11:14:42 两段都是）；返程段 11:15:19 那次 60 s 都是 1 —— 那时**把起步宽限从 60 s 收到
+   15 s**（`CONTROL_UNALIGNED_GRACE`，结论时限 150 s → 90 s），不再对着它白等一整分钟。
+   段首 `Sent` 才复核，`Ready` / 读不到 1315 一律不缩短（「不知道 ≠ 有问题」）。
 2. **`MotionWatch` 判「到底有没有在走」**：`progress` 涨够 3 点 / 1315 里程涨够 0.5 m /
    到点下标 ≥ 1 三个信号任一成立才算真的起步（不看阶段串）。grace（`START_STALL_GRACE`，
    默认 60 s）内一点没动 → 对齐控制权 + 补一次 `5004` → `5006`；还不动到
    `START_STALL_TIMEOUT`（150 s）就当场给结论，文案带 `lifecycle/stage/progress` /
    `ctrl_source` / 模式并给出下一步，不再报成笼统的「导航任务超时」。
-3. **只在 `ctrl_source` 已知且 ≠ 3 时才判**：本体自己在跑任务时报 3，那种固件的
+3. **看门狗自己补的暂停不许上报成「任务已暂停」**：那对 `5004 → 5006` 会让 5009 冒一帧
+   `lifecycle=paused`，平台事件流里就成了「进度更新 100% · 任务已暂停」，现场以为是谁
+   按了暂停（2026-12-14 `TK-1208-34` 11:16:20）。现在 `RouteRunner::mark_auto_nudge` 记下
+   时刻（`ActiveTask::nudging_since`），pump 在 3 s 窗口内按
+   「执行中 · 起步恢复中（本机自动）」报，阶段也不落到 `*.paused`；返程段照旧报
+   「返回起步点」。超过窗口的暂停（人或平台按的）仍照实报。
+4. **只在 `ctrl_source` 已知且 ≠ 3 时才判**：本体自己在跑任务时报 3，那种固件的
    `progress` 可能是「到点数」口径（一段一个目标时永远是 0），拿它判死会错杀健康任务。
+   （`ctrl_source=3` 但 1315 说它一直没动时，另有 `stood_still` 那条来源，见
+   `navigation_segment_nudges_a_body_driven_task_that_stands_still`。）
 
 回归：`zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` /
 `navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
 `navigation_segment_owned_by_the_body_is_never_nudged` /
 `motion_watch_needs_real_movement_not_the_stage_string` /
-`navigation_return_trip_aligns_control_before_the_5000`
-（假本体 `MockOptions::stall_navigation` / `ctrl_source` 复刻这个症状；健康任务跑起来时
-假本体的 1315 里程也跟着涨，否则看门狗会把它判成「没动」）。
+`navigation_return_trip_aligns_control_before_the_5000` /
+`unaligned_segment_control_shrinks_the_start_watchdog` /
+`navigation_segment_rechecks_the_takeover_after_the_5000` /
+`task::pump::tests::the_runner_nudge_is_not_reported_as_a_paused_task` /
+`a_real_pause_is_still_reported_as_paused`
+（假本体 `MockOptions::stall_navigation` / `ctrl_source` /
+`navigation_mode_switch_ignored` 复刻这些症状；健康任务跑起来时假本体的 1315 里程也跟着涨，
+否则看门狗会把它判成「没动」）。
 
 ⚠️ 导航模式的历史坑仍在：`.1` 的 `dog_task`（`robots_dog_msgs 0.9.0`）与 `.234`
 （`0.9.8`）的 `NavigationState` 消息定义不一致时会 `bad_alloc`，表现是任务首点就失败、

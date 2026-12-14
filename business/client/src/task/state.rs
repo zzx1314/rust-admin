@@ -18,6 +18,13 @@ use crate::*;
 
 // ─── 机器人运行时状态 ──────────────────────────────────────────
 
+/// 「本机自动补的暂停 / 恢复」在 5009 上报里算多久（见 `ActiveTask::auto_nudging`）。
+///
+/// 5004 → 5006 的间隔是 `START_NUDGE_GAP`（500 ms），5009 也是 500 ms 一帧；
+/// 3 s 足够盖住那一帧 `lifecycle=paused`（及其重发），又短到不会把操作员随后
+/// 真按的暂停也当成自动的。
+const AUTO_NUDGE_REPORT_WINDOW: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 谁发起的这次载图定位（只用于日志，方便现场对账「到底是谁在反复载图」）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LocateSource {
@@ -1282,6 +1289,16 @@ pub(crate) struct ActiveTask {
     /// 航段窗口也会在停留期间提前打开、把点上的检出算成航段。
     /// 由 runner 在「到达本段最后一个目标」时置 true、下一段起步（`mark_active_nav`）清掉。
     pub(crate) holding_point: bool,
+    /// 本机自动补的那对「暂停 → 继续」（起步卡住的看门狗）刚发出去的时刻。
+    ///
+    /// 那一对 `5004` / `5006` 会让 5009 冒一帧 `lifecycle=paused`，pump 直接按
+    /// `classify_stage` 翻就是「任务已暂停」——平台的事件流里就成了一条
+    /// 「进度更新 100% · 任务已暂停」，现场以为是谁按了暂停（2026-12-14
+    /// `TK-1208-34` 返程段 11:16:20）。带时间戳（而不是布尔）是为了只在那一小段
+    /// 窗口里改文案：过了窗口本体真被平台暂停时仍照常报「已暂停」。
+    ///
+    /// 由 `RouteRunner::mark_auto_nudge` 写，pump 只在 `auto_nudging()` 为真时用。
+    pub(crate) nudging_since: Option<std::time::Instant>,
     /// 本条路线里带「AI 识别」动作的航点（到点时按 `detail_index` 查）
     pub(crate) ai_points: Vec<AiPoint>,
     /// 板端能不能**同时**识别多个模型（`/api/detect/status.multi_model`）。
@@ -1312,6 +1329,15 @@ pub(crate) struct ActiveTask {
 }
 
 impl ActiveTask {
+    /// 这一帧的「已暂停」是不是**本机自动补的**暂停 / 恢复（不是人或平台按的）。
+    ///
+    /// 看门狗补的那对 `5004 → 5006` 会让 5009 冒一帧 `lifecycle=paused`；只在发出去
+    /// 之后的 [`AUTO_NUDGE_REPORT_WINDOW`] 内算「自动」，避免把真正的操作员暂停也盖掉。
+    pub(crate) fn auto_nudging(&self) -> bool {
+        self.nudging_since
+            .is_some_and(|at| at.elapsed() < AUTO_NUDGE_REPORT_WINDOW)
+    }
+
     /// 5009 `detail_index`（当前导航任务 / 巡检任务内的下标）→ **原始路线下标**。
     ///
     /// 巡检：`detail_index` + 断点偏移；导航：`detail_index` + 当前段起点（断点偏移

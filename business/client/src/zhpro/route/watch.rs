@@ -185,6 +185,49 @@ impl PauseClock {
     }
 }
 
+/// 段首「控制权对齐」做到了哪一步（`RouteRunner::ensure_segment_control` 的结果）。
+///
+/// 决定 `5000` 受理之后要不要再看一眼 1315：
+/// - [`SegmentControl::Ready`]：下发前 `ctrl_source` 已经是 3，或者**根本读不到**可信状态
+///   （老本体 / 没装状态源）——不去怀疑它，也不缩短起步宽限（「不知道 ≠ 有问题」）。
+/// - [`SegmentControl::Sent`]：补发过 `1204` / `1302 cmd=62`。这时候「转没转过来」只能等
+///   `5000` 受理后再看 1315（真机是受理那一刻才变 3），没变就是没驱动底盘。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum SegmentControl {
+    /// 已经在对的位置（或状态未知）
+    #[default]
+    Ready,
+    /// 补发过 `1204` / `1302`，要在 `5001` 之后复核
+    Sent,
+}
+
+impl SegmentControl {
+    /// 需不需要在 `5001` 之后再看一眼 `ctrl_source`。
+    pub(super) fn needs_confirm(self) -> bool {
+        matches!(self, Self::Sent)
+    }
+}
+
+/// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`。
+///
+/// 段首已经确认「控制权没交给本体任务」时收紧成 [`CONTROL_UNALIGNED_GRACE`] /
+/// [`CONTROL_UNALIGNED_TIMEOUT`]（现场证据见 `SegmentControl`），否则不白等 60s。
+/// 只收紧、不放大：联调 / 回归用例用 `set_start_watchdog` 调小的窗口照旧有效。
+pub(super) fn start_watchdog_for(
+    grace: Duration,
+    timeout: Duration,
+    control: SegmentControl,
+) -> (Duration, Duration) {
+    if control.needs_confirm() {
+        (
+            grace.min(CONTROL_UNALIGNED_GRACE),
+            timeout.min(CONTROL_UNALIGNED_TIMEOUT),
+        )
+    } else {
+        (grace, timeout)
+    }
+}
+
 /// 段预算到期时该不该**延长**而不是判超时。
 ///
 /// 只认「现在还在走」：1315 最近 [`NAV_STILL_MOVING_WINDOW`] 内报过移动（`still_for`）。

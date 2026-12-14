@@ -599,6 +599,36 @@ impl RouteRunner {
         // 暂停期间不计入超时预算（见 [`PauseClock`]）。
         let mut clock = PauseClock::new(budget);
         let mut accepted_at = tokio::time::Instant::now();
+        // 段首补过 `1204` / `1302` 不等于本体真的接手了：这个固件不回 `1303`，效果只看
+        // 1315；而真机 `ctrl_source=3` 是**导航任务被受理**那一刻才出现的。所以复核放在
+        // 5001 之后：正常段 0.1~0.3s 就变 3，没变就是底盘没被驱动。
+        //
+        // 2026-12-14 `TK-1208-34` 11:15:19 返程段：`1204` 回了 `1205 client_id=4`、
+        // `1302 cmd=62` 也发了，5000 受理后 1315 60s 一直是 `ctrl_source=1` /
+        // `mode=remote`，狗原地停满一个 `START_STALL_GRACE`（60s）才被看门狗用
+        // `1204 + 1302` 加一对 `5004 → 5006` 踢起来（那一对还让平台冒出一条
+        // 「任务已暂停」，现场以为是谁按了暂停）。
+        let (base_grace, base_timeout) = *self.start_watchdog.lock().await;
+        let control = *self.segment_control.lock().await;
+        if control.needs_confirm() {
+            // 窗口只在「有可信 1315」时才有意义（`wait_ctrl_source_three` 读不到就算过）；
+            // 同时不拖慢联调 / 回归里把看门狗调到毫秒级的用例。
+            let confirm = SEGMENT_CONTROL_CONFIRM.min(base_grace);
+            if !self.wait_ctrl_source_three(confirm).await {
+                let (ctrl_source, robot_mode) = self.body_control().await;
+                warn!(
+                    "5000 已受理但 {}s 内控制权没回到本体任务（仍 {}，模式={:?}）：段首的 \
+                     1204 / 1302 没被固件采纳，把起步宽限从 {}s 收到 {}s，等看门狗补\
+                     「暂停 → 继续」（现场只有那一对能把它踢起来）",
+                    confirm.as_secs_f64(),
+                    describe_ctrl_source(ctrl_source),
+                    robot_mode,
+                    base_grace.as_secs(),
+                    base_grace.min(CONTROL_UNALIGNED_GRACE).as_secs()
+                );
+            }
+        }
+        let (stall_grace, stall_timeout) = start_watchdog_for(base_grace, base_timeout, control);
         let mut started = false;
         // 「本体到底有没有往前走」：只判**起步**（一次都没动），不判中途停一下。
         // 基线里程在这里取（不是第一帧）：5001 受理到第一帧 5009 之间狗已经在走的不算卡。
@@ -616,7 +646,6 @@ impl RouteRunner {
         let mut seen_lifecycle = String::new();
         let mut seen_stage = String::new();
         let mut seen_progress: Option<f64> = None;
-        let (stall_grace, stall_timeout) = *self.start_watchdog.lock().await;
         // 「航点进不去」的判定窗 + 时钟（基线是本段开始要求它动，不是「上一次动」）
         let stall_window = *self.waypoint_stall_window.lock().await;
         let mut stall = StallWatch::new();
@@ -868,6 +897,7 @@ impl RouteRunner {
                                 .map(|still| still.as_secs().to_string())
                                 .unwrap_or_else(|| "未知".to_string()),
                         );
+                        self.mark_auto_nudge().await;
                         self.force_take_control().await;
                         Self::nudge_stalled_start(&self.client, &task_id).await;
                     }

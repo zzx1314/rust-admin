@@ -229,6 +229,12 @@ pub(crate) async fn handle_status_frame(
     // 5009 里这时只是本段任务的 `navigation.succeeded/failed`，不能当业务终态处理——
     // 否则会提前关 AI 窗口 / 收灯 / 停录像回传，平台也会把任务翻成「已完成」。
     let segment_end = nav_mode && task.is_terminal() && !nav_final_segment;
+    // 本机刚补了一对 `5004 → 5006`（起步卡住的看门狗）：接下来那一帧 `lifecycle=paused`
+    // 是我们自己发出来的，不能报成「任务已暂停」（现场会以为是谁按了暂停）。
+    let auto_nudging = {
+        let guard = active.lock().await;
+        guard.as_ref().is_some_and(|task| task.auto_nudging())
+    };
     // 返程段（回起点）对外一律记成「返航中」，**不能**落到点阶段上：
     // 返程目标是起步位姿（或路线 P1），**不在 `routeData.points` 里**，而平台任务详情
     // 按 `robotStage` + `lastWaypointIndex` 算「航点停留倒计时」——落到
@@ -241,6 +247,8 @@ pub(crate) async fn handle_status_frame(
     // 业务终态那几帧沿用原口径（停在点上 / 段终态 → `goal_arrived`；其余用本体原始阶段）。
     let reported_stage = if nav_return_trip && !task.is_terminal() {
         "patrol.returning".to_string()
+    } else if auto_nudging && !task.is_terminal() {
+        un_paused_stage(&task.stage)
     } else if segment_end || holding_point {
         "navigation.goal_arrived".to_string()
     } else {
@@ -272,7 +280,12 @@ pub(crate) async fn handle_status_frame(
     }
 
     // 阶段 → 业务状态
-    let (status, mut message) = if segment_end {
+    let (status, mut message) = if auto_nudging && !task.is_terminal() {
+        // 起步卡住时本机自动补的「暂停 → 继续」：狗没有停，是那对 `5004` / `5006`
+        // 让 5009 冒了一帧 paused。报「已暂停」会让现场以为有人动了这条任务
+        // （2026-12-14 `TK-1208-34` 返程段 11:16:20 那条「进度更新 100% · 任务已暂停」）。
+        ("执行中", "起步恢复中（本机自动）".to_string())
+    } else if segment_end {
         ("执行中", "航段完成".to_string())
     } else {
         classify_stage(&task)
@@ -685,6 +698,16 @@ pub(crate) async fn handle_status_frame(
         }
     }
     None
+}
+
+/// 自动补「暂停 → 继续」那一帧的对外阶段：本体报 `*.paused`，但狗并没有停
+/// （`5004` 是本机发的），按「在走」报，别让平台把它当成一次真暂停。
+pub(crate) fn un_paused_stage(stage: &str) -> String {
+    match stage {
+        "navigation.paused" => "navigation.navigating".to_string(),
+        "patrol.paused" => "patrol.navigating".to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// 5009 `stage` → 业务任务状态

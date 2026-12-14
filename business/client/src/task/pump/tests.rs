@@ -1,5 +1,6 @@
 use super::status_frame::TerminalCleanup;
 use super::status_frame::handle_status_frame;
+use super::status_frame::un_paused_stage;
 use super::*;
 use crate::actions::ai_patrol::AiPatrol;
 use crate::actions::ai_patrol::AiPoint;
@@ -393,6 +394,74 @@ async fn stale_terminal_is_not_attributed_to_a_fresh_dispatch() {
         h.active.lock().await.is_some(),
         "新任务的上下文不能被上一轮的终态清掉"
     );
+}
+
+/// 起步卡住时本机补的那对 `5004/5006` 不许被报成「任务已暂停」。
+///
+/// 2026-12-14 `TK-1208-34` 返程段 11:16:20：看门狗 60s 没动 → 发 5004 → 5009 冒一帧
+/// `lifecycle=paused` → 平台事件流变成「进度更新 100% · 任务已暂停」，现场以为是谁
+/// 按了暂停；0.5s 后 5006 恢复，又变回「返回起步点」。
+#[tokio::test]
+async fn the_runner_nudge_is_not_reported_as_a_paused_task() {
+    let mut h = Harness::new(active_task("TK-1", Some("robot-1")));
+    {
+        let mut guard = h.active.lock().await;
+        let task = guard.as_mut().expect("有任务上下文");
+        task.nav_mode = true;
+        task.nav_total = 3;
+        task.nav_offset = 2;
+        task.nav_return_trip = true;
+        // runner 的 `mark_auto_nudge` 写的就是它
+        task.nudging_since = Some(std::time::Instant::now());
+    }
+    let frame = frame(
+        task("robot-1", "navigation", "paused", "navigation.paused"),
+        Value::Null,
+        json!([]),
+    );
+    h.feed(&frame).await;
+    let payload = h
+        .drain_progress()
+        .pop()
+        .expect("暂停帧也要上报（否则平台一直显示执行中）");
+    assert_eq!(
+        payload["status"], "执行中",
+        "自动补的暂停不能报成「已暂停」"
+    );
+    assert_ne!(payload["message"], "任务已暂停");
+    assert_eq!(payload["message"], "返回起步点", "返程段照旧报自己在回起点");
+    assert_eq!(
+        payload["stage"], "patrol.returning",
+        "阶段不能落到 navigation.paused"
+    );
+    // 非返程段：`*.paused` 一律按「在走」报
+    assert_eq!(
+        un_paused_stage("navigation.paused"),
+        "navigation.navigating"
+    );
+    assert_eq!(un_paused_stage("patrol.paused"), "patrol.navigating");
+}
+
+/// 反向：真正的暂停（人或平台按的）必须照旧报「已暂停」，不能被他人的自动标记盖掉。
+#[tokio::test]
+async fn a_real_pause_is_still_reported_as_paused() {
+    let mut h = Harness::new(active_task("TK-1", Some("robot-1")));
+    {
+        let mut guard = h.active.lock().await;
+        let task = guard.as_mut().expect("有任务上下文");
+        task.nav_mode = true;
+        task.nav_total = 3;
+        task.nav_offset = 2;
+    }
+    let frame = frame(
+        task("robot-1", "navigation", "paused", "navigation.paused"),
+        Value::Null,
+        json!([]),
+    );
+    h.feed(&frame).await;
+    let payload = h.drain_progress().pop().expect("暂停帧要上报");
+    assert_eq!(payload["status"], "已暂停");
+    assert_eq!(payload["message"], "任务已暂停");
 }
 
 /// 巡检（`TaskMode::Route`）的本体任务号只存在于本地 runner 里；拿到后必须补进

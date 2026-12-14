@@ -71,6 +71,11 @@ pub struct RouteRunner {
     /// 起步看门狗的两个窗口：`(补暂停/恢复, 下结论)`，默认见 [`START_STALL_GRACE`] /
     /// [`START_STALL_TIMEOUT`]。联调 / 回归用例可以缩短，免得每个用例干等 60 s。
     start_watchdog: Mutex<(Duration, Duration)>,
+    /// 最近一次段首控制权对齐的结果（`ensure_segment_control` 写、`run_navigation_segment` 读）。
+    ///
+    /// `Sent` = 补发过 `1204` / `1302`：`5001` 之后要复核 1315，没转成 `ctrl_source=3`
+    /// 就把起步宽限从 60s 收到 15s（见 [`start_watchdog_for`]）。每段 5000 前都会重写。
+    pub(super) segment_control: Mutex<SegmentControl>,
     /// 「航点进不去」的判定窗（默认 [`WAYPOINT_STALL_WINDOW`]）。联调 / 回归用例可以缩短，
     /// 免得每个用例要干等 90 s × 2（见 [`StallWatch`]）。
     waypoint_stall_window: Mutex<Duration>,
@@ -110,6 +115,7 @@ impl RouteRunner {
             battery_percent: Mutex::new(None),
             body_down,
             start_watchdog: Mutex::new((START_STALL_GRACE, START_STALL_TIMEOUT)),
+            segment_control: Mutex::new(SegmentControl::default()),
             waypoint_stall_window: Mutex::new(WAYPOINT_STALL_WINDOW),
             loc_lost_grace: Mutex::new(LOCALIZATION_LOST_GRACE),
             state: Mutex::new(None),
@@ -204,6 +210,31 @@ impl RouteRunner {
     #[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
     pub async fn set_loc_lost_grace(&self, grace: Duration) {
         *self.loc_lost_grace.lock().await = grace;
+    }
+
+    /// 记下「本机刚补了一对 `5004` → `5006`」的时刻。
+    ///
+    /// 那一对会让 5009 冒一帧 `lifecycle=paused`：pump 直接按 `classify_stage` 翻就是
+    /// 「任务已暂停」。现场会以为是谁按了暂停（2026-12-14 `TK-1208-34` 返程段
+    /// 11:16:20 那条「进度更新 100% · 任务已暂停」）。按 **taskCode** 认领：导航模式
+    /// 段与段之间 `taskCode` 不变、本体任务号每段都换，用任务号会漏标「段首就卡住」那一段。
+    pub(crate) async fn mark_auto_nudge(&self) {
+        let code = self
+            .plan
+            .lock()
+            .await
+            .as_ref()
+            .map(|plan| plan.task_code.clone());
+        let Some(code) = code else { return };
+        let Some(active) = self.active.lock().await.clone() else {
+            return;
+        };
+        let mut guard = active.lock().await;
+        if let Some(task) = guard.as_mut()
+            && task.task_code == code
+        {
+            task.nudging_since = Some(std::time::Instant::now());
+        }
     }
 
     /// 本体链路是不是已经断了（断了就不要再等任何东西）

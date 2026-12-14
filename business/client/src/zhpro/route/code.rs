@@ -87,6 +87,28 @@ pub const PATROL_TIMEOUT_SLACK: f64 = 0.15;
 /// 老固件留余量。
 pub const NAV_MOVED_PROGRESS: f64 = 3.0;
 
+/// 段首 `1204` / `1302 cmd=62` 补过之后，`5000` 受理时再看一眼 `ctrl_source` 的窗口。
+///
+/// 这一段是**必须放在 `5000` 之后**的：真机健康时 `ctrl_source=3` 是「导航任务被
+/// 受理」那一刻才出现的（2026-12-14 11:14:07 / 11:14:42 两段都是受理后 0.1~0.3s），
+/// 在发 `5000` 之前等它永远等不到，反而会把好的一段误判成「控制权没过来」。
+/// 反过来，返程段 11:15:19 那次 60s 都是 1 —— 那才是真的没驱动底盘。
+pub const SEGMENT_CONTROL_CONFIRM: Duration = Duration::from_secs(3);
+
+/// 已经确认「控制权没交给本体任务」时，起步看门狗的宽限（默认 [`START_STALL_GRACE`]）。
+///
+/// 看门狗补的那对 `5004 → 5006` 才是现场唯一可靠的解法（2026-12-14 `TK-1208-34`
+/// 返程段：`1204` 回了 `1205 client_id=4`、`1302` 也发了，1315 仍是 `ctrl_source=1` /
+/// `mode=remote`；`5006` 之后 0.5s 就变 3）。既然已经知道控制权没转过来，就没必要
+/// 对着它白等 60s——15s 足够覆盖「刚受理、状态还没刷新」那几帧。
+pub const CONTROL_UNALIGNED_GRACE: Duration = Duration::from_secs(15);
+
+/// 上面那种情况下给结论的时限（默认 [`START_STALL_TIMEOUT`]）。
+///
+/// 补过「暂停 → 继续」还不动，就不要再让现场干等 150s：控制权本来就没在任务里，
+/// 90s 仍不动基本就是本体停在通用模式 / 导航能力被别的任务占着。
+pub const CONTROL_UNALIGNED_TIMEOUT: Duration = Duration::from_secs(90);
+
 /// 导航段「真的往前走了」的另一个判据：1315 累计里程（`mile_data`）涨这么多米。
 ///
 /// 与 [`NAV_MOVED_PROGRESS`] 互为兜底：有些固件的 `progress` 是「到点数」口径

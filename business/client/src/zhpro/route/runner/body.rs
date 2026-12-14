@@ -5,6 +5,7 @@ use super::super::code::*;
 use super::super::failure::*;
 use super::super::plan::*;
 use super::super::timeout::*;
+use super::super::watch::SegmentControl;
 use super::RouteRunner;
 use crate::zhpro::protocol::*;
 use serde_json::{Value, json};
@@ -130,7 +131,16 @@ impl RouteRunner {
     /// 停在 `navigation.navigating` 一动不动（2026-12-03 `TK-1203-30`）。本地“持有
     /// RoamerX”的标记是缓存：它认为还持有就不会重发 `1204`，所以这里只要看到
     /// `ctrl_source` 不是「本体内部任务」就把标记作废，让 `ensure_control` 真的发一次。
-    pub(crate) async fn ensure_segment_control(&self) {
+    ///
+    /// 返回值同时写进 [`RouteRunner::segment_control`]：`Sent` = 补过 `1204` / `1302`，
+    /// `5000` 受理后还要再看一眼 1315（真机是**受理那一刻**才变 3，发 5000 之前等不到）。
+    pub(in crate::zhpro::route) async fn ensure_segment_control(&self) -> SegmentControl {
+        let control = self.align_segment_control().await;
+        *self.segment_control.lock().await = control;
+        control
+    }
+
+    async fn align_segment_control(&self) -> SegmentControl {
         let (ctrl_source, robot_mode) = self.body_control().await;
         let needs_control = ctrl_source.is_some_and(|source| source != 3);
         if needs_control {
@@ -143,10 +153,14 @@ impl RouteRunner {
         }
         if let Err(e) = self.client.ensure_control().await {
             warn!("本段下发前取 RoamerX 控制权失败（5000 可能被网关丢弃）: {e}");
-            return;
+            return if needs_control {
+                SegmentControl::Sent
+            } else {
+                SegmentControl::Ready
+            };
         }
         if !needs_control {
-            return;
+            return SegmentControl::Ready;
         }
         // ⚠️ `1204` 回了 `1205 ok` **不等于** 1315 的 `ctrl_source` 会变 3：现场
         // 2026-12-09 `TK-1209-36` 15:17:21（P16 → P17 这一段）就是 1204 拿到了 owner，
@@ -155,7 +169,7 @@ impl RouteRunner {
         // （用户看到的是「10s 停留变成 30 多秒」）。这里先给 1204 一个 5009 周期的确认窗，
         // 没拉回 3 就当场补 `1302`，不再等 60s 看门狗。
         if self.wait_ctrl_source_three(SEGMENT_CONTROL_SETTLE).await {
-            return;
+            return SegmentControl::Ready;
         }
         let force = self.recovery.lock().await.force_control;
         if !force {
@@ -164,7 +178,7 @@ impl RouteRunner {
                 describe_ctrl_source(ctrl_source),
                 robot_mode
             );
-            return;
+            return SegmentControl::Sent;
         }
         warn!(
             "本段下发前 1204 没把控制权拉回 3（仍 {}，模式={:?}）：补发 1302 cmd=62 \
@@ -176,13 +190,20 @@ impl RouteRunner {
             Ok(_) => info!("本段下发前已补发 1302 cmd=62（切导航模式）"),
             Err(e) => warn!("本段下发前补发 1302 cmd=62 失败（5000 仍可能不驱动底盘）: {e}"),
         }
+        // 这个固件不回 `1303`，切模式到底生效没只看 1315；而真机 `ctrl_source=3`
+        // 是「导航任务被受理」那一刻才出现的（2026-12-14 11:14:07 / 11:14:42 都是
+        // 5000 之后 0.1~0.3s），所以这里**不能**再等——交给 `5001` 之后复核。
+        SegmentControl::Sent
     }
 
     /// 等 1315 的 `ctrl_source` 变成 3（本体内部任务）最多 `grace`。
     ///
     /// `true` = 已经拉回 / 没有可信状态可判（没装状态源、1315 过期）；`false` =
-    /// 状态一直说「控制权不在本体任务里」，调用方要补 `1302 cmd=62`。
-    async fn wait_ctrl_source_three(&self, grace: Duration) -> bool {
+    /// 状态一直说「控制权不在本体任务里」。
+    ///
+    /// 两个调用点：段首（`1204` 之后）与 `5000` 受理之后（`create_navigation_task`，
+    /// 真机是受理那一刻才变 3）。
+    pub(super) async fn wait_ctrl_source_three(&self, grace: Duration) -> bool {
         let Some(state) = self.state.lock().await.clone() else {
             return true;
         };

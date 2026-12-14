@@ -1117,9 +1117,23 @@ P3 到点后控制权交回 APP（3 → 1 / `mode=remote`），「返回起步�
 `client zhpro::route::tests::navigation_segment_nudges_when_the_body_never_moves` /
 `navigation_segment_reports_no_drive_instead_of_a_bare_timeout` /
 `navigation_segment_owned_by_the_body_is_never_nudged` /
-`navigation_budget_counts_the_leg_into_the_segment` /
+`navigation_budget_counts_the_leg_into_the_segment` /、
 `motion_watch_needs_real_movement_not_the_stage_string` /
 `navigation_return_trip_aligns_control_before_the_5000`。
+⚠️ **补发 `1204` / `1302` 不等于本体真的接手**（2026-12-14 11:15:19 同一现场）：这个固件
+不回 `1303`，效果只看 1315，而 `ctrl_source=3` 是**导航任务被受理那一刻**才出现的（同日
+11:14:07 / 11:14:42 两段都是 5000 之后 0.1~0.3 s）。所以 `5001` 之后会再复核一次 1315
+（`SEGMENT_CONTROL_CONFIRM`=3 s，只看 `ensure_segment_control` 返回的 `SegmentControl::Sent`）
+——正常段立刻变 3；没变就把起步宽限从 60 s 收到 15 s（`CONTROL_UNALIGNED_GRACE`，结论时限
+150 s → 90 s），不再白等整分钟。`Ready` / 读不到 1315 一律不缩短（「不知道 ≠ 有问题」）。
+**那对自愈的 `5004/5006` 也不许报成「任务已暂停」**：`RouteRunner::mark_auto_nudge` 记时刻
+（`ActiveTask::nudging_since`），pump 在 3 s 窗口内按「执行中 · 起步恢复中（本机自动）」报、
+阶段不落到 `*.paused`（返程段照旧报「返回起步点」）。回归：
+`unaligned_segment_control_shrinks_the_start_watchdog` /
+`navigation_segment_rechecks_the_takeover_after_the_5000` /
+`task::pump::tests::the_runner_nudge_is_not_reported_as_a_paused_task` /
+`a_real_pause_is_still_reported_as_paused`（假本体 `navigation_mode_switch_ignored` 复刻
+「1302 被固件丢掉、只有 5006 才接手」）。
 **强制恢复阶梯（现场口径 2026-12-03，`[body] force_control` / `auto_restart` 默认都开）**：
 「起步不动 + 平台没有完整控制权（`ctrl_source != 3`）」时不许只报结论，要按强度逐级上手段：
 ① 60s 没动 → `1204` + **`1302 cmd=62`（切导航模式）** + `5004`→`5006`（`force_take_control`；
