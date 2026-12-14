@@ -49,6 +49,27 @@ fn dispatch_gate() -> &'static tokio::sync::Mutex<()> {
     GATE.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// 「长任务」指令：在 4G 上要跑几十秒到几分钟的那几条。
+///
+/// 共同点：要下载 / 上传几十 MB、或写本体文件 + 重新载图（4030 单次上限 60s）。
+/// 以前它们都内联在业务 WS 主读循环里 `await`：这期间心跳停发（平台 90s 判离线）、
+/// 平台下发的后续指令全排在 WS 缓冲里等着。2026-12-14 `.236` 现场就是这么坏的：
+/// 「同步地图」连跑三轮（14:28~14:38）把 5 条「下发地图」攒到一起，等主循环回来
+/// 逐条处理时，先发出去的那几条在业务平台的回执等待早已超时，中台只看到
+/// 「地图已送达设备，但未能确认执行结果：60 秒内未回报」。
+fn is_long_command(command: &str) -> bool {
+    matches!(command, "下发地图" | "同步地图" | "同步媒体")
+}
+
+/// 长任务串行门闩：同一时刻只允许一条长任务。
+///
+/// 不排队（`try_lock`）：三条「同步地图」排队跑下去既占满 4G 上行，又会让后来的
+/// 请求拿到过期的结果；直接回「上一条还在执行」让人稍后重试更清楚。
+fn long_command_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
 /// 处理业务服务下发消息
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_server_message(
@@ -303,6 +324,55 @@ pub(crate) async fn handle_server_message(
         }
 
         "command" => {
+            // 「下发地图」/「同步地图」/「同步媒体」要跑几十秒到几分钟：抛到后台，
+            // 主读循环继续处理心跳 / 摇杆 / 取消暂停（否则平台会判离线、后续指令
+            // 攒在 WS 缓冲里等它跑完，回执早就超时了 —— 见 [`is_long_command`]）。
+            // 其余指令（急停 / 接管 / 本体动作）仍然内联，现场点一下要立刻生效。
+            let command = msg.payload["command"].as_str().unwrap_or_default().to_string();
+            if is_long_command(&command) {
+                let Ok(permit) = long_command_gate().try_lock() else {
+                    warn!("指令 {command} 被拒绝: 上一条长任务还在执行");
+                    command::finish_command(
+                        out_tx,
+                        &msg,
+                        &command,
+                        Err("上一条长任务（下发地图 / 同步地图 / 同步媒体）还在执行（4G 上传下载 / \
+                             写本体文件），请等它结束后再试"
+                            .to_string()),
+                    )
+                    .await;
+                    return;
+                };
+                let config = config.clone();
+                let out_tx = out_tx.clone();
+                let state = state.clone();
+                let active = active.clone();
+                let zhpro = zhpro.clone();
+                let local_runner = local_runner.clone();
+                let local_mapping = local_mapping.clone();
+                let teleop = teleop.clone();
+                let body_reconnect = body_reconnect.clone();
+                let recorder = recorder.clone();
+                tokio::spawn(async move {
+                    // 门闩跟着任务走：任务结束（含 panic）才释放
+                    let _permit = permit;
+                    command::handle(
+                        &config,
+                        msg,
+                        &out_tx,
+                        &state,
+                        &active,
+                        &zhpro,
+                        &local_runner,
+                        &local_mapping,
+                        &teleop,
+                        &body_reconnect,
+                        &recorder,
+                    )
+                    .await;
+                });
+                return;
+            }
             command::handle(
                 config,
                 msg,
@@ -359,5 +429,33 @@ pub(crate) async fn handle_server_message(
         "ping" => {}
 
         other => warn!("未处理的消息类型: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_long_command;
+
+    /// 只有「几十秒到几分钟」的那几条才走后台 + 串行门闩。
+    ///
+    /// 急停 / 接管 / 本体动作仍然内联（现场点一下必须立刻生效）；「回传录像」
+    /// 在更前面自己的分支里已经 `tokio::spawn` 了，不需要在这里再抛一次。
+    #[test]
+    fn long_commands_are_the_ones_that_take_minutes() {
+        for command in ["下发地图", "同步地图", "同步媒体"] {
+            assert!(is_long_command(command), "{command} 应该后台执行");
+        }
+        for command in [
+            "开始巡检",
+            "暂停任务",
+            "继续任务",
+            "解除急停",
+            "远程接管",
+            "释放接管",
+            "呼叫",
+            "回传录像",
+        ] {
+            assert!(!is_long_command(command), "{command} 不应被延后处理");
+        }
     }
 }

@@ -379,14 +379,21 @@ class PureHttp {
    * post请求
    * @param url
    * @param params
+   * @param config 本次请求的 axios 配置（可按需要放宽 timeout，例如「下发地图」
+   *   要等设备下载地图包 + 写本体 + 重新载图，比默认 100s 长得多）
    */
-  public axiosPostRequest<T>(url, params?: object): Promise<T> {
+  public axiosPostRequest<T>(
+    url,
+    params?: object,
+    config?: AxiosRequestConfig
+  ): Promise<T> {
     return new Promise((resolve, reject) => {
       PureHttp.axiosInstance
         .post(url, params, {
           headers: {
             "content-type": "application/json"
-          }
+          },
+          ...(config ?? {})
         })
         .then((response: undefined) => {
           resolve(response);

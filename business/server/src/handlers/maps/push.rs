@@ -200,7 +200,9 @@ pub async fn apply_push_map(
                 )
                 .await?;
                 return Err(AppError::BadRequest(format!(
-                    "地图已送达设备，但未能确认执行结果：{message}。请在设备客户端日志中查看「下发地图」结果"
+                    "地图已送达设备，但未能确认执行结果：{message}。设备可能仍在写本体 / 重新载图，\
+                     请稍后在设备客户端日志（journalctl -u robodog-device-client）中搜索「下发地图」核对；\
+                     确认失败再重试，避免重复下发同一张图"
                 )));
             }
         },
@@ -267,9 +269,16 @@ pub async fn apply_push_map(
 }
 /// 「下发地图」等待设备真实回执的最长时间。
 ///
-/// 地图包几 MB + 写文件 + 4030 重新载图，现场通常 5~20s；60s 能覆盖慢链路，
-/// 超时按「结果未知」返回，而不是假装成功。
-pub(crate) const PUSH_MAP_RESULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+/// 设备侧要做的事：下载地图包 → 写本体文件服务（读回校验）→ 切导航模式 →
+/// 重新载图定位（单次上限 60 s；开着「载图前重启定位节点」时还要再加 ~30 s）。
+/// 设备自己的预算就可能到 60~150 s，所以这里不能按「现场通常 5~20 s」定 60 s：
+/// 2026-12-14 `.236` 实际跑了 160 s（24 MB 整包走 4G 下载 149 s），60 s 一到就
+/// 返回「未能确认执行结果」，而设备其实在 13 s 后就成功写回并载图了。
+///
+/// 现在包里只回传本体写回需要的文件（见 `maps::package::slim_map_package`），
+/// 正常情况下几秒钟就完成；240 s 是给慢链路 / 大栅格 / 重定位慢留的余量。
+/// ⚠️ 中台 `PUSH_MAP_TIMEOUT` 必须比它宽（250 s），前端那次请求也要跟着放宽。
+pub(crate) const PUSH_MAP_RESULT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(240);
 
 pub(crate) struct MapPushEvent<'a> {
     device_pk: i64,

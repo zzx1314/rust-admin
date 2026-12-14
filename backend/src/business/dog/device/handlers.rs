@@ -17,9 +17,12 @@ use axum::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
-/// 「下发地图」是同步等待设备真实回执的操作（写本体 + 重新载图），
+/// 「下发地图」是同步等待设备真实回执的操作（设备下载地图包 → 写本体 → 重新载图），
 /// 比普通指令慢得多；其余控制请求仍用 8s 的默认回执超时。
-const PUSH_MAP_TIMEOUT: Duration = Duration::from_secs(65);
+///
+/// 必须比业务平台的 `PUSH_MAP_RESULT_TIMEOUT`（240s）宽，否则业务平台还在等设备
+/// 回执，中台这边先报「业务平台未在 N 秒内回执」，现场看到的原因就错了。
+const PUSH_MAP_TIMEOUT: Duration = Duration::from_secs(250);
 
 /// 「同步媒体」：异步长任务，中台下发后审计停在 pending，等客户端回报结论。
 /// 超过这么久还没结论，就当这轮丢了（客户端崩溃 / 断网），允许重新下发。

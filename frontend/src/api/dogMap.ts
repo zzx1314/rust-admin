@@ -183,13 +183,21 @@ export const dogMapSetMarkers = (id: string | number, markers: MapMarker[]) =>
  *
  * 链路：中台 → 业务平台 → 设备客户端 → 本体文件服务（有 map_edit/ 时写
  * map_edit/map.pgm + map_edit/map.yaml，否则写根目录 map.pgm / map.yaml）
- * → 重新载图 → 设备回 `commandResult`。中台会等设备真实执行结果（最长 60s）
+ * → 重新载图 → 设备回 `commandResult`。中台会等设备真实执行结果（最长 250s）
  * 后才返回：急停、任务占用、写文件失败、未回执都会返回错误并带设备侧原因。
+ *
+ * ⚠️ 默认 100s 的 axios 超时不够：设备还要下载地图包（4G 上早期整包到过 149s）
+ * 并等重新载图收敛，这里单独放宽到 260s，与中台 `PUSH_MAP_TIMEOUT`（250s）
+ * / 业务平台 `PUSH_MAP_RESULT_TIMEOUT`（240s）对齐。
  */
 export const dogMapPushToDevice = (id: string | number, deviceCode?: string) =>
-  http.axiosPostRequest<Result>(`${dogMapUrls.push}${id}/push`, {
-    deviceCode: deviceCode || undefined
-  });
+  http.axiosPostRequest<Result>(
+    `${dogMapUrls.push}${id}/push`,
+    {
+      deviceCode: deviceCode || undefined
+    },
+    { timeout: 260000 }
+  );
 
 /** 一条地图分享关系（`deviceCode` 是分享了这张图的其他设备） */
 export type MapShare = {

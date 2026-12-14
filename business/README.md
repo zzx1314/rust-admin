@@ -269,6 +269,15 @@ GET    /api/zentai/devices/{deviceId}/runtime     # 中台读取设备运行态�
 4. 向设备下发 `下发地图` 指令（`mapId` / `mapDir` / `sourceRef` / `mapHash` /
    `packagePath`），由设备客户端拉包、写本体文件服务并重新载图（4030）。
 
+设备拉包走 `GET /api/map-versions/{id}/package`，**默认只回本体写回需要的文件**
+（`.pgm` / `.yaml` / `map_edit/edit_info.json`）：整包里的 `model_map.bin` 是本体
+定位模型，设备一个字节都不写，可一张图 28 MB 里它占 25 MB——2026-12-14 `.236`
+实测整包走 4G 下载 149 s，远超中台等待回执的 60 s，现场只能看到「地图已送达设备，
+但未能确认执行结果」。瘦包同一张图 8 KB，几秒下完。排查要用整包时加 `?full=1`。
+
+设备执行完会回 `command_result`，本服务按 `requestId` 等真实结果（最长 240 s，
+中台等 250 s、前端 260 s）；超时按「结果未知」返回，不会假装成功。
+
 前置条件：设备在业务平台在线；地图行上有本体目录名 `source_ref`（设备回传地图时
 写入）；`ROBODOG_SERVICE_TOKEN` 与中台一致。设备离线时返回 400 并把台账标记离线，
 与「同步地图 / 指令」的语义保持一致。

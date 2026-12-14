@@ -6413,6 +6413,118 @@ async fn map_status_syncs_from_zentai() {
     assert_eq!(again, 0);
 }
 
+/// 设备「下发地图」拉包时只回本体写回需要的文件（瘦包）。
+///
+/// 整包里 `model_map.bin` 就有 25 MB（总 28 MB），而客户端写本体只取
+/// `.pgm` / `.yaml` / `map_edit/edit_info.json`。2026-12-14 `.236` 现场整包走
+/// 4G 下载 149 s，业务平台的 60 s 回执等待直接超时，中台报「地图已送达设备，
+/// 但未能确认执行结果」，设备其实已经写回成功。
+#[tokio::test]
+async fn map_package_is_slim_by_default_and_full_on_demand() {
+    use std::io::Write as _;
+    use zip::write::SimpleFileOptions;
+
+    let (state, _db) = test_state().await;
+    let pool = state.db.clone();
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    let path = std::env::temp_dir().join(format!(
+        "robodog-map-package-{}-{}.zip",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let file = std::fs::File::create(&path).expect("创建地图包失败");
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        for (name, content) in [
+            ("map.pgm", b"P5 raster".as_slice()),
+            (
+                "map.yaml",
+                b"image: map.pgm\nresolution: 0.05\n".as_slice(),
+            ),
+            ("map_edit/map.pgm", b"P5 edited".as_slice()),
+            ("map_edit/edit_info.json", b"{\"erase_areas\":[]}".as_slice()),
+            ("model_map.bin", b"localization model".as_slice()),
+            ("map.pcd", b"points".as_slice()),
+        ] {
+            zip.start_file(name, options).expect("写入地图包条目失败");
+            zip.write_all(content).expect("写地图包内容失败");
+        }
+        zip.finish().expect("收尾地图包失败");
+    }
+    sqlx::query(
+        "INSERT INTO map_versions (id, park_id, map_name, version, status, created_at, source, file_path, file_name)
+         VALUES ('MAP-SLIM-1@v1.0', 1, 'MAP-SLIM-1', 'v1.0', '已发布', '2026-01-01 00:00:00', 'robot-mapping', ?1, 'MAP-SLIM-1.zip')",
+    )
+    .bind(path.display().to_string())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let entries_of = |body: &[u8]| {
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec()))
+            .expect("响应不是 zip");
+        let mut names = Vec::new();
+        for index in 0..archive.len() {
+            names.push(archive.by_index(index).expect("条目").name().to_string());
+        }
+        names
+    };
+    let fetch = |query: &'static str| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let response = app
+                .oneshot(
+                    Request::get(format!("/api/map-versions/MAP-SLIM-1@v1.0/package{query}"))
+                        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "拉包应成功");
+            let flavour = response
+                .headers()
+                .get("x-map-package")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .to_string();
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("读取地图包失败");
+            (flavour, body.to_vec())
+        }
+    };
+
+    let (flavour, slim) = fetch("").await;
+    assert_eq!(flavour, "slim");
+    let mut names = entries_of(&slim);
+    names.sort();
+    assert_eq!(
+        names,
+        vec![
+            "map.pgm".to_string(),
+            "map.yaml".to_string(),
+            "map_edit/edit_info.json".to_string(),
+            "map_edit/map.pgm".to_string(),
+        ],
+        "瘦包不能带 model_map.bin / map.pcd（设备根本不会写）"
+    );
+
+    let (flavour, full) = fetch("?full=1").await;
+    assert_eq!(flavour, "full");
+    assert!(
+        entries_of(&full).iter().any(|name| name == "model_map.bin"),
+        "?full=1 要还能拿到整包（排查用）"
+    );
+    assert!(slim.len() < full.len(), "瘦包必须比整包小");
+
+    let _ = std::fs::remove_file(&path);
+}
+
 /// 业务平台不再自己归档地图（2026-11-27 起）。
 ///
 /// 「派生新版本」以前会把同园区其他 `已发布` 的图改成 `已归档`，于是出现
