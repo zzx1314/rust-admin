@@ -1153,6 +1153,76 @@ async fn navigation_mode_keeps_the_point_window_until_the_next_segment() {
     assert_eq!(points[0]["pointIndex"], 0, "航段用起点航点下标");
 }
 
+/// 返程段（回起点）不能报成「停在航点上」
+///
+/// 2026-12-14 `TK-1208-34` 现场：10:38:30 回到起步点，事件流写「已到达航点 /
+/// 到达后收尾中」，10:38:33 又写「前往航点」（进度 100%）；任务详情按
+/// `robotStage` 算停留倒计时，于是把**最后一个航点**的 dwell 显示在了「返回起步点」上。
+/// 返程目标是起步位姿，不在 `routeData.points` 里，也不跑任何航点作业。
+#[tokio::test]
+async fn return_trip_is_reported_as_returning_not_a_waypoint_hold() {
+    let mut task = active_task("TK-1", Some("robot-1"));
+    task.nav_mode = true;
+    task.nav_offset = 2;
+    task.nav_total = 3;
+    task.nav_final_segment = true;
+    task.nav_return_trip = true;
+    let mut h = Harness::new(task);
+
+    // ① 返程行进：本体报 `navigation.navigating`（`holding_point` 还没置）
+    h.feed(&frame(nav_frame("robot-1", None), Value::Null, json!([])))
+        .await;
+    // ② 返程到点：本体报 `navigation.goal_arrived`，runner 同时把 `holding_point` 置真
+    h.active.lock().await.as_mut().unwrap().holding_point = true;
+    h.feed(&frame(
+        nav_frame_at("robot-1", "navigation.goal_arrived"),
+        Value::Null,
+        json!([]),
+    ))
+    .await;
+    // ③ 收尾那串 `navigation.navigating`（狗没走）：不能从「已返回」又退回「返回中」
+    h.feed(&frame(
+        nav_frame("robot-1", Some(0)),
+        Value::Null,
+        json!([]),
+    ))
+    .await;
+
+    let progress = h.drain_progress();
+    assert!(!progress.is_empty(), "返程也要上报进度");
+    let messages: Vec<&str> = progress
+        .iter()
+        .filter_map(|payload| payload["message"].as_str())
+        .collect();
+    for payload in &progress {
+        assert_eq!(
+            payload["stage"], "patrol.returning",
+            "返程不能落成点阶段（平台会拿最后一个航点算停留倒计时）: {payload}"
+        );
+        assert_eq!(payload["progress"], 100, "返程进度保持 100%: {payload}");
+    }
+    assert!(
+        messages.contains(&"返回起步点"),
+        "行进中的文案要说明在回起点，不是「前往航点」: {messages:?}"
+    );
+    assert!(
+        messages.contains(&"已返回起步点"),
+        "到点后的文案不能还是「已到达航点」: {messages:?}"
+    );
+    // 收尾那串 `navigation.navigating` 不能把「已返回起步点」又退回「返回起步点」
+    if let Some(pos) = messages
+        .iter()
+        .position(|message| *message == "已返回起步点")
+    {
+        assert!(
+            messages[pos..]
+                .iter()
+                .all(|message| *message == "已返回起步点"),
+            "到达起点后的收尾帧文案不能反复: {messages:?}"
+        );
+    }
+}
+
 /// 导航模式 5009 任务帧：`kind=navigation`，`detail_index` 由 `index` 决定（`None` = 段首）
 fn nav_frame(id: &str, index: Option<i64>) -> Value {
     let mut value = task(id, "navigation", "running", "navigation.navigating");

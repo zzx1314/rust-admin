@@ -476,7 +476,18 @@ pub(crate) async fn run_client(
                     // `waypointIndex`（上面已按 5009 的 detail_index 填好）。
                     payload.point_index = Some(done as i64);
                     payload.total_points = Some(total as i64);
-                    payload.message = Some(format!("已完成 {done}/{total} 个航点"));
+                    // 返程段（回起点）进度已经是 100%，再写「已完成 N/N 个航点」会让人
+                    // 以为任务已经结束、看不出狗正在回起步点。文案与 5009 pump 对齐：
+                    // 到点后（`holding_point`）写「已返回起步点」，路上写「返回起步点」。
+                    payload.message = Some(if task.nav_return_trip {
+                        if task.holding_point {
+                            "已返回起步点".to_string()
+                        } else {
+                            "返回起步点".to_string()
+                        }
+                    } else {
+                        format!("已完成 {done}/{total} 个航点")
+                    });
                     // 暂停时不能还报「执行中」，否则平台上的「已暂停」会被刷回去
                     if runner.is_paused() {
                         payload.status = "已暂停".to_string();

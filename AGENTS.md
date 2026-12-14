@@ -1066,6 +1066,15 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 回 P1 等于白跑一段）。拿不到可用位姿（固件不推 `1401`、或拍完之后本体又动过）才退回 P1，
 日志会写明用的是哪种（`返回起步点 …` / `退回路线 P1`）；**绝不能**退到地图原点。
 返程段仍打 `nav_return_trip`（不重跑起点航点的作业），返程失败只记日志、不改任务结论。
+⚠️ **返程段对外一律报 `patrol.returning`（非点阶段），消息写「返回起步点 / 已返回起步点」**：
+返程目标是起步位姿（或路线 P1），**不在 `routeData.points` 里**；落成
+`navigation.goal_arrived / settling / succeeded` 会让任务详情按 `lastWaypointIndex` 把
+**最后一个航点**的停留倒计时显示在「回到起点」上，事件流也会写「已到达航点 /
+前往航点」（2026-12-14 `TK-1208-34` 现场 10:38:30 / 10:38:33）。返程到达本来就不跑
+任何航点作业，所以 `holding_point` 也不能把返程阶段改回点阶段；业务终态那几帧照旧用
+本体原始阶段（`classify_stage` 翻成已完成 / 异常）。`navigation.succeeded` 的文案与
+前端 `STAGE_LABELS` 都统一成「已到达航点」，别让它以英文原样落进事件流。
+回归 `pump::tests::return_trip_is_reported_as_returning_not_a_waypoint_hold`。
 回归 `route::tests::navigation_return_trip_targets_the_departure_pose` /
 `return_start_goal_prefers_the_departure_pose`、
 `state::pose_snapshot_tests::*`。

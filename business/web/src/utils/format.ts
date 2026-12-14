@@ -141,6 +141,7 @@ const STAGE_LABELS: Record<string, string> = {
   "navigation.localizing": "定位中",
   "navigation.navigating": "前往航点",
   "navigation.goal_arrived": "已到达航点",
+  "navigation.succeeded": "已到达航点",
   "navigation.settling": "到达后收尾中",
   "patrol.navigating": "前往航点",
   "patrol.point_arrived": "已到达航点",

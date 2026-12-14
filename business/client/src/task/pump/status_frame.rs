@@ -229,6 +229,23 @@ pub(crate) async fn handle_status_frame(
     // 5009 里这时只是本段任务的 `navigation.succeeded/failed`，不能当业务终态处理——
     // 否则会提前关 AI 窗口 / 收灯 / 停录像回传，平台也会把任务翻成「已完成」。
     let segment_end = nav_mode && task.is_terminal() && !nav_final_segment;
+    // 返程段（回起点）对外一律记成「返航中」，**不能**落到点阶段上：
+    // 返程目标是起步位姿（或路线 P1），**不在 `routeData.points` 里**，而平台任务详情
+    // 按 `robotStage` + `lastWaypointIndex` 算「航点停留倒计时」——落到
+    // `navigation.goal_arrived / settling / succeeded` 就会在回到起点的那几秒显示
+    // 「P{N} 剩余 Ns」，看起来像狗又在起点做了一遍作业；事件流也会写成
+    // 「已到达航点 / 到达后收尾中 / 前往航点」。
+    // 2026-12-14 `TK-1208-34` 现场：10:38:30 回到起点写「已到达航点」，10:38:33 又写
+    // 「前往航点」（进度 100%）。返程到达本来就不跑任何航点作业
+    // （下面 `if nav_return_trip { return None; }`），所以对外阶段必须是非点阶段。
+    // 业务终态那几帧沿用原口径（停在点上 / 段终态 → `goal_arrived`；其余用本体原始阶段）。
+    let reported_stage = if nav_return_trip && !task.is_terminal() {
+        "patrol.returning".to_string()
+    } else if segment_end || holding_point {
+        "navigation.goal_arrived".to_string()
+    } else {
+        task.stage.clone()
+    };
     // 板端能不能同时识别多个模型（runner 的 `hold_at_point` 据此决定停留时长）
     let ai_parallel = ai.is_parallel().await;
     {
@@ -244,11 +261,9 @@ pub(crate) async fn handle_status_frame(
             // 段终态 / 停在航点上做作业：对外阶段一律记成 `navigation.goal_arrived`。
             // 5s 进度定时器也读这个字段——记成 `navigation.navigating`（本体收尾那串）的话，
             // 平台 `on_progress` 会当成「已离开航点」，把点级 AI 窗口关掉。
-            a.stage = Some(if segment_end || holding_point {
-                "navigation.goal_arrived".to_string()
-            } else {
-                task.stage.clone()
-            });
+            // 返程段例外（`reported_stage` 已经是 `patrol.returning`）：回到起点时
+            // `holding_point` 也可能为真，但那里没有航点作业，不能按点阶段报。
+            a.stage = Some(reported_stage.clone());
             // 「最近到过的航点」只能用 `arrived`（`index` 在导航模式段首是「要去的那一点」）：
             // 5s 定时摘要把它当 `waypointIndex` 上报，赋值错了一样把平台骗成
             // 「已经离开 P1」。
@@ -257,11 +272,23 @@ pub(crate) async fn handle_status_frame(
     }
 
     // 阶段 → 业务状态
-    let (status, message) = if segment_end {
+    let (status, mut message) = if segment_end {
         ("执行中", "航段完成".to_string())
     } else {
         classify_stage(&task)
     };
+    // 返程段的消息：光靠 `classify_stage` 会把返程写「前往航点」（本体阶段是
+    // `navigation.navigating`）/「已到达航点」，一条 100% 的「前往航点」看不出
+    // 狗正在回起点。到位后（`navigation.goal_arrived` / 收尾帧 / runner 置的
+    // `holding_point`）写「已返回起步点」——注意收尾那串 `navigation.navigating`
+    // 也算到位（`holding_point` 还立着），否则会在「已返回」后面又冒一条「返回中」。
+    if status == "执行中" && nav_return_trip {
+        message = if holding_point || is_point_stage(&task.stage) {
+            "已返回起步点".to_string()
+        } else {
+            "返回起步点".to_string()
+        };
+    }
     // 断点续跑时本体的百分比只覆盖**本轮**（切片后的）航点，直接上报会让进度条
     // 在「已完成 3/10 = 30%」和「本轮第 1/7 = 14%」之间来回跳。按偏移换算成
     // 整条路线的百分比，与 5s 定时摘要（`progress_pct(done, total)`）同一口径。
@@ -320,11 +347,9 @@ pub(crate) async fn handle_status_frame(
         // 段终态 + 「停在航点上做作业」都报 `navigation.goal_arrived`：
         // 平台按 `is_point_stage` 保留 AI 窗口；报 `navigation.succeeded` /
         // 收尾那串 `navigation.navigating` 会让它当场关窗（数量结论还没出）。
-        stage: Some(if segment_end || holding_point {
-            "navigation.goal_arrived".to_string()
-        } else {
-            task.stage.clone()
-        }),
+        // 返程段例外：`reported_stage` 是 `patrol.returning`（非点阶段），
+        // 平台不会在回到起点时显示上一个航点的停留倒计时。
+        stage: Some(reported_stage),
         robot_task_id: Some(task.task_id.clone()),
         total_points: None,
         failure_kind,
@@ -692,6 +717,11 @@ pub(crate) fn classify_stage(task: &TaskSnapshot) -> (&'static str, String) {
         "navigation.localizing" => "定位中".to_string(),
         "navigation.navigating" | "patrol.navigating" => "前往航点".to_string(),
         "navigation.goal_arrived" => "已到达航点".to_string(),
+        // 本体到点后会把这条导航段收到 `succeeded`（`lifecycle` 可能还是 running）：
+        // 它是 [`is_point_stage`] 的一员（狗还站在点上做作业），文案必须和
+        // `goal_arrived` 同一口径。以前落到下面的 `other => other.to_string()`，
+        // 事件流里会出现一行英文「navigation.succeeded」（2026-12-14 `TK-1208-34`）。
+        "navigation.succeeded" => "已到达航点".to_string(),
         "navigation.settling" => "到达后收尾中".to_string(),
         "navigation.paused" => "任务已暂停".to_string(),
         "patrol.point_arrived" => "已到达航点".to_string(),

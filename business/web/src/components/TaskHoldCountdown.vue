@@ -17,7 +17,10 @@ import {
  *
  * - **何时算「停在点上」**：`task.robotStage` 落在点阶段白名单（与后端
  *   `ai_patrol::is_point_stage` / 客户端同一份，见 `utils/format.ts::isPointStage`）。
- *   行进 / 定位 / 返航阶段不显示。
+ *   行进 / 定位 / 返航阶段不显示。**返程段（回起点）尤其不能显示**：返程目标不在
+ *   `routeData.points` 里，客户端把它报成 `patrol.returning`（非点阶段）；一旦落成
+ *   `navigation.goal_arrived`，这里就会拿**最后一个航点**的 dwell 显示在「返回起步点」上
+ *   （2026-12-14 `TK-1208-34` 现场）。
  * - **停多久**：路线上这一点的 `max(dwell, 录像时长)`（`pointHoldSeconds`）。板端单模型 +
  *   多个 AI 动作时客户端会把停留按动作数拉长（`node_hold_secs`），平台算不出来，所以
  *   这只是**下界**——倒计时走完显示「作业收尾中」，不代表狗已经在走。
