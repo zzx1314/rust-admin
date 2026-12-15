@@ -135,12 +135,17 @@ pub async fn sweep_stuck_tasks(state: &AppState) -> Result<u64, AppError> {
 
         // 有断点时直接把「从哪继续」写进事件流：现场要的是可操作的一句话
         let resume_hint = resume_index.map_or_else(String::new, |index| {
-            format!(
-                "；断点 P{}（第 {} 个航点），修复后可在任务详情点「从 P{} 继续」，之前的航点不再执行",
-                index + 1,
-                index + 1,
-                index + 1
-            )
+            if index == 0 {
+                "；本轮还没有航点执行完成，修复后可在任务详情点「从 P1 继续」（从第一个航点重新开始）"
+                    .to_string()
+            } else {
+                format!(
+                    "；断点 P{}（第 {} 个航点），修复后可在任务详情点「从 P{} 继续」，之前的航点不再执行",
+                    index + 1,
+                    index + 1,
+                    index + 1
+                )
+            }
         });
         sqlx::query(
             "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
@@ -558,12 +563,18 @@ pub(crate) async fn handle_task_progress(
                              (SELECT id FROM tasks WHERE task_code = ?4), ?5, ?6)",
                 )
                 .bind(format!("任务 {} 中断于第 {} 个航点", payload.task_code, index + 1))
-                .bind(format!(
-                    "修复后可在任务详情点「从 P{} 继续」：第 {} 个航点之前的航点不再执行，\
-                     带的还是这个计划",
-                    index + 1,
-                    index + 1
-                ))
+                .bind(if index == 0 {
+                    "本轮还没有航点执行完成，修复后可在任务详情点「从 P1 继续」（从第一个航点重新开始），\
+                     带的还是这个计划"
+                        .to_string()
+                } else {
+                    format!(
+                        "修复后可在任务详情点「从 P{} 继续」：第 {} 个航点之前的航点不再执行，\
+                         带的还是这个计划",
+                        index + 1,
+                        index + 1
+                    )
+                })
                 .bind(device_id)
                 .bind(&payload.task_code)
                 // 失败原因来自设备上报，但「记下断点」是平台算的

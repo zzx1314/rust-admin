@@ -1076,7 +1076,14 @@ async fn navigation_segment_nudges_when_the_body_never_moves() {
     let target = point("B", 80.8);
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("看门狗应该把卡住的段踢起来，而不是干等到段预算");
@@ -1180,7 +1187,14 @@ async fn navigation_segment_rechecks_the_takeover_after_the_5000() {
     );
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("复核之后应当很快补「暂停 → 继续」，而不是干等 60s");
@@ -1245,7 +1259,14 @@ async fn navigation_segment_nudges_a_body_driven_task_that_stands_still() {
     let target = point("B", 80.8);
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("看门狗应该把卡住的段踢起来，而不是干等到段预算");
@@ -1295,7 +1316,14 @@ async fn navigation_segment_reports_no_drive_instead_of_a_bare_timeout() {
     let target = point("B", 80.8);
     let error = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("看门狗必须给结论，而不是干等到段预算")
@@ -1346,7 +1374,14 @@ async fn navigation_segment_fails_fast_when_localization_is_lost() {
     let target = point("B", 80.8);
     let error = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("定位持续丢失必须在段预算之前给结论")
@@ -1417,7 +1452,14 @@ async fn a_blocked_waypoint_fails_fast_with_the_point_name() {
     // 5 个点的路线，这一段从 P2（下标 1）起、目标是 P2：卡住的就是 P2
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&point("A", 0.0)), &[point("C", 20.0)], 1, 5),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&point("A", 0.0)),
+            &[point("C", 20.0)],
+            1,
+            5,
+            false,
+        ),
     )
     .await
     .expect("停在原地 + 反复规划失败应当当场给结论，而不是等段预算");
@@ -1531,7 +1573,14 @@ async fn a_long_dwell_before_the_segment_is_not_a_stall() {
     let plan = plan("原地待命");
     let outcome = tokio::time::timeout(
         Duration::from_millis(2500),
-        runner.run_navigation_segment(&plan, Some(&point("A", 0.0)), &[point("C", 20.0)], 1, 5),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&point("A", 0.0)),
+            &[point("C", 20.0)],
+            1,
+            5,
+            false,
+        ),
     )
     .await;
     assert!(
@@ -1561,7 +1610,14 @@ async fn navigation_segment_owned_by_the_body_is_never_nudged() {
     let target = point("B", 80.8);
     let outcome = tokio::time::timeout(
         Duration::from_secs(20),
-        runner.run_navigation_segment(&plan, Some(&entry), std::slice::from_ref(&target), 1, 2),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
     )
     .await
     .expect("段执行不该挂住");
@@ -2632,6 +2688,63 @@ async fn low_battery_mid_task_stops_the_body_and_returns_to_start() {
     assert!(
         task.nav_task_id.is_none(),
         "返航段的本体任务号不许绑进业务上下文（返程帧会把 waypointIndex 推到末尾）"
+    );
+}
+
+/// 低电中断时**还没到第一个航点**：断点 / 进度都不能被「静默返航段」的到点记账带偏。
+///
+/// 现场 2026-12-15 `TK-1209-36`：刚起步前往 P1（还没到）就低电中断，狗静默返航回
+/// 起步点；时间线却写成「进度 37/38（99%）· 中断于第 38 个航点」，平台还给出
+/// 「从 P38 继续」（等于把前 37 个没跑的航点全跳过）。根因是返航段复用了
+/// `create_navigation_task`，把「回到起步点」当成到达了最后一个航点
+/// （`absolute_start = total - 1`），既推进了 `completed` 又写了 `failed_index`。
+#[tokio::test]
+async fn low_battery_before_the_first_waypoint_keeps_the_break_at_p1() {
+    // 每个目标 400ms：低电（10ms 宽限）一定在到达第一个航点之前触发
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(400), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_patrol_options("平台", 25.0).await;
+    runner
+        .set_low_battery_grace(Duration::from_millis(10))
+        .await;
+    runner.set_state(robot_state_with_battery(9).await).await;
+
+    let active: crate::task::state::Shared<Option<crate::task::state::ActiveTask>> =
+        Arc::new(Mutex::new(Some(crate::task::state::ActiveTask {
+            task_code: "TK-1".to_string(),
+            ..Default::default()
+        })));
+    runner.set_active(active.clone()).await;
+
+    let mut p = plan("往返");
+    p.end_task = "返回起点".to_string();
+    runner.prepare(p).await;
+
+    let out = tokio::time::timeout(Duration::from_secs(30), runner.run())
+        .await
+        .expect("低电中断不能挂死")
+        .expect("低电中断是正常收尾（异常结论），不是报错");
+    assert!(!out.success && out.message.contains(LOW_BATTERY_ABORT_MARKER));
+    assert_eq!(
+        out.completed_points, 0,
+        "一个航点都没到，静默返航回起步点不能把进度算成完成: {out:?}"
+    );
+    assert_eq!(
+        runner.failed_index().await,
+        Some(0),
+        "断点必须是第一个航点（P1，0 基下标 0），不能是返航目标（最后一个航点）"
+    );
+    // 返航段确实发出去了（两段 5000：正段 + 静默返航段）
+    let log = events.lock().await.clone();
+    assert_eq!(
+        log.iter().filter(|event| *event == "5000:2").count(),
+        2,
+        "正段 + 返航段各一条 5000:2：{log:?}"
     );
 }
 

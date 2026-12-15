@@ -229,6 +229,13 @@ pub(crate) async fn handle_status_frame(
     // 5009 里这时只是本段任务的 `navigation.succeeded/failed`，不能当业务终态处理——
     // 否则会提前关 AI 窗口 / 收灯 / 停录像回传，平台也会把任务翻成「已完成」。
     let segment_end = nav_mode && task.is_terminal() && !nav_final_segment;
+    // 中间段**失败 / 被本机取消**（低电中断会先发 5002 停掉当前段）不是「这一段跑完了」：
+    // 真正的结论由 runner 以「异常」上报（带失败点 / 低电结论）。这里若照 `segment_end`
+    // 继续报，会在时间线里写一条「执行中 · 航段完成」（2026-12-15 TK-1209-36：狗还没到
+    // 第一个航点、低电返航时时间线就出现「航段完成」）。
+    if segment_end && task.lifecycle != "success" {
+        return None;
+    }
     // 本机刚补了一对 `5004 → 5006`（起步卡住的看门狗）：接下来那一帧 `lifecycle=paused`
     // 是我们自己发出来的，不能报成「任务已暂停」（现场会以为是谁按了暂停）。
     let auto_nudging = {

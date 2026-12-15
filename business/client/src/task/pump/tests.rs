@@ -683,6 +683,29 @@ async fn navigation_segment_terminal_keeps_the_task_running() {
     assert_eq!(active.nav_task_id.as_deref(), Some("nav-1"));
 }
 
+/// 中间导航段**被取消 / 失败**不是「这一段跑完了」：低电中断会先 `5002` 停掉当前段，
+/// 那一帧 cancelled 终态不能往时间线里写「执行中 · 航段完成」（2026-12-15 `TK-1209-36`：
+/// 狗还没到第一个航点，时间线就出现「航段完成」）。真正的结论由 runner 的异常上报负责。
+#[tokio::test]
+async fn failed_navigation_segment_terminal_is_not_reported_as_completed() {
+    let mut task = active_task("TK-1", Some("nav-1"));
+    task.nav_mode = true;
+    task.nav_offset = 0;
+    task.nav_total = 38;
+    task.nav_final_segment = false;
+    let mut h = Harness::new(task);
+
+    let mut nav = task_at("nav-1", "cancelled", "navigation.cancelled", 0);
+    nav["type"] = json!("navigation");
+    h.feed(&frame(nav, Value::Null, json!([]))).await;
+
+    let sent = h.drain_progress();
+    assert!(
+        sent.is_empty(),
+        "段失败 / 取消不报进度（让 runner 报「低电中断」结论），更不能写「航段完成」: {sent:?}"
+    );
+}
+
 /// 最后一段的终态才是业务终态：照常报「已完成」并清掉上下文。
 #[tokio::test]
 async fn navigation_final_segment_terminal_finishes_the_task() {

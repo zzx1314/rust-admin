@@ -83,7 +83,13 @@ pub(super) fn spawn(deps: &Deps<'_>, runner: Arc<RouteRunner>, code: String, tot
             ),
             Ok(o) => (
                 "异常",
-                format!("{}（{}）", o.message, o.skipped),
+                // `skipped` 是「本轮按跳过继续跳掉的航点数」：没有跳过就别拼一个「（0）」
+                // （低电中断的文案后面跟个「（0）」会被读成「从 0 继续」或「0 个航点」）。
+                if o.skipped > 0 {
+                    format!("{}（跳过 {} 个航点）", o.message, o.skipped)
+                } else {
+                    o.message
+                },
                 crate::task::report::abnormal_progress(o.completed_points, o.total_points),
             ),
             Err(e) => {

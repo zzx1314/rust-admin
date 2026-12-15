@@ -194,6 +194,9 @@ impl RouteRunner {
             // 播报），上一段起步时满电、走到这里可能已经低于阈值了。段**内**的判定在
             // `create_navigation_task` 的 5009 循环里（每帧一次）。
             if self.low_battery_abort().await {
+                // 断点 = 这一段还没开始跑的起点（已完成的段不重跑）
+                *self.failed_index.lock().await =
+                    Some((offset + range.start).min(total.saturating_sub(1)) as i64);
                 return Ok(self.low_battery_return(plan, total, departure).await);
             }
             if self.body_link_lost() {
@@ -235,7 +238,7 @@ impl RouteRunner {
             let result = loop {
                 self.ensure_segment_control().await;
                 match self
-                    .run_navigation_segment(plan, entry, seg_points, absolute_start, total)
+                    .run_navigation_segment(plan, entry, seg_points, absolute_start, total, false)
                     .await
                 {
                     Ok(()) => break Ok(()),
@@ -284,6 +287,12 @@ impl RouteRunner {
                         // 停留期间（AI / 拍照 / 录像）电量掉到阈值以下：剩下的作业不做了，
                         // 电要留着回家（`hold_at_point` 每 200ms 看一眼，这里是收口）。
                         if self.low_battery_abort().await {
+                            // 停留 / 作业被低电打断：这个点的作业没做完，断点停在这个点
+                            // （而不是下一个点），补电后重跑它。
+                            let held = absolute_start
+                                .saturating_add(seg_points.len().saturating_sub(1))
+                                .min(total.saturating_sub(1));
+                            *self.failed_index.lock().await = Some(held as i64);
                             return Ok(self.low_battery_return(plan, total, departure).await);
                         }
                     }
@@ -298,6 +307,24 @@ impl RouteRunner {
                     // `TK-1203-29` 就是这么跳过 P1 的）；低电要的是「到此为止 + 返航」。
                     if e.contains(LOW_BATTERY_ABORT_MARKER) {
                         info!("导航段因低电中断（{e}）：停止当前任务并返航");
+                        // 断点 = 本段第一个还没跑完的点：行进途中已经到过的目标由
+                        // `create_navigation_task` 写进 `failed_index`（下一个目标），
+                        // 一个都没到时退回本段起点（`absolute_start`）。
+                        // ⚠️ 不能让低电静默返航段写 `failed_index`：返程目标用的是
+                        // 最后一个航点的下标，会被当成「中断在第 N 个航点」。
+                        let seg_last =
+                            absolute_start.saturating_add(seg_points.len().saturating_sub(1));
+                        let mut slot = self.failed_index.lock().await;
+                        let valid = slot
+                            .filter(|index| *index >= 0)
+                            .map(|index| index as usize)
+                            .filter(|index| {
+                                *index >= absolute_start && *index <= seg_last && *index < total
+                            });
+                        *slot = Some(
+                            valid.unwrap_or(absolute_start.min(total.saturating_sub(1))) as i64
+                        );
+                        drop(slot);
                         return Ok(self.low_battery_return(plan, total, departure).await);
                     }
                     // 失败点（0 基）：交给终态上报（`failedIndex`），平台据此套**这个点**的
@@ -531,6 +558,12 @@ impl RouteRunner {
                 // 报出来只会给现场一句「「跳过继续」会从 P…接着跑」的误导文案。
                 total.saturating_sub(1),
                 total,
+                // 返程段**不记航点到达**：返程目标是起步位姿（不在 routeData.points 里），
+                // 拿 `absolute_start = total - 1` 记账会把「回到停车点」算成「又到了最后一个
+                // 航点」——进度直接跳到 99% / 断点落在第 N 个航点（现场 12-15 TK-1209-36：
+                // 还没到第一个航点，低电返航到家后时间线写成「进度 37/38（99%）· 中断于第 38
+                // 个航点」）。
+                true,
             )
             .await
         {
@@ -667,6 +700,7 @@ impl RouteRunner {
         points: &[Waypoint],
         absolute_start: usize,
         total: usize,
+        return_trip: bool,
     ) -> Result<(), String> {
         let data = navigation_task_payload(plan, points, false);
         debug!(
@@ -702,9 +736,21 @@ impl RouteRunner {
             self.wait_body_idle(IDLE_WAIT).await;
             // 每次重新尝试本段都从「本段还没到过任何目标」起算：失败点由
             // `create_navigation_task` 按实际到达推进（见 [`segment_failed_target`]）。
-            *self.failed_index.lock().await = None;
+            // 返程段不动它：低电静默返航前刚记下的断点（第一个没跑完的航点）不能被
+            // 返航段清掉，否则平台算不出「从哪个点继续」。
+            if !return_trip {
+                *self.failed_index.lock().await = None;
+            }
             let error = match self
-                .create_navigation_task(plan, &data, absolute_start, total, round_points, budget)
+                .create_navigation_task(
+                    plan,
+                    &data,
+                    absolute_start,
+                    total,
+                    round_points,
+                    budget,
+                    return_trip,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -769,6 +815,7 @@ impl RouteRunner {
         total: usize,
         round_points: usize,
         budget: Duration,
+        return_trip: bool,
     ) -> Result<(), String> {
         let mut rx = self.client.subscribe();
         let reply = self.client.call(T_TASK_CREATE, data.clone()).await?;
@@ -1117,7 +1164,7 @@ impl RouteRunner {
                     }
                 }
             }
-            if let Some(index) = task.detail_index.filter(|index| *index >= 0) {
+            if !return_trip && let Some(index) = task.detail_index.filter(|index| *index >= 0) {
                 // 段首有些固件（假本体也是）就把 `last_arrived_goal.index` 填成 0：
                 // 只有下标 > 0 或阶段真的在航点上（`goal_arrived` / `settling` /
                 // `succeeded`）才算「到过这个目标」。
