@@ -410,6 +410,10 @@ def _track_label_evidence(plan, record):
             "boxes": own,
             "jpg": record.get("jpg") or b"",
             "frame": dict(record.get("frame") or {}),
+            # 文件名 / 元数据要用**抓帧时刻**与相机（以前缺 ts，第一次出现就落盘的
+            # 类别图文件名叫写盘时间，和整帧图 / 其它类别对不上号）
+            "cam": record.get("cam"),
+            "ts": record.get("ts"),
         }))
     return out
 
@@ -1014,19 +1018,23 @@ class DetectManager:
         }
         result["dir"] = out_dir
         evidence_path = None
+        evidence_drawn = False
         if found and cam and jpg:
             fname = "%s_%s.jpg" % (cam, evidence._safe_job_id(jid))
             out = os.path.join(out_dir, fname)
             try:
-                evidence.save_frame(
-                    os.path.join(FRAME_DIR, cam + ".jpg"), boxes,
+                evidence_drawn = bool(evidence.save_frame(
+                    jpg, boxes,
                     (frame.get("w") or config.CAPTURE_WIDTH) if frame else config.CAPTURE_WIDTH,
                     (frame.get("h") or config.CAPTURE_HEIGHT) if frame else config.CAPTURE_HEIGHT,
-                    out)
+                    out))
                 evidence_path = out
+                if not evidence_drawn:
+                    result["evidence_error"] = "画框失败，已退回原图"
             except Exception as e:
                 result["evidence_error"] = "画框存证失败: %s" % e
         result["evidence"] = evidence_path
+        result["evidence_drawn"] = bool(evidence_drawn)
         if error:
             result["error"] = error
         try:
@@ -1454,19 +1462,17 @@ class DetectManager:
         out = os.path.join(out_dir, fname)
         evidence_path = None
         evidence_error = ""
+        evidence_drawn = False
         try:
-            # 存证用的是「检出数量最大的那一帧」的原始 JPEG，可能已经不是最新的
-            # /tmp 帧文件，所以先把它落成临时文件再交给画框流程。
-            src = os.path.join(FRAME_DIR, "_plan_best.jpg")
-            os.makedirs(FRAME_DIR, exist_ok=True)
-            with open(src, "wb") as f:
-                f.write(st.get("best_jpg") or b"")
-            evidence.save_frame(
-                src, boxes,
+            evidence_drawn = bool(evidence.save_frame(
+                st.get("best_jpg") or b"", boxes,
                 frame.get("w") or config.CAPTURE_WIDTH,
                 frame.get("h") or config.CAPTURE_HEIGHT,
-                out)
+                out))
             evidence_path = out
+            if not evidence_drawn:
+                # 退回原图 = 图上没框；JSON 里照样有 boxes，必须显式标出来
+                evidence_error = "画框失败，已退回原图"
         except Exception as e:
             evidence_error = "画框存证失败: %s" % e
         # 按类别各写一份（只画这一类的框）：群里「检出 X」「检出 Y」两条告警各带各的图。
@@ -1485,6 +1491,11 @@ class DetectManager:
             covered.update((st.get("best_counts") or {}).keys())
             # 证据键在多模型时是 `<task>|<类别>`，`evidence_labels` 里存的是裸类别
             covered.update(key.split("|", 1)[-1] for key in label_evidence)
+            meta_all = dict(plan.get("label_evidence_meta") or {})
+        # 每张类别图自己的来源（帧 ts / 相机 / 框数）：`boxes/counts` 是结论帧的，
+        # 类别图可能是另一帧（exist 第一次出现就落盘 / `best_by_label` 取该类最多），
+        # 只对还在 `evidence_by_label` 里的键下发（写失败被撤掉的不会留幽灵）
+        label_meta = {k: v for k, v in meta_all.items() if k in label_evidence}
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
@@ -1512,7 +1523,9 @@ class DetectManager:
             "reason": reason,
             "dir": out_dir,
             "evidence": evidence_path,
+            "evidence_drawn": bool(evidence_drawn),
             "evidence_by_label": label_evidence,
+            "label_evidence_meta": label_meta,
         }
         # 媒体归档：本次固定保存的 N 帧写进 MEDIA_DATA_DIR/<plan>/pt<n>/，
         # 中台下发「同步媒体」后由设备客户端逐张回传并删除。这一步失败不影响
@@ -1559,18 +1572,24 @@ class DetectManager:
                             % (prefix, _safe_label(label), stamp))
         try:
             os.makedirs(label_dir, exist_ok=True)
-            os.makedirs(FRAME_DIR, exist_ok=True)
-            src = os.path.join(FRAME_DIR, "_plan_label.jpg")
-            with open(src, "wb") as f:
-                f.write(item.get("jpg") or b"")
             frame = item.get("frame") or {}
-            evidence.save_frame(
-                src, item.get("boxes") or [],
+            drawn = bool(evidence.save_frame(
+                item.get("jpg") or b"", item.get("boxes") or [],
                 frame.get("w") or config.CAPTURE_WIDTH,
                 frame.get("h") or config.CAPTURE_HEIGHT,
-                path)
+                path))
         except Exception as e:
             print("[detect] 按类别证据图写失败 %s: %s" % (path, e), flush=True)
+            drawn = False
+        if not drawn:
+            # 画框失败退回的是**没框的原图**：不能当「已画好的类别图」发出去
+            # （JSON 说有框、图上没框）。删掉这张、不登记路径，客户端退回整帧图
+            # （整帧图那边也有 `evidence_drawn=false` 标记）。
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            print("[detect] 按类别证据图画框失败，退回整帧图: %s" % path, flush=True)
             with self._lock:
                 plan.get("evidence_labels", set()).discard(label)
             return None
@@ -1579,6 +1598,14 @@ class DetectManager:
             plan.setdefault("evidence_paths", {})[key] = path
             # 这一类别已经有自己那张图了，后续命中不再重复写（`_plan_frame`）
             plan.setdefault("evidence_labels", set()).add(label)
+            # 这张图是哪一帧、哪路相机、几个框：`plan_hit.boxes/counts` 是结论帧的，
+            # 类别图可能是更早/另一帧（exist 第一次出现就落盘），有据可查
+            plan.setdefault("label_evidence_meta", {})[key] = {
+                "ts": item.get("ts"),
+                "cam": item.get("cam"),
+                "count": item.get("count"),
+                "drawn": True,
+            }
         return path
 
     def _plan_write_labels(self, plan, st, out_dir, skip=()):
@@ -1605,7 +1632,6 @@ class DetectManager:
         except Exception as e:
             print("[detect] 按类别证据图目录创建失败 %s: %s" % (label_dir, e), flush=True)
             return out
-        src = os.path.join(FRAME_DIR, "_plan_best_label.jpg")
         prefix = ""
         with self._lock:
             if len(self.plans) > 1:
@@ -1615,18 +1641,32 @@ class DetectManager:
             path = os.path.join(label_dir, "%s%s_%s.jpg"
                                 % (prefix, _safe_label(label), stamp))
             try:
-                os.makedirs(FRAME_DIR, exist_ok=True)
-                with open(src, "wb") as f:
-                    f.write(item.get("jpg") or b"")
                 frame = item.get("frame") or {}
-                evidence.save_frame(
-                    src, item.get("boxes") or [],
+                drawn = bool(evidence.save_frame(
+                    item.get("jpg") or b"", item.get("boxes") or [],
                     frame.get("w") or config.CAPTURE_WIDTH,
                     frame.get("h") or config.CAPTURE_HEIGHT,
-                    path)
-                out[self._evidence_key(plan, label)] = path
+                    path))
             except Exception as e:
                 print("[detect] 按类别证据图写失败 %s: %s" % (path, e), flush=True)
+                drawn = False
+            if not drawn:
+                # 同 `_plan_write_label`：画框失败不登记没框的回退图，客户端退回整帧图
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                print("[detect] 按类别证据图画框失败，退回整帧图: %s" % path, flush=True)
+                continue
+            key = self._evidence_key(plan, label)
+            out[key] = path
+            with self._lock:
+                plan.setdefault("label_evidence_meta", {})[key] = {
+                    "ts": item.get("ts"),
+                    "cam": item.get("cam"),
+                    "count": item.get("count"),
+                    "drawn": True,
+                }
         return out
 
     def _emit(self, cam, slot, resp, ts):

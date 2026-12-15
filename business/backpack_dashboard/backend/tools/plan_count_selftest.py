@@ -238,6 +238,15 @@ def main():
         check("按类别证据图：result.json 也记了每类的路径",
               set(saved.get("evidence_by_label") or {}) == {"car", "trash_bin"},
               str(saved.get("evidence_by_label")))
+        check("按类别证据图：plan_hit 带 evidence_drawn=true",
+              saved.get("evidence_drawn") is True, str(saved.get("evidence_drawn")))
+        meta = saved.get("label_evidence_meta") or {}
+        check("按类别证据图：每类图记了来源（ts/cam/count/drawn）",
+              set(meta) == {"car", "trash_bin"}
+              and all({"ts", "cam", "count", "drawn"} <= set(v)
+                      and v.get("drawn") is True
+                      for v in meta.values()),
+              str(meta))
 
     # ---- 航段窗口：结论写完以后新命中的类别也要有自己的图 ----
     # 2026-12-03 现场 AL-1715 / AL-1716（导航模式 航段 1→2）：先检出 fire_extinguisher，
@@ -450,6 +459,43 @@ def main():
               all(os.path.basename(p).endswith("_%s.jpg" % stamp)
                   for p in labels.values()), str(labels))
     manager.set_plan(None)
+
+    # ---- 画框失败退回原图：JSON 必须显式标出来，类别图不能当「已画好」登记 ----
+    # 以前 `evidence.save_frame` 失败静默 `shutil.copyfile` 原图、返回 False 但调用方
+    # 不看：result.json 照样写 boxes/counts，图上没框，现场对不上。
+    ok_save_frame = evidence.save_frame
+
+    def fail_save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
+        os.makedirs(os.path.dirname(out_path), exist_ok=True)
+        with open(out_path, "wb") as f:
+            f.write(b"\xff\xd8raw-fallback")
+        return False
+
+    try:
+        evidence.save_frame = fail_save_frame
+        manager.set_plan("SELFTEST-DRAW-FAIL", 0, None, "exist")
+        hit = _sample(manager, "dogcam", 1, events)
+    finally:
+        evidence.save_frame = ok_save_frame
+    check("画框失败：仍然出 plan_hit", hit is not None)
+    if hit:
+        check("画框失败：evidence_drawn=false + evidence_error 有说明",
+              hit.get("evidence_drawn") is False
+              and "画框" in str(hit.get("evidence_error") or ""),
+              str((hit.get("evidence_drawn"), hit.get("evidence_error"))))
+        check("画框失败：类别图不登记（客户端退回整帧图）",
+              not (hit.get("evidence_by_label") or {}),
+              str(hit.get("evidence_by_label")))
+        label_dir = os.path.join(hit["dir"], "labels")
+        leftover = os.listdir(label_dir) if os.path.isdir(label_dir) else []
+        check("画框失败：没框的回退图被删掉", not leftover, str(leftover))
+        with open(os.path.join(hit["dir"], "result.json"), encoding="utf-8") as f:
+            saved = json.load(f)
+        check("画框失败：result.json 里也标了 evidence_drawn=false",
+              saved.get("evidence_drawn") is False, str(saved.get("evidence_drawn")))
+        check("画框失败：整帧图仍是原图回退（证据不丢）",
+              hit.get("evidence") and os.path.isfile(hit.get("evidence")),
+              str(hit.get("evidence")))
 
     listed = manager.list_jobs()["count"]
     check("list_jobs 递归列出计划结果", listed >= 4, str(listed))

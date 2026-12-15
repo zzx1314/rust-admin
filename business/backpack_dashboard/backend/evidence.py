@@ -36,6 +36,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 
@@ -215,39 +216,95 @@ def save_raw(frame, out_path):
     return True
 
 
+def _unlink_quiet(path):
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
-    """把画框后的帧写到 out_path。失败退回原图复制，返回是否画框成功。"""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    """把画框后的帧写到 out_path。返回是否**真的画上了框**。
+
+    `jpg_path` 可以是路径，也可以是原始 JPEG 字节（抓帧线程给的 `jpg`）。
+    传字节时这里落一个唯一临时文件再交给 ffmpeg —— 以前调用方共用
+    `FRAME_DIR/_plan_label.jpg` 这类固定名，`_plan_flush`（HTTP 线程）与
+    `_sched_loop` 并发时会把 A 帧的画面和 B 帧的框凑到一张图上。
+
+    失败（ffmpeg 缺失 / overlay 失败 / 超时 / 没框 / 空字节）退回「原图直接
+    复制」并返回 False —— 调用方必须把 `evidence_drawn=false` 记进 result.json，
+    否则 JSON 说有框、图上没框，现场对不上。输出一律原子写（唯一临时文件 +
+    os.replace），不会留下半截 jpg。
+    """
+    out_dir = os.path.dirname(out_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
     try:
         w = max(1, int(frame_w))
         h = max(1, int(frame_h))
     except (TypeError, ValueError):
         w, h = config.CAPTURE_WIDTH, config.CAPTURE_HEIGHT
 
-    overlay = _make_overlay(w, h, boxes)
-    if shutil.which("ffmpeg") and boxes:
-        cmd = [
-            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
-            "-i", jpg_path,
-            "-f", "rawvideo", "-pix_fmt", "rgba",
-            "-video_size", "%dx%d" % (w, h), "-framerate", "1",
-            "-i", "pipe:0",
-            "-filter_complex", "[0:v][1:v]overlay=0:0:shortest=1[out]",
-            "-map", "[out]", "-frames:v", "1", "-q:v", "3", out_path,
-        ]
+    src_path = jpg_path
+    tmp_src = None
+    if isinstance(jpg_path, (bytes, bytearray, memoryview)):
+        raw = bytes(jpg_path)
+        if not raw:
+            return False
         try:
-            p = subprocess.run(cmd, input=overlay, stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=30)
-            if p.returncode == 0 and os.path.isfile(out_path):
-                return True
+            os.makedirs(config.DETECT_FRAME_DIR, exist_ok=True)
+            fd, tmp_src = tempfile.mkstemp(prefix=".frame_", suffix=".jpg",
+                                           dir=config.DETECT_FRAME_DIR)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
         except Exception:
-            pass
-    # 回退：原图直接复制（没有框，但证据不丢）
+            _unlink_quiet(tmp_src)
+            return False
+        src_path = tmp_src
+
+    tmp_out = None
     try:
-        shutil.copyfile(jpg_path, out_path)
+        fd, tmp_out = tempfile.mkstemp(prefix=".draw_", suffix=".jpg", dir=out_dir)
+        os.close(fd)
     except Exception:
-        pass
-    return False
+        tmp_out = None
+
+    drawn = False
+    try:
+        overlay = _make_overlay(w, h, boxes)
+        if tmp_out and shutil.which("ffmpeg") and boxes:
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", src_path,
+                "-f", "rawvideo", "-pix_fmt", "rgba",
+                "-video_size", "%dx%d" % (w, h), "-framerate", "1",
+                "-i", "pipe:0",
+                "-filter_complex", "[0:v][1:v]overlay=0:0:shortest=1[out]",
+                "-map", "[out]", "-frames:v", "1", "-q:v", "3", tmp_out,
+            ]
+            try:
+                p = subprocess.run(cmd, input=overlay, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=30)
+                if p.returncode == 0 and os.path.isfile(tmp_out):
+                    os.replace(tmp_out, out_path)
+                    tmp_out = None
+                    drawn = True
+            except Exception:
+                pass
+        if not drawn:
+            # 回退：原图直接复制（没有框，但证据不丢）；返回值告诉调用方没画上框
+            if tmp_out:
+                try:
+                    shutil.copyfile(src_path, tmp_out)
+                    os.replace(tmp_out, out_path)
+                    tmp_out = None
+                except Exception:
+                    pass
+    finally:
+        _unlink_quiet(tmp_out)
+        _unlink_quiet(tmp_src)
+    return drawn
 
 
 def write_json(dir_path, payload, name="result.json"):
