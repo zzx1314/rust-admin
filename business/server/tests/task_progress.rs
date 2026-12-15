@@ -9,159 +9,24 @@
 //! 1. 终态（已完成 / 异常）不能被后续「执行中」的周期上报拉回去；
 //! 2. 还在上报但进度长时间不推进（`progress_updated_at` 很旧）也要判异常。
 
-use futures_util::{SinkExt, StreamExt};
-use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
-use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio_tungstenite::connect_async;
+mod common;
+
+use common::*;
+
+use futures_util::SinkExt;
+use robodog_ops_server::app::AppState;
+use robodog_ops_server::device::gateway;
+use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 
 const DEVICE_CODE: &str = "RD-002";
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 async fn test_state() -> (AppState, TempDb) {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-progress-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    let temp = TempDb { dir: dir.clone() };
-
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: Some("test-service-token".to_string()),
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp)
+    test_state_for_service().await
 }
-
-async fn spawn_server(state: AppState) -> u16 {
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
-    port
-}
-
-type DeviceWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 async fn register_device(port: u16, device_id: &str) -> DeviceWs {
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/device"))
-        .await
-        .expect("设备连不上网关");
-    let register = json!({
-        "msgType": "register",
-        "ts": "2026-01-01 00:00:00",
-        "payload": {
-            "deviceId": device_id,
-            "secret": null,
-            "model": "X30-Pro",
-            "firmware": "test-fw",
-        },
-    });
-    ws.send(Message::Text(register.to_string()))
-        .await
-        .expect("发送注册帧失败");
-    next_msg(&mut ws, "register_ack").await;
-    ws
-}
-
-async fn next_msg(ws: &mut DeviceWs, msg_type: &str) -> Value {
-    let deadline = Duration::from_secs(5);
-    tokio::time::timeout(deadline, async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
-                    if value["msgType"] == msg_type {
-                        return value;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => panic!("{msg_type} 连接异常: {error}"),
-                None => panic!("{msg_type} 连接已关闭"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{msg_type} 在 {deadline:?} 内没有收到"))
+    common::register_device(port, device_id).await
 }
 
 async fn device_pk(state: &AppState) -> i64 {
@@ -205,7 +70,7 @@ async fn send_progress(ws: &mut DeviceWs, task_code: &str, status: &str, progres
         .await
         .expect("发送 task_progress 失败");
     // ack 在写库之后才发，收到它就说明这次上报已经处理完
-    next_msg(ws, "task_progress_ack").await;
+    next_msg_type(ws, "task_progress_ack").await;
 }
 
 async fn task_row(state: &AppState, id: i64) -> (String, i64, Option<String>) {

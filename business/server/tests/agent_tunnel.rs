@@ -10,136 +10,15 @@
 //! 3. `agent_event` 能从 `/api/backpack/events` 读到（页面画框 / 刷新状态靠它）；
 //! 4. 没有客户端时不能假装成功（`reachable=false` / SSE 503 并说明原因）。
 
+mod common;
+
+use common::*;
+
 use futures_util::{SinkExt, StreamExt};
-use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-agent-tunnel-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn config_with(dir: &std::path::Path) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        // 正式环境：服务端连不到板端（连地址都没有），浏览器也不在背包网段
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
-
-async fn test_state() -> (AppState, TempDb) {
-    let dir = temp_dir();
-    let temp = TempDb { dir: dir.clone() };
-    let config = Arc::new(config_with(&dir));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp)
-}
-
-async fn spawn_server(state: AppState) -> u16 {
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
-    port
-}
-
-async fn login_token(port: u16) -> String {
-    let body = reqwest::Client::new()
-        .post(format!("http://127.0.0.1:{port}/api/auth/login"))
-        .json(&json!({"username": "admin", "password": "admin123"}))
-        .send()
-        .await
-        .expect("登录请求失败")
-        .json::<Value>()
-        .await
-        .expect("登录响应不是 JSON");
-    body["data"]["token"]
-        .as_str()
-        .expect("登录没拿到 token")
-        .to_string()
-}
 
 /* --------------------- 板端 Agent 的四个只读接口 --------------------- */
 
@@ -180,9 +59,6 @@ fn agent_reply(path: &str) -> Value {
         _ => json!({"error": format!("未知接口 {path}")}),
     }
 }
-
-type DeviceWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// 扮演设备客户端：注册 + 打招呼，然后像真客户端一样应答 `agent_request`
 async fn connect_device(port: u16, code: &str) -> DeviceWs {
@@ -283,7 +159,7 @@ fn get(base: &str, path: &str, token: &str) -> reqwest::RequestBuilder {
 async fn without_device_everything_reports_unavailable() {
     let (state, temp) = test_state().await;
     let port = spawn_server(state).await;
-    let token = login_token(port).await;
+    let token = login_http(port).await;
     let base = format!("http://127.0.0.1:{port}");
 
     let body: Value = get(&base, "/api/backpack/status", &token)
@@ -329,7 +205,7 @@ async fn without_device_everything_reports_unavailable() {
 async fn status_comes_from_the_device_client() {
     let (state, temp) = test_state().await;
     let port = spawn_server(state).await;
-    let token = login_token(port).await;
+    let token = login_http(port).await;
     let base = format!("http://127.0.0.1:{port}");
     let device = connect_device(port, "RD-TUNNEL-1").await;
 
@@ -378,7 +254,7 @@ async fn status_comes_from_the_device_client() {
 async fn a_disconnected_client_takes_its_tunnel_registration_with_it() {
     let (state, temp) = test_state().await;
     let port = spawn_server(state).await;
-    let token = login_token(port).await;
+    let token = login_http(port).await;
     let base = format!("http://127.0.0.1:{port}");
     let device = connect_device(port, "RD-TUNNEL-4").await;
 
@@ -438,7 +314,7 @@ async fn a_disconnected_client_takes_its_tunnel_registration_with_it() {
 async fn detect_start_forwards_body_through_the_tunnel() {
     let (state, temp) = test_state().await;
     let port = spawn_server(state).await;
-    let token = login_token(port).await;
+    let token = login_http(port).await;
     let base = format!("http://127.0.0.1:{port}");
     let device = connect_device(port, "RD-TUNNEL-2").await;
 
@@ -469,7 +345,7 @@ async fn detect_start_forwards_body_through_the_tunnel() {
 async fn agent_events_reach_the_page_sse() {
     let (state, temp) = test_state().await;
     let port = spawn_server(state).await;
-    let token = login_token(port).await;
+    let token = login_http(port).await;
     let base = format!("http://127.0.0.1:{port}");
     let mut device = connect_device(port, "RD-TUNNEL-3").await;
 

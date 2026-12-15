@@ -9,106 +9,20 @@
 //! 去重键是结构化的 `thermal:<设备>:<任务号>:<航点下标>`：同一处过热在 24h 内复用同一张
 //! 工单，不拿带温度读数的标题比相等（每轮读数都会变）。
 
-use futures_util::{SinkExt, StreamExt};
+mod common;
+
+use common::*;
+
+use futures_util::SinkExt;
 use robodog_ops_server::alert::notify::Notice;
-use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
+use robodog_ops_server::app::AppState;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-thermal-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn test_config(dir: &std::path::Path) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: true,
-        wecom_webhook: Some(
-            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key".to_string(),
-        ),
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
-
 async fn build_state() -> (AppState, mpsc::Receiver<Notice>, TempDb) {
-    let dir = temp_dir();
-    let temp = TempDb { dir: dir.clone() };
-    let config = Arc::new(test_config(&dir));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, rx.expect("开了企微就该有消费端"), temp)
+    test_state_with_notices("thermal-alert").await
 }
 
 /// 播种数据里「正在执行计划」的那台设备（`devices.device_id` 字符串）与任务号。
@@ -124,58 +38,8 @@ async fn device_in_task(state: &AppState) -> (String, String) {
     .expect("播种数据里应至少有一条执行中的任务")
 }
 
-async fn spawn_server(state: AppState) -> u16 {
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
-    port
-}
-
-type DeviceWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
 async fn register_device(port: u16, device_code: &str) -> DeviceWs {
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/device"))
-        .await
-        .expect("设备连不上网关");
-    let register = json!({
-        "msgType": "register",
-        "ts": "2026-12-02 10:00:00",
-        "payload": {
-            "deviceId": device_code,
-            "secret": null,
-            "model": "ZSL-2-Ultra",
-            "firmware": "test-fw",
-        },
-    });
-    ws.send(Message::Text(register.to_string()))
-        .await
-        .expect("发送注册帧失败");
-    // 等注册回执（顺带把连接建立时的首帧读掉）
-    loop {
-        let message = tokio::time::timeout(Duration::from_secs(15), ws.next())
-            .await
-            .expect("注册回执超时")
-            .expect("连接已关闭")
-            .expect("注册回执读失败");
-        if let Message::Text(text) = message
-            && let Ok(value) = serde_json::from_str::<Value>(&text)
-            && value["msgType"] == "register_ack"
-        {
-            assert_eq!(value["payload"]["success"], true, "注册应成功: {value}");
-            return ws;
-        }
-    }
+    common::register_device(port, device_code).await
 }
 
 async fn send_thermal(ws: &mut DeviceWs, data: Value, message: &str) {

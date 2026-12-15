@@ -10,107 +10,22 @@
 //! 2. 开关 `wecom_alert_image = false` → 只发卡片；
 //! 3. 图不合法（非图片/超 2MB）→ 校验层拒绝，卡片照发（告警不能因为图丢掉）。
 
+mod common;
+
+use common::*;
+
 use robodog_ops_server::alert::alert_flow;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::alert::notify::Notifier;
 use robodog_ops_server::alert::notify::{self, Notice};
-use robodog_ops_server::{core::db, device::gateway, support::seed};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// 最小 JPEG（只看文件头 `FF D8 FF`）：md5 = cbde0fdf7fab6fefd9fe12fec4967cf9
 const JPEG_BASE64: &str = "/9j/4AAQSkZJRgAB";
 const JPEG_MD5: &str = "cbde0fdf7fab6fefd9fe12fec4967cf9";
 
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-{tag}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn test_config(dir: &Path) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: true,
-        wecom_webhook: Some(
-            "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key".to_string(),
-        ),
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
-
-/// 有 webhook 但不启动消费端：只看「入队的这条消息长什么样」，不碰外网。
+/// 有 webhook 但**不启动消费端**：只看「入没入队」，不发外网。
 async fn build_state() -> (AppState, mpsc::Receiver<Notice>, TempDb) {
-    let dir = temp_dir("alert-image");
-    let temp = TempDb { dir: dir.clone() };
-    let config = Arc::new(test_config(&dir));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    let (notifier, rx) = Notifier::channel(&config, None);
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, rx.expect("部署开关开着时应有消费端"), temp)
+    test_state_with_notices("alert-image").await
 }
 
 /// 一条 `执行中` 任务所属的设备（新口径下只有执行计划期间的告警会推群）。

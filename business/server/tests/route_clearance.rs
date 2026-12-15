@@ -5,42 +5,22 @@
 //! 5009 停在「前往 P{n}」、任务不终态。判据与实现见
 //! `business/docs/waypoint-clearance.md` 与 `src/handlers/maps/clearance.rs`。
 
+mod common;
+
+use common::*;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::Value;
 use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 use tower::ServiceExt;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// 地图几何：40×40 格、0.05 m/px、原点 (-1, -1)
 const MAP_CELLS: u32 = 40;
 /// 障碍墙所在的列（地图 x = 0.0）
 const WALL_COL: u32 = 20;
-
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn temp_dir() -> TempDir {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-clearance-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    TempDir(dir)
-}
 
 /// 写一张「按矩形补丁上色」的 PGM 地图包，返回给 `map_versions.file_path` 用的相对路径。
 /// 基底 = 254（可通行），`patches` 是 `(col0, row0, col1, row1, value)`（左闭右开，row 从顶部数）。
@@ -90,63 +70,10 @@ fn write_map_package(backend_db: &Path) -> String {
     )
 }
 
-async fn test_state() -> (AppState, TempDir) {
-    let dir = temp_dir();
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: dir.0.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.0.join("web-dist"),
-        backend_db_path: dir.0.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.0.join("map_ingest"),
-        recording_dir: dir.0.join("recordings"),
-        photo_dir: dir.0.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, dir)
+async fn test_state() -> (AppState, TempDb) {
+    let db = temp_db("route-clearance");
+    let config = test_config(&db.dir);
+    boot(config, db).await
 }
 
 async fn insert_map(
@@ -219,26 +146,6 @@ async fn insert_route_points(
     .await
     .unwrap()
     .last_insert_rowid()
-}
-
-async fn json_body(response: axum::response::Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("读取响应体失败");
-    serde_json::from_slice(&bytes).expect("响应不是合法 JSON")
-}
-
-async fn login(app: &axum::Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "默认账号应能登录");
-    json_body(response).await["data"]["token"]
-        .as_str()
-        .expect("登录响应缺少 token")
-        .to_string()
 }
 
 async fn validate(app: &axum::Router, token: &str, route_id: i64) -> Value {

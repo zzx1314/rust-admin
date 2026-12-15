@@ -12,113 +12,39 @@
 //! 这些用例同时钉住 `alert_flow::on_alert` 返回的 `repeated` / `follow_up` 两个标志
 //! 和 `notify::alert_created` 的入队行为（用假 webhook 只验入队，不发外网）。
 
+mod common;
+
+use common::*;
+
 use robodog_ops_server::alert::alert_flow::CountChange;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::core::config::Config;
 use robodog_ops_server::alert::notify::Notice;
 use robodog_ops_server::alert::notify::Notifier;
-use robodog_ops_server::{alert::alert_flow, core::db, device::gateway, support::seed};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use robodog_ops_server::alert::alert_flow;
 use tokio::sync::mpsc;
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 async fn test_state() -> (AppState, TempDb) {
-    let (state, _rx, temp) = build_state(None).await;
-    (state, temp)
+    let (state, _rx, db) = build_state(None).await;
+    (state, db)
+}
+
+async fn test_state_with_webhook() -> (AppState, mpsc::Receiver<Notice>, TempDb) {
+    let (state, rx, db) = build_state(Some(WECOM_WEBHOOK)).await;
+    (state, rx.expect("部署开关开着时应有消费端"), db)
 }
 
 /// 装配一个「有地址但不会真发」的 `Notifier`：消费端不启动（不跑 `notify::spawn`），
 /// 所以这里只验证「入没入队」，不会碰外网。
-async fn test_state_with_webhook() -> (AppState, mpsc::Receiver<Notice>, TempDb) {
-    const URL: &str = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key";
-    let (state, rx, temp) = build_state(Some(URL)).await;
-    (state, rx.expect("部署开关开着时应有消费端"), temp)
-}
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-{tag}-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn test_config(dir: &Path, webhook: Option<&str>) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: webhook.is_some(),
-        wecom_webhook: webhook.map(str::to_string),
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
-
 async fn build_state(webhook: Option<&str>) -> (AppState, Option<mpsc::Receiver<Notice>>, TempDb) {
-    let dir = temp_dir("follow-up");
-    let temp = TempDb { dir: dir.clone() };
-    let config = Arc::new(test_config(&dir, webhook));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
+    let db = temp_db("alert-follow-up");
+    let mut config = test_config(&db.dir);
+    if let Some(url) = webhook {
+        config.wecom_enabled = true;
+        config.wecom_webhook = Some(url.to_string());
+    }
     let (notifier, rx) = Notifier::channel(&config, None);
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, rx, temp)
+    let (state, db) = boot_with_notifier(config, db, notifier).await;
+    (state, rx, db)
 }
 
 /// 插一条「AI 数量核对不一致」告警，带上结构化去重键，返回 alert_code

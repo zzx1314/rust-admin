@@ -8,98 +8,18 @@
 //! - 设备不是这条任务的执行设备时拒收；
 //! - 非 mp4 内容拒收（客户端不可信，按文件头判）。
 
+mod common;
+
+use common::*;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::Value;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDir {
-    dir: PathBuf,
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> TempDir {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-recordings-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    TempDir { dir }
-}
-
-async fn test_state() -> (AppState, TempDir) {
-    let temp = temp_dir();
-    let dir = temp.dir.join("db");
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: temp.dir.join("web-dist"),
-        backend_db_path: temp.dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: temp.dir.join("map_ingest"),
-        recording_dir: temp.dir.join("recordings"),
-        photo_dir: temp.dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: Some("test-service-token".to_string()),
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp)
+async fn test_state() -> (AppState, TempDb) {
+    test_state_for_service().await
 }
 
 /// 插一条设备 + 一条绑定的巡检任务，返回 `(task_id, task_code)`。
@@ -136,27 +56,6 @@ async fn insert_task(state: &AppState, device_code: &str) -> (i64, String) {
         .await
         .unwrap();
     (task_id, task_code)
-}
-
-async fn login(app: &axum::Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = json_body(response).await;
-    body["data"]["token"]
-        .as_str()
-        .expect("缺少 token")
-        .to_string()
-}
-
-async fn json_body(response: axum::response::Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
-        .await
-        .unwrap();
-    serde_json::from_slice(&bytes).expect("响应不是 JSON")
 }
 
 /// 构造 multipart：`file`（mp4）+ `meta`（JSON）

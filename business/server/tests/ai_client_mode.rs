@@ -13,81 +13,18 @@
 //! 4. 任务终态 → 服务端主动下发 `ai_stop`（否则板端 NPU 会一直占着）；
 //! 5. `point_ai = server` 时不接管客户端上报（避免与直连模式重复开窗、重复告警）。
 
+mod common;
+
+use common::*;
+
 use futures_util::{SinkExt, StreamExt};
-use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
+use robodog_ops_server::app::AppState;
 use serde_json::{Value, json};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-ai-client-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn config_with(dir: &std::path::Path, point_ai: &str) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        // 正式环境形态：服务端连不到板端，只能靠客户端代调
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        backpack_browser_url: Some("http://192.168.41.246:8000".to_string()),
-        mediamtx_url: None,
-        point_ai: point_ai.to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
 
 /// 板端 `GET /api/detect/tasks` 的最小快照（客户端会把它原样带上来说给服务端）
 const TASKS: &str = r#"{
@@ -106,8 +43,8 @@ const TASKS: &str = r#"{
 }"#;
 
 async fn test_state(point_ai: &str) -> (AppState, TempDb) {
-    let (state, temp, _rx) = test_state_with_wecom(point_ai, false).await;
-    (state, temp)
+    let (state, db, _rx) = test_state_with_wecom(point_ai, false).await;
+    (state, db)
 }
 
 /// 同上，但可选打开企业微信推送（`true` 时返回入队接收端，只观察消息形状，不碰外网）。
@@ -119,40 +56,22 @@ async fn test_state_with_wecom(
     TempDb,
     Option<tokio::sync::mpsc::Receiver<robodog_ops_server::alert::notify::Notice>>,
 ) {
-    let dir = temp_dir();
-    let temp = TempDb { dir: dir.clone() };
-    let mut config = config_with(&dir, point_ai);
+    let db = temp_db("ai-client");
+    let mut config = test_config(&db.dir);
+    config.point_ai = point_ai.to_string();
+    // 正式环境形态：服务端连不到板端，只能靠客户端代调
+    config.backpack_browser_url = Some("http://192.168.41.246:8000".to_string());
     if wecom {
         config.wecom_enabled = true;
-        config.wecom_webhook =
-            Some("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key".to_string());
-    }
-    let config = Arc::new(config);
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    let (notifier, rx) = if wecom {
-        let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
-        (notifier, rx)
+        config.wecom_webhook = Some(WECOM_WEBHOOK.to_string());
+        let (notifier, rx) =
+            robodog_ops_server::alert::notify::Notifier::channel(&config, None);
+        let (state, db) = boot_with_notifier(config, db, notifier).await;
+        (state, db, rx)
     } else {
-        (
-            robodog_ops_server::alert::notify::Notifier::disabled(),
-            None,
-        )
-    };
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp, rx)
+        let (state, db) = boot(config, db).await;
+        (state, db, None)
+    }
 }
 
 /// 假企业微信群机器人：数一下收到几条消息，`fail_image` 时图片那条回 `93000`。
@@ -184,101 +103,22 @@ async fn spawn_fake_wecom(fail_image: bool) -> (u16, Arc<AtomicUsize>) {
 
 /// webhook 指向本机假企微，并**真的启动消费端**：只有推送真的成功才会有 `ai_cleanup`。
 async fn state_with_live_wecom(point_ai: &str, webhook: String) -> (AppState, TempDb) {
-    let dir = temp_dir();
-    let temp = TempDb { dir: dir.clone() };
-    let mut config = config_with(&dir, point_ai);
+    let db = temp_db("ai-client-live");
+    let mut config = test_config(&db.dir);
+    config.point_ai = point_ai.to_string();
+    config.backpack_browser_url = Some("http://192.168.41.246:8000".to_string());
     config.wecom_enabled = true;
     config.wecom_webhook = Some(webhook);
-    let config = Arc::new(config);
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
+    let (notifier, rx) =
+        robodog_ops_server::alert::notify::Notifier::channel(&config, None);
+    let (state, db) = boot_with_notifier(config, db, notifier).await;
     robodog_ops_server::alert::notify::spawn(state.notify(), rx.expect("开了企微就该有消费端"));
-    (state, temp)
+    (state, db)
 }
 
-/// 起真实监听端口（WebSocket 必须走 TCP）
-async fn spawn_server(state: AppState) -> u16 {
-    let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
-    port
-}
-
-type DeviceWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-/// 扮演设备客户端：连上网关并注册，返回（连接, 本机设备编号）
 async fn register_device(port: u16) -> (DeviceWs, String) {
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/device"))
-        .await
-        .expect("设备连不上网关");
     let device_code = "RD-AI-1";
-    let register = json!({
-        "msgType": "register",
-        "ts": "2026-11-16 10:00:00",
-        "payload": {
-            "deviceId": device_code,
-            "secret": null,
-            "model": "ZSL-2-Ultra",
-            "firmware": "test-fw",
-        },
-    });
-    ws.send(Message::Text(register.to_string()))
-        .await
-        .expect("发送注册帧失败");
-    let ack = next_msg(&mut ws, "register_ack").await;
-    assert_eq!(ack["payload"]["success"], true, "注册应成功: {ack}");
-    (ws, device_code.to_string())
-}
-
-/// 等一条指定类型的 WS 消息。
-///
-/// 超时给到 15s：`cargo test` 会同时跑十几个测试二进制（22 核机器上就是十几路并行），
-/// 一次「进度帧 → 开窗 → 下发」的链路满载时可能被拖过 5s，5s 会周期性地假失败
-/// （2026-11 本机全量跑时命中过三次，单跑用例 4/4 通过）。
-async fn next_msg(ws: &mut DeviceWs, msg_type: &str) -> Value {
-    let deadline = Duration::from_secs(15);
-    tokio::time::timeout(deadline, async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
-                    if value["msgType"] == msg_type {
-                        return value;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => panic!("{msg_type} 连接异常: {error}"),
-                None => panic!("{msg_type} 连接已关闭"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{msg_type} 在 {deadline:?} 内没有收到"))
+    (common::register_device(port, device_code).await, device_code.to_string())
 }
 
 /// 断言在这段时间里**没有**收到指定类型的消息
@@ -583,7 +423,7 @@ async fn point_ai_camera_switches_the_ai_to_the_backpack_lens() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["action"], "start", "{start}");
     assert_eq!(
         start["payload"]["cams"],
@@ -596,7 +436,7 @@ async fn point_ai_camera_switches_the_ai_to_the_backpack_lens() {
     ws.send(Message::Text(ai_point(&task_code, true).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let config = next_msg(&mut ws, "ai_start").await;
+    let config = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(config["payload"]["action"], "config", "{config}");
     assert_eq!(config["payload"]["cams"], json!(["cam1"]), "{config}");
     assert_eq!(config["payload"]["cam"], "cam1", "{config}");
@@ -621,7 +461,7 @@ async fn multiple_ai_cameras_are_dispatched_together() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(
         start["payload"]["cams"],
         json!(["cam0", "cam2"]),
@@ -653,7 +493,7 @@ async fn client_relayed_point_ai_starts_window_and_records_hits() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let start = &start["payload"];
     assert_eq!(
         start["action"], "start",
@@ -808,7 +648,7 @@ async fn terminal_task_sends_ai_stop_to_device() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -832,7 +672,7 @@ async fn terminal_task_sends_ai_stop_to_device() {
     .await
     .expect("发送终态失败");
 
-    let stop = next_msg(&mut ws, "ai_stop").await;
+    let stop = next_msg_type(&mut ws, "ai_stop").await;
     assert!(
         stop["payload"]["reason"]
             .as_str()
@@ -881,7 +721,7 @@ async fn leaving_the_point_closes_window_immediately() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
 
     // 还剩 100 多秒窗口，但狗已经走了：立刻停
@@ -903,7 +743,7 @@ async fn leaving_the_point_closes_window_immediately() {
     .await
     .expect("发送导航阶段失败");
 
-    let stop = next_msg(&mut ws, "ai_stop").await;
+    let stop = next_msg_type(&mut ws, "ai_stop").await;
     assert!(
         stop["payload"]["reason"]
             .as_str()
@@ -985,7 +825,7 @@ async fn auto_mode_without_base_url_delegates_to_client() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["task"], "firextinguisher", "{start}");
     state.ai_patrol.stop("用例结束").await;
 }
@@ -1009,7 +849,7 @@ async fn window_is_cleared_when_client_never_reports_end() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    next_msg(&mut ws, "ai_start").await;
+    next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(state.ai_patrol.status().await["active"], true);
     state.ai_patrol.stop("用例结束").await;
     assert_eq!(state.ai_patrol.status().await["active"], false);
@@ -1036,7 +876,7 @@ async fn count_mismatch_alert_is_recorded_once() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let start = &start["payload"];
     assert_eq!(start["planId"], task_code.as_str(), "{start}");
     assert_eq!(start["pointIndex"], 0);
@@ -1155,7 +995,7 @@ async fn matched_count_notifies_wecom_without_alert_or_work_order() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let start = &start["payload"];
     assert_eq!(
         start["notifyWhenCountOk"], true,
@@ -1235,7 +1075,7 @@ async fn matched_count_stays_quiet_without_the_waypoint_switch() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(
         start["payload"]["notifyWhenCountOk"], false,
         "默认不下发「一致也通知」: {start}"
@@ -1281,7 +1121,7 @@ async fn count_task_detections_stay_out_of_alerts_and_wecom() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -1368,7 +1208,7 @@ async fn count_task_reports_mismatch_when_window_expires_without_hits() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -1436,7 +1276,7 @@ async fn late_count_alert_after_leaving_point_is_not_recorded_as_zero() {
     ))
     .await
     .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["checkType"], "count", "{start}");
     assert_eq!(start["payload"]["expectCount"], 2, "{start}");
     let window_id = start["payload"]["windowId"]
@@ -1450,7 +1290,7 @@ async fn late_count_alert_after_leaving_point_is_not_recorded_as_zero() {
     ))
     .await
     .expect("发送离开航点失败");
-    next_msg(&mut ws, "ai_stop").await;
+    next_msg_type(&mut ws, "ai_stop").await;
 
     // 平台这一刻还不能下结论：客户端正在收尾（停识别 → 板端 `_plan_flush` → 扫盘）
     tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1535,7 +1375,7 @@ async fn exist_task_never_judges_quantity() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["checkType"], "exist", "{start}");
     assert!(
         start["payload"]["expectCount"].is_null(),
@@ -1664,7 +1504,7 @@ async fn exist_with_alert_when_missing_reports_when_nothing_found() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -1731,7 +1571,7 @@ async fn exist_without_alert_when_missing_stays_quiet() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -1776,7 +1616,7 @@ async fn interrupted_window_does_not_report_missing() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -1828,7 +1668,7 @@ async fn leaving_the_point_after_full_dwell_reports_missing() {
     ))
     .await
     .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert!(
         start["payload"]["windowId"].as_str().is_some(),
         "ai_start 必须带 windowId: {start}"
@@ -1859,7 +1699,7 @@ async fn leaving_the_point_after_full_dwell_reports_missing() {
     .expect("发送导航阶段失败");
 
     // 窗口被平台「下班」了，但「看够了」的结论还要结算 —— 只不过要等客户端说完话
-    let stop = next_msg(&mut ws, "ai_stop").await;
+    let stop = next_msg_type(&mut ws, "ai_stop").await;
     assert!(
         stop["payload"]["reason"]
             .as_str()
@@ -1921,7 +1761,7 @@ async fn leaving_the_point_early_stays_quiet() {
     ))
     .await
     .expect("发送 ai_point 失败");
-    next_msg(&mut ws, "ai_start").await;
+    next_msg_type(&mut ws, "ai_start").await;
 
     // 提前离开：dwell 20 s，实际只有几百毫秒
     ws.send(Message::Text(
@@ -1941,7 +1781,7 @@ async fn leaving_the_point_early_stays_quiet() {
     ))
     .await
     .expect("发送导航阶段失败");
-    next_msg(&mut ws, "ai_stop").await;
+    next_msg_type(&mut ws, "ai_stop").await;
     tokio::time::sleep(Duration::from_millis(400)).await;
 
     let contents = alert_contents(&state).await;
@@ -1971,7 +1811,7 @@ async fn same_ai_problem_across_patrols_reuses_one_work_order() {
         ws.send(Message::Text(ai_point(&task_code, false).to_string()))
             .await
             .expect("发送 ai_point 失败");
-        let start = next_msg(&mut ws, "ai_start").await;
+        let start = next_msg_type(&mut ws, "ai_start").await;
         let window_id = start["payload"]["windowId"]
             .as_str()
             .expect("ai_start 必须带 windowId")
@@ -2048,7 +1888,7 @@ async fn hit_alert_carries_the_relayed_evidence_image() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -2117,7 +1957,7 @@ async fn late_evidence_is_pushed_as_an_image_only_message() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -2230,7 +2070,7 @@ async fn late_evidence_lands_on_the_alert_of_its_own_label() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -2315,7 +2155,7 @@ async fn late_evidence_after_window_closed_is_still_pushed() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -2351,7 +2191,7 @@ async fn late_evidence_after_window_closed_is_still_pushed() {
     ))
     .await
     .expect("发送导航阶段失败");
-    next_msg(&mut ws, "ai_stop").await;
+    next_msg_type(&mut ws, "ai_stop").await;
     // 窗口已进入收尾宽限（`closing`）：不再接受新的一轮，但迟到的结论/图仍要认领
     let status = state.ai_patrol.status().await;
     assert_eq!(
@@ -2476,7 +2316,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let first = next_msg(&mut ws, "ai_start").await;
+    let first = next_msg_type(&mut ws, "ai_start").await;
     let first_window = first["payload"]["windowId"].as_str().unwrap().to_string();
     ws.send(Message::Text(
         detect(&first_window, "extinguisher", 0.92).to_string(),
@@ -2500,7 +2340,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     ))
     .await
     .expect("发送取消失败");
-    next_msg(&mut ws, "ai_stop").await;
+    next_msg_type(&mut ws, "ai_stop").await;
 
     // ③ 重新下发（`push_task_dispatch` 会把任务切回执行中）
     //
@@ -2520,7 +2360,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     ws.send(Message::Text(point.to_string()))
         .await
         .expect("发送第二次 ai_point 失败");
-    let second = next_msg(&mut ws, "ai_start").await;
+    let second = next_msg_type(&mut ws, "ai_start").await;
     let second_window = second["payload"]["windowId"].as_str().unwrap().to_string();
     assert_ne!(first_window, second_window, "新窗口要有新的 windowId");
     ws.send(Message::Text(
@@ -2549,7 +2389,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送第三次 ai_point 失败");
-    let third = next_msg(&mut ws, "ai_start").await;
+    let third = next_msg_type(&mut ws, "ai_start").await;
     let third_window = third["payload"]["windowId"].as_str().unwrap().to_string();
     ws.send(Message::Text(
         detect(&third_window, "extinguisher", 0.94).to_string(),
@@ -2592,7 +2432,7 @@ async fn pushed_evidence_image_triggers_board_cleanup() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"]
         .as_str()
         .expect("ai_start 必须带 windowId")
@@ -2604,7 +2444,7 @@ async fn pushed_evidence_image_triggers_board_cleanup() {
     .await
     .expect("发送带证据图的检出失败");
 
-    let cleanup = next_msg(&mut ws, "ai_cleanup").await;
+    let cleanup = next_msg_type(&mut ws, "ai_cleanup").await;
     assert_eq!(
         cleanup["payload"]["planId"].as_str(),
         Some(task_code.as_str()),
@@ -2645,7 +2485,7 @@ async fn alert_without_image_keeps_the_board_evidence() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
     ws.send(Message::Text(
         detect(&window_id, "extinguisher", 0.42).to_string(),
@@ -2684,7 +2524,7 @@ async fn rejected_evidence_image_keeps_the_board_evidence() {
     ws.send(Message::Text(ai_point(&task_code, false).to_string()))
         .await
         .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
     ws.send(Message::Text(
         detect_with_evidence(&window_id, "extinguisher", 0.64).to_string(),
@@ -2801,7 +2641,7 @@ async fn leg_window_survives_travel_and_settles_at_the_next_point() {
     ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
         .await
         .expect("发送航段 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["scope"], "leg", "{start}");
     assert_eq!(start["payload"]["pointIndex"], 0, "航段用起点航点下标");
     assert_eq!(start["payload"]["pointName"], "航段 1→2");
@@ -2863,7 +2703,7 @@ async fn leg_window_survives_travel_and_settles_at_the_next_point() {
     ))
     .await
     .expect("发送到点阶段失败");
-    let stop = next_msg(&mut ws, "ai_stop").await;
+    let stop = next_msg_type(&mut ws, "ai_stop").await;
     assert!(
         stop["payload"]["reason"]
             .as_str()
@@ -2916,7 +2756,7 @@ async fn replacing_a_leg_window_settles_its_count_conclusion() {
     ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
         .await
         .expect("发送航段 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(start["payload"]["scope"], "leg");
 
     // 段级窗口的「看够了没有」= 至少 4 s（没有停留时长可采用）
@@ -2930,7 +2770,7 @@ async fn replacing_a_leg_window_settles_its_count_conclusion() {
     ws.send(Message::Text(point.to_string()))
         .await
         .expect("发送航点 ai_point 失败");
-    let next = next_msg(&mut ws, "ai_start").await;
+    let next = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(next["payload"]["scope"], "point");
     assert_eq!(next["payload"]["pointIndex"], 1);
 
@@ -3044,7 +2884,7 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     ))
     .await
     .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let start = &start["payload"];
     let models = start["models"].as_array().expect("ai_start 必须带 models");
     assert_eq!(
@@ -3128,7 +2968,7 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     ))
     .await
     .expect("发送 ai_point 失败");
-    let start = next_msg(&mut ws, "ai_start").await;
+    let start = next_msg_type(&mut ws, "ai_start").await;
     let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
     ws.send(Message::Text(
         json!({

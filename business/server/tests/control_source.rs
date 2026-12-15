@@ -9,166 +9,28 @@
 //! 3. 持续为 3 不重复写告警（遥控器时断时续不刷屏）；
 //! 4. 控制权回到 APP / SDK 时自动把告警结掉。
 
-use axum::Router;
+mod common;
+
+use common::*;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
+use robodog_ops_server::core::db;
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
-use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
 
 const DEVICE_CODE: &str = "RD-002";
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
 async fn test_state() -> (AppState, TempDb) {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-ctrl-source-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    let temp = TempDb { dir: dir.clone() };
-
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: Some("test-service-token".to_string()),
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp)
-}
-
-async fn spawn_server(state: AppState) -> u16 {
-    let router: Router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
-    port
-}
-
-type DeviceWs =
-    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
-
-async fn next_msg(ws: &mut DeviceWs, msg_type: &str) -> Value {
-    let deadline = Duration::from_secs(5);
-    tokio::time::timeout(deadline, async {
-        loop {
-            match ws.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
-                    if value["msgType"] == msg_type {
-                        return value;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => panic!("{msg_type} 连接异常: {error}"),
-                None => panic!("{msg_type} 连接已关闭"),
-            }
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{msg_type} 在 {deadline:?} 内没有收到"))
+    test_state_for_service().await
 }
 
 async fn register_device(port: u16, device_id: &str) -> DeviceWs {
-    let (mut ws, _) = connect_async(format!("ws://127.0.0.1:{port}/ws/device"))
-        .await
-        .expect("设备连不上网关");
-    ws.send(Message::Text(
-        json!({
-            "msgType": "register",
-            "ts": "2026-01-01 00:00:00",
-            "payload": {
-                "deviceId": device_id,
-                "secret": null,
-                "model": "X30-Pro",
-                "firmware": "test-fw",
-            },
-        })
-        .to_string(),
-    ))
-    .await
-    .expect("发送注册帧失败");
-    let ack = next_msg(&mut ws, "register_ack").await;
-    assert_eq!(ack["payload"]["success"], true, "注册应成功: {ack}");
-    ws
+    common::register_device(port, device_id).await
 }
 
 /// 上报一帧心跳（`ctrlSource` 为 1315 `ctrl_source`）
@@ -200,7 +62,7 @@ async fn heartbeat_with_payload(ws: &mut DeviceWs, payload: Value) {
     .await
     .expect("发送心跳失败");
     // 心跳回执在处理完之后才发，等到它就能保证库已写完
-    next_msg(ws, "heartbeat_ack").await;
+    next_msg_type(ws, "heartbeat_ack").await;
 }
 
 async fn ctrl_source_of(state: &AppState) -> i64 {
@@ -464,26 +326,6 @@ async fn body_offline_clears_stale_health_fields() {
     assert_eq!(estop, None, "本体掉线后 estop 应回到未知");
     assert_eq!(motion, None, "本体掉线后运动状态应回到未知");
     assert_eq!(ctrl_source_of(&state).await, 0, "本体掉线后控制源回到未知");
-}
-
-async fn json_body(response: axum::response::Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("读取响应体失败");
-    serde_json::from_slice(&bytes).expect("响应不是合法 JSON")
-}
-
-async fn login(app: &axum::Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "默认账号应能登录");
-    json_body(response).await["data"]["token"]
-        .as_str()
-        .expect("登录响应缺少 token")
-        .to_string()
 }
 
 /// 设备收到的 `command`（服务端把 `remote_command` 归一到 `command`）

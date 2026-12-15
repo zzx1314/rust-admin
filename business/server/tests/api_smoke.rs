@@ -9,110 +9,17 @@
 //! - `GET /api/dashboard/summary` 驾驶舱接口（包含 `mapDevices` 的设备列映射，
 //!   历史上漏选设备列曾导致首页 500，这里作为回归用例）。
 
+mod common;
+
+use common::*;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
+use robodog_ops_server::{core::db, device::gateway};
 use serde_json::Value;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tower::ServiceExt;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-/// 临时数据库目录，用例结束后清理（含 WAL 附属文件）
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl TempDb {
-    fn path(&self) -> PathBuf {
-        self.dir.join("test.db")
-    }
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_db() -> TempDb {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    TempDb { dir }
-}
-
-async fn test_state() -> (AppState, TempDb) {
-    test_state_with_token(None).await
-}
-
-/// `service_token` 为 `Some` 时启用中台内部接口，便于验证控制面契约。
-async fn test_state_with_token(service_token: Option<&str>) -> (AppState, TempDb) {
-    let db_dir = temp_db();
-    let dir = db_dir.dir.clone();
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: db_dir.path(),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: service_token.map(str::to_string),
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, db_dir)
-}
 
 /// 插入一张「真实 ROS 地图」基线（带 file_path + 米制原点），返回地图 ID。
 ///
@@ -186,27 +93,6 @@ async fn bound_device_pk(pool: &sqlx::SqlitePool) -> i64 {
         .fetch_one(pool)
         .await
         .expect("演示数据应包含已绑定园区的设备")
-}
-
-async fn json_body(response: axum::response::Response) -> Value {
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .expect("读取响应体失败");
-    serde_json::from_slice(&bytes).expect("响应不是合法 JSON")
-}
-
-async fn login(app: &axum::Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK, "默认账号应能登录");
-    let body = json_body(response).await;
-    body["data"]["token"]
-        .as_str()
-        .expect("登录响应缺少 token")
-        .to_string()
 }
 
 /// 中台连不上时，登录必须报 503 + 可读原因，而不是 500「服务器错误」
@@ -1288,26 +1174,6 @@ async fn dashboard_trend_and_timeline_use_live_data() {
         data["timeline"][0]["eventType"], "alert",
         "最新动态应包含真实告警"
     );
-}
-
-async fn login_as(app: &axum::Router, username: &str, password: &str) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(format!(
-            r#"{{"username":"{username}","password":"{password}"}}"#
-        )))
-        .unwrap();
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "账号 {username} 应能登录"
-    );
-    let body = json_body(response).await;
-    body["data"]["token"]
-        .as_str()
-        .expect("登录响应缺少 token")
-        .to_string()
 }
 
 /// 本体动作白名单包含 1302 的三种模式（通用/原地/导航）。
@@ -6432,7 +6298,7 @@ async fn map_package_is_slim_by_default_and_full_on_demand() {
     let path = std::env::temp_dir().join(format!(
         "robodog-map-package-{}-{}.zip",
         std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
+        next_seq()
     ));
     {
         let file = std::fs::File::create(&path).expect("创建地图包失败");

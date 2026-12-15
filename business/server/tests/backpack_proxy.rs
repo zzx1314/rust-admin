@@ -11,6 +11,10 @@
 //! 2. 未带 Authorization 的 SSE 能靠 `?token=` 通过鉴权（`EventSource` 不能带请求头）；
 //! 3. Agent 不可达时返回 503 且文案说明配哪个变量，而不是 500「服务器错误」。
 
+mod common;
+
+use common::*;
+
 use axum::Json;
 use axum::Router;
 use axum::body::Body;
@@ -18,81 +22,11 @@ use axum::http::{Request, StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-backpack-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn config_with(
-    dir: &Path,
-    backpack_base_url: Option<String>,
-    backpack_browser_url: Option<String>,
-) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url,
-        backpack_webrtc_url: None,
-        backpack_browser_url,
-        // 平台侧 mediamtx 反代（这里不涉及视频，保持未配置）
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
 
 async fn state_with(url: Option<String>, dir: PathBuf) -> AppState {
     state_with_browser(url, None, dir).await
@@ -103,35 +37,10 @@ async fn state_with_browser(
     browser: Option<String>,
     dir: PathBuf,
 ) -> AppState {
-    let config = Arc::new(config_with(&dir, url, browser));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    }
-}
-
-async fn login_token(router: &Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    body["data"]["token"].as_str().unwrap().to_string()
+    let mut config = test_config(&dir);
+    config.backpack_base_url = url;
+    config.backpack_browser_url = browser;
+    boot(config, TempDb { dir }).await.0
 }
 
 /* ------------------------------ 假背包 Agent ------------------------------ */
@@ -225,12 +134,13 @@ async fn spawn_fake_agent() -> u16 {
 
 #[tokio::test]
 async fn status_requires_login_and_normalizes_six_sources() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let port = spawn_fake_agent().await;
     let state = state_with(Some(format!("http://127.0.0.1:{port}")), dir).await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     // 未登录必须 401：背包代理暴露的是板端控制面，不能匿名读
     let anonymous = router
@@ -285,12 +195,13 @@ async fn status_requires_login_and_normalizes_six_sources() {
 
 #[tokio::test]
 async fn events_stream_accepts_token_in_query_string() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let port = spawn_fake_agent().await;
     let state = state_with(Some(format!("http://127.0.0.1:{port}")), dir).await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     // EventSource 无法自定义请求头，只带 ?token=（与视频 WS 端点同一套约定）
     let response = router
@@ -321,12 +232,13 @@ async fn events_stream_accepts_token_in_query_string() {
 
 #[tokio::test]
 async fn detect_start_forwards_body_untouched() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let port = spawn_fake_agent().await;
     let state = state_with(Some(format!("http://127.0.0.1:{port}")), dir).await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let payload = json!({
         "task": "combined", "labels": ["fire"], "conf": 0.4, "cams": ["cam1"], "fps": 5
@@ -357,12 +269,13 @@ async fn detect_start_forwards_body_untouched() {
 
 #[tokio::test]
 async fn unreachable_agent_returns_503_with_address_hint() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     // 127.0.0.1:1 一定连不上，模拟「现场网线没插 / 板子没上电」
     let state = state_with(Some("http://127.0.0.1:1".to_string()), dir).await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let response = router
         .oneshot(
@@ -389,11 +302,12 @@ async fn unreachable_agent_returns_503_with_address_hint() {
 
 #[tokio::test]
 async fn unconfigured_deployment_reports_configured_false() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(None, dir).await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     // 未接入返回 200 + configured=false：页面据此渲染「怎么配」的指引，
     // 而不是一个会闪红的报错（这不算错误，是部署形态差异）。
@@ -448,7 +362,8 @@ async fn unconfigured_deployment_reports_configured_false() {
 async fn device_query_switches_target_without_falling_back_to_the_default() {
     use robodog_ops_server::core::config::BackpackDevice;
 
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let mut state = state_with(None, dir).await;
     let mut config = (*state.config).clone();
@@ -459,7 +374,7 @@ async fn device_query_switches_target_without_falling_back_to_the_default() {
     }];
     state.config = Arc::new(config);
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let call = |path: String, method: &'static str| {
         let router = router.clone();
@@ -529,7 +444,7 @@ async fn device_query_switches_target_without_falling_back_to_the_default() {
 async fn default_device_entry_only_shows_up_while_it_still_exists() {
     async fn list_of(state: AppState) -> Vec<String> {
         let router = build_router(state);
-        let token = login_token(&router).await;
+        let token = login(&router).await;
         let response = router
             .oneshot(
                 Request::get("/api/backpack/devices")
@@ -553,13 +468,15 @@ async fn default_device_entry_only_shows_up_while_it_still_exists() {
     }
 
     // ① 老板端（旧命名、relay 未升级）：只有默认设备
-    let dir_a = temp_dir();
+    let _tmp_dir_a = temp_db("backpack");
+    let dir_a = _tmp_dir_a.dir.clone();
     let _temp_a = TempDb { dir: dir_a.clone() };
     let state_a = state_with_browser(None, Some("http://192.168.41.246:8000".into()), dir_a).await;
     assert_eq!(list_of(state_a).await, vec![String::new()]);
 
     // ② 板端升级后自动带 SN：默认设备的幻影条目消失
-    let dir_b = temp_dir();
+    let _tmp_dir_b = temp_db("backpack");
+    let dir_b = _tmp_dir_b.dir.clone();
     let _temp_b = TempDb { dir: dir_b.clone() };
     let state_b = state_with_browser(None, Some("http://192.168.41.246:8000".into()), dir_b).await;
     state_b
@@ -578,7 +495,8 @@ async fn default_device_entry_only_shows_up_while_it_still_exists() {
 /// 连这个值都不需要；只有现场入口的「直连板端」才用到它，而且一个部署一个值就够了。
 #[tokio::test]
 async fn named_device_uses_the_fixed_deployment_webrtc_base() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     // 部署级：浏览器可达的 Agent 地址 → 推导出同主机 :8889
     let state = state_with_browser(
@@ -588,7 +506,7 @@ async fn named_device_uses_the_fixed_deployment_webrtc_base() {
     )
     .await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let response = router
         .oneshot(
@@ -620,7 +538,8 @@ async fn named_device_uses_the_fixed_deployment_webrtc_base() {
 /// 这时后端只下发「浏览器该往哪里调」，不再尝试聚合，也不许把它当报错。
 #[tokio::test]
 async fn direct_mode_reports_browser_endpoints_without_calling_upstream() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("backpack");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     // base_url 故意填一个连不上的地址：直连模式不应该去碰它
     let state = state_with_browser(
@@ -630,7 +549,7 @@ async fn direct_mode_reports_browser_endpoints_without_calling_upstream() {
     )
     .await;
     let router = build_router(state);
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let response = router
         .oneshot(

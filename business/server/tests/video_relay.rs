@@ -20,18 +20,16 @@
 //! 2026-11-19 起媒体走平台 mediamtx 的 WebRTC 出口（`business/docs/backpack-video-integration.md`
 //! §7），FLV over WS 那一整套（补流头 / 当前 GOP / 积压断开）已删除，对应用例一并删掉。
 
+mod common;
+
+use common::*;
+
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
 use futures_util::{SinkExt, StreamExt};
 use robodog_ops_server::app::{AppState, build_router};
-use robodog_ops_server::core::config::Config;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::{Value, json};
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::net::TcpListener;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt;
@@ -39,115 +37,11 @@ use tower::ServiceExt;
 /// 板端 relay 推的房间名（与服务端 `BACKPACK_ROOM_PREFIX` 一致）
 const ROOM: &str = "bp:dogcam";
 
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-async fn test_state() -> (AppState, TempDb) {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-video-test-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    let temp = TempDb { dir: dir.clone() };
-
-    let config = Arc::new(Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    });
-
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-
-    let state = AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
-    (state, temp)
-}
-
 /// 起真实监听端口，返回端口与 Router（登录用 `oneshot` 即可）
 async fn spawn_server(state: AppState) -> (u16, axum::Router) {
     let router = build_router(state);
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("绑定随机端口失败");
-    let port = listener.local_addr().expect("取端口失败").port();
-    let serving = router.clone();
-    tokio::spawn(async move {
-        axum::serve(
-            listener,
-            serving.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await
-        .expect("测试服务运行失败");
-    });
+    let port = spawn_router(router.clone()).await;
     (port, router)
-}
-
-async fn login_token(router: &axum::Router) -> String {
-    let request = Request::post("/api/auth/login")
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"username":"admin","password":"admin123"}"#))
-        .unwrap();
-    let response = router.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-        .await
-        .unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap();
-    body["data"]["token"].as_str().unwrap().to_string()
 }
 
 /// 连上推流通道并注册成板端 relay 房间，等平台真的登记成功再返回
@@ -237,31 +131,6 @@ async fn publisher_room(
     publisher
 }
 
-/// 等下一条指定类型的文本消息，超时即失败（避免用例挂死）
-async fn next_msg(
-    stream: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
-    msg_type: &str,
-) -> Value {
-    let deadline = Duration::from_secs(5);
-    let read = tokio::time::timeout(deadline, async {
-        loop {
-            match stream.next().await {
-                Some(Ok(Message::Text(text))) => {
-                    let value: Value = serde_json::from_str(&text).expect("消息不是合法 JSON");
-                    if value["msgType"] == msg_type {
-                        return value;
-                    }
-                }
-                Some(Ok(_)) => continue,
-                Some(Err(error)) => panic!("{msg_type} 连接异常: {error}"),
-                None => panic!("{msg_type} 连接已关闭"),
-            }
-        }
-    })
-    .await;
-    read.unwrap_or_else(|_| panic!("{msg_type} 在 {deadline:?} 内没有收到"))
-}
-
 /// 等 `duration` 内**没有**收到媒体字节（观看通道只做计数）
 async fn expect_no_media(
     stream: &mut (impl StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin),
@@ -288,12 +157,12 @@ async fn expect_no_media(
 async fn viewer_triggers_the_stream_and_leaves_a_grace_period_before_stop() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     let mut publisher = publisher_for(port, &state).await;
 
     // 1) 浏览器订阅：平台应要求板端起流，且带的就是这个通道
     let mut viewer = viewer_for(port, &token).await;
-    let start = next_msg(&mut publisher, "video_start").await;
+    let start = next_msg_type(&mut publisher, "video_start").await;
     assert_eq!(start["payload"]["stream"], "dogcam", "应下发当前通道名");
     assert_eq!(
         start["payload"]["profile"]["tier"], "degrade",
@@ -305,7 +174,7 @@ async fn viewer_triggers_the_stream_and_leaves_a_grace_period_before_stop() {
     let mut late = viewer_for(port, &token).await;
     let duplicate = tokio::time::timeout(
         Duration::from_millis(500),
-        next_msg(&mut publisher, "video_start"),
+        next_msg_type(&mut publisher, "video_start"),
     )
     .await;
     assert!(duplicate.is_err(), "第二个观看者不应再触发一次 video_start");
@@ -324,7 +193,7 @@ async fn viewer_triggers_the_stream_and_leaves_a_grace_period_before_stop() {
     viewer.close(None).await.unwrap();
     let early_stop = tokio::time::timeout(
         Duration::from_millis(800),
-        next_msg(&mut publisher, "video_stop"),
+        next_msg_type(&mut publisher, "video_stop"),
     )
     .await;
     assert!(
@@ -367,7 +236,7 @@ async fn viewer_triggers_the_stream_and_leaves_a_grace_period_before_stop() {
     let _reopen = viewer_for(port, &token).await;
     tokio::time::timeout(
         Duration::from_secs(5),
-        next_msg(&mut publisher, "video_start"),
+        next_msg_type(&mut publisher, "video_start"),
     )
     .await
     .expect("重开的观看者要重新要一次流（不能因为「看起来还在推」就省掉）");
@@ -382,12 +251,12 @@ async fn viewer_triggers_the_stream_and_leaves_a_grace_period_before_stop() {
 async fn stale_stream_does_not_block_video_start() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     let mut publisher = publisher_for(port, &state).await;
 
     // 第一轮：有人看 → 起流 → 看门狗停流（板端 ffmpeg 被杀，推流连接还在）
     let mut viewer = viewer_for(port, &token).await;
-    next_msg(&mut publisher, "video_start").await;
+    next_msg_type(&mut publisher, "video_start").await;
     viewer.close(None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         while state.video_hub.viewers(ROOM).await != 0 {
@@ -406,7 +275,7 @@ async fn stale_stream_does_not_block_video_start() {
     let _again = viewer_for(port, &token).await;
     tokio::time::timeout(
         Duration::from_secs(5),
-        next_msg(&mut publisher, "video_start"),
+        next_msg_type(&mut publisher, "video_start"),
     )
     .await
     .expect("残留状态不应阻止 video_start（板端不会重新起流 → 每 23s 断一次）");
@@ -430,7 +299,7 @@ async fn stale_stream_does_not_block_video_start() {
 async fn relay_reconnect_resends_video_start_to_waiting_viewers() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     // T0：老推流连接在线，观看者进来，它的 video_start 打在这条（马上就死的）通道上
     let _old_publisher = publisher_for(port, &state).await;
     let _viewer = viewer_for(port, &token).await;
@@ -446,7 +315,7 @@ async fn relay_reconnect_resends_video_start_to_waiting_viewers() {
     let mut new_publisher = publisher_for(port, &state).await;
 
     // 新连接必须重新拿到 video_start，否则观看者只能黑到前端超时重连
-    let start = next_msg(&mut new_publisher, "video_start").await;
+    let start = next_msg_type(&mut new_publisher, "video_start").await;
     assert_eq!(
         start["payload"]["stream"], "dogcam",
         "补发的 video_start 要带通道名（房间名去掉 bp: 前缀）: {start}"
@@ -466,7 +335,7 @@ async fn relay_reconnect_resends_video_start_to_waiting_viewers() {
 async fn relay_reconnect_resends_the_bare_stream_name_for_device_rooms() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let room = "bp:RD-002:cam0";
     let _old = publisher_room(port, &state, room).await;
@@ -480,7 +349,7 @@ async fn relay_reconnect_resends_the_bare_stream_name_for_device_rooms() {
     .expect("观看者未被登记");
 
     let mut reconnected = publisher_room(port, &state, room).await;
-    let start = next_msg(&mut reconnected, "video_start").await;
+    let start = next_msg_type(&mut reconnected, "video_start").await;
     assert_eq!(
         start["payload"]["stream"], "cam0",
         "补发时要带通道名而不是整段房间名: {start}"
@@ -491,7 +360,7 @@ async fn relay_reconnect_resends_the_bare_stream_name_for_device_rooms() {
 async fn viewer_without_publisher_is_rejected_before_upgrade() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let error = connect_async(format!(
         "ws://127.0.0.1:{port}/api/backpack/video/ws?stream=dogcam&token={token}"
@@ -509,7 +378,7 @@ async fn viewer_without_publisher_is_rejected_before_upgrade() {
 async fn unknown_backpack_stream_is_rejected() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let error = connect_async(format!(
         "ws://127.0.0.1:{port}/api/backpack/video/ws?stream=../../etc/passwd&token={token}"
@@ -549,11 +418,11 @@ async fn viewer_requires_token() {
 async fn video_reset_keeps_the_viewer_attached() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     let mut publisher = publisher_for(port, &state).await;
 
     let mut viewer = viewer_for(port, &token).await;
-    next_msg(&mut publisher, "video_start").await;
+    next_msg_type(&mut publisher, "video_start").await;
 
     // 板端 relay 重启 ffmpeg：同一条推流连接上声明「新一轮流」
     publisher
@@ -585,12 +454,12 @@ async fn video_reset_keeps_the_viewer_attached() {
 async fn relay_profile_defaults_and_updates_reach_the_board() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     let mut publisher = publisher_for(port, &state).await;
 
     let _viewer = viewer_for(port, &token).await;
 
-    let start = next_msg(&mut publisher, "video_start").await;
+    let start = next_msg_type(&mut publisher, "video_start").await;
     assert_eq!(start["payload"]["stream"], "dogcam");
     assert_eq!(
         start["payload"]["profile"]["tier"], "degrade",
@@ -611,7 +480,7 @@ async fn relay_profile_defaults_and_updates_reach_the_board() {
     let sent = robodog_ops_server::media::video::broadcast_relay_profile(&state).await;
     assert_eq!(sent, 1, "在线的那条推流连接应该收到新配置");
 
-    let config = next_msg(&mut publisher, "video_config").await;
+    let config = next_msg_type(&mut publisher, "video_config").await;
     assert_eq!(config["payload"]["profile"]["tier"], "degrade2");
     assert_eq!(config["payload"]["profile"]["auto"], true);
 }
@@ -624,7 +493,7 @@ async fn relay_profile_defaults_and_updates_reach_the_board() {
 async fn video_transport_is_reported_to_the_console() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
     let mut publisher = publisher_for(port, &state).await;
 
     let transport = |state: &AppState| {
@@ -690,7 +559,7 @@ async fn video_transport_is_reported_to_the_console() {
 async fn whep_proxy_rejects_unknown_streams_and_unconfigured_deployments() {
     let (state, _db) = test_state().await;
     let (_port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let call = |method: &str, path: &str| {
         let router = router.clone();
@@ -749,7 +618,7 @@ async fn whep_proxy_rejects_unknown_streams_and_unconfigured_deployments() {
 async fn two_backpacks_keep_their_own_rooms_and_control_channels() {
     let (state, _db) = test_state().await;
     let (port, router) = spawn_server(state.clone()).await;
-    let token = login_token(&router).await;
+    let token = login(&router).await;
 
     let room_a = "bp:RD-001:cam0";
     let room_b = "bp:RD-002:cam0";
@@ -760,18 +629,18 @@ async fn two_backpacks_keep_their_own_rooms_and_control_channels() {
 
     // 看 RD-001：只有第一台收到 video_start
     let mut viewer_a = viewer_device(port, &token, "RD-001", "cam0").await;
-    let start_a = next_msg(&mut publisher_a, "video_start").await;
+    let start_a = next_msg_type(&mut publisher_a, "video_start").await;
     assert_eq!(start_a["payload"]["stream"], "cam0");
     let leaked = tokio::time::timeout(
         Duration::from_millis(500),
-        next_msg(&mut publisher_b, "video_start"),
+        next_msg_type(&mut publisher_b, "video_start"),
     )
     .await;
     assert!(leaked.is_err(), "看 RD-001 不能给 RD-002 起流");
 
     // 看 RD-002：第二台自己收到一条，两台各自一个观看者
     let _viewer_b = viewer_device(port, &token, "RD-002", "cam0").await;
-    next_msg(&mut publisher_b, "video_start").await;
+    next_msg_type(&mut publisher_b, "video_start").await;
     assert_eq!(state.video_hub.viewers(room_a).await, 1);
     assert_eq!(state.video_hub.viewers(room_b).await, 1);
 

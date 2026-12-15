@@ -11,82 +11,21 @@
 //! 3. 告警落到 `alerts`（告警中心）与 `task_events`（任务时间线）；
 //! 4. 窗口结束后（任务终态）状态清空，并真的把 Agent 的识别停掉。
 
+mod common;
+
+use common::*;
+
 use axum::Json;
 use axum::Router;
 use axum::routing::{get, post};
 use futures_util::StreamExt;
 use robodog_ops_server::app::AppState;
-use robodog_ops_server::core::config::Config;
 use robodog_ops_server::domain::gateway_types::TaskProgressPayload;
-use robodog_ops_server::{core::db, device::gateway, support::seed};
 use serde_json::json;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
-
-static SEQ: AtomicUsize = AtomicUsize::new(0);
-
-struct TempDb {
-    dir: PathBuf,
-}
-
-impl Drop for TempDb {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
-    }
-}
-
-fn temp_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "robodog-ops-ai-patrol-{}-{}",
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn config_with(dir: &std::path::Path, backpack_base_url: Option<String>) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: false,
-        wecom_webhook: None,
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
 
 /// 假 Agent 记下来的调用（`start` / `stop` / `config`），用于断言「真的停了识别」
 #[derive(Default)]
@@ -203,24 +142,10 @@ async fn state_with(agent: Option<String>, dir: PathBuf) -> AppState {
 
 /// 指定 `point_ai` 的部署形态（`server` = 服务端直连 Agent）
 async fn state_with_point_ai(agent: Option<String>, point_ai: &str, dir: PathBuf) -> AppState {
-    let mut raw = config_with(&dir, agent);
-    raw.point_ai = point_ai.to_string();
-    let config = Arc::new(raw);
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
-    seed::seed(&pool).await.expect("播种失败");
-    AppState {
-        db: pool,
-        notifier: robodog_ops_server::alert::notify::Notifier::disabled(),
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    }
+    let mut config = test_config(&dir);
+    config.backpack_base_url = agent;
+    config.point_ai = point_ai.to_string();
+    boot(config, TempDb { dir }).await.0
 }
 
 /// 插一条「首点带 AI 识别动作」的路线 + 一条引用它的任务，返回任务号
@@ -343,7 +268,8 @@ fn terminal(task_code: &str) -> TaskProgressPayload {
 async fn ai_action_at_waypoint_starts_detect_and_records_alert() {
     let calls = Arc::new(AgentCalls::default());
     let agent = spawn_fake_agent(calls.clone()).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
     let task_code = seed_ai_route(&state, true, None).await;
@@ -445,7 +371,8 @@ async fn ai_action_at_waypoint_starts_detect_and_records_alert() {
 async fn leaving_the_point_stops_detect_in_server_mode() {
     let calls = Arc::new(AgentCalls::default());
     let agent = spawn_fake_agent(calls.clone()).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(Some(agent), "server", dir).await;
     let task_code = seed_ai_route(&state, true, None).await;
@@ -496,7 +423,8 @@ async fn leaving_the_point_stops_detect_in_server_mode() {
 async fn point_without_ai_action_never_starts_detect() {
     let calls = Arc::new(AgentCalls::default());
     let agent = spawn_fake_agent(calls.clone()).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
     let task_code = seed_ai_route(&state, false, None).await;
@@ -528,7 +456,8 @@ async fn point_without_ai_action_never_starts_detect() {
 /// 这条只覆盖「显式配成 server 但漏了地址」的错配。
 #[tokio::test]
 async fn missing_agent_does_not_leave_stale_window() {
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(None, "server", dir).await;
     let task_code = seed_ai_route(&state, true, None).await;
@@ -618,7 +547,8 @@ async fn seed_ai_route_two_points(state: &AppState) -> String {
 async fn interval_summary_does_not_kill_the_window() {
     let calls = Arc::new(AgentCalls::default());
     let agent = spawn_fake_agent(calls.clone()).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(Some(agent), "server", dir).await;
     let task_code = seed_ai_route_two_points(&state).await;
@@ -824,7 +754,8 @@ async fn detect_start_refused_as_already_running_is_recovered() {
     let calls = Arc::new(AgentCalls::default());
     // 板端会话：state=running，但推理进程已经不在
     let agent = spawn_stateful_fake_agent(calls.clone(), "running", false).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with(Some(agent), dir).await;
     let task_code = seed_ai_route(&state, true, None).await;
@@ -869,7 +800,8 @@ async fn detect_start_refused_as_already_running_is_recovered() {
 async fn missing_scene_in_server_mode_never_starts_detect() {
     let calls = Arc::new(AgentCalls::default());
     let agent = spawn_fake_agent(calls.clone()).await;
-    let dir = temp_dir();
+    let _tmp_dir = temp_db("ai-patrol");
+    let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     let state = state_with_point_ai(Some(agent), "server", dir).await;
     let task_code = seed_ai_route(&state, true, Some("model_1207_trash_overflow")).await;

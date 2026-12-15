@@ -8,59 +8,12 @@
 //!
 //! 默认 `#[ignore]`：会往外网发消息，`cargo test` 不该碰。手动跑法见文件末尾。
 
-use robodog_ops_server::app::AppState;
-use robodog_ops_server::core::config::Config;
+mod common;
+
+use common::*;
+
 use robodog_ops_server::alert::notify::{self, Level, Notice, Notifier};
-use robodog_ops_server::{core::db, device::gateway};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
-
-fn temp_dir(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("robodog-wecom-live-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("创建临时目录失败");
-    dir
-}
-
-fn test_config(dir: &Path, webhook: String) -> Config {
-    Config {
-        port: 0,
-        database_path: dir.join("test.db"),
-        jwt_secret: "test-secret-at-least-32-bytes-long!!".to_string(),
-        jwt_ttl_hours: 1,
-        https_port: 0,
-        tls_cert: None,
-        tls_key: None,
-        web_dist: dir.join("web-dist"),
-        backend_db_path: dir.join("backend.db"),
-        zentai_base_url: None,
-        zentai_username: None,
-        zentai_password: None,
-        ingest_dir: dir.join("map_ingest"),
-        recording_dir: dir.join("recordings"),
-        photo_dir: dir.join("photos"),
-        recording_keep_days: 30,
-        photo_keep_days: 90,
-        service_token: None,
-        zentai_ws_url: None,
-        device_timeout_secs: 90,
-        task_timeout_secs: 120,
-        task_stuck_secs: 600,
-        backpack_base_url: None,
-        backpack_webrtc_url: None,
-        backpack_browser_url: None,
-        mediamtx_url: None,
-        backpack_tunnel_device: None,
-        backpack_devices: Vec::new(),
-        point_ai: "auto".to_string(),
-        ai_window_max_secs: 300,
-        public_url: None,
-        wecom_enabled: true,
-        wecom_webhook: Some(webhook),
-        wecom_min_level: "警告".to_string(),
-        wecom_mention_all: false,
-    }
-}
 
 /// 真实发送：卡片 + 图片各一条消息。只看 DB 里的 sent / failed 与日志里的「证据图推送成功」。
 ///
@@ -97,23 +50,12 @@ async fn push_real_alert_card_with_evidence_image() {
     );
 
     // ② 装配 + 启动真实消费端（地址来自参数，不走设置表）
-    let dir = temp_dir("image");
-    let config = Arc::new(test_config(&dir, webhook));
-    let pool = db::connect(&config).await.expect("连接测试库失败");
-    db::migrate(&pool).await.expect("迁移失败");
+    let db = temp_db("wecom-image-live");
+    let mut config = test_config(&db.dir);
+    config.wecom_enabled = true;
+    config.wecom_webhook = Some(webhook);
     let (notifier, rx) = Notifier::channel(&config, None);
-    let state = AppState {
-        db: pool,
-        notifier,
-        config,
-        device_connections: gateway::new_device_connections(),
-        command_results: gateway::new_command_result_waiters(),
-        video_hub: Default::default(),
-        agent_tunnel: Default::default(),
-        phone_audio: Default::default(),
-        ai_patrol: Default::default(),
-        caches: Default::default(),
-    };
+    let (state, _db) = boot_with_notifier(config, db, notifier).await;
     notify::spawn(state.notify(), rx.expect("部署开关开着时应有消费端"));
 
     // ③ 手工造等价于线上那条「执行计划期间的数量告警」的 Notice 并入队
@@ -168,7 +110,6 @@ async fn push_real_alert_card_with_evidence_image() {
     assert_eq!(rows.len(), 1, "应有一条卡片推送记录");
     assert_eq!(rows[0].0, "sent", "卡片没发出去，先看 webhook 是否有效");
     println!("✅ 已发送：请到群里确认「卡片 + 图片」两条消息");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // 用法（在本目录）：
