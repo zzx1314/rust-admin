@@ -991,9 +991,14 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 （顺带清掉重试预算）再点「开始执行」。事件流里既看不出是谁干的，也拦不住。现在：
 - `fail_streak` 只在**「执行中 → 异常」这一跳** +1（同一轮的两条异常上报不重复计），
   超过 `ROBODOG_AUTO_RETRY_BREAKER_WINDOW_SECS`（默认 1800s）重新从 1 计，「已完成」清 0；
-- `maybe_auto_redispatch` 进门先过 `auto_retry_blocked`：`fail_streak >=
+- `maybe_auto_redispatch` 的**定位重试**分支进门先过 `auto_retry_blocked`：`fail_streak >= 
   ROBODOG_AUTO_RETRY_BREAKER`（默认 5，设 0 = 关熔断）就**不再自动重派**，同一串失败只写
   一条 `event_type='auto_retry_blocked'` 的事件（重派是 20s 一轮，每轮写会把时间线刷满）；
+  ⚠️ **航点异常策略（跳过继续 / 重试 N 次）不受熔断限制**（2026-12-15 `TK-1208-34`）：
+  它们有各自的预算且会推进路线（跳过每个点最多一次、重试按 max 次用完即停），
+  以前熔断挡在所有自动重派之前，配了「跳过继续」的路线失败 5 次后就停在半路、
+  后面的点再也不跑。`fail_streak` 照旧累加（计划健康度），只是不拦航点策略；
+  回归 `task_waypoint_strategy::skip_policy_keeps_working_after_the_retry_breaker_trips`；
 - **人工下发不受熔断限制**（现场已确认过原因），`POST /tasks/{id}/dispatch` 与
   `PUT /tasks/{id}/status` 只清 `auto_retry_count`（本轮自动重派次数），**故意不清**
   `fail_streak`——那是计划健康度，人工反复重跑不该把熔断计数抹掉；

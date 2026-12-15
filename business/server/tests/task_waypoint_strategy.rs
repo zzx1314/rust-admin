@@ -1001,3 +1001,151 @@ async fn out_of_range_failed_index_falls_back_to_the_old_rule() {
         .expect("越界的失败点不采信，按老口径重派");
     assert_eq!(frame["payload"]["startIndex"], json!(2), "{frame}");
 }
+
+/// 连续失败熔断（5 次）之后，「跳过继续」策略仍然要生效——后面的点没问题就接着跑。
+///
+/// 现场 2026-12-15 `TK-1208-34`：熔断是给「同一处反复重试 / 定位失效」踩刹车的，
+/// 但以前它挡在**所有**自动重派之前，配了「跳过继续」的路线失败 5 次后就不再跳点了，
+/// 剩下的航点一个都不跑，任务停在半路。
+/// 口径：熔断只拦**定位重试**（没有进展的自动重试）；航点异常策略（跳过 / 重试）有
+/// 自己的预算并且会推进路线，不受熔断影响。
+#[tokio::test]
+async fn skip_policy_keeps_working_after_the_retry_breaker_trips() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login_http(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    // 7 个点全是「跳过继续」：要连着跳 6 次，越过默认熔断阈值 5
+    let point = |name: &str, x: f64, y: f64| {
+        json!({"name": name, "x": x, "y": y, "dwell": 0, "heading": 0, "onFail": "跳过继续",
+               "actions": []})
+    };
+    let data = json!({
+        "schemaVersion": 3,
+        "coordFrame": "map",
+        "loop": "往返",
+        "points": [
+            point("P1", -10.0, -10.0),
+            point("P2", -5.0, -5.0),
+            point("P3", 0.0, 0.0),
+            point("P4", 5.0, 5.0),
+            point("P5", 8.0, 8.0),
+            point("P6", 11.0, 11.0),
+            point("P7", 14.0, 14.0),
+        ],
+        "legs": [{"mode": "沿道路", "speed": 1.2, "avoid": "标准", "actions": []}],
+        "returnLeg": null
+    });
+    let route_id = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO routes (route_code, route_name, park_id, status, version, loop_mode,
+            default_speed, route_data, point_count, distance_m, duration_s, battery_pct,
+            map_version_id, created_at, updated_at, created_by)
+         VALUES (?1, '全跳过路线', 1, '已发布', 'v1.0', '往返', 1.2, ?2, 7, 18.0,
+            18, 0, ?3, '2026-11-01 00:00:00', '2026-11-01 00:00:00', 1)
+         RETURNING id",
+    )
+    .bind(ROUTE_CODE)
+    .bind(data.to_string())
+    .bind(&map_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 连续 6 次「这个点进不去」：前 5 次跨过熔断阈值，第 6 次（已经熔断）照样要跳
+    for index in 0..6_i64 {
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "执行中", "progress": index * 10,
+                "waypointIndex": index, "stage": "patrol.point_completed",
+                "message": "航点作业完成",
+            }),
+        )
+        .await;
+        report(
+            &mut ws,
+            json!({
+                "taskCode": TASK_CODE, "status": "异常", "progress": index * 10,
+                "waypointIndex": index, "stage": "patrol.point_completed",
+                "message": format!(
+                    "航点 P{} 进不去：本体已经停在原地 180s 没动，期间连续 12 次报规划失败",
+                    index + 1
+                ),
+            }),
+        )
+        .await;
+        let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
+            .await
+            .unwrap_or_else(|| {
+                panic!("第 {} 次失败后「跳过继续」仍然要重派（熔断不能拦航点策略）", index + 1)
+            });
+        assert_eq!(
+            frame["payload"]["startIndex"],
+            json!(index + 1),
+            "第 {} 次跳过应带 startIndex={}",
+            index + 1,
+            index + 1
+        );
+        assert_eq!(
+            task_row(&state).await.5,
+            index + 1,
+            "跳过要记账（第 {} 次）",
+            index + 1
+        );
+    }
+    let streak: i64 = sqlx::query_scalar("SELECT fail_streak FROM tasks WHERE id = ?1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert!(streak >= 6, "连续失败照样记（计划健康度），只是不拦跳过：{streak}");
+    let blocked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND event_type = 'auto_retry_blocked'",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(blocked, 0, "跳过是推进动作，不该写「已熔断、平台不再自动重派」");
+
+    // 对照：真的定位失效时熔断仍然生效（不再自动重派，并留一条熔断事件）
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 70,
+            "waypointIndex": 6, "stage": "patrol.point_completed",
+            "message": "航点作业完成",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 70,
+            "waypointIndex": 6, "stage": "patrol.navigating",
+            "message": "定位失效：5009 定位状态 122（定位丢失）",
+            "failureKind": "localization",
+        }),
+    )
+    .await;
+    assert!(
+        next_msg(&mut ws, "task_dispatch", Duration::from_secs(3))
+            .await
+            .is_none(),
+        "已经熔断的定位失效不能再自动重派"
+    );
+    let blocked: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND event_type = 'auto_retry_blocked'",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap();
+    assert_eq!(blocked, 1, "定位失效被熔断时要在时间线留一条说明");
+}

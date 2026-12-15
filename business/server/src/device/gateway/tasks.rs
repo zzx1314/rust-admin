@@ -925,17 +925,20 @@ async fn record_status_event_by_code(
 /// （见 `is_localization_failure`），再叠一层航点重试会把一次故障放大成
 /// 「N 次点重试 × M 次定位重试」，现场等一小时也等不到头。
 async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) {
-    // 连续失败熔断：同一条计划在窗口内反复失败时不再自动重派。
-    // 这一道必须在**所有**自动重派之前：定位重试与航点策略各有一套预算，两套互斥
-    // 但叠上人工重跑就会无限循环（见 `auto_retry_blocked` 的文档）。
-    if auto_retry_blocked(state, &payload.task_code).await {
-        debug!(
-            "任务 {} 连续失败已达熔断阈值，自动重派停手",
-            payload.task_code
-        );
-        return;
-    }
     if is_localization_failure(payload) {
+        // 连续失败熔断只管**没有进展的自动重试**（定位重试）：同一条计划反复在同一处
+        // 挂起时不能无限自动重派（见 `auto_retry_blocked` 的文档）。
+        // 航点异常策略（跳过 / 重试）**不走这道门**：那是路线里配好的推进动作，本身有界
+        // （跳过每个点最多一次、重试按 max 次用完即停），熔断拦掉它只会让配了「跳过继续」
+        // 的路线在连续失败 5 次后停在半路——后面的点明明没问题却再也不跑了
+        // （2026-12-15 `TK-1208-34`）。
+        if auto_retry_blocked(state, &payload.task_code).await {
+            debug!(
+                "任务 {} 连续失败已达熔断阈值，自动重派停手",
+                payload.task_code
+            );
+            return;
+        }
         maybe_auto_retry_localization(state, &payload.task_code).await;
         return;
     }
@@ -1187,7 +1190,10 @@ fn breaker_window_secs() -> i64 {
         .max(60)
 }
 
-/// 连续失败是否已经熔断——是则自动重派**停手**，只在时间线里留一句话。
+/// 连续失败是否已经熔断——是则**定位重试**停手，只在时间线里留一句话。
+///
+/// 航点异常策略（`跳过继续` / `重试 N 次`）不受这道门限制：它们有各自的预算且
+/// 会推进路线，熔断只拦「同一处反复重试」的定位重派（见 `maybe_auto_redispatch`）。
 ///
 /// 判定看 `tasks.fail_streak` / `fail_streak_started_at`（迁移 044）。同一串失败
 /// 只写一条 `auto_retry_blocked` 事件：重派是 20s 一轮的，每轮都写会把时间线刷满，
