@@ -432,6 +432,15 @@ impl RouteRunner {
         self.nav_task_id.lock().await.clone()
     }
 
+    /// 本 runner 正在执行哪条业务任务（`handlers::control` 用它认领控制指令）。
+    pub async fn task_code(&self) -> Option<String> {
+        self.plan
+            .lock()
+            .await
+            .as_ref()
+            .map(|plan| plan.task_code.clone())
+    }
+
     /// 处理业务侧控制
     pub async fn control(&self, control: Control) -> Result<(), String> {
         match control {

@@ -63,18 +63,34 @@ pub(crate) async fn apply(
         warn!("未知控制指令: {action}");
         return;
     };
+    // 控制指令必须按 taskCode 认领本地任务：平台会对历史任务（停在异常 / 已取消）
+    // 补发 cancel，以前不比对就落到当前 `local_runner` 上，把正在跑的返航/巡检
+    // 当场 5002 取消（2026-12-15 `TK-1215-38` 返航时收到 `TK-1208-34` 的 cancel）。
+    let runner = local_runner.lock().await.clone();
+    let runner_task = match &runner {
+        Some(runner) => runner.task_code().await,
+        None => None,
+    };
+    let active_task = active
+        .lock()
+        .await
+        .as_ref()
+        .map(|task| task.task_code.clone());
+    let runner_matches = runner.is_some() && matches_local_task(task_code, runner_task.as_deref());
+    let active_matches =
+        active_task.is_some() && matches_local_task(task_code, active_task.as_deref());
+    if !runner_matches && !active_matches && action != "resume" {
+        warn!(
+            "任务 {task_code} 不是本地当前任务（运行中：{} / 上下文：{}），忽略 {action} 指令",
+            runner_task.as_deref().unwrap_or("无"),
+            active_task.as_deref().unwrap_or("无")
+        );
+    }
     // resume 只对「本地正在跑的任务」有意义：平台用「执行中」触发 resume 时，
     // 如果本地没有对应任务的执行上下文（客户端重启过 / 平台只发了 resume
     // 没发 task_dispatch），回一条假的「执行中」会让平台任务永久卡住。
     if action == "resume" {
-        let has_context = active
-            .lock()
-            .await
-            .as_ref()
-            .map(|task| task.task_code == task_code)
-            .unwrap_or(false)
-            || local_runner.lock().await.is_some()
-            || local_mapping.lock().await.is_some();
+        let has_context = active_matches || runner_matches || local_mapping.lock().await.is_some();
         if !has_context {
             warn!("任务 {task_code} 本地没有执行上下文，拒绝 resume");
             report_progress(
@@ -101,7 +117,7 @@ pub(crate) async fn apply(
     //     那一下取消就发不出去了。
     // 两种情况本体上都可能真的挂着一条任务，不补发就没人收得了它。
     let mut runner_nav_task: Option<String> = None;
-    if let Some(runner) = local_runner.lock().await.clone() {
+    if runner_matches && let Some(runner) = runner {
         runner_nav_task = runner.current_nav_task().await;
         if let Err(e) = runner.control(control).await {
             warn!("任务控制失败: {e}");
@@ -124,8 +140,15 @@ pub(crate) async fn apply(
     if control == Control::Cancel && state.lock().await.cancel_during_dispatch(task_code) {
         warn!("任务 {task_code}：下发还在进行中，已记下取消（不会再发 5000）");
     }
-    // 建图任务的取消走建图会话
-    if action == "cancel" {
+    // 建图任务的取消走建图会话；航点动作（AI / 灯光 / 录像 / 播报 / 拍照 / 测温）
+    // 是**全局单份**状态，只有取消的是「当前这条任务」时才能动——历史任务的
+    // 取消指令落到这里会把正在跑的那条任务的识别窗口 / 播报 / 录像一起掐掉。
+    let cleanup_matches = if active_task.is_some() {
+        active_matches
+    } else {
+        runner_matches || task_code.is_empty()
+    };
+    if action == "cancel" && cleanup_matches {
         if let Some(session) = local_mapping.lock().await.take() {
             let saved = session.stop(Duration::from_secs(30)).await;
             match saved {
@@ -180,6 +203,14 @@ pub(crate) async fn apply(
         None,
     )
     .await;
+}
+
+/// `task_code` 是不是本地这条任务（`task_code` 为空 = 老平台，按当前任务处理）。
+fn matches_local_task(task_code: &str, local: Option<&str>) -> bool {
+    if task_code.is_empty() {
+        return true;
+    }
+    local == Some(task_code)
 }
 
 /// 平台在 `task_control` 里带下来的本体任务号（`robotTaskId` = `tasks.robot_task_id`）。
@@ -259,6 +290,22 @@ mod tests {
             cancel_body_task_id(&serde_json::json!({ "robotTaskId": "   " })).is_none(),
             "空白任务号不能当任务号用"
         );
+    }
+
+    /// 历史任务的 cancel 不能认领到当前正在跑的 runner 上。
+    #[test]
+    fn control_only_targets_the_task_it_names() {
+        assert!(matches_local_task("TK-1215-38", Some("TK-1215-38")));
+        assert!(!matches_local_task("TK-1208-34", Some("TK-1215-38")));
+        assert!(
+            !matches_local_task("TK-1208-34", None),
+            "本机没有这条任务时不能把控制落到别人头上"
+        );
+        assert!(
+            matches_local_task("", Some("TK-1215-38")),
+            "老平台不带 taskCode 时沿用老口径（当前任务）"
+        );
+        assert!(matches_local_task("", None));
     }
 
     /// 平台带下来的本体任务号真的会变成一帧 `5002`（不是只打日志）。
