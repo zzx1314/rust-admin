@@ -375,8 +375,13 @@ pub(crate) async fn handle_task_progress(
         .waypoint_index
         .filter(|index| *index >= 0)
         .filter(|index| accept_waypoint_index(stored_last, *index, payload.stage.as_deref()));
+    let route_total = if status == crate::core::status::ABNORMAL {
+        route_point_count(db, &payload.task_code).await
+    } else {
+        None
+    };
     let resume_index = if status == crate::core::status::ABNORMAL {
-        let total = route_point_count(db, &payload.task_code).await;
+        let total = route_total;
         // 客户端明确报了「失败的是哪个点」（`failedIndex`，0 基）时直接用它。
         //
         // runner 的终态上报不带 `stage` / `waypointIndex`（后者是「最近**到过**的航点」
@@ -397,6 +402,14 @@ pub(crate) async fn handle_task_progress(
         }
     } else {
         None
+    };
+    // 老客户端（`report_abnormal` 曾经写死 `progress=100`）：异常时不能显示成
+    // 100% / 全绿（2026-12-15 `TK-1208-34`：P4 没到、任务异常，进度 100%，实时地图
+    // 把 4 个点全画绿了）。按断点（= 已完成的点数）折算，返程失败 / 拿不到点数不改。
+    let progress = if status == crate::core::status::ABNORMAL {
+        sanitize_abnormal_progress(payload.progress, resume_index, route_total)
+    } else {
+        payload.progress
     };
 
     // 定位自动重试只在「执行中 → 异常」这一跳触发：同一条失败会被 5009 pump 与
@@ -454,7 +467,7 @@ pub(crate) async fn handle_task_progress(
            AND (task_status NOT IN ('已完成', '异常') OR ?1 IN ('已完成', '异常'))",
     )
     .bind(status)
-    .bind(payload.progress)
+    .bind(progress)
     .bind(&timestamp)
     .bind(&payload.task_code)
     .bind(payload.robot_task_id.as_deref())
@@ -477,14 +490,17 @@ pub(crate) async fn handle_task_progress(
             .or(payload.stage.as_deref())
             .unwrap_or("进度更新");
         let title = match payload.total_points {
-            Some(total) if total > 0 => format!(
-                "任务 {} 进度 {}/{}（{}%）",
-                payload.task_code,
-                payload.point_index.unwrap_or(0),
-                total,
-                payload.progress
-            ),
-            _ => format!("任务 {} 进度更新: {}%", payload.task_code, payload.progress),
+            Some(total) if total > 0 => {
+                // 终态 / 异常上报不带 `point_index`：按进度折算已完成点数，别写死 `0/N`。
+                let done = payload
+                    .point_index
+                    .unwrap_or_else(|| (progress * total / 100).clamp(0, total));
+                format!(
+                    "任务 {} 进度 {}/{}（{}%）",
+                    payload.task_code, done, total, progress
+                )
+            }
+            _ => format!("任务 {} 进度更新: {}%", payload.task_code, progress),
         };
         // 进度事件去重：客户端 5s 一报，内容没变就不重复落事件。
         // 以前暂停/卡住时一小时能刷出上千条同样的「任务已暂停」，把
@@ -1455,4 +1471,49 @@ pub(crate) async fn dispatch_pending_tasks(
 
     info!("dispatched task {} to device {}", task.task_code, device_id);
     Ok(())
+}
+
+/// 异常终态的进度护栏（兼容老客户端写死的 100）。
+///
+/// `resume_index` 是下一次续跑的起点（= 已经走过的航点数，0 基）；
+/// `total_points` 是整条路线点数。只有「报 100 且确实还有没走完的点」才折算。
+fn sanitize_abnormal_progress(
+    reported: i64,
+    resume_index: Option<i64>,
+    total_points: Option<usize>,
+) -> i64 {
+    if reported < 100 {
+        return reported;
+    }
+    let Some(total) = total_points.filter(|total| *total > 0) else {
+        return reported;
+    };
+    let Some(index) = resume_index.filter(|index| *index >= 0) else {
+        return reported;
+    };
+    if index as usize >= total {
+        return reported;
+    }
+    ((index * 100) / total as i64).clamp(0, 99)
+}
+
+#[cfg(test)]
+mod abnormal_progress_tests {
+    use super::sanitize_abnormal_progress;
+
+    #[test]
+    fn old_client_100_on_abnormal_is_folded_back_to_the_reached_points() {
+        // 2026-12-15 TK-1208-34：4 个点，P4 没到（断点下标 3），老客户端报 100
+        assert_eq!(sanitize_abnormal_progress(100, Some(3), Some(4)), 75);
+        // 前往 P1 就失败（断点 0）不能显示成有进度
+        assert_eq!(sanitize_abnormal_progress(100, Some(0), Some(4)), 0);
+        // 已经正常上报的进度不回头改
+        assert_eq!(sanitize_abnormal_progress(75, Some(3), Some(4)), 75);
+        // 返程失败（所有点到过，resume_index = NULL）：100 是真实的
+        assert_eq!(sanitize_abnormal_progress(100, None, Some(4)), 100);
+        // 没绑路线 / 点数未知：不动
+        assert_eq!(sanitize_abnormal_progress(100, Some(3), None), 100);
+        // 越界断点不采信
+        assert_eq!(sanitize_abnormal_progress(100, Some(9), Some(4)), 100);
+    }
 }

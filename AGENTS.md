@@ -925,6 +925,17 @@ P3 重派，P3（纯导航点）+ P4（段尾作业点）同段，狗卡在去 P
 `multi_goal_segment_failure_before_first_goal_reports_the_first_point` /
 `segment_failed_target_is_the_next_unreached_goal_not_the_segment_tail`。
 
+⚠️ **异常终态的 `progress` 不能写死 100**（2026-12-15 `TK-1208-34` 12:04 现场）：
+P4（最后一个点）没到、任务保持「异常」，但客户端 `report_abnormal` 固定发 `progress=100`，
+平台把 `tasks.progress` 记成 100 → 任务详情进度条 100%、`TaskLiveMap::doneCount = progress × 航点数`
+把 4 个航点全画成绿色、进度事件标题还是「进度 0/4（100%）」，现场看着像整条跑完了。现在
+客户端异常按 `completed_points / total` 发（`report::abnormal_progress`，异常不出现 100）；
+平台 `handle_task_progress` 对老客户端写死的 100 再兜一道
+`sanitize_abnormal_progress`（`status=异常` 且报 100 时按 `resume_index / route_point_count`
+折回；返程失败 `resume_index = NULL` 才保留 100），进度事件标题 `point_index` 缺省时按
+`progress × total` 折算已完成点数。回归 `task::report::abnormal_progress_tests`、
+`task_waypoint_strategy::abnormal_report_with_100_progress_keeps_the_unreached_points_unfinished`。
+
 ⚠️ **「跳过」跳掉的是作业，页面必须说出来**（迁移 045 `tasks.skipped_waypoints`，2026-12-04）：
 狗从下一个点接着跑，跑完平台照样写「已完成」——卡片 / 列表 / 看板全是绿的，而那个航点的
 AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能点进「执行记录」一行行翻才发现，

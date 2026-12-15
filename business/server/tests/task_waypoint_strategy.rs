@@ -1066,6 +1066,65 @@ async fn failure_on_a_later_goal_of_a_segment_skips_that_goal() {
     );
 }
 
+/// 异常终态不能报成 100%：老客户端 `report_abnormal` 写死 100，4/6 个点没走完时
+/// 页面进度条 / 实时地图把没到的航点也画成已完成（2026-12-15 `TK-1208-34`）。
+#[tokio::test]
+async fn abnormal_report_with_100_progress_keeps_the_unreached_points_unfinished() {
+    unsafe { std::env::set_var("ROBODOG_LOCATE_RETRY_DELAY_SECS", "1") };
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login(port).await;
+    let map_id = insert_real_map(&state.db).await;
+    let route_id = insert_route_p4_skip(&state.db, &map_id).await;
+    let id = insert_task(&state.db, route_id).await;
+
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    next_msg_type(&mut ws, "task_dispatch").await;
+
+    // 到过 P3（下标 2），在去 P4 的路上失败；老客户端固定报 progress=100
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "执行中", "progress": 50,
+            "pointIndex": 3, "waypointIndex": 2, "stage": "navigation.goal_arrived",
+            "message": "已到达航点",
+        }),
+    )
+    .await;
+    report(
+        &mut ws,
+        json!({
+            "taskCode": TASK_CODE, "status": "异常", "progress": 100,
+            "failedIndex": 3, "totalPoints": 6,
+            "message": "航点 P4「新航点」执行失败: 导航任务失败",
+        }),
+    )
+    .await;
+
+    let progress: i64 = sqlx::query_scalar("SELECT progress FROM tasks WHERE id = ?1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .expect("任务应存在");
+    assert_eq!(
+        progress, 50,
+        "4/6 个点没走完时不能显示 100%（3 个已到点 = 50%）；否则地图把 P4-P6 全画绿"
+    );
+    let title: String = sqlx::query_scalar(
+        "SELECT title FROM task_events
+          WHERE task_id = ?1 AND event_type = 'progress' ORDER BY id DESC LIMIT 1",
+    )
+    .bind(id)
+    .fetch_one(&state.db)
+    .await
+    .expect("应写一条进度事件");
+    assert!(
+        title.contains("3/6（50%）"),
+        "进度事件标题也要按已完成点数写，不能是 0/6（100%）: {title}"
+    );
+}
+
 /// 越界的 `failedIndex` 不采信：退回「waypointIndex + stage」的老口径。
 #[tokio::test]
 async fn out_of_range_failed_index_falls_back_to_the_old_rule() {

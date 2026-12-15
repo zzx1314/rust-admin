@@ -23,6 +23,20 @@ pub(crate) fn progress_pct(done: usize, total: usize) -> i64 {
     ((done * 100) / total) as i64
 }
 
+/// 异常终态上报的进度：按**真正走完的点数**算，不能写死 100。
+///
+/// 2026-12-15 `TK-1208-34`：P4（最后一个点）没到、按「跳过继续」跳不掉、任务翻成
+/// 「异常」，但客户端终态仍发 `progress=100` → 任务详情进度条 100%、实时地图按
+/// `doneCount = progress × 航点数` 把 4 个航点全画成绿色，看着像整条都跑完了。
+/// 异常时进度只能反映已完成的航点数（如 3/4 = 75%），最后没到的点必须还是蓝色。
+pub(crate) fn abnormal_progress(completed: usize, total: usize) -> i64 {
+    if total == 0 {
+        return 0;
+    }
+    let done = completed.min(total);
+    progress_pct(done, total).clamp(0, 99)
+}
+
 /// 本体故障 / 诊断 / 充电结果都是**周期性推送**（实测 4021 每 5s 一条、1317 每秒一条），
 /// 内容不变时只上报一次，否则会在服务端刷出成百上千条 task_events / alerts。
 #[derive(Default)]
@@ -235,6 +249,23 @@ mod event_dedup_tests {
         assert!(dedup.accept("fault", "电池通信异常"));
         // 事件类型不同不互相压制
         assert!(dedup.accept("info", "感知障碍物检测延迟"));
+    }
+}
+
+#[cfg(test)]
+mod abnormal_progress_tests {
+    use super::abnormal_progress;
+
+    #[test]
+    fn abnormal_progress_counts_reached_points_only() {
+        // 2026-12-15 TK-1208-34：P4 没到（4 个点已到 3 个），不能显示 100%
+        assert_eq!(abnormal_progress(3, 4), 75);
+        assert_eq!(abnormal_progress(0, 4), 0);
+        assert_eq!(abnormal_progress(1, 4), 25);
+        // 异常终态不显示 100%（即使规划器/调用方给的已完成数等于总数）
+        assert_eq!(abnormal_progress(4, 4), 99);
+        // 空路线不除零
+        assert_eq!(abnormal_progress(0, 0), 0);
     }
 }
 

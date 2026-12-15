@@ -72,16 +72,30 @@ pub(super) fn spawn(deps: &Deps<'_>, runner: Arc<RouteRunner>, code: String, tot
             clear_local_runner(&runner_slot, &runner).await;
             return;
         }
-        let (status, message) = match outcome {
+        let (status, message, progress) = match outcome {
             Ok(o) if o.success => (
                 "已完成",
                 format!(
                     "{}（{}/{} 航点）",
                     o.message, o.completed_points, o.total_points
                 ),
+                100,
             ),
-            Ok(o) => ("异常", format!("{}（{}）", o.message, o.skipped)),
-            Err(e) => ("异常", format!("执行失败: {e}")),
+            Ok(o) => (
+                "异常",
+                format!("{}（{}）", o.message, o.skipped),
+                crate::task::report::abnormal_progress(o.completed_points, o.total_points),
+            ),
+            Err(e) => {
+                // runner 提前返回 Err（断链 / 计划缺失等）时也按已完成的点数报进度，
+                // 不能写死 100%（否则最后没到的航点在地图上被画成已完成）。
+                let (done, total) = runner.progress().await;
+                (
+                    "异常",
+                    format!("执行失败: {e}"),
+                    crate::task::report::abnormal_progress(done, total),
+                )
+            }
         };
         // 本轮**失败的那个航点**（0 基路线下标）：导航模式一段多个目标时，
         // `waypointIndex` 只是「最近到过」的点，平台光靠它会套错 `onFail`
@@ -101,7 +115,7 @@ pub(super) fn spawn(deps: &Deps<'_>, runner: Arc<RouteRunner>, code: String, tot
                 &out,
                 &code,
                 message,
-                100,
+                progress,
                 Some(total_points),
                 failure_kind,
                 failed_index,
