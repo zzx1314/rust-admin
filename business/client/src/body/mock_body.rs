@@ -221,6 +221,11 @@ pub struct MockOptions {
     /// 复刻现场时序：16:23:16 平台点暂停（当时平台是 owner）→ 16:28:23 官方 App 抢走
     /// 控制权 → 之后每一条 `5002` 都在网关被丢弃。
     pub lose_control_after_pause: bool,
+    /// 导航任务 `5000 kind=2` 受理后过这么久**自行以 `lifecycle=failed` /
+    /// `stage=navigation.error` 结束**（`detail_index` 不推进），复刻 2026-12-15
+    /// `TK-1208-34`：P3+P4 同一段（2 个 goals），狗在去 P3 的路上 160s 被本体 abort，
+    /// 还没到过本段第一个目标。
+    pub navigation_fail_after: Option<Duration>,
 }
 
 /// 起假本体：**RoamerX 控制权一开始就在别的客户端**（`client_id=9`）手里，
@@ -426,6 +431,33 @@ pub async fn start_blocked_navigation(
         route_exist,
         MockOptions {
             stall_navigation: StallNavigation::Forever,
+            ctrl_source: Some(3),
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：导航任务受理后很短时间内以 `navigation.error` 自行失败（**还没到本段
+/// 第一个目标**，`detail_index` 保持段首值）。
+///
+/// 复刻 2026-12-15 `TK-1208-34`：P2 跳过之后从 P3 起重派，P3（纯导航点）+ P4（段尾
+/// 作业点）在同一段里；狗在去 P3 的路上被本体 abort，客户端旧兜底拿段尾 P4 报成失败，
+/// 平台套 P4 的「跳过继续」发现它是最后一个点，任务停在异常。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_navigation_failing_before_first_goal(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            navigation_fail_after: Some(Duration::from_millis(100)),
             ctrl_source: Some(3),
             ..Default::default()
         },
@@ -676,7 +708,7 @@ impl MockTask {
     }
 
     fn to_value(&self) -> Value {
-        json!({
+        let mut value = json!({
             "task_id": self.id,
             "name": self.name,
             "type": self.task_type,
@@ -694,7 +726,13 @@ impl MockTask {
             } else {
                 json!({ "last_arrived_goal": { "index": self.index, "total": self.total } })
             }
-        })
+        });
+        if self.lifecycle == "failed" {
+            value["error"] = json!({
+                "message": "[step AwaitArrival] navigation aborted: robot reported Failed"
+            });
+        }
+        value
     }
 }
 
@@ -760,6 +798,8 @@ struct MockState {
     /// `1302 cmd=62` 是否**永远**被丢弃（见 [`MockOptions::navigation_mode_switch_ignored`]）：
     /// 只有 `5006` 恢复才把控制权交给本体任务。
     navigation_mode_switch_ignored: bool,
+    /// 导航任务受理后多久自行失败（见 [`MockOptions::navigation_fail_after`]）。
+    navigation_fail_after: Option<Duration>,
 }
 
 /// 假本体收到的「关键报文」序列（联调 / 回归用）。
@@ -799,6 +839,7 @@ impl MockState {
             mode_switch_resets_loc: options.mode_switch_resets_loc,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
             navigation_mode_switch_ignored: options.navigation_mode_switch_ignored,
+            navigation_fail_after: options.navigation_fail_after,
         }
     }
 
@@ -809,47 +850,64 @@ impl MockState {
 
     /// 推进一步：到点结束当前任务，并按航线进度推进
     fn tick(&mut self) {
-        let Some(task) = self.current.as_mut() else {
-            return;
-        };
-        let Some(ends_at) = task.ends_at else {
-            return;
-        };
-        let now = tokio::time::Instant::now();
-        // 逐目标推进：每个 goal_step 到点一次，发 navigation.goal_arrived（index/total）
-        let goals = task.total.max(1);
-        let elapsed = now.saturating_duration_since(task.started_at);
-        let done = (elapsed.as_secs_f64() / task.goal_step.as_secs_f64()).floor() as i64;
-        let done = done.clamp(0, goals);
-        if done > task.index {
-            task.index = done;
-            task.event_seq += 1;
-            task.stage = if task.kind == 4 {
-                // 巡检：0-based 的 last_arrived_point.index，阶段名也不同
-                "patrol.point_arrived".to_string()
-            } else {
-                "navigation.goal_arrived".to_string()
+        let fail_after = self.navigation_fail_after;
+        let mut failed_now = false;
+        {
+            let Some(task) = self.current.as_mut() else {
+                return;
             };
+            let now = tokio::time::Instant::now();
+            if let Some(limit) = fail_after
+                && task.kind == 2
+                && task.lifecycle == "running"
+                && now.saturating_duration_since(task.started_at) >= limit
+            {
+                task.lifecycle = "failed".to_string();
+                task.stage = "navigation.error".to_string();
+                task.event_seq += 1;
+                failed_now = true;
+            } else {
+                let Some(ends_at) = task.ends_at else {
+                    return;
+                };
+                // 逐目标推进：每个 goal_step 到点一次，发 navigation.goal_arrived（index/total）
+                let goals = task.total.max(1);
+                let elapsed = now.saturating_duration_since(task.started_at);
+                let done = (elapsed.as_secs_f64() / task.goal_step.as_secs_f64()).floor() as i64;
+                let done = done.clamp(0, goals);
+                if done > task.index {
+                    task.index = done;
+                    task.event_seq += 1;
+                    task.stage = if task.kind == 4 {
+                        // 巡检：0-based 的 last_arrived_point.index，阶段名也不同
+                        "patrol.point_arrived".to_string()
+                    } else {
+                        "navigation.goal_arrived".to_string()
+                    };
+                }
+                if now < ends_at {
+                    task.progress = (task.index as f64 / goals as f64 * 100.0).min(99.0);
+                    // 真的在跑：里程（1315 `mile_data`）跟着涨，客户端的「到底动没动」看门狗据此放行
+                    self.odometer += MOCK_METERS_PER_TICK;
+                    return;
+                }
+                task.lifecycle = "success".to_string();
+                task.stage = format!(
+                    "{}.completed",
+                    task.stage.split('.').next().unwrap_or("task")
+                );
+                task.progress = 100.0;
+                task.event_seq += 1;
+            }
         }
-        if now < ends_at {
-            task.progress = (task.index as f64 / goals as f64 * 100.0).min(99.0);
-            // 真的在跑：里程（1315 `mile_data`）跟着涨，客户端的「到底动没动」看门狗据此放行
-            self.odometer += MOCK_METERS_PER_TICK;
-            return;
-        }
-        task.lifecycle = "success".to_string();
-        task.stage = format!(
-            "{}.completed",
-            task.stage.split('.').next().unwrap_or("task")
-        );
-        task.progress = 100.0;
-        task.event_seq += 1;
         let done = self.current.take().expect("current task exists");
         self.terminals.push_front(done);
         while self.terminals.len() > 3 {
             self.terminals.pop_back();
         }
-        self.pose = (self.pose.0 + 1.0, self.pose.1);
+        if !failed_now {
+            self.pose = (self.pose.0 + 1.0, self.pose.1);
+        }
     }
 
     fn snapshot(&mut self) -> Value {

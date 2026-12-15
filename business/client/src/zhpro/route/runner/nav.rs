@@ -143,11 +143,7 @@ impl RouteRunner {
         // 位置到本段目标」的腿，不是从最初的起点绕回去。
         let departure = if plan.start_index == 0 {
             if let Some(pose) = current {
-                crate::task::start_pose::remember(
-                    &plan.task_code,
-                    &plan.robot_map_dir(),
-                    pose,
-                );
+                crate::task::start_pose::remember(&plan.task_code, &plan.robot_map_dir(), pose);
             }
             current
         } else {
@@ -304,22 +300,32 @@ impl RouteRunner {
                         info!("导航段因低电中断（{e}）：停止当前任务并返航");
                         return Ok(self.low_battery_return(plan, total, departure).await);
                     }
-                    let failed = seg_points.last();
-                    let name = failed.map(|point| point.name.as_str()).unwrap_or("");
+                    // 失败点（0 基）：交给终态上报（`failedIndex`），平台据此套**这个点**的
+                    // `onFail`。导航模式一段多个目标时，`waypointIndex` 只是「最近到过」
+                    // 的那一点（2026-12-09 `TK-1209-36`：到过 P3、卡在 P4）；而还没到本段
+                    // 第一个目标就失败时，失败点必须是**本段第一个目标**，不能拿段尾兜底
+                    // （2026-12-15 `TK-1208-34`：P3+P4 同段，卡在去 P3 的路上却报 P4，
+                    // P4 是最后一个点跳不掉，任务停在异常）。
+                    let seg_last =
+                        absolute_start.saturating_add(seg_points.len().saturating_sub(1));
+                    let mut slot = self.failed_index.lock().await;
+                    let failed_idx = slot
+                        .filter(|index| *index >= 0)
+                        .map(|index| index as usize)
+                        .filter(|index| *index >= absolute_start && *index <= seg_last)
+                        .unwrap_or(absolute_start)
+                        .min(total.saturating_sub(1));
+                    *slot = Some(failed_idx as i64);
+                    drop(slot);
+                    let name = plan
+                        .waypoints
+                        .get(failed_idx)
+                        .map(|point| point.name.as_str())
+                        .unwrap_or("");
                     // 位置写 **P{n}**（1 基原始下标，与路线编辑器 / 平台告警同一口径）：
                     // 航点名不跟着增删点重编号，只写名字时现场会把「第 2 个点」读成别的点
                     // （2026-12-04 `TK-1203-29`：三个点叫新航点 2 / 新航点 3 / 新航点 3）。
-                    let failed_no = range.end + offset;
-                    // 失败点（0 基）：交给终态上报（`failedIndex`），平台据此套**这个点**的
-                    // `onFail`。导航模式一段多个目标时，`waypointIndex` 只是「最近到过」
-                    // 的那一点（2026-12-09 `TK-1209-36`：到过 P3、卡在 P4）。
-                    // 「航点进不去」那条错误已经精确记过 target（见 `create_navigation_task`），
-                    // 这里只补一个兜底（段尾作业点）。
-                    let mut slot = self.failed_index.lock().await;
-                    if slot.is_none() {
-                        *slot = Some(failed_no as i64 - 1);
-                    }
-                    drop(slot);
+                    let failed_no = failed_idx + 1;
                     return Ok(self
                         .outcome(
                             false,
@@ -694,6 +700,9 @@ impl RouteRunner {
                 return Err(self.low_battery_note().await);
             }
             self.wait_body_idle(IDLE_WAIT).await;
+            // 每次重新尝试本段都从「本段还没到过任何目标」起算：失败点由
+            // `create_navigation_task` 按实际到达推进（见 [`segment_failed_target`]）。
+            *self.failed_index.lock().await = None;
             let error = match self
                 .create_navigation_task(plan, &data, absolute_start, total, round_points, budget)
                 .await
@@ -842,6 +851,9 @@ impl RouteRunner {
         let mut seen_lifecycle = String::new();
         let mut seen_stage = String::new();
         let mut seen_progress: Option<f64> = None;
+        // 本段内已经到过的最后一个目标（段内 0 基）：决定失败 / 卡住时该报哪个点。
+        // `None` = 一个都没到，失败点就是本段第一个目标（不是段尾）。
+        let mut arrived_in_segment: Option<i64> = None;
         // 「航点进不去」的判定窗 + 时钟（基线是本段开始要求它动，不是「上一次动」）
         let stall_window = *self.waypoint_stall_window.lock().await;
         let mut stall = StallWatch::new();
@@ -1106,10 +1118,26 @@ impl RouteRunner {
                 }
             }
             if let Some(index) = task.detail_index.filter(|index| *index >= 0) {
-                let done = absolute_start.saturating_add(index as usize + 1);
-                let mut completed = self.completed.lock().await;
-                if done > *completed && done <= total {
-                    *completed = done;
+                // 段首有些固件（假本体也是）就把 `last_arrived_goal.index` 填成 0：
+                // 只有下标 > 0 或阶段真的在航点上（`goal_arrived` / `settling` /
+                // `succeeded`）才算「到过这个目标」。
+                let arrived = index > 0 || crate::actions::ai_patrol::is_point_stage(&task.stage);
+                if arrived {
+                    let seg_index = index.min(round_points.saturating_sub(1) as i64);
+                    arrived_in_segment =
+                        Some(arrived_in_segment.map_or(seg_index, |prev| prev.max(seg_index)));
+                    let done = absolute_start.saturating_add(seg_index as usize + 1);
+                    let mut completed = self.completed.lock().await;
+                    if done > *completed && done <= total {
+                        *completed = done;
+                    }
+                    let target = segment_failed_target(
+                        arrived_in_segment,
+                        absolute_start,
+                        round_points,
+                        total,
+                    );
+                    *self.failed_index.lock().await = Some(target as i64);
                 }
             }
             // 目标点被障碍物占了：本体停在原地反复报规划失败
@@ -1124,15 +1152,10 @@ impl RouteRunner {
                 && let Some(stalled_for) = stall.waiting(unmoved)
                 && stalled_for >= stall_window
             {
-                // 本段内已到达的最后一个目标（段内 0 基）→ 原始下标；一个都没到就是段起点。
-                // ⚠ 有的固件（假本体也是）段首就把 `last_arrived_goal.index` 填成 0，
-                // 那会把「往 P2 走」报成 P3；这里再按本段的目标范围卡一下。
-                let absolute = task
-                    .detail_index
-                    .filter(|index| *index >= 0)
-                    .map(|index| absolute_start as i64 + index);
-                let seg_last = absolute_start.saturating_add(round_points.saturating_sub(1));
-                let target = stalled_target(absolute, absolute_start, total).min(seg_last);
+                // 本段内已到过的最后一个目标 → 下一目标；一个都没到就是本段第一个目标
+                // （见 [`segment_failed_target`]，不能拿段尾兜底）。
+                let target =
+                    segment_failed_target(arrived_in_segment, absolute_start, round_points, total);
                 let faults = self.client.recent_fault_codes(stalled_for).await;
                 if let Some(reason) =
                     waypoint_stall_reason(target, total, stall_window, stalled_for, &faults)
@@ -1179,6 +1202,14 @@ impl RouteRunner {
                 };
                 if result.is_ok() {
                     *self.nav_task_id.lock().await = None;
+                } else {
+                    let target = segment_failed_target(
+                        arrived_in_segment,
+                        absolute_start,
+                        round_points,
+                        total,
+                    );
+                    *self.failed_index.lock().await = Some(target as i64);
                 }
                 return result;
             }

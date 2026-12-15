@@ -665,6 +665,26 @@ fn the_stalled_target_is_the_point_we_are_heading_to() {
     assert_eq!(stalled_target(Some(9), 0, 5), 4);
 }
 
+/// 一段多个目标时，失败 / 进不去的点不能拿段尾兜底（2026-12-15 `TK-1208-34`）。
+///
+/// P2 跳过之后从 P3 起重派，P3（纯导航点）+ P4（段尾作业点）在同一段；狗还没到
+/// 第一个目标就失败，报出来的必须是 P3，否则平台套 P4 的「跳过继续」发现它是最后
+/// 一个点就停在异常，真正过不去的 P3 一次都没被跳过。
+#[test]
+fn segment_failed_target_is_the_next_unreached_goal_not_the_segment_tail() {
+    // 下标 2..=3（P3、P4），一个都没到 → P3（原始下标 2）
+    assert_eq!(segment_failed_target(None, 2, 2, 4), 2);
+    // 段内第一个目标到过 → 下一目标 P4（下标 3）
+    assert_eq!(segment_failed_target(Some(0), 2, 2, 4), 3);
+    // 三个目标的段：到过第 1 个 → 第 2 个（不是段尾第 3 个）
+    assert_eq!(segment_failed_target(Some(0), 2, 3, 5), 3);
+    // 段内目标全到过 / 异常下标 → 夹在段尾，不能越界到下一段
+    assert_eq!(segment_failed_target(Some(9), 2, 2, 4), 3);
+    // 单目标段没变化：就是它自己
+    assert_eq!(segment_failed_target(None, 0, 1, 1), 0);
+    assert_eq!(segment_failed_target(Some(0), 1, 1, 4), 1);
+}
+
 /// 「航点进不去」的时钟：基线是「本段开始要求它动」，不是「上一次动」。
 ///
 /// 2026-12-04 现场：狗在航点上做作业（停留 + AI + 拍照）一动不动 80 s，下一段刚下发
@@ -1420,6 +1440,58 @@ async fn a_blocked_waypoint_fails_fast_with_the_point_name() {
         runner.failed_index().await,
         Some(1),
         "卡住的是 P2（0 基下标 1），终态上报要带这个点"
+    );
+}
+
+/// 一段多个目标，狗在去第一个目标（P3）的路上就被本体 `navigation.error` 中止：
+/// 终态上报必须点名 / 带 `failedIndex = 2`（P3），不能拿段尾 P4 兜底（`failedIndex = 3`）。
+///
+/// 2026-12-15 `TK-1208-34` 现场：P2 被挡住 → 平台按「跳过继续」从 P3 重派；这一轮
+/// P3（无作业，纯导航点）和 P4（段尾作业点）在同一段（2 个 goals）；狗在去 P3 的路上
+/// 160s 后被本体 abort。旧兜底 `seg_points.last()` 把失败写成 P4（`failedIndex=3`），
+/// 平台套 P4 的「跳过继续」发现它是最后一个点、无法跳过，任务停在异常；而 P3 自己的
+/// 「跳过继续」一次都没生效（P4 其实能走）。
+#[tokio::test]
+async fn multi_goal_segment_failure_before_first_goal_reports_the_first_point() {
+    let (host, _events) = crate::body::mock_body::start_navigation_failing_before_first_goal(
+        0,
+        Duration::from_millis(50),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_state(robot_state_with(3, 12.4).await).await;
+
+    let mut route = plan("原地待命");
+    let mut p4 = point("P4", 3.0);
+    p4.dwell = 60; // 到点有作业 → 段尾边界；P3 没有作业 → 和 P4 同在一段
+    route.waypoints = vec![point("P1", 0.0), point("P2", 1.0), point("P3", 2.0), p4];
+    route.start_index = 2; // 断点续跑：从 P3 起，本轮 2 个点 → 1 段 2 个 goals
+    runner.prepare(route).await;
+
+    let outcome = tokio::time::timeout(Duration::from_secs(20), runner.run())
+        .await
+        .expect("多目标段失败应当及时收尾")
+        .expect("run 应返回执行结果");
+    assert!(!outcome.success);
+    assert!(
+        outcome.message.contains("航点 P3"),
+        "失败点必须是本段第一个目标 P3（不是段尾 P4）: {}",
+        outcome.message
+    );
+    assert!(
+        !outcome.message.contains("航点 P4"),
+        "不能把还没走到的段尾 P4 报成失败: {}",
+        outcome.message
+    );
+    assert_eq!(
+        runner.failed_index().await,
+        Some(2),
+        "failedIndex 必须是 P3（0 基下标 2），平台才会套 P3 的「跳过继续」"
     );
 }
 

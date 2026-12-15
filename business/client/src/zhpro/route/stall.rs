@@ -176,6 +176,33 @@ pub(super) fn stalled_target(last_arrived: Option<i64>, origin: usize, total: us
     target.min(total.saturating_sub(1))
 }
 
+/// 本段内「进不去 / 失败」的那个目标（原始路线下标，0 基）。
+///
+/// `arrived_in_segment` 是**段内**已经到过的最后一个目标下标（0 基）；`None` =
+/// 这一段还没到过任何目标（去本段第一个目标的路上就失败 / 卡住）。
+///
+/// ⚠️ 不能拿 `points.last()` 兜底：导航模式一段可以有多个目标（纯导航点 + 段尾作业点），
+/// 还没到第一个目标就失败时，段尾那个点往往离得远、根本没问题（2026-12-15
+/// `TK-1208-34`：P2 跳过之后从 P3 起，P3 + P4 同在一段，狗卡在去 P3 的路上，
+/// 旧兜底却报 P4 失败 → 平台套 P4 的「跳过继续」发现它是最后一个点，任务停在异常，
+/// 真正过不去的 P3 一次都没被跳过）。
+pub(super) fn segment_failed_target(
+    arrived_in_segment: Option<i64>,
+    absolute_start: usize,
+    round_points: usize,
+    total: usize,
+) -> usize {
+    let seg_last = absolute_start
+        .saturating_add(round_points.saturating_sub(1))
+        .min(total.saturating_sub(1));
+    match arrived_in_segment.filter(|index| *index >= 0) {
+        Some(arrived) => absolute_start
+            .saturating_add(arrived as usize + 1)
+            .min(seg_last),
+        None => absolute_start.min(seg_last),
+    }
+}
+
 /// 中途航点「进不去」判定：本体**停在原地**、又反复报规划类故障时，返回一句人能看懂的原因。
 ///
 /// 现场背景（2026-12）：狗在前往下一个航点的路上一直报
