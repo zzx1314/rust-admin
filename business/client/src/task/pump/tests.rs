@@ -1205,6 +1205,10 @@ async fn navigation_mode_keeps_the_point_window_until_the_next_segment() {
         "停在航点上时要按「已到达航点」上报，平台才不会关窗: {progress:?}"
     );
     assert!(
+        progress.iter().any(|payload| payload["message"] == "航点停留"),
+        "段尾收尾帧不能写成「前往航点」（狗还在停留）: {progress:?}"
+    );
+    assert!(
         drain_ai_points(&mut h).is_empty(),
         "停在航点上时收尾帧不能开航段窗口（停留期的检出会被算成航段）"
     );

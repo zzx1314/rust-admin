@@ -1078,7 +1078,8 @@ function editFromDetail() {
   openEdit(task);
 }
 
-const detailRoute = computed(() => routeOf(detailTask.value));
+// 详情优先用下发时冻结的路线快照（`loadRouteSnapshot` 异步取回）；没有快照才退回当前路线。
+const detailRoute = computed(() => routeOf(detailTask.value, detailSnapshot.value));
 
 /**
  * 闭环与否以**下发时那份 `routeData`** 为准。

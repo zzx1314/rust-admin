@@ -98,6 +98,8 @@ interface RouteDraft {
   usedTaskCount: number;
   mapVersionId: string | null;
   mapStatus: string | null;
+  /** 后端返回的 `updatedAt`：每次保存带上做乐观锁，防止旧页面覆盖别人的修改 */
+  updatedAt: string;
 }
 
 const vueRoute = useRoute();
@@ -1160,7 +1162,8 @@ function selectRoute(route: Route, notify = true) {
       data: parseRouteData(route.routeData),
       usedTaskCount: route.usedTaskCount,
       mapVersionId: route.mapVersionId,
-      mapStatus: route.mapStatus
+      mapStatus: route.mapStatus,
+      updatedAt: route.updatedAt
     };
   });
   selType.value = "point";
@@ -1998,7 +2001,9 @@ async function persist(silent = true) {
     defaultSpeed: draft.value.defaultSpeed,
     routeDescription: draft.value.routeDescription,
     routeData: cloneRouteData(draft.value.data),
-    mapVersionId: draft.value.mapVersionId
+    mapVersionId: draft.value.mapVersionId,
+    // 乐观锁：旧标签页拿的是旧 `updatedAt`，服务端 409 拦下，不再静默覆盖新改动
+    expectedUpdatedAt: draft.value.updatedAt
   });
   // 回写只回给「请求发出去时的那条草稿」：发出后用户可能已经切到别的路线了，
   // 无脑写 draft 会把 A 的版本号/状态写到 B 头上
@@ -2006,6 +2011,8 @@ async function persist(silent = true) {
     draft.value.status = updated.status;
     draft.value.version = updated.version;
     draft.value.usedTaskCount = updated.usedTaskCount;
+    // 下一次自动保存要带新的版本号，否则连续两次保存第二次会被自己的旧值拦成 409
+    draft.value.updatedAt = updated.updatedAt;
   }
   const index = routes.value.findIndex(item => item.id === updated.id);
   if (index >= 0) routes.value[index] = updated;
@@ -2098,6 +2105,7 @@ async function optimizeRoute() {
   if (!draft.value) return;
   draft.value.status = updated.status;
   draft.value.version = updated.version;
+  draft.value.updatedAt = updated.updatedAt;
   const index = routes.value.findIndex(item => item.id === updated.id);
   if (index >= 0) routes.value[index] = updated;
   ElMessage.success("已按最近邻算法重排航点，缩短总里程");
@@ -2120,6 +2128,7 @@ async function publishRoute() {
   const updated = await routeApi.publish(draft.value.id);
   draft.value.status = updated.status;
   draft.value.version = updated.version;
+  draft.value.updatedAt = updated.updatedAt;
   const index = routes.value.findIndex(item => item.id === updated.id);
   if (index >= 0) routes.value[index] = updated;
   ElMessage.success(`${updated.routeCode} 已发布为 ${updated.version}，可被任务引用`);

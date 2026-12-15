@@ -12,6 +12,9 @@ pub enum AppError {
     Unauthorized(String),
     #[error("{0}")]
     NotFound(String),
+    /// 乐观锁冲突：资源在你读取之后已经被别人改过（例如旧页面自动保存覆盖新路线）
+    #[error("{0}")]
+    Conflict(String),
     /// 已登录但没有权限（例如只有管理员能查看凭据原文）
     #[error("{0}")]
     Forbidden(String),
@@ -79,6 +82,7 @@ impl IntoResponse for AppError {
             Self::BadRequest(_) => (StatusCode::BAD_REQUEST, 10400),
             Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, 10401),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, 10404),
+            Self::Conflict(_) => (StatusCode::CONFLICT, 10409),
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, 10403),
             Self::Upstream(_) => (StatusCode::SERVICE_UNAVAILABLE, 10503),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, 10500),

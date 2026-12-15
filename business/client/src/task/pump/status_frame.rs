@@ -287,6 +287,10 @@ pub(crate) async fn handle_status_frame(
         ("执行中", "起步恢复中（本机自动）".to_string())
     } else if segment_end {
         ("执行中", "航段完成".to_string())
+    } else if holding_point && !nav_return_trip {
+        // 段尾停留期间本体还会发一串 `navigation.navigating`（段任务收尾、狗没走），
+        // 以前这里走 `classify_stage` 写成「前往航点」，页面上看起来像停留没停够就走了。
+        ("执行中", "航点停留".to_string())
     } else {
         classify_stage(&task)
     };

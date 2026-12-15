@@ -300,3 +300,91 @@ async fn leftover_leg_actions_block_the_switch_even_without_waypoints() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 }
+
+/// 旧页面自动保存不能覆盖别人已经保存的改动（路线保存带 `expectedUpdatedAt` 乐观锁）。
+#[tokio::test]
+async fn stale_route_autosave_is_rejected_with_conflict() {
+    let (state, _db) = test_state().await;
+    insert_map(&state, "MAP-A@v1.0", 1).await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let route = create_route(
+        app.clone(),
+        &token,
+        json!({
+            "routeName": "原名称",
+            "parkId": 1,
+            "status": "草稿",
+            "mapVersionId": "MAP-A@v1.0",
+            "routeData": route_data(true)
+        }),
+    )
+    .await;
+    let id = route["id"].as_i64().expect("路线应该有 id");
+
+    // 把 updated_at 钉成一个旧值：同一秒内建/改时间戳相同，测出来的冲突不可靠
+    let stale = "2026-12-15 15:00:00";
+    sqlx::query("UPDATE routes SET updated_at = ?1 WHERE id = ?2")
+        .bind(stale)
+        .bind(id)
+        .execute(&state.db)
+        .await
+        .expect("固定 updated_at 失败");
+
+    // 带正确版本保存：成功并推进版本
+    let (status, body) = put_route(
+        app.clone(),
+        &token,
+        id,
+        json!({
+            "routeName": "新名称",
+            "parkId": 1,
+            "routeData": route_data(true),
+            "expectedUpdatedAt": stale
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let fresh = body["data"]["updatedAt"].as_str().expect("应有 updatedAt").to_string();
+    assert_ne!(fresh, stale, "保存后应推进 updatedAt");
+
+    // 旧页面还带着 stale 自动保存：409，不许覆盖
+    let (status, body) = put_route(
+        app.clone(),
+        &token,
+        id,
+        json!({
+            "routeName": "旧页面覆盖",
+            "parkId": 1,
+            "routeData": route_data(true),
+            "expectedUpdatedAt": stale
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(
+        body["msg"].as_str().unwrap_or_default().contains("已被其他人修改"),
+        "冲突文案要告诉现场刷新页面: {body}"
+    );
+    let name: String = sqlx::query_scalar("SELECT route_name FROM routes WHERE id = ?1")
+        .bind(id)
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(name, "新名称", "旧页面的保存不能覆盖别人的改动");
+
+    // 刷新后拿新版本可以继续保存
+    let (status, body) = put_route(
+        app.clone(),
+        &token,
+        id,
+        json!({
+            "routeName": "刷新后保存",
+            "parkId": 1,
+            "routeData": route_data(true),
+            "expectedUpdatedAt": fresh
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}

@@ -136,6 +136,23 @@ pub async fn update_route(
 ) -> Result<Json<ApiResponse<Route>>, AppError> {
     let existing = fetch_route(&state, id).await?;
     super::parks::ensure_owner(&existing, &claims)?;
+    // 乐观锁：带了 `expectedUpdatedAt` 就必须和当前行一致（旧页面 / 旧标签页的
+    // 自动保存直接拦下，提示刷新后重新编辑，避免把别人刚发布/改好的路线覆盖掉）。
+    let expected_updated_at = payload
+        .expected_updated_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    if let Some(expected) = expected_updated_at.as_deref()
+        && expected != existing.updated_at
+    {
+        return Err(AppError::Conflict(format!(
+            "路线「{}」已被其他人修改过（你打开的是 {}，当前已是 {}）；\
+             请刷新页面后重新编辑，避免旧页面自动保存覆盖别人的改动",
+            existing.route_name, expected, existing.updated_at
+        )));
+    }
     let loop_mode = payload
         .loop_mode
         .clone()
@@ -192,12 +209,12 @@ pub async fn update_route(
             .map(|item| item.0),
     };
 
-    sqlx::query(
+    let result = sqlx::query(
         "UPDATE routes SET route_name = ?1, park_id = ?2, zone_id = ?3,
             status = ?4, version = ?5, loop_mode = ?6, default_speed = ?7,
             route_description = ?8, route_data = ?9, point_count = ?10, distance_m = ?11,
             duration_s = ?12, battery_pct = ?13, map_version_id = ?14, updated_at = ?15
-         WHERE id = ?16",
+         WHERE id = ?16 AND (?17 IS NULL OR updated_at = ?17)",
     )
     .bind(if payload.route_name.trim().is_empty() {
         existing.route_name
@@ -219,8 +236,14 @@ pub async fn update_route(
     .bind(&map_version_id)
     .bind(now())
     .bind(id)
+    .bind(&expected_updated_at)
     .execute(&state.db)
     .await?;
+    if expected_updated_at.is_some() && result.rows_affected() == 0 {
+        return Err(AppError::Conflict(
+            "路线已被其他人修改过，本次保存未生效；请刷新页面后重新编辑".to_string(),
+        ));
+    }
     // 换基线是「推倒重排」级别的事，时间线上留一条：谁在什么时候把哪张图换成了哪张。
     if map_changed {
         sqlx::query(

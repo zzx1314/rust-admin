@@ -726,6 +726,12 @@ pub struct RouteRequest {
     pub route_description: Option<String>,
     pub route_data: Option<serde_json::Value>,
     pub map_version_id: Option<String>,
+    /// 乐观锁：前端读取这条路线时的 `updatedAt`。带上时若与库里不一致 → 409，
+    /// 防止旧页面 / 旧标签页的自动保存把别人刚改好的路线覆盖回去（2026-12-15
+    /// `TK-1215-38` 现场：`dwell=60` 的发布版被一个旧草稿自动保存覆盖成 `10`）。
+    /// 老前端 / 脚本不带这个字段时保持原行为。
+    #[serde(default)]
+    pub expected_updated_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
