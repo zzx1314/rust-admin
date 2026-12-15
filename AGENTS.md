@@ -911,13 +911,19 @@ P3（下标 2）、在去 P4（下标 3，段尾作业点）的路上失败时�
 生效，任务停在异常、后面的点全不跑（现场看到的是「P3 已经过了，卡在 P4，却跳过不了 P4」）。
 现在客户端终态上报带 `failedIndex`（0 基，失败的那个点；`RouteRunner::failed_index`），平台
 `handle_task_progress` 优先用它算 `resume_index`（越界不采信、退回老口径），再走
-`maybe_auto_retry_waypoint` 套**失败点自己**的策略。设置点：导航段失败取段尾作业点（
-`run_navigation`）/「航点进不去」的精确 `target`（`create_navigation_task` 的 stall）、巡检取
-`stalled_target` 或终点。⛔ 不要把 `failedIndex` 当成「到过了」写进 `last_waypoint_index`；
+`maybe_auto_retry_waypoint` 套**失败点自己**的策略。设置点：导航段失败取**实际未到达的那个
+目标** `segment_failed_target`（还没到本段第一个目标就失败 / 卡住时，失败点就是本段**第一个
+目标**，**不能**拿 `seg_points.last()` 段尾兜底——2026-12-15 `TK-1208-34` 现场：P2 跳过后从
+P3 重派，P3（纯导航点）+ P4（段尾作业点）同段，狗卡在去 P3 的路上被本体 `navigation.error`
+中止，旧兜底报成 P4 / `failedIndex=3`，平台套 P4 的「跳过继续」发现它是最后一个点跳不掉、
+任务停在异常，真正过不去的 P3 一次都没被跳过）；「航点进不去」的精确 `target` 同样用它；
+巡检取 `stalled_target` 或终点。⛔ 不要把 `failedIndex` 当成「到过了」写进 `last_waypoint_index`；
 也不要反过来把 `waypointIndex` 改成失败点——那会让 AI 窗口 / 断点 / 5s 摘要全部错位。
 回归 `task_waypoint_strategy::failure_on_a_later_goal_of_a_segment_skips_that_goal` /
 `out_of_range_failed_index_falls_back_to_the_old_rule`、
-`client zhpro::route::tests::a_blocked_waypoint_fails_fast_with_the_point_name`。
+`client zhpro::route::tests::a_blocked_waypoint_fails_fast_with_the_point_name` /
+`multi_goal_segment_failure_before_first_goal_reports_the_first_point` /
+`segment_failed_target_is_the_next_unreached_goal_not_the_segment_tail`。
 
 ⚠️ **「跳过」跳掉的是作业，页面必须说出来**（迁移 045 `tasks.skipped_waypoints`，2026-12-04）：
 狗从下一个点接着跑，跑完平台照样写「已完成」——卡片 / 列表 / 看板全是绿的，而那个航点的
