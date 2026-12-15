@@ -77,3 +77,74 @@ async fn leg_window_starts_with_the_plan_without_the_settle_round_trip() {
     assert_eq!(body["point_index"], 0);
     assert_eq!(body["check_type"], "count");
 }
+
+/// 航段存在性识别：远处小框不报，走近报一条；同目标不重复；过了间隔看到
+/// 另一处目标再报（`ai_detect` 带 `boxRatio` 便于排查）。
+#[tokio::test]
+async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets() {
+    let frame = |ts: f64, x1: f64, y1: f64, x2: f64, y2: f64| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "detect", "cam": "dogcam", "task": "firextinguisher",
+                "ts": ts, "frame_w": 1000.0, "frame_h": 1000.0,
+                "boxes": [{"label": "extinguisher", "zh": "灭火器", "conf": 0.9,
+                            "x1": x1, "y1": y1, "x2": x2, "y2": y2}]
+            })
+        )
+    };
+    let mut events = String::new();
+    events.push_str(&frame(100.0, 0.0, 0.0, 50.0, 50.0)); // 远处 0.25%：不报
+    events.push_str(&frame(101.0, 100.0, 100.0, 350.0, 350.0)); // 近 6.25%：报
+    events.push_str(&frame(102.0, 90.0, 90.0, 360.0, 360.0)); // 同目标变大：不重复
+    events.push_str(&frame(200.0, 600.0, 600.0, 900.0, 900.0)); // 别的目标过了间隔：再报
+
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls.clone(), events, None, None).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-3",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "pointName": "航段 2→3",
+        "planId": "TK-1",
+        "checkType": "exist",
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 2,
+        "wasRunning": false,
+        "legMinBoxRatio": 0.02,
+        "legAlertInterval": 60,
+    }))
+    .expect("构造航段开窗指令失败");
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(6)).await;
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        detects.len(),
+        2,
+        "远处与同目标不报，近目标 + 后面别的目标各一条: {messages:?}"
+    );
+    assert_eq!(detects[0]["label"], "extinguisher");
+    assert_eq!(detects[1]["label"], "extinguisher");
+    let r0 = detects[0]["boxRatio"].as_f64().expect("检出要带框占比");
+    let r1 = detects[1]["boxRatio"].as_f64().expect("检出要带框占比");
+    assert!((r0 - 0.0625).abs() < 1e-9, "{detects:?}");
+    assert!((r1 - 0.09).abs() < 1e-9, "{detects:?}");
+    // 板端带计划 + 航段策略参数（scope / legMinBoxRatio / legAlertInterval）
+    let recorded = calls.lock().await.clone();
+    let body = &recorded.iter().find(|(kind, _)| kind == "start").unwrap().1;
+    assert_eq!(body["scope"], "leg");
+    assert!((body["legMinBoxRatio"].as_f64().unwrap() - 0.02).abs() < 1e-9);
+    assert_eq!(body["legAlertInterval"], 60);
+}

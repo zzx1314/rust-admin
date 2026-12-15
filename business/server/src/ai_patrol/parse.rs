@@ -134,6 +134,55 @@ pub(crate) fn parse_expect_count(value: Option<&Value>) -> Option<i64> {
     Some(number.min(999))
 }
 
+/// 航段近距阈值默认：画框面积 / 整帧面积 ≥ 2% 才算走近了
+pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
+/// 航段同类别两次告警默认最小间隔（秒）
+pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 60;
+/// 同一个画框（IoU ≥ 0.25）且最近还看得到 = 同一个目标，只报一次
+const SAME_TARGET_IOU: f64 = 0.25;
+fn same_target_gap_secs(interval_secs: f64) -> f64 {
+    (interval_secs * 2.0).max(2.5)
+}
+
+/// 解析航段近距阈值（`aiLegMinBoxRatio`，0~0.95），缺省 / 非法用默认 2%。
+pub(crate) fn parse_leg_min_box_ratio(value: Option<&Value>) -> f64 {
+    let Some(value) = value else {
+        return DEFAULT_LEG_MIN_BOX_RATIO;
+    };
+    if value.is_null() {
+        return DEFAULT_LEG_MIN_BOX_RATIO;
+    }
+    let raw = value.as_f64().or_else(|| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<f64>().ok())
+    });
+    raw.filter(|ratio| ratio.is_finite())
+        .map(|ratio| ratio.clamp(0.0, 0.95))
+        .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO)
+}
+
+/// 解析航段告警间隔（`aiLegAlertInterval`，秒，0~3600），缺省 / 非法用默认 60s。
+pub(crate) fn parse_leg_alert_interval(value: Option<&Value>) -> u64 {
+    let Some(value) = value else {
+        return DEFAULT_LEG_ALERT_INTERVAL_SECS;
+    };
+    if value.is_null() {
+        return DEFAULT_LEG_ALERT_INTERVAL_SECS;
+    }
+    let raw = value.as_u64().or_else(|| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<u64>().ok())
+    });
+    raw.map(|secs| secs.min(3600))
+        .unwrap_or(DEFAULT_LEG_ALERT_INTERVAL_SECS)
+}
+
 /// 任务类型归一化：`exist`（检测是否存在）/ `count`（检测数量是否正确）。
 ///
 /// 兼容三种来源：路线编辑器写 `checkType`；老数据只有 `expectCount`（给了数量就按
@@ -335,6 +384,218 @@ pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64, 
             .unwrap_or("未知目标");
         Some((label.to_string(), conf, cam.clone(), cam_title.clone()))
     })
+}
+
+/// 归一化画框（0~1，左上原点）：判断航段上是不是同一个目标。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct NormRect {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+impl NormRect {
+    fn area(self) -> f64 {
+        ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
+    }
+    fn iou(self, other: Self) -> f64 {
+        let ix1 = self.x1.max(other.x1);
+        let iy1 = self.y1.max(other.y1);
+        let ix2 = self.x2.min(other.x2);
+        let iy2 = self.y2.min(other.y2);
+        let inter = ((ix2 - ix1).max(0.0)) * ((iy2 - iy1).max(0.0));
+        let union = self.area() + other.area() - inter;
+        if union > 0.0 { inter / union } else { 0.0 }
+    }
+}
+
+fn norm_rect(event: &Value, item: &Value) -> Option<NormRect> {
+    let frame_w = event.get("frame_w").and_then(Value::as_f64)?;
+    let frame_h = event.get("frame_h").and_then(Value::as_f64)?;
+    if frame_w <= 0.0 || frame_h <= 0.0 {
+        return None;
+    }
+    let x1 = item.get("x1").and_then(Value::as_f64)?;
+    let y1 = item.get("y1").and_then(Value::as_f64)?;
+    let x2 = item.get("x2").and_then(Value::as_f64)?;
+    let y2 = item.get("y2").and_then(Value::as_f64)?;
+    if x2 <= x1 || y2 <= y1 {
+        return None;
+    }
+    Some(NormRect {
+        x1: (x1 / frame_w).clamp(0.0, 1.0),
+        y1: (y1 / frame_h).clamp(0.0, 1.0),
+        x2: (x2 / frame_w).clamp(0.0, 1.0),
+        y2: (y2 / frame_h).clamp(0.0, 1.0),
+    })
+}
+
+fn box_label(item: &Value) -> Option<&str> {
+    item.get("zh")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| item.get("label").and_then(Value::as_str))
+}
+
+/// 服务端直连模式的一帧检出（带画框几何，航段策略要用）。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct HitCandidate {
+    pub(crate) label: String,
+    pub(crate) conf: f64,
+    pub(crate) cam: String,
+    pub(crate) cam_title: String,
+    pub(crate) rect: Option<NormRect>,
+}
+
+#[derive(Clone, Debug)]
+struct LegLabelState {
+    last_alert_at: f64,
+    last_rect: Option<NormRect>,
+    last_seen_at: f64,
+}
+
+/// 直连模式的窗口检出跟踪：航点窗口仍是「同类别整窗只报一次」，航段窗口按
+/// 「近距阈值 + 时间间隔 + 同目标只报一次」去重（与客户端代调模式同一套口径）。
+pub(crate) struct DirectHitTracker {
+    leg: bool,
+    min_box_ratio: f64,
+    interval_secs: f64,
+    seen: HashSet<String>,
+    leg_seen: std::collections::HashMap<String, LegLabelState>,
+}
+
+impl DirectHitTracker {
+    pub(crate) fn new(config: &WindowConfig) -> Self {
+        Self {
+            leg: config.scope == SCOPE_LEG,
+            min_box_ratio: config.leg_min_box_ratio,
+            interval_secs: config.leg_alert_interval_secs as f64,
+            seen: HashSet::new(),
+            leg_seen: std::collections::HashMap::new(),
+        }
+    }
+
+    pub(crate) fn take(&mut self, event: &Value, threshold: f64) -> Vec<HitCandidate> {
+        if !self.leg {
+            let Some((label, conf, cam, cam_title)) = detect_hit(event, threshold) else {
+                return Vec::new();
+            };
+            if !self.seen.insert(label.clone()) {
+                return Vec::new();
+            }
+            return vec![HitCandidate {
+                label,
+                conf,
+                cam,
+                cam_title,
+                rect: None,
+            }];
+        }
+        if event.get("type").and_then(Value::as_str) != Some("detect") {
+            return Vec::new();
+        }
+        let now = event
+            .get("ts")
+            .and_then(Value::as_f64)
+            .filter(|ts| ts.is_finite() && *ts > 0.0)
+            .unwrap_or_else(|| {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0)
+            });
+        let cam = event
+            .get("cam")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let cam_title = event
+            .get("cam_title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let Some(boxes) = event.get("boxes").and_then(Value::as_array) else {
+            return Vec::new();
+        };
+        let mut candidates: std::collections::HashMap<String, (f64, Option<NormRect>)> =
+            std::collections::HashMap::new();
+        for item in boxes {
+            let Some(conf) = item.get("conf").and_then(Value::as_f64) else {
+                continue;
+            };
+            if conf < threshold {
+                continue;
+            }
+            let Some(label) = box_label(item) else {
+                continue;
+            };
+            let rect = norm_rect(event, item);
+            let ratio = rect.map(NormRect::area);
+            if self.min_box_ratio > 0.0
+                && let Some(ratio) = ratio
+                && ratio + 1e-12 < self.min_box_ratio
+            {
+                continue;
+            }
+            let rank = ratio.unwrap_or(-1.0);
+            let replace = candidates
+                .get(label)
+                .map(|(old_conf, old_rect)| {
+                    let old_rank = old_rect.map(NormRect::area).unwrap_or(-1.0);
+                    rank > old_rank || (rank == old_rank && conf > *old_conf)
+                })
+                .unwrap_or(true);
+            if replace {
+                candidates.insert(label.to_string(), (conf, rect));
+            }
+        }
+        let mut out = Vec::new();
+        for (label, (conf, rect)) in candidates {
+            let Some(state) = self.leg_seen.get_mut(&label) else {
+                self.leg_seen.insert(
+                    label.clone(),
+                    LegLabelState {
+                        last_alert_at: now,
+                        last_rect: rect,
+                        last_seen_at: now,
+                    },
+                );
+                out.push(HitCandidate {
+                    label,
+                    conf,
+                    cam: cam.clone(),
+                    cam_title: cam_title.clone(),
+                    rect,
+                });
+                continue;
+            };
+            let same_target = match (state.last_rect, rect) {
+                (Some(prev), Some(cur)) => {
+                    now - state.last_seen_at <= same_target_gap_secs(self.interval_secs)
+                        && prev.iou(cur) >= SAME_TARGET_IOU
+                }
+                _ => false,
+            };
+            let interval_ok = self.interval_secs <= 0.0
+                || now - state.last_alert_at >= self.interval_secs - 1e-9;
+            if !same_target && interval_ok {
+                state.last_alert_at = now;
+                out.push(HitCandidate {
+                    label: label.clone(),
+                    conf,
+                    cam: cam.clone(),
+                    cam_title: cam_title.clone(),
+                    rect,
+                });
+            }
+            if rect.is_some() && (same_target || interval_ok) {
+                state.last_rect = rect;
+            }
+            state.last_seen_at = now;
+        }
+        out
+    }
 }
 
 /// 从 SSE 文本缓冲里切出完整事件（按空行分隔，取 `data:` 行）。

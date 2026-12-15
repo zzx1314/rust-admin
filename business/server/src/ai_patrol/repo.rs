@@ -41,6 +41,10 @@ pub(crate) struct AiAction {
     ///
     /// 空 = 没配（历史数据）：不下发 `cams`，板端用它自己那一路。
     pub(crate) ai_cameras: Vec<String>,
+    /// 航段近距阈值（`aiLegMinBoxRatio`）：画框面积 / 整帧面积 < 它不上报
+    pub(crate) leg_min_box_ratio: f64,
+    /// 航段同类别两次告警最小间隔秒数（`aiLegAlertInterval`）
+    pub(crate) leg_alert_interval_secs: u64,
 }
 
 impl PointRow {
@@ -103,6 +107,10 @@ impl PointRow {
                 .unwrap_or(false),
             // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
             ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
+            leg_min_box_ratio: parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
+            leg_alert_interval_secs: parse_leg_alert_interval(
+                action.get("aiLegAlertInterval"),
+            ),
             scene: action
                 .get("scene")
                 .and_then(Value::as_str)

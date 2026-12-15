@@ -321,6 +321,10 @@ impl AiPatrol {
             "conf": primary.conf,
             "fps": start.fps,
             "models": models,
+            // 窗口挂在哪：板端只在航段窗口启用「近距离 + 时间间隔 + 同目标」证据策略
+            "scope": start.scope.as_str(),
+            "legMinBoxRatio": start.leg_min_box_ratio,
+            "legAlertInterval": start.leg_alert_interval_secs,
         });
         if with_plan {
             body["plan_id"] = json!(start.plan_id);
@@ -423,7 +427,8 @@ impl AiPatrol {
         tokio::pin!(notified);
         let deadline = Instant::now() + Duration::from_secs(start.secs.max(1));
         let mut buffer = String::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        // 航点窗口沿用「整窗同类别只报一次」；航段窗口按近距 + 时间间隔 + 同目标去重
+        let mut tracker = HitTracker::new(start);
         let mut hits = 0usize;
         // 数量核对告警每个窗口只上报一条（板端 `plan_hit` 也只发一次，双保险）
         let alerted = AtomicBool::new(false);
@@ -441,6 +446,8 @@ impl AiPatrol {
         let mut pending_deadline: Option<Instant> = None;
         // 卡片已经发出去、但没带上图的类别（板端到窗口收尾才落盘）：收尾按类别补图
         let mut missing: Vec<String> = Vec::new();
+        // 本窗口已经随告警发过的证据图路径（航段同类再次告警不能复用旧图）
+        let mut used_paths: HashSet<String> = HashSet::new();
 
         let stopped_early = loop {
             // 停窗信号（多模型时 `notify_one` 只唤醒一个消费者，见 `Window::cancelled`）
@@ -473,6 +480,7 @@ impl AiPatrol {
                             evidence.as_ref(),
                             &frame_labels,
                         );
+                        let found = take_fresh_evidence(&detected.label, found, &mut used_paths);
                         if found.is_none() {
                             missing.push(detected.label.clone());
                         }
@@ -560,7 +568,13 @@ impl AiPatrol {
                                     // 多模型时板端的键是 `<模型>|<类别>`（同名类别要分开）；
                                     // 这个窗口的每一条流只属于一个模型，剥掉前缀就是裸类别
                                     let label = label_for_this_model(&start.task, &label);
-                                    if label_evidence.insert(label.clone(), found).is_none() {
+                                    // 路径变了也算「新图」：航段窗口后面走近再写一张时，
+                                    // 挂起的告警要立刻拿到新图，不能一直用第一张。
+                                    let changed = match label_evidence.insert(label.clone(), found.clone()) {
+                                        None => true,
+                                        Some(old) => old.0 != found.0,
+                                    };
+                                    if changed {
                                         fresh.push(label);
                                     }
                                 }
@@ -571,7 +585,12 @@ impl AiPatrol {
                                     if !missing.iter().any(|queued| queued == label) {
                                         continue;
                                     }
-                                    if let Some((path, image)) = label_evidence.get(label) {
+                                    if let Some(found) = take_fresh_evidence(
+                                        label,
+                                        label_evidence.get(label),
+                                        &mut used_paths,
+                                    ) {
+                                        let (path, image) = found;
                                         debug!(
                                             "航点 AI 识别：卡片已发、{label} 的图到了，单独补一张证据图（{path}）"
                                         );
@@ -591,7 +610,11 @@ impl AiPatrol {
                                         .collect();
                                     for index in ready.into_iter().rev() {
                                         let detected = pending.remove(index);
-                                        let found = label_evidence.get(&detected.label);
+                                        let found = take_fresh_evidence(
+                                            &detected.label,
+                                            label_evidence.get(&detected.label),
+                                            &mut used_paths,
+                                        );
                                         send_detect(out_tx, start, &detected, found).await;
                                     }
                                     if pending.is_empty() {
@@ -635,6 +658,7 @@ impl AiPatrol {
                                             evidence.as_ref(),
                                             &frame_labels,
                                         );
+                                        let found = take_fresh_evidence(&detected.label, found, &mut used_paths);
                                         if found.is_none() {
                                             missing.push(detected.label.clone());
                                         }
@@ -642,7 +666,7 @@ impl AiPatrol {
                                     }
                                     pending_deadline = None;
                                 }
-                                for detected in take_hits(&event, start.conf, &mut seen) {
+                                for detected in tracker.take(&event, start.conf) {
                                     hits += 1;
                                     debug!(
                                         "航点 AI 识别：检出 {}（{:.2}，相机 {}）",
@@ -665,6 +689,7 @@ impl AiPatrol {
                                         evidence.as_ref(),
                                         &frame_labels,
                                     );
+                                    let found = take_fresh_evidence(&detected.label, found, &mut used_paths);
                                     if let Some(found) = found {
                                         send_detect(out_tx, start, &detected, Some(found)).await;
                                         continue;
@@ -693,6 +718,7 @@ impl AiPatrol {
                 missing,
                 label_evidence,
                 frame_labels,
+                used_paths,
             },
         )
     }
@@ -778,6 +804,7 @@ impl AiPatrol {
             missing,
             mut label_evidence,
             frame_labels,
+            mut used_paths,
         } = leftover;
         // 已经发过卡片的（`missing`）由后面按类别单独补图，所以这里补发的卡片
         // 就不再带整帧图了——否则同一窗口会在群里冒出两张一样的命中帧。
@@ -803,6 +830,7 @@ impl AiPatrol {
         for detected in pending {
             // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片
             let found = evidence_for_label(&detected.label, &label_evidence, attach, &frame_labels);
+            let found = take_fresh_evidence(&detected.label, found, &mut used_paths);
             if found.is_none() {
                 debug!(
                     "航点 AI 识别：窗口收尾时 {} 还没有自己的证据图，只发卡片",
@@ -814,7 +842,7 @@ impl AiPatrol {
         for label in missing {
             let found =
                 evidence_for_label(&label, &label_evidence, evidence.as_ref(), &frame_labels);
-            match found {
+            match take_fresh_evidence(&label, found, &mut used_paths) {
                 Some((path, image)) => {
                     debug!(
                         "航点 AI 识别：卡片已发、{label} 的图才落盘，单独补一张证据图（{path}）"

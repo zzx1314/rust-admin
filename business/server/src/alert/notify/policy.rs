@@ -248,6 +248,14 @@ pub async fn alert_created_with_image(
         .dedup_key
         .as_deref()
         .is_some_and(|key| key.starts_with("ai:"));
+    // 航段窗口的同一类别会在走近 / 过了时间间隔后再次上报（「后面走近了报其他的」），
+    // 这些是新的近距离告警，不能被上一分钟那条同键推送合并——键里带上告警号区分。
+    // 工单去重仍按 `alerts.dedup_key`（结构化键）走，同一问题继续挂原单。
+    let ai_leg = ai_hit
+        && row
+            .dedup_key
+            .as_deref()
+            .is_some_and(|key| key.contains(":leg:"));
     // 低电量（`battery:`）在群里换个标题：值班的人扫一眼就知道是「该去充电了」，
     // 不用点开卡片看正文（早上群里可能还挂着别的故障）。
     let kind = if row
@@ -320,7 +328,15 @@ pub async fn alert_created_with_image(
         // 一轮巡检就是一次结论，按工单合并 5 分钟只会把下一轮的真实检出吞掉
         // （2026-11-19 AL-879/880/881）；但同一窗口抖动/重开时那几秒重复上报
         // 仍要合并，所以用 `ai:<设备>:<任务>:<航点>:<类别>` + 60s。
-        dedupe_key: if ai_hit {
+        dedupe_key: if ai_leg {
+            format!(
+                "{}:{}",
+                row.dedup_key
+                    .clone()
+                    .unwrap_or_else(|| format!("alert:{}", row.alert_code)),
+                row.alert_code
+            )
+        } else if ai_hit {
             row.dedup_key
                 .clone()
                 .unwrap_or_else(|| format!("alert:{}", row.alert_code))

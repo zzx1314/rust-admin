@@ -418,6 +418,16 @@ export interface RoutePointAction {
    */
   aiCamera?: string;
   /**
+   * 「AI 识别」专用（仅**航段**）：只报近距离告警——画框面积 / 整帧面积低于它
+   * 视为远处的目标，不上报（默认 `0.02` = 2% 画面；`0` = 不按大小过滤）。
+   */
+  aiLegMinBoxRatio?: number;
+  /**
+   * 「AI 识别」专用（仅**航段**）：同类别两次告警的最小间隔（秒，默认 `60`）。
+   * 同一个目标只报一次；间隔过后走近看到别的目标才再报（`0` = 不按时间抑制）。
+   */
+  aiLegAlertInterval?: number;
+  /**
    * 开**补光灯**（背包板 GPIO，经板端 Agent `/api/lights`）。
    *
    * 与 AI 识别无关：不配 AI 动作也能只开灯。**开关灯时机看挂在哪儿**：

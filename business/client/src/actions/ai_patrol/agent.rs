@@ -135,6 +135,9 @@ pub(crate) async fn send_detect(
     if !detected.cam_title.is_empty() && detected.cam_title != detected.cam {
         detect["camTitle"] = json!(detected.cam_title);
     }
+    if let Some(ratio) = detected.box_ratio {
+        detect["boxRatio"] = json!(ratio);
+    }
     if let Some((path, image)) = evidence {
         detect["evidence"] = json!(path);
         detect["evidenceImage"] = json!(image);

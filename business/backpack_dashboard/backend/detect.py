@@ -363,6 +363,106 @@ def _track_label_best(st, cam, record):
         }
 
 
+def _norm_scope(value):
+    return "leg" if str(value or "").strip().lower() == "leg" else "point"
+
+
+def _leg_min_ratio(value):
+    try:
+        ratio = float(value) if value is not None else config.DETECT_LEG_MIN_BOX_RATIO
+    except (TypeError, ValueError):
+        ratio = config.DETECT_LEG_MIN_BOX_RATIO
+    return max(0.0, min(0.95, ratio))
+
+
+def _leg_interval(value):
+    try:
+        secs = int(value) if value is not None else config.DETECT_LEG_ALERT_INTERVAL
+    except (TypeError, ValueError):
+        secs = config.DETECT_LEG_ALERT_INTERVAL
+    return max(0, min(3600, secs))
+
+
+def _norm_box(record, box):
+    frame = record.get("frame") or {}
+    try:
+        fw = float(frame.get("w") or config.CAPTURE_WIDTH)
+        fh = float(frame.get("h") or config.CAPTURE_HEIGHT)
+        x1 = float(box.get("x1"))
+        y1 = float(box.get("y1"))
+        x2 = float(box.get("x2"))
+        y2 = float(box.get("y2"))
+    except (TypeError, ValueError):
+        return None
+    if fw <= 0 or fh <= 0 or x2 <= x1 or y2 <= y1:
+        return None
+    return (max(0.0, min(1.0, x1 / fw)), max(0.0, min(1.0, y1 / fh)),
+            max(0.0, min(1.0, x2 / fw)), max(0.0, min(1.0, y2 / fh)))
+
+
+def _rect_area(rect):
+    if not rect:
+        return 0.0
+    return max(0.0, rect[2] - rect[0]) * max(0.0, rect[3] - rect[1])
+
+
+def _rect_iou(a, b):
+    if not a or not b:
+        return 0.0
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    union = _rect_area(a) + _rect_area(b) - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _leg_evidence_allowed(plan, label, record, own):
+    """航段窗口：只给近距离 + 新目标 / 过了间隔的命中写新证据图。
+
+    与客户端 `ai_patrol::HitTracker` 同一口径：框太小（远）跳过；同一个目标只写一次；
+    别的目标要距离上次写图满 `leg_alert_interval` 秒（「后面走近了再报其他的」）。
+    状态用帧 ts 计时（不用墙钟），多帧一起到时也稳定。
+    """
+    min_ratio = _leg_min_ratio(plan.get("leg_min_box_ratio"))
+    interval = _leg_interval(plan.get("leg_alert_interval"))
+    # 同类多个框取最大的那个（最近的）
+    best_rect = None
+    best_ratio = -1.0
+    for box in own:
+        rect = _norm_box(record, box)
+        ratio = _rect_area(rect) if rect else None
+        if ratio is not None and min_ratio > 0 and ratio < min_ratio:
+            continue
+        rank = ratio if ratio is not None else -1.0
+        if rank > best_ratio:
+            best_ratio = rank
+            best_rect = rect
+    if best_ratio < 0.0 and own and all(_norm_box(record, b) is None for b in own):
+        # 老事件没有坐标：不按大小拦（仍可写首张 / 按间隔更新）
+        best_rect = None
+    elif best_ratio < 0.0:
+        return False
+    now = record.get("ts") or time.time()
+    with_plan = plan.setdefault("leg_evidence_state", {})
+    prev = with_plan.get(label)
+    if prev is None:
+        with_plan[label] = {"at": now, "rect": best_rect, "seen": now}
+        return True
+    gap = max(2.5, interval * 2.0)
+    same = (best_rect is not None and prev.get("rect") is not None
+            and now - prev.get("seen", now) <= gap
+            and _rect_iou(prev["rect"], best_rect) >= 0.25)
+    interval_ok = interval <= 0 or now - prev.get("at", now) >= interval
+    ok = (not same) and interval_ok
+    if ok:
+        prev["at"] = now
+    if best_rect is not None and (same or interval_ok):
+        # 同一目标跟着漂移；被间隔压住的「别的目标」不能顶掉已落图目标的位置
+        prev["rect"] = best_rect
+    prev["seen"] = now
+    return ok
+
+
 def _track_label_evidence(plan, record):
     """按类别各收一份证据图（每个类别一张、只画它自己的框），返回待落盘的 `[(类别, 该帧)]`。
 
@@ -388,6 +488,29 @@ def _track_label_evidence(plan, record):
     """
     out = []
     if plan.get("check_type") == CHECK_COUNT:
+        return out
+    boxes = record.get("boxes") or []
+    if plan.get("scope") == "leg":
+        # 航段窗口：允许同类后面再写新图（走近了 / 别的目标），但不能每帧都写
+        for label, count in (record.get("counts") or {}).items():
+            try:
+                count = int(count)
+            except (TypeError, ValueError):
+                continue
+            if count <= 0:
+                continue
+            own = [b for b in boxes if b.get("label") == label]
+            if not own or not _leg_evidence_allowed(plan, label, record, own):
+                continue
+            out.append((label, {
+                "count": count,
+                "boxes": own,
+                "jpg": record.get("jpg") or b"",
+                "frame": dict(record.get("frame") or {}),
+                "cam": record.get("cam"),
+                "ts": record.get("ts"),
+                "leg_repeat": True,
+            }))
         return out
     covered = plan.setdefault("evidence_labels", set())
     # 本窗口已经写过的类别（成功与否都算）：一个类别只写一张，写失败交给下一个窗口
@@ -1067,7 +1190,8 @@ class DetectManager:
     # ---------- 版本 4：航点计划模式（plan_id + 检查目标数量）----------
     def set_plan(self, plan_id=None, point_index=None, expect_count=None,
                  check_type=None, media_dir=None, save_frames=None,
-                 capture_enabled=None, models=None):
+                 capture_enabled=None, models=None, scope=None,
+                 leg_alert_interval=None, leg_min_box_ratio=None):
         """登记航点计划（运行中也能调，不必重启识别）。
 
         `check_type` 两类任务：
@@ -1085,7 +1209,9 @@ class DetectManager:
         """
         plan = self._plan_set(plan_id, point_index, expect_count, check_type,
                               media_dir=media_dir, save_frames=save_frames,
-                              capture_enabled=capture_enabled, models=models)
+                              capture_enabled=capture_enabled, models=models,
+                              scope=scope, leg_alert_interval=leg_alert_interval,
+                              leg_min_box_ratio=leg_min_box_ratio)
         if not plan:
             return {"ok": True, "plan": None}
         plans = list(self.plans.values())
@@ -1117,7 +1243,8 @@ class DetectManager:
 
     def _plan_set(self, plan_id=None, point_index=None, expect_count=None,
                   check_type=None, media_dir=None, save_frames=None,
-                  capture_enabled=None, models=None):
+                  capture_enabled=None, models=None, scope=None,
+                  leg_alert_interval=None, leg_min_box_ratio=None):
         pid = "" if plan_id is None else str(plan_id).strip()
         if not pid:
             self._plan_flush("计划结束")
@@ -1130,6 +1257,9 @@ class DetectManager:
         media_root = _media_root(media_dir)
         frames = _save_frames(save_frames)
         capture = _capture_enabled(capture_enabled)
+        plan_scope = _norm_scope(scope)
+        leg_interval = _leg_interval(leg_alert_interval)
+        leg_ratio = _leg_min_ratio(leg_min_box_ratio)
         # 一个模型一份计划；不传 `models` 就按当前在跑的模型列表（单模型时就是它自己）。
         # 每个模型自己的 `check_type` / `expect_count` 优先，缺了才用整点的参数兜底。
         specs = [m for m in (models or []) if isinstance(m, dict)] or self._model_specs()
@@ -1170,6 +1300,11 @@ class DetectManager:
                 # 到点自动采集总开关（中台 `media_capture_enabled`，默认关）：关时
                 # 只写 detect_jobs 告警证据图，不攒媒体归档（训练数据）。
                 "capture_enabled": capture,
+                # 航段窗口的证据更新策略（同客户端 HitTracker：近距 + 间隔 + 同目标）
+                "scope": plan_scope,
+                "leg_alert_interval": leg_interval,
+                "leg_min_box_ratio": leg_ratio,
+                "leg_evidence_state": {},
                 "sampling": None,
                 "done": False,
                 # 已经有「自己那份证据图」的类别：`plan_hit` 整帧图上画着的（`best_counts`）
@@ -1287,8 +1422,10 @@ class DetectManager:
             self._plan_write(final[0], final[1], "命中目标")
         for label, item in label_items:
             # 整帧图（`plan_hit.counts`）/ `labels/` 里已经写过的那一类不再重复写：
-            # 单类别窗口的整帧图就是它自己那张，不必多跑一次 ffmpeg
-            if label in (plan.get("evidence_labels") or ()):
+            # 单类别窗口的整帧图就是它自己那张，不必多跑一次 ffmpeg。
+            # 航段窗口的后续近距离命中（`leg_repeat`）要写新图，不能跳过。
+            if (label in (plan.get("evidence_labels") or ())
+                    and not item.get("leg_repeat")):
                 continue
             self._plan_write_label(plan, label, item)
 
@@ -1793,7 +1930,8 @@ class DetectManager:
     # ---------- 对外：启停 / 配置 / 立即识别 ----------
     def start(self, task=None, labels=None, conf=None, cams=None, fps=None,
               plan_id=None, point_index=None, expect_count=None, check_type=None,
-              media_dir=None, save_frames=None, capture_enabled=None, models=None):
+              media_dir=None, save_frames=None, capture_enabled=None, models=None,
+              scope=None, leg_alert_interval=None, leg_min_box_ratio=None):
         """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。
 
         `models`（新）：`[{task, labels, conf, check_type, expect_count}]`，一个航点 /
@@ -1803,7 +1941,9 @@ class DetectManager:
         with self._lifecycle:
             return self._start(task, labels, conf, cams, fps, plan_id, point_index,
                                expect_count, check_type, media_dir, save_frames,
-                               capture_enabled, models)
+                               capture_enabled, models, scope=scope,
+                               leg_alert_interval=leg_alert_interval,
+                               leg_min_box_ratio=leg_min_box_ratio)
 
     def _needs_cleanup(self):
         """开识别前先收一遍上一轮的残留（死进程）？
@@ -1913,7 +2053,8 @@ class DetectManager:
 
     def _start(self, task=None, labels=None, conf=None, cams=None, fps=None,
                plan_id=None, point_index=None, expect_count=None, check_type=None,
-               media_dir=None, save_frames=None, capture_enabled=None, models=None):
+               media_dir=None, save_frames=None, capture_enabled=None, models=None,
+               scope=None, leg_alert_interval=None, leg_min_box_ratio=None):
         with self._lock:
             # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
             # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
@@ -2034,7 +2175,9 @@ class DetectManager:
                                 "check_type": s.get("check_type"),
                                 "expect_count": s.get("expect_count"),
                                 "cams": list(s.get("cams") or [])}
-                               for s in spawned])
+                               for s in spawned],
+                       scope=scope, leg_alert_interval=leg_alert_interval,
+                       leg_min_box_ratio=leg_min_box_ratio)
 
         self._start_grabbers()
         # 版本 2：板端本地画框。失败只记日志，不中断识别 —— 前端看到
@@ -2245,16 +2388,20 @@ class DetectManager:
 
     def configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
-                  media_dir=None, save_frames=None, capture_enabled=None, models=None):
+                  media_dir=None, save_frames=None, capture_enabled=None, models=None,
+                  scope=None, leg_alert_interval=None, leg_min_box_ratio=None):
         """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
         with self._lifecycle:
             return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
                                    expect_count, check_type, media_dir, save_frames,
-                                   capture_enabled, models)
+                                   capture_enabled, models, scope=scope,
+                                   leg_alert_interval=leg_alert_interval,
+                                   leg_min_box_ratio=leg_min_box_ratio)
 
     def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                    plan_id=None, point_index=None, expect_count=None, check_type=None,
-                   media_dir=None, save_frames=None, capture_enabled=None, models=None):
+                   media_dir=None, save_frames=None, capture_enabled=None, models=None,
+                   scope=None, leg_alert_interval=None, leg_min_box_ratio=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
 
         `models`（新）：一个航点配了几个「AI 识别」模型。集合变了就**重启识别**
@@ -2284,7 +2431,9 @@ class DetectManager:
                 self.stop()
                 return self._start(task, labels, conf, cams, fps, plan_id,
                                    point_index, expect_count, check_type,
-                                   media_dir, save_frames, capture_enabled, models)
+                                   media_dir, save_frames, capture_enabled, models,
+                                   scope=scope, leg_alert_interval=leg_alert_interval,
+                                   leg_min_box_ratio=leg_min_box_ratio)
             # 同一批模型：类别 / 阈值是 Python 侧过滤 + C++ 粗筛，零成本热更新
             by_task = {w["task"]: w for w in want}
             with self._lock:
@@ -2316,7 +2465,9 @@ class DetectManager:
                                      "check_type": w.get("check_type"),
                                      "expect_count": w.get("expect_count"),
                                      "cams": list(w.get("cams") or [])}
-                                    for w in want] if models is not None else None))
+                                    for w in want] if models is not None else None),
+                           scope=scope, leg_alert_interval=leg_alert_interval,
+                           leg_min_box_ratio=leg_min_box_ratio)
         with self._lock:
             old = dict(self.cfg)
         switched = False

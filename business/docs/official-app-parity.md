@@ -554,6 +554,36 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 - **客户端「离开航点」只收航点窗口**（`AiPatrol::leave_point`）：5009 每 500ms 一帧，
   用 `stop()` 会把刚开的航段窗口掐掉、还会清掉「已请求」让同一段被反复上报。
 
+#### 5.7.1 航段识别的「近距离 + 时间间隔」去重（2026-12 起）
+
+存在性巡检（如道路垃圾）在航段前半段远远看到就告警一次、整段同类别又只报一次，
+真正走近了反而没有后续消息。现在**只对航段窗口**（`scope=leg`）启用新策略，航点窗口
+保持原样（同类别整窗只报一次）：
+
+| 动作字段 | 默认 | 含义 |
+| --- | --- | --- |
+| `aiLegMinBoxRatio` | `0.02` | 画框面积 / 整帧面积 ≥ 它才算「近距离」，远处小框不报；`0` = 不按大小过滤 |
+| `aiLegAlertInterval` | `60` | 同类别两次告警的最小间隔（秒）；`0` = 不按时间抑制 |
+
+规则（客户端 `ai_patrol::HitTracker`、服务端直连 `DirectHitTracker`、板端证据更新
+`detect.py::_leg_evidence_allowed` 同一套口径）：
+
+- 画框几何取板端 `detect` 事件的 `x1/y1/x2/y2` 与 `frame_w/frame_h`；老板端事件没坐标时
+  **不按大小误杀**（只做间隔去重）。时间用事件 `ts`（抓帧时刻），不用处理墙钟。
+- 同一目标（IoU ≥ 0.25 且最后一帧 ≤ 2.5s 前）**只报一次**，越走越近框变大一概不重复。
+- 不同的目标要**过了间隔**才再报；同类别重复 `ai_detect` 在航段窗口不再被服务端丢弃
+  （航点窗口仍丢弃）。通知侧航段告警的推送去重键带上告警号，避免和上一分钟那条合并。
+- 板端只在航段窗口按同一策略更新 `labels/<类别>_<时间戳>.jpg`（`evidence_paths` 路径随每帧
+  `detect.evidence_by_label` 下发），客户端每个类别只认还没发过的证据路径，不会把上一张
+  旧图贴到新告警上；`plan_hit` 仍只在整帧结论时发一次。
+
+**回归**：`client ai_patrol::tests::leg_hits_only_report_close_new_targets_after_the_interval` /
+`leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry`、
+`agent_flow::leg::leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets`、
+`server ai_patrol::tests::direct_leg_tracker_applies_near_box_and_interval_dedupe`、
+`tests/ai_client_mode.rs::leg_detects_allow_same_label_again_after_the_client_gate`、
+`python3 business/backpack_dashboard/backend/tools/plan_count_selftest.py`（航段近距策略一节）。
+
 **回归**：`business/client/src/ai_patrol/tests.rs::ai_legs_read_from_route_data`、
 `business/client/src/task/pump.rs::leg_ai_opens_on_departure_not_on_arrival`、
 `business/client/src/ai_patrol/agent_flow.rs::leg_window_starts_with_the_plan_without_the_settle_round_trip`、

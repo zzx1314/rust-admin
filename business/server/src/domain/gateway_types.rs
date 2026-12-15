@@ -254,6 +254,12 @@ pub struct AiPointPayload {
     /// 空 = 不指定（同 [`Self::ai_camera`]），不拿板端 `agent_cam` 顶上。
     #[serde(default)]
     pub ai_cameras: Vec<String>,
+    /// 动作 `aiLegMinBoxRatio`：航段上只报近距离命中（画框面积 / 整帧面积阈值）
+    #[serde(default)]
+    pub leg_min_box_ratio: Option<f64>,
+    /// 动作 `aiLegAlertInterval`：航段同类别两次告警的最小间隔（秒）
+    #[serde(default)]
+    pub leg_alert_interval: Option<u64>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）
@@ -293,6 +299,9 @@ pub struct AiDetectPayload {
     /// 板端给的中文名（`config.CAMERAS[*].title`，如「左后」）
     #[serde(default)]
     pub cam_title: String,
+    /// 画框面积占整帧比例（航段发现用；老客户端不带）
+    #[serde(default)]
+    pub box_ratio: Option<f64>,
 }
 
 /// 客户端 → 服务端：识别窗口结束

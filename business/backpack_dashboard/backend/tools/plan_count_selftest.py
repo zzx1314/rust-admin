@@ -279,6 +279,45 @@ def main():
           len(dict((manager.plan or {}).get("evidence_paths") or {})) == 2,
           str((manager.plan or {}).get("evidence_paths")))
 
+    # ---- 航段近距策略（scope=leg）：远处小框不落图 / 同目标不重复 / 别的目标过了间隔再落 ----
+    manager.set_plan("SELFTEST-LEG-NEAR", 0, None, "exist", scope="leg",
+                     leg_alert_interval=60, leg_min_box_ratio=0.02)
+
+    def big_box(x1, y1, x2, y2, label="extinguisher"):
+        return {"label": label, "zh": "灭火器", "color": "#E24B4A", "conf": 0.9,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2, "count": 1,
+                "text": "灭火器 1处 0.90"}
+
+    _run_boxes(manager, "dogcam", [big_box(10, 10, 40, 40)], {"extinguisher": 1},
+               ts=1700000000.0)  # 30x30 / 640x360 ≈ 0.39% < 2%：不落图
+    check("航段近距：远处小框不落证据图",
+          not ((manager.plan or {}).get("evidence_paths") or {}),
+          str((manager.plan or {}).get("evidence_paths")))
+    _run_boxes(manager, "dogcam", [big_box(100, 50, 300, 250)], {"extinguisher": 1},
+               ts=1700000010.0)  # 200x200 ≈ 17%：落一张
+    near_first = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段近距：近距离命中落第一张图",
+          set(near_first) == {"extinguisher"}
+          and os.path.isfile(near_first.get("extinguisher", "")),
+          str(near_first))
+    # 连续帧确认还是同一个目标（中间断 90s 没有画面会被当成新目标）；
+    # 越走越近框变大，IoU 仍高，不重复写
+    for step in range(1, 91):
+        _run_boxes(manager, "dogcam", [big_box(100 - step // 10, 50 - step // 10,
+                                               300 + step // 10, 250 + step // 10)],
+                   {"extinguisher": 1}, ts=1700000010.0 + step)
+    near_same = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段近距：同一个目标不重复落新图",
+          near_same.get("extinguisher") == near_first.get("extinguisher"),
+          str(near_same))
+    _run_boxes(manager, "dogcam", [big_box(400, 150, 600, 350)], {"extinguisher": 1},
+               ts=1700000101.0)  # 另一处目标、过了 60s：落新图
+    near_other = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段近距：过了间隔别的目标再落一张新图",
+          near_other.get("extinguisher") != near_first.get("extinguisher")
+          and os.path.isfile(near_other.get("extinguisher", "")),
+          str(near_other))
+
     # ---- 任务类型 2：数量不一致 ----
     manager.set_plan("SELFTEST-PLAN", 2, 5, "count")
     hit = _sample(manager, "cam0", 3, events)

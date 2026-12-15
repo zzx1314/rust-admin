@@ -86,6 +86,28 @@ fn resolve_action(
         _ if is_start => client_cams.to_vec(),
         _ => Vec::new(),
     };
+    // 航段识别策略：路线动作优先；读不到路线（老平台 / 脏数据）才用客户端上报兜底。
+    let (leg_min_box_ratio, leg_alert_interval_secs) = match action {
+        Some(action) => (
+            action.leg_min_box_ratio,
+            action.leg_alert_interval_secs,
+        ),
+        None if is_start => (
+            payload
+                .leg_min_box_ratio
+                .filter(|ratio| ratio.is_finite())
+                .map(|ratio| ratio.clamp(0.0, 0.95))
+                .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
+            payload
+                .leg_alert_interval
+                .map(|secs| secs.min(3600))
+                .unwrap_or(DEFAULT_LEG_ALERT_INTERVAL_SECS),
+        ),
+        None => (
+            DEFAULT_LEG_MIN_BOX_RATIO,
+            DEFAULT_LEG_ALERT_INTERVAL_SECS,
+        ),
+    };
 
     // 配了却在板端找不到的模型包：**不换模型跑**（关键词兜底会挑到别的模型，
     // 告警正文却写着配的那个场景），调用方跳过这个动作并写任务时间线。
@@ -132,6 +154,8 @@ fn resolve_action(
         alert_when_missing,
         notify_when_count_ok,
         cams: cameras.clone(),
+        leg_min_box_ratio,
+        leg_alert_interval_secs,
         secs,
         dwell,
         action_index: index,
@@ -151,6 +175,8 @@ fn resolve_action(
             // 「AI 识别」动作可以各配右前 / 右后，板端只跑自己那一路。
             // 顶层 `cams`（主动作）只为老客户端 / 老板端保留。
             "cams": cameras,
+            "legMinBoxRatio": leg_min_box_ratio,
+            "legAlertInterval": leg_alert_interval_secs,
         }),
         model_task,
         missing_scene: missing,
@@ -448,6 +474,9 @@ impl AiPatrol {
             // 航点自动采集总开关（中台 `media_capture_enabled`，默认关）：
             // 关时板端只写告警证据图，不再往媒体归档目录攒训练图。
             "captureEnabled": media.enabled,
+            // 航段 AI 识别策略（只对 scope=leg 生效）：近距阈值 + 同类别告警最小间隔
+            "legMinBoxRatio": primary_cfg.leg_min_box_ratio,
+            "legAlertInterval": primary_cfg.leg_alert_interval_secs,
             // **同时识别的模型列表**：一个航点配了几个「AI 识别」就几个，
             // 板端每个模型一个推理进程、同一帧同时识别（新客户端认它；
             // 老客户端只读上面的单模型字段 = 只跑第一个动作，行为不变）。
@@ -571,11 +600,14 @@ impl AiPatrol {
             );
             return;
         }
-        if hits
-            .lock()
-            .await
-            .iter()
-            .any(|hit| hit.label == payload.label)
+        // 航点窗口同类别整窗只报一次；航段窗口允许同一类别在走近 / 过了时间间隔后
+        // 再次上报（客户端已按近距 + 间隔 + 同目标去重，这里不能把后面那条丢掉）
+        if cfg.scope != SCOPE_LEG
+            && hits
+                .lock()
+                .await
+                .iter()
+                .any(|hit| hit.label == payload.label)
         {
             return;
         }

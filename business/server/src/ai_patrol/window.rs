@@ -125,6 +125,10 @@ pub(crate) struct WindowConfig {
     /// 空 = 没配：**不下发 `cams`**，板端用它自己当前那几路（`DETECT_CAMS`，或
     /// 操作员在「实时视频」手动切的）。见 [`resolve_cameras`]。
     pub(crate) cams: Vec<String>,
+    /// 航段近距阈值：画框面积 / 整帧面积 ≥ 此值才上报（默认 2%）
+    pub(crate) leg_min_box_ratio: f64,
+    /// 航段同类别两次告警的最小间隔（秒，默认 60）
+    pub(crate) leg_alert_interval_secs: u64,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论
     ///
@@ -356,7 +360,7 @@ pub(crate) async fn consume_events(
     let notified = stop.notified();
     tokio::pin!(notified);
     let mut buffer = String::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut tracker = DirectHitTracker::new(config);
 
     loop {
         tokio::select! {
@@ -402,15 +406,20 @@ pub(crate) async fn consume_events(
                                 }
                                 continue;
                             }
-                            let Some((label, conf, cam, cam_title)) = detect_hit(&event, threshold)
-                            else {
-                                continue;
-                            };
-                            if !seen.insert(label.clone()) {
-                                continue;
-                            }
-                            record_hit(state, config, &label, conf, hits, "", None, &cam, &cam_title)
+                            for hit in tracker.take(&event, threshold) {
+                                record_hit(
+                                    state,
+                                    config,
+                                    &hit.label,
+                                    hit.conf,
+                                    hits,
+                                    "",
+                                    None,
+                                    &hit.cam,
+                                    &hit.cam_title,
+                                )
                                 .await;
+                            }
                         }
                     }
                     Ok(None) => return false,

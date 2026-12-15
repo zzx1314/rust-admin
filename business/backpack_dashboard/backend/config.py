@@ -211,6 +211,10 @@ DETECT_JOBS_DIR = os.getenv("DETECT_JOBS_DIR", os.path.join(_HERE, "detect_jobs"
 # 数量核对取「命中后连续 N 帧里各类别的最大值」：单帧遮挡/运动模糊少框时
 # 直接比对会误报告警。1 = 只用命中的那一帧。
 DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
+# 航段 AI 识别证据策略（与客户端 / 平台同一口径）：只给「近距离」的命中落新证据图，
+# 同类别按最小间隔更新（同目标不重复写）；只影响航段窗口（scope=leg）。
+DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
+DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "60"))
 
 # ---- 航点存证归档目录（中台「同步媒体」从这里取图）----
 # 中台「参数配置 → 板端媒体目录」会随 ai_start 下发（`media_dir`）覆盖它；

@@ -2999,3 +2999,88 @@ async fn several_ai_actions_at_one_point_share_one_window() {
         "第二个动作的未检出要有自己的去重键（否则被第一个动作顶掉）: {dedup_key}"
     );
 }
+
+/// 航段存在性识别：同一类别在航段里允许**重复上报**（客户端按近距 + 间隔 + 同目标
+/// 去重后，后面走近看到别的目标会再发一条 `ai_detect`），服务端不能像航点那样
+/// 看到同类别就丢弃；`ai_start` 同时把航段策略参数下发给客户端 / 板端。
+#[tokio::test]
+async fn leg_detects_allow_same_label_again_after_the_client_gate() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    // 把这条航段动作改成存在性任务：检出才落告警（数量任务只落数量结论）
+    let route_data: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(&task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("查路线失败");
+    let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
+    data["legs"][0]["actions"][0]["checkType"] = json!("exist");
+    data["legs"][0]["actions"][0]["expectCount"] = Value::Null;
+    data["legs"][0]["actions"][0]["aiLegMinBoxRatio"] = json!(0.03);
+    data["legs"][0]["actions"][0]["aiLegAlertInterval"] = json!(90);
+    sqlx::query(
+        "UPDATE routes SET route_data = ?1
+         WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
+    )
+    .bind(data.to_string())
+    .bind(&task_code)
+    .execute(&state.db)
+    .await
+    .expect("更新路线失败");
+
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+    ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
+        .await
+        .expect("发送航段 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    assert_eq!(start["payload"]["scope"], "leg");
+    assert_eq!(start["payload"]["checkType"], "exist");
+    assert!(
+        (start["payload"]["legMinBoxRatio"].as_f64().unwrap() - 0.03).abs() < 1e-9,
+        "航段近距阈值要下发: {start}"
+    );
+    assert_eq!(
+        start["payload"]["legAlertInterval"], 90,
+        "航段告警间隔要下发: {start}"
+    );
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
+
+    // 客户端已经按策略筛过：第一次近距离命中发一条
+    let mut first = detect(&window_id, "extinguisher", 0.8);
+    first["payload"]["boxRatio"] = json!(0.05);
+    ws.send(Message::Text(first.to_string()))
+        .await
+        .expect("发送第一条检出失败");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while alert_count(&state).await < 1 {
+        assert!(tokio::time::Instant::now() < deadline, "第一条告警没落库");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 后面走近看到别的目标（客户端过了间隔后再报同类别）：服务端要收下
+    let mut second = detect(&window_id, "extinguisher", 0.85);
+    second["payload"]["boxRatio"] = json!(0.12);
+    ws.send(Message::Text(second.to_string()))
+        .await
+        .expect("发送第二条检出失败");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if alert_count(&state).await >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "航段同类别后续检出被丢掉了: {:?}",
+            alert_contents(&state).await
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let keys = alert_keys(&state).await;
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(keys[0].contains(":leg:"), "航段告警键保留 leg: 前缀: {keys:?}");
+    state.ai_patrol.stop("用例结束").await;
+}

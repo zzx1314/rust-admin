@@ -388,6 +388,7 @@ fn hits_filter_by_conf_and_dedupe() {
             conf: 0.92,
             cam: "cam3".to_string(),
             cam_title: "左后".to_string(),
+            box_ratio: None,
         }]
     );
     assert_eq!(first[0].cam_label(), "左后(cam3)");
@@ -631,4 +632,119 @@ fn evidence_keys_drop_only_this_models_prefix() {
         "model_1209_trash_overflow|overflow",
         "别的模型的键不能顶替（宁可查不到）"
     );
+}
+
+/// 航段 AI 识别策略：只报近距离目标 + 同类别按时间间隔 / 同目标去重，
+/// 后面走近了（不同目标）过了间隔还能再报。
+///
+/// 现场需求（道路垃圾等存在性巡检）：远处小框先不报，走近了再报；同一个目标
+/// 不要因为越走越近、框越来越大反复刷屏；后面看到的其他目标过了间隔继续报。
+#[test]
+fn leg_hits_only_report_close_new_targets_after_the_interval() {
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-3",
+        "scope": "leg",
+        "task": "trash",
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "planId": "TK-1",
+        "checkType": "exist",
+        "legMinBoxRatio": 0.02,
+        "legAlertInterval": 60,
+        "secs": 1800,
+    }))
+    .expect("构造航段开窗指令失败");
+    let mut tracker = HitTracker::new(&start);
+    let frame = |ts: f64, x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect",
+            "cam": "dogcam",
+            "ts": ts,
+            "frame_w": 1000.0,
+            "frame_h": 1000.0,
+            "boxes": [{
+                "label": "trash_bin", "conf": 0.9,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2
+            }]
+        })
+    };
+
+    // 远处小框（0.25% 画面）：不报
+    assert!(tracker.take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35).is_empty());
+    // 走近（≥ 2%）：报一条，带框占比
+    let first = tracker.take(&frame(101.0, 100.0, 100.0, 350.0, 350.0), 0.35);
+    assert_eq!(first.len(), 1, "近距离命中要上报: {first:?}");
+    assert_eq!(first[0].label, "trash_bin");
+    let ratio = first[0].box_ratio.expect("要带画框占比");
+    assert!((ratio - 0.0625).abs() < 1e-9, "占比不对: {ratio}");
+    // 同一目标连续出现、越走越近（框变大，IoU 仍高）：不重复报
+    for step in 1..=70 {
+        let ts = 101.0 + step as f64;
+        let b = if step < 60 {
+            frame(ts, 100.0, 100.0, 350.0, 350.0)
+        } else {
+            frame(ts, 60.0, 60.0, 340.0, 340.0)
+        };
+        assert!(
+            tracker.take(&b, 0.35).is_empty(),
+            "同一个目标走近不该重复告警（第 {step}s）"
+        );
+    }
+    // 过了 60s、画面上是另一处目标（IoU = 0）：报「其他的」
+    let second = tracker.take(&frame(200.0, 600.0, 600.0, 900.0, 900.0), 0.35);
+    assert_eq!(second.len(), 1, "过了间隔的新目标要上报: {second:?}");
+    // 紧接着又一处新目标（间隔还没到）：被时间间隔压住
+    assert!(
+        tracker
+            .take(&frame(210.0, 0.0, 600.0, 300.0, 900.0), 0.35)
+            .is_empty()
+    );
+    // 间隔到了再报
+    let third = tracker.take(&frame(270.0, 0.0, 600.0, 300.0, 900.0), 0.35);
+    assert_eq!(third.len(), 1, "间隔过后要能再报: {third:?}");
+}
+
+#[test]
+fn leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry() {
+    // 老板端事件只有 label/conf（无坐标 / 帧尺寸）：不知道远不远，不能误杀；
+    // 仍按同类别间隔去重，不会整窗只报一次也不至于每帧刷屏。
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-4",
+        "scope": "leg",
+        "task": "trash",
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "planId": "TK-1",
+        "legMinBoxRatio": 0.02,
+        "legAlertInterval": 60,
+    }))
+    .expect("构造航段开窗指令失败");
+    let mut tracker = HitTracker::new(&start);
+    let event = |ts: f64| {
+        json!({
+            "type": "detect", "cam": "dogcam", "ts": ts,
+            "boxes": [{"label": "trash_bin", "conf": 0.9}]
+        })
+    };
+    assert_eq!(tracker.take(&event(10.0), 0.35).len(), 1);
+    assert!(tracker.take(&event(20.0), 0.35).is_empty());
+    assert_eq!(tracker.take(&event(80.0), 0.35).len(), 1);
+}
+
+#[test]
+fn leg_policy_fields_reach_ai_start_from_the_platform() {
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-5",
+        "task": "trash",
+        "legMinBoxRatio": 0.05,
+        "legAlertInterval": 30,
+    }))
+    .expect("构造开窗指令失败");
+    assert!((start.leg_min_box_ratio - 0.05).abs() < 1e-9);
+    assert_eq!(start.leg_alert_interval_secs, 30);
+    // 老平台不带这两个字段：用默认（2% / 60s）
+    let legacy = AiStart::from_value(&json!({"windowId": "AIW-1-0-6"}))
+        .expect("构造老平台开窗指令失败");
+    assert!((legacy.leg_min_box_ratio - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9);
+    assert_eq!(legacy.leg_alert_interval_secs, DEFAULT_LEG_ALERT_INTERVAL_SECS);
 }

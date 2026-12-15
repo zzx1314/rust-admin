@@ -666,6 +666,8 @@ impl AiPatrol {
             alert_when_missing: action.alert_when_missing,
             notify_when_count_ok: action.notify_when_count_ok,
             cams: action.ai_cameras.clone(),
+            leg_min_box_ratio: action.leg_min_box_ratio,
+            leg_alert_interval_secs: action.leg_alert_interval_secs,
             secs,
             dwell,
             action_index,
