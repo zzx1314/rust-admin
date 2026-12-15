@@ -25,7 +25,8 @@ pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_typ
     t.schedule_days, t.last_dispatched_on, t.publish_status, t.published_at,
     t.task_status, t.progress, t.last_waypoint_index, t.resume_index,
     t.dispatch_policy, t.description, t.robot_task_id,
-    t.robot_stage, t.robot_updated_at, t.created_at, t.updated_at, t.created_by
+    t.robot_stage, t.robot_updated_at, t.route_snapshot_version,
+    t.created_at, t.updated_at, t.created_by
     FROM tasks t
     LEFT JOIN devices d ON d.id = t.device_id
     LEFT JOIN parks p ON p.id = t.park_id

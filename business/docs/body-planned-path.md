@@ -95,7 +95,11 @@
    不冻结的话，路线一改（拖点 / 换朝向 / 重排），历史任务的规划线 / 狗点位 / 跳过航点标号
    就和当前路线图标整体错位 —— 2026-12-14 现场路线 39 在 11:29:45 改过（旧 P1
    `17.43,-78.40` → 新 `11.582,-76.85`，差 6.3 m），回看 11:15 那轮看着像「只规划到半路」。
-   回归：`cargo test --test task_route_snapshot`。
+   ⚠️ 弹窗开着期间也一样：详情 / 监控只在打开时取一次快照，5s 轮询的列表不带整份
+   `routeData`。所以另有轻量版本号 `tasks.route_snapshot_version`（迁移 050，
+   `freeze_route_snapshot` 每次写快照 +1，`/tasks` 列表带 `routeSnapshotVersion`）——
+   前端发现列表里的版本号与已加载快照的版本不一致就重取 `/tasks/{id}`，避免「盯着旧
+   路线看、狗已按改后的新路线在跑」。回归：`cargo test --test task_route_snapshot`。
 
 ## 4. 现场怎么确认固件到底推不推
 

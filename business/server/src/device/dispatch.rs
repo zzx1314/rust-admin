@@ -247,7 +247,11 @@ pub async fn freeze_route_snapshot(db: &SqlitePool, task: &Task, dispatch: &Task
             return;
         }
     };
-    if let Err(error) = sqlx::query("UPDATE tasks SET route_snapshot = ?1 WHERE id = ?2")
+    // 版本号与快照同一条 UPDATE 递增（迁移 050）：前端列表轮询发现版本变了就重取
+    // `/tasks/{id}`，弹窗开着期间重新下发也能看到这一轮真正收到的路线。
+    if let Err(error) = sqlx::query(
+        "UPDATE tasks SET route_snapshot = ?1, route_snapshot_version = route_snapshot_version + 1 WHERE id = ?2",
+    )
         .bind(text)
         .bind(task.id)
         .execute(db)
@@ -778,6 +782,7 @@ mod tests {
             robot_stage: None,
             robot_updated_at: None,
             route_snapshot: None,
+            route_snapshot_version: 0,
             created_at: String::new(),
             updated_at: String::new(),
             created_by: None,

@@ -327,6 +327,13 @@ pub struct Task {
     /// 2026-12-14 现场：路线 39 在 11:29:45 被改过，回看 11:15 那轮就成了一条停在
     /// 「半路」的规划线 + 狗不在航点图标上（旧 P1 17.43,-78.40 → 现在 11.582,-76.85）。
     pub route_snapshot: Option<serde_json::Value>,
+    /// 路线快照的轻量版本号（迁移 050）：每次真正下发写下快照就 +1。
+    ///
+    /// 列表不能带整份 `routeSnapshot`（几 KB~几十 KB × N 条），但前端需要知道
+    /// 「弹窗开着期间有没有又下发过一轮」（心跳补发 / 自动重派 / 从断点继续）。
+    /// 前端拿它与已加载的快照版本比对，变了才重取 `/tasks/{id}`。
+    /// `0` = 从没冻结过快照（老任务 / 临时路径）。
+    pub route_snapshot_version: i64,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<i64>,
@@ -409,6 +416,7 @@ pub struct TaskRow {
     pub plan_end: Option<String>,
     pub schedule_days: Option<String>,
     pub last_dispatched_on: Option<String>,
+    pub route_snapshot_version: i64,
     pub publish_status: String,
     pub published_at: Option<String>,
     pub task_status: String,
@@ -477,8 +485,10 @@ impl From<TaskRow> for Task {
             robot_stage: row.robot_stage,
             robot_updated_at: row.robot_updated_at,
             // 路线快照只在**单条任务**里带（`fetch_task` 单独查一次）：任务列表不分页，
-            // 几十 KB 的 `routeData` × N 条会把列表撑大（迁移 048）。
+            // 几十 KB 的 `routeData` × N 条会把列表撑大（迁移 048）；列表只带轻量版本号
+            // `routeSnapshotVersion`（迁移 050），前端据此决定要不要重取单条任务。
             route_snapshot: None,
+            route_snapshot_version: row.route_snapshot_version,
             created_at: row.created_at,
             updated_at: row.updated_at,
             created_by: row.created_by,

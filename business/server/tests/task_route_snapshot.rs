@@ -12,7 +12,9 @@
 //! 1. 下发后有快照，坐标 / 地图 ID 与下发载荷一致；
 //! 2. **改路线之后，任务接口仍然返回下发时那份坐标**（这正是修的那条）；
 //! 3. 心跳补发也算一次下发（同样刷新快照）；
-//! 4. 从没下发过的任务没有快照（前端退回当前路线，老行为）。
+//! 4. 从没下发过的任务没有快照（前端退回当前路线，老行为）；
+//! 5. 列表只带轻量版本号 `routeSnapshotVersion`（不带整份 `routeSnapshot`），
+//!    每次重新下发都 +1——前端弹窗开着时靠它发现「又下发了一轮」并重取快照。
 
 mod common;
 
@@ -58,6 +60,19 @@ async fn dispatch_task(port: u16, token: &str, id: i64) -> u16 {
         .await
         .expect("下发请求失败");
     response.status().as_u16()
+}
+
+async fn list_tasks(port: u16, token: &str) -> Vec<Value> {
+    let client = reqwest::Client::new();
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/api/tasks"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("任务列表请求失败");
+    assert_eq!(response.status().as_u16(), 200);
+    let body: Value = response.json().await.expect("任务列表不是 JSON");
+    body["data"].as_array().cloned().expect("任务列表应为数组")
 }
 
 async fn insert_real_map(pool: &sqlx::SqlitePool) {
@@ -194,5 +209,73 @@ async fn dispatched_task_keeps_its_route_coordinates_after_the_route_is_edited()
     assert!(
         task.get("routeSnapshot").is_none_or(Value::is_null),
         "没下发过的任务不该有快照：{task}"
+    );
+}
+
+/// 列表只带轻量版本号；弹窗开着期间「改路线 + 又下发一轮」版本号会递增，
+/// 前端轮询据此重取 `/tasks/{id}` 换掉地图上的路线（否则页面停在旧坐标上）。
+#[tokio::test]
+async fn route_snapshot_version_in_list_tracks_each_dispatch() {
+    let (state, _db) = test_state().await;
+    let port = spawn_server(state.clone()).await;
+    let mut ws = register_device(port).await;
+    let token = login_http(port).await;
+    insert_real_map(&state.db).await;
+    let route_id = insert_route(&state.db).await;
+    let id = insert_task(&state.db, route_id, TASK_CODE).await;
+
+    // 没下发过：列表里有版本号 0、不带整份 routeSnapshot
+    let row = list_tasks(port, &token)
+        .await
+        .into_iter()
+        .find(|row| row["id"] == json!(id))
+        .expect("列表里应有这条任务");
+    assert_eq!(row["routeSnapshotVersion"], json!(0));
+    assert!(
+        row.get("routeSnapshot").is_none_or(Value::is_null),
+        "列表不能带整份路线快照（会把列表撑大）：{row}"
+    );
+
+    // 第一次下发：版本 1，详情快照 = -10
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    let frame = next_msg_type(&mut ws, "task_dispatch").await;
+    assert_eq!(frame["payload"]["routeData"]["points"][0]["x"], json!(-10.0));
+    let row = list_tasks(port, &token)
+        .await
+        .into_iter()
+        .find(|row| row["id"] == json!(id))
+        .expect("列表里应有这条任务");
+    assert_eq!(row["routeSnapshotVersion"], json!(1));
+    assert_eq!(
+        get_task(port, &token, id).await["routeSnapshot"]["routeData"]["points"][0]["x"],
+        json!(-10.0)
+    );
+
+    // 改路线 + 重新下发（心跳补发 / 自动重派 / 从断点继续 同一条路径）：
+    // 版本号再 +1，任务快照换成这一轮真正下发的坐标
+    sqlx::query("UPDATE routes SET route_data = ?1, updated_at = ?2 WHERE id = ?3")
+        .bind(route_data(-12.0).to_string())
+        .bind(robodog_ops_server::core::db::now())
+        .bind(route_id)
+        .execute(&state.db)
+        .await
+        .unwrap();
+    assert_eq!(dispatch_task(port, &token, id).await, 200);
+    let frame = next_msg_type(&mut ws, "task_dispatch").await;
+    assert_eq!(frame["payload"]["routeData"]["points"][0]["x"], json!(-12.0));
+    let row = list_tasks(port, &token)
+        .await
+        .into_iter()
+        .find(|row| row["id"] == json!(id))
+        .expect("列表里应有这条任务");
+    assert_eq!(
+        row["routeSnapshotVersion"],
+        json!(2),
+        "每次真正下发都要递增版本号：{row}"
+    );
+    assert_eq!(
+        get_task(port, &token, id).await["routeSnapshot"]["routeData"]["points"][0]["x"],
+        json!(-12.0),
+        "第二轮下发后的快照必须是这一轮收到的坐标"
     );
 }

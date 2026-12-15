@@ -331,6 +331,14 @@ export interface Task {
    * `null` = 老任务 / 临时路径（没绑路线），前端退回当前路线。
    */
   routeSnapshot?: RouteSnapshot | null;
+  /**
+   * 路线快照的轻量版本号（迁移 050）：每次真正下发写下快照就 +1（0 = 从没冻结过）。
+   *
+   * `/tasks` 列表只带这个数字、不带整份 `routeSnapshot`；详情 / 监控弹窗打开期间
+   * 5s 轮询拿它与自己已加载的版本比对，变了就重取 `/tasks/{id}` 换掉地图上的路线
+   * （否则弹窗开着期间又下发了一轮，页面还是旧坐标、狗已经按新坐标在跑）。
+   */
+  routeSnapshotVersion?: number;
   createdAt: string;
   updatedAt: string;
 }

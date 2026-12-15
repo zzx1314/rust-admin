@@ -147,6 +147,20 @@ const detailTask = ref<Task | null>(null);
  */
 const detailSnapshot = ref<RouteSnapshot | null>(null);
 const monitorSnapshot = ref<RouteSnapshot | null>(null);
+/**
+ * 已加载的快照对应的轻量版本号（列表里的 `routeSnapshotVersion`，迁移 050）。
+ *
+ * `-1` = 还没取到 / 正在取；5s 轮询拿列表里的版本与它比对，变了才重取单条任务
+ * —— 弹窗开着期间又下发了一轮（心跳补发 / 自动重派 / 从断点继续）时，
+ * 地图 / 事件序列要跟着换成这一轮真正收到的坐标。
+ */
+const detailSnapshotVersion = ref(-1);
+const monitorSnapshotVersion = ref(-1);
+/** 同一条任务的快照请求已经在飞：轮询别重复发（等它回来比对下一次轮询） */
+const snapshotInFlight: Record<"detail" | "monitor", number | null> = {
+  detail: null,
+  monitor: null
+};
 /** 任务事件流：定位未就绪、下发失败等可读原因都在这里 */
 const detailEvents = ref<TaskEvent[]>([]);
 /**
@@ -657,6 +671,7 @@ watch(
 async function openDetail(task: Task) {
   detailTask.value = task;
   detailSnapshot.value = null;
+  detailSnapshotVersion.value = -1;
   // 路线快照不在列表里（见 `loadRouteSnapshot`）：打开时取一次单条任务
   void loadRouteSnapshot("detail", task.id);
   detailEvents.value = [];
@@ -1123,18 +1138,30 @@ function deviceOf(task: Task | null): Device | null {
  * 快照冻结的是**下发时那份坐标**，所以打开弹窗期间不用轮询。
  */
 async function loadRouteSnapshot(target: "detail" | "monitor", taskId: number) {
+  if (snapshotInFlight[target] === taskId) return;
+  snapshotInFlight[target] = taskId;
   let snapshot: RouteSnapshot | null = null;
+  let version = -1;
   try {
     const fresh = await taskApi.get(taskId, { silent: true });
     snapshot = fresh.routeSnapshot ?? null;
+    version = fresh.routeSnapshotVersion ?? 0;
   } catch {
-    // 取不到不影响地图：退回当前路线，别为一条展示数据弹错
+    // 取不到不影响地图：退回当前路线，别为一条展示数据弹错。
+    // 不动已加载的版本号：下一轮轮询发现版本对不上还会再试。
+    return;
+  } finally {
+    if (snapshotInFlight[target] === taskId) snapshotInFlight[target] = null;
   }
   // 打开期间又切了别的任务：晚到的响应不能盖掉现在这条
   if (target === "detail") {
-    if (detailTask.value?.id === taskId) detailSnapshot.value = snapshot;
+    if (detailTask.value?.id === taskId) {
+      detailSnapshot.value = snapshot;
+      detailSnapshotVersion.value = version;
+    }
   } else if (monitorTaskId.value === taskId) {
     monitorSnapshot.value = snapshot;
+    monitorSnapshotVersion.value = version;
   }
 }
 
@@ -1214,6 +1241,7 @@ function openMonitor(task: Task) {
   monitorTaskId.value = task.id;
   monitorVisible.value = true;
   monitorSnapshot.value = null;
+  monitorSnapshotVersion.value = -1;
   void loadRouteSnapshot("monitor", task.id);
   void refreshPath();
 }
@@ -1338,11 +1366,15 @@ async function refreshLive() {
     devices.value = deviceList;
     liveError.value = "";
     stampNow();
-    // 监控弹窗里的任务被删了就直接关掉，避免停在一份过期数据上
+    // 监控弹窗里的任务被删了就直接关掉，避免停在一份过期数据上；还在的话看这一轮
+    // 有没有重新下发过（快照版本号变了）→ 重取单条任务换掉地图上的路线。
     if (monitorVisible.value && monitorTaskId.value !== null) {
-      if (!taskList.some(item => item.id === monitorTaskId.value)) {
+      const fresh = taskList.find(item => item.id === monitorTaskId.value);
+      if (!fresh) {
         monitorVisible.value = false;
         monitorTaskId.value = null;
+      } else if ((fresh.routeSnapshotVersion ?? 0) !== monitorSnapshotVersion.value) {
+        void loadRouteSnapshot("monitor", fresh.id);
       }
     }
     if (detailVisible.value && detailTask.value) {
@@ -1354,6 +1386,9 @@ async function refreshLive() {
         return;
       }
       detailTask.value = fresh;
+      if ((fresh.routeSnapshotVersion ?? 0) !== detailSnapshotVersion.value) {
+        void loadRouteSnapshot("detail", fresh.id);
+      }
       await refreshDetail(fresh.id, true);
     }
   } catch (error) {
