@@ -692,6 +692,9 @@ fn ai_engine_parses_and_defaults_to_local() {
     assert_eq!(normalize_engine(Some("cloud")), "cloud");
     assert_eq!(normalize_engine(Some(" 云端大模型 ")), "cloud");
     assert_eq!(normalize_engine(Some("local")), "local");
+    assert_eq!(normalize_engine(Some("hybrid")), "hybrid");
+    assert_eq!(normalize_engine(Some("本地+云端确认")), "hybrid");
+    assert_eq!(normalize_engine(Some("混合引擎")), "hybrid");
     assert_eq!(normalize_engine(None), "local");
     assert_eq!(normalize_engine(Some("unknown")), "local");
     let point = PointRow {
@@ -700,6 +703,12 @@ fn ai_engine_parses_and_defaults_to_local() {
         actions: vec![json!({"type": "AI 识别", "scene": "fire", "aiEngine": "cloud"})],
     };
     assert_eq!(point.find_ai_action().unwrap().ai_engine, "cloud");
+    let hybrid = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "scene": "fire", "aiEngine": "hybrid"})],
+    };
+    assert_eq!(hybrid.find_ai_action().unwrap().ai_engine, "hybrid");
     let legacy = PointRow {
         name: "P1".to_string(),
         dwell: 5,

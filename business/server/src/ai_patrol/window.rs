@@ -129,7 +129,7 @@ pub(crate) struct WindowConfig {
     pub(crate) leg_min_box_ratio: f64,
     /// 航段同类别两次告警的最小间隔（秒，默认 60）
     pub(crate) leg_alert_interval_secs: u64,
-    /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）
+    /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
     pub(crate) engine: String,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论

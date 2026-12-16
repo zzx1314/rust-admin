@@ -311,8 +311,18 @@ def _safe_label(label):
 
 
 def _norm_engine(value):
-    """推理引擎归一化：`local`（板端 RKNN）或 `cloud`（云端视觉大模型）。"""
+    """推理引擎归一化：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/
+    `hybrid`（本地先筛：没检出或高置信度不请求云端，命中但置信度低才发云端确认）。
+
+    混合引擎必须**先于**云端判断：中文别名里「本地+云端确认」也含「云端」。
+    """
     text = str(value or "").strip().lower()
+    if (text in ("hybrid", "mixed", "auto", "local_first", "local+cloud",
+                 "local_cloud", "local-cloud", "hybrid_confirm",
+                 "混合", "本地优先", "本地+云端", "本地+云端确认", "混合引擎")
+            or "混合" in text or "本地优先" in text
+            or ("本地" in text and "云端" in text)):
+        return "hybrid"
     if text in ("cloud", "ai", "vlm", "llm", "dashscope", "qwen",
                 "云端", "云端大模型", "大模型", "云端视觉大模型"):
         return "cloud"
@@ -845,8 +855,13 @@ class DetectManager:
             if error:
                 cloud_ai._note_error(error)
 
-    def _spawn_cloud(self, spec):
-        """登记一个云端模型槽（不起进程；worker 线程异步请求）。"""
+    def _attach_cloud(self, slot):
+        """给一个槽挂上云端 worker（`cloud` = 纯云端；`hybrid` = 本地 + 云端确认）。
+
+        独立线程请求 DashScope，不阻塞本地 RKNN 调度；同一个槽一个 worker，
+        每个相机只保留最新帧（`_cloud_submit`），两次请求间隔受
+        `DASHSCOPE_MIN_INTERVAL_SECS` 限流。
+        """
         cloud = {
             "pending": {},
             "result": None,
@@ -861,6 +876,16 @@ class DetectManager:
             "lock": threading.Lock(),
             "thread": None,
         }
+        slot["cloud"] = cloud
+        thread = threading.Thread(target=self._cloud_worker_loop, args=(slot,),
+                                   name="detect-cloud-%s" % slot.get("task", ""),
+                                   daemon=True)
+        cloud["thread"] = thread
+        thread.start()
+        return slot
+
+    def _spawn_cloud(self, spec):
+        """登记一个云端模型槽（不起进程；worker 线程异步请求）。"""
         slot = {
             "task": spec["task"],
             "engine": "cloud",
@@ -875,13 +900,9 @@ class DetectManager:
             "check_type": spec.get("check_type"),
             "expect_count": spec.get("expect_count"),
             "cams": list(spec.get("cams") or []),
-            "cloud": cloud,
+            "cloud": None,
         }
-        thread = threading.Thread(target=self._cloud_worker_loop, args=(slot,),
-                                   name="detect-cloud-%s" % spec["task"], daemon=True)
-        cloud["thread"] = thread
-        thread.start()
-        return slot
+        return self._attach_cloud(slot)
 
     def _detect_all(self, path, cam=None, frame_bytes=None, ts=None):
         """同一帧喂给**这个相机可用的所有模型**，返回 [(slot, resp)]。
@@ -902,18 +923,20 @@ class DetectManager:
                     if cam is None or not s.get("cams") or cam in s["cams"]]
         if not selected:
             return []
-        local = [s for s in selected if s.get("engine") != "cloud"]
-        cloud = [s for s in selected if s.get("engine") == "cloud"]
+        local = [s for s in selected if (s.get("engine") or "local") != "cloud"]
+        cloud = [s for s in selected if (s.get("engine") or "local") == "cloud"]
+        frame_jpg = frame_bytes
+        if (cloud or any((s.get("engine") or "local") == "hybrid"
+                         for s in selected)) and frame_jpg is None:
+            try:
+                with open(path, "rb") as f:
+                    frame_jpg = f.read()
+            except Exception:
+                frame_jpg = b""
         if cloud:
-            jpg = frame_bytes
-            if jpg is None:
-                try:
-                    with open(path, "rb") as f:
-                        jpg = f.read()
-                except Exception:
-                    jpg = b""
             for slot in cloud:
-                self._cloud_submit(slot, jpg, cam, ts if ts is not None else time.time())
+                self._cloud_submit(slot, frame_jpg or b"", cam,
+                                   ts if ts is not None else time.time())
 
         local_res = {}
         if local:
@@ -931,7 +954,8 @@ class DetectManager:
 
         results = []
         for slot in selected:
-            if slot.get("engine") == "cloud":
+            engine = slot.get("engine") or "local"
+            if engine == "cloud":
                 item = self._cloud_take(slot)
                 if not item:
                     continue
@@ -941,9 +965,73 @@ class DetectManager:
                 resp["_ts"] = res_ts
                 resp["_jpg"] = res_jpg
                 results.append((slot, resp))
-            elif id(slot) in local_res:
-                results.append((slot, local_res[id(slot)]))
+                continue
+            if id(slot) not in local_res:
+                continue
+            local_resp = local_res[id(slot)]
+            if engine == "hybrid":
+                # 混合引擎：本地先筛。
+                # 1) 云端确认结果已就绪（之前某帧低置信度命中发出去的）→ 以云端为准；
+                #    云端请求失败（cloud_error）时退回本地结果，不能让断网把识别清零。
+                cloud_failed = False
+                item = self._cloud_take(slot)
+                if item:
+                    resp, res_cam, res_ts, res_jpg = item
+                    if not resp.get("cloud_error"):
+                        resp = dict(resp)
+                        resp["_cam"] = res_cam
+                        resp["_ts"] = res_ts
+                        resp["_jpg"] = res_jpg
+                        results.append((slot, resp))
+                        continue
+                    cloud_failed = True
+                # 2) 本地没检出 / 最高置信度 >= 阈值 → 不请求云端，直接用本地结果
+                signal = self._hybrid_local_signal(slot, local_resp)
+                high_conf = float(getattr(config, "DASHSCOPE_HYBRID_HIGH_CONF", 0.75))
+                if (not cloud_failed and signal
+                        and max(score for score, _box in signal) < high_conf):
+                    # 3) 本地有检出但置信度低 → 发云端确认；本 tick 先不上报本地低分框，
+                    #    等云端结论（避免低置信度误报）。
+                    if frame_jpg:
+                        self._cloud_submit(slot, frame_jpg, cam,
+                                           ts if ts is not None else time.time())
+                    continue
+                results.append((slot, local_resp))
+                continue
+            results.append((slot, local_resp))
         return results
+
+    @staticmethod
+    def _hybrid_local_signal(slot, resp):
+        """混合引擎判断本地结果：返回通过类别/阈值过滤的 `[(score, box)]`。
+
+        过滤口径与 `_emit` 一致（忽略类、未勾选类别、低于 `conf` 的框都不算「检出」），
+        否则一个被过滤掉的低分框也会触发云端请求。
+        """
+        if not isinstance(resp, dict) or not resp.get("ok"):
+            return []
+        info = slot.get("info") or {}
+        lmap = {l.get("name"): l for l in (info.get("labels") or [])
+                if isinstance(l, dict)}
+        enabled = slot.get("labels")
+        conf = float(slot.get("conf") if slot.get("conf") is not None
+                     else config.DETECT_CONF)
+        kept = []
+        for box in resp.get("boxes") or []:
+            label = box.get("label")
+            meta = lmap.get(label) or {}
+            if meta.get("ignored"):
+                continue
+            if enabled is not None and label not in enabled:
+                continue
+            try:
+                score = float(box.get("score") or 0)
+            except (TypeError, ValueError):
+                continue
+            if score < conf:
+                continue
+            kept.append((score, box))
+        return kept
 
     @staticmethod
     def _check_contract(model, task_info):
@@ -2287,7 +2375,8 @@ class DetectManager:
         spawned = []
         try:
             for spec in specs:
-                if spec.get("engine") == "cloud":
+                spec_engine = spec.get("engine") or "local"
+                if spec_engine == "cloud":
                     spawned.append(self._spawn_cloud(spec))
                     continue
                 slot, ready = self._spawn_detector(spec)
@@ -2298,9 +2387,12 @@ class DetectManager:
                 ok, err, warns = self._check_contract(model, spec["info"])
                 if not ok:
                     raise RuntimeError(err)
-                slot["engine"] = "local"
+                slot["engine"] = spec_engine
                 slot["model"] = model
                 slot["warnings"] = warns
+                if spec_engine == "hybrid":
+                    # 混合引擎 = 本地 RKNN 进程 + 云端 worker（按本地置信度决定要不要发）
+                    self._attach_cloud(slot)
                 spawned.append(slot)
         except Exception as e:
             for slot in spawned:
@@ -2512,25 +2604,24 @@ class DetectManager:
 
     @staticmethod
     def _close_slot(slot):
-        """让一个推理进程退出（QUIT → 3s 不走走 kill）；云端槽停 worker 线程。
+        """让一个推理进程退出（QUIT → 3s 不走走 kill）；云端 worker 线程也停掉。
 
+        混合槽（`hybrid`）两者都有：先停云端 worker，再 QUIT 本地推理进程。
         只碰进程 / worker，不碰抓帧/画框。
         """
-        if slot.get("engine") == "cloud" or slot.get("cloud"):
-            cloud = slot.get("cloud") or {}
-            stop = cloud.get("stop")
-            wake = cloud.get("wake")
-            if stop is not None:
-                stop.set()
-            if wake is not None:
-                wake.set()
-            thread = cloud.get("thread")
-            if thread is not None and thread is not threading.current_thread():
-                thread.join(timeout=2)
-            slot["proc"] = None
-            return
+        cloud = slot.get("cloud") or {}
+        stop = cloud.get("stop")
+        wake = cloud.get("wake")
+        if stop is not None:
+            stop.set()
+        if wake is not None:
+            wake.set()
+        thread = cloud.get("thread")
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=2)
         proc = slot.get("proc")
         if not proc:
+            slot["proc"] = None
             return
         try:
             proc.stdin.write("QUIT\n")
@@ -2660,8 +2751,8 @@ class DetectManager:
             }]
         # 云端模型换场景：不能用本地进程的 `SWITCH`，按新场景重建 worker。
         if (effective_models is None and task and task != self.cfg["task"]
-                and (current_primary_engine == "cloud"
-                     or _norm_engine(engine or "") == "cloud")):
+                and (current_primary_engine in ("cloud", "hybrid")
+                     or _norm_engine(engine or "") in ("cloud", "hybrid"))):
             effective_models = [{
                 "task": task,
                 "labels": None,          # 换场景后类别重置为全部（同本地 SWITCH 口径）
@@ -2889,14 +2980,14 @@ class DetectManager:
                 "warnings": list(s.get("warnings") or []),
                 "alive": ((s.get("engine") or "local") == "cloud"
                           or (s.get("proc") is not None and s["proc"].poll() is None)),
-                # 云端模型最后一次错误 / 调用统计（排障用）
+                # 云端模型最后一次错误 / 调用统计（排障用；hybrid 也挂云端 worker）
                 "cloud": ({
                     "error": (s.get("cloud") or {}).get("error") or "",
                     "calls": int((s.get("cloud") or {}).get("calls") or 0),
                     "last_called_at": (s.get("cloud") or {}).get("last_called_at") or 0,
                     "last_infer_ms": (s.get("cloud") or {}).get("last_infer_ms"),
                     "model": str(getattr(config, "DASHSCOPE_MODEL", "")),
-                } if (s.get("engine") or "local") == "cloud" else None),
+                } if (s.get("cloud") or (s.get("engine") or "local") == "cloud") else None),
                 "stats": dict(self._task_stats.get(s["task"]) or {}),
                 "plan": self._plan_summary(self.plans.get(s["task"])),
             } for s in slots]

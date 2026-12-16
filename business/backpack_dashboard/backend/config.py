@@ -242,6 +242,9 @@ DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "20"))
 DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
 # 返回 JSON 的最大 token；只要求 detections 数组，512 足够。
 DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "512"))
+# 混合引擎（`engine=hybrid`）：先用本地 RKNN 跑，命中但最高置信度低于该阈值时
+# 才把帧发云端确认；没检出或本地置信度 >= 该阈值都不请求云端（省流量 / 省延迟）。
+DASHSCOPE_HYBRID_HIGH_CONF = float(os.getenv("DASHSCOPE_HYBRID_HIGH_CONF", "0.75"))
 
 # ---- 航点存证归档目录（中台「同步媒体」从这里取图）----
 # 中台「参数配置 → 板端媒体目录」会随 ai_start 下发（`media_dir`）覆盖它；

@@ -172,7 +172,8 @@ pub struct AiPoint {
     pub hint: String,
     /// 动作 `scene`：编辑器从「实时视频 → AI 识别」模型目录里选的模型包 id
     pub scene: Option<String>,
-    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
+    /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub engine: String,
     /// 动作 `labels`：勾选的识别类别（Agent 的 label `name`）
     pub labels: Vec<String>,
@@ -410,7 +411,8 @@ pub fn is_arrival_stage(stage: &str) -> bool {
     )
 }
 
-/// 推理引擎归一化：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）。
+/// 推理引擎归一化：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/
+/// `hybrid`（本地先筛 + 低置信度才发云端确认）。
 /// 路线动作写得宽一点（`ai` / `云端` / 中文）也认；未知值一律回落 `local`。
 pub(crate) fn normalize_engine(action: &Value) -> String {
     let raw = action
@@ -420,6 +422,23 @@ pub(crate) fn normalize_engine(action: &Value) -> String {
         .unwrap_or_default()
         .trim()
         .to_lowercase();
+    // 混合引擎先判：中文别名「本地+云端确认」里也含「云端」。
+    if matches!(
+        raw.as_str(),
+        "hybrid"
+            | "mixed"
+            | "auto"
+            | "local_first"
+            | "local+cloud"
+            | "local_cloud"
+            | "local-cloud"
+            | "hybrid_confirm"
+    ) || raw.contains("混合")
+        || raw.contains("本地优先")
+        || (raw.contains("本地") && raw.contains("云端"))
+    {
+        return "hybrid".to_string();
+    }
     match raw.as_str() {
         "cloud" | "ai" | "vlm" | "llm" | "dashscope" | "qwen" => "cloud".to_string(),
         _ if raw.contains("云端") || raw.contains("大模型") => "cloud".to_string(),
@@ -437,7 +456,7 @@ pub struct AiModel {
     pub action_index: i64,
     /// 板端模型名（= 场景 id），`/api/detect/start|config` 的 `models[*].task`
     pub task: String,
-    /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）
+    /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
     pub engine: String,
     /// 这个模型勾选的类别（空 = 该模型全部类别）
     pub labels: Vec<String>,
@@ -464,7 +483,8 @@ pub struct AiStart {
     /// 窗口挂在航点还是航段（决定要不要等本体停稳：航段不需要）
     pub scope: AiScope,
     pub task: String,
-    /// 推理引擎（主视图）：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    /// 推理引擎（主视图）：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
+    /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub engine: String,
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,

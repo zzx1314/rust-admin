@@ -65,6 +65,8 @@ export interface BackpackCloudInfo {
   engine: string;
   model: string;
   label: string;
+  /** 混合引擎阈值：本地最高置信度 >= 它就不再请求云端 */
+  hybrid_high_conf?: number;
   available: boolean;
   error: string;
 }
@@ -123,7 +125,7 @@ export interface BackpackDetectStatus {
   allowed_cams: string[];
   default_cam: string;
   preview_stream: string;
-  /** 当前推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型） */
+  /** 当前推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认） */
   engine?: string;
   cloud?: BackpackCloudInfo | null;
   osd?: BackpackOsd;
@@ -216,8 +218,8 @@ export interface BackpackStartBody {
   conf: number;
   cams: string[];
   fps: number;
-  /** 可选：`local`（默认）/ `cloud`（云端视觉大模型推理验证） */
-  engine?: "local" | "cloud";
+  /** 可选：`local`（默认）/ `cloud`（云端视觉大模型推理验证）/ `hybrid`（本地先筛 + 云端确认） */
+  engine?: "local" | "cloud" | "hybrid";
 }
 
 /* ------------------------- 直连模式（正式环境） ------------------------- */

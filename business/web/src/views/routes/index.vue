@@ -256,8 +256,8 @@ const actionForm = reactive({
   retry: 1,
   /** AI 识别：从「实时视频」同一份模型目录里选的模型包 / 类别 / 置信度 */
   scene: "",
-  /** AI 识别：推理引擎（local = 板端 RKNN；cloud = 云端视觉大模型推理验证） */
-  aiEngine: "local" as "local" | "cloud",
+  /** AI 识别：推理引擎（local = 板端 RKNN；cloud = 云端视觉大模型；hybrid = 本地先筛 + 云端确认） */
+  aiEngine: "local" as "local" | "cloud" | "hybrid",
   labels: [] as string[],
   aiConf: 0.35,
   /**
@@ -2381,7 +2381,12 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       threshold: existing.threshold ?? "—",
       retry: existing.retry ?? 1,
       scene: existing.scene ?? "",
-      aiEngine: existing.aiEngine === "cloud" ? "cloud" : "local",
+      aiEngine:
+        existing.aiEngine === "cloud"
+          ? "cloud"
+          : existing.aiEngine === "hybrid"
+            ? "hybrid"
+            : "local",
       labels: [...(existing.labels ?? [])],
       aiConf: parseConfidence(existing.threshold),
       checkType:
@@ -2500,7 +2505,12 @@ function composeAiParam() {
     .labelsOf(actionForm.scene)
     .filter(label => actionForm.labels.includes(label.name))
     .map(label => label.zh);
-  const engineLabel = actionForm.aiEngine === "cloud" ? " · 云端大模型" : "";
+  const engineLabel =
+    actionForm.aiEngine === "cloud"
+      ? " · 云端大模型"
+      : actionForm.aiEngine === "hybrid"
+        ? " · 本地优先+云端确认"
+        : "";
   return `${task.name}${engineLabel} · ${picked.length ? picked.join(" / ") : "全部类别"}`;
 }
 
@@ -2668,8 +2678,8 @@ function saveAction() {
         }
       : {}),
     ...(ai && actionForm.scene ? { scene: actionForm.scene } : {}),
-    // 推理引擎：默认 local 不写字段（历史数据行为不变）；选云端才存 `aiEngine: "cloud"`
-    ...(ai && actionForm.aiEngine === "cloud" ? { aiEngine: "cloud" } : {}),
+    // 推理引擎：默认 local 不写字段（历史数据行为不变）；云端 / 混合才存 `aiEngine`
+    ...(ai && actionForm.aiEngine !== "local" ? { aiEngine: actionForm.aiEngine } : {}),
     ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
     // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
     ...(ai ? { checkType: actionForm.checkType } : {}),

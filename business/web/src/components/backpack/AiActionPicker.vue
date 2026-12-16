@@ -18,7 +18,7 @@ import AppIcon from "@/components/AppIcon.vue";
 const scene = defineModel<string>("scene", { required: true });
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
-/** 推理引擎：`local` = 板端 RKNN 模型；`cloud` = 云端视觉大模型（推理验证） */
+/** 推理引擎：`local` = 板端 RKNN 模型；`cloud` = 云端视觉大模型；`hybrid` = 本地先筛 + 云端确认 */
 const engine = defineModel<string>("engine", { required: true });
 
 const props = defineProps<{
@@ -151,6 +151,7 @@ function clampConf(value: number) {
           <option value="cloud">
             云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
           </option>
+          <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
         <p v-if="engine === 'cloud'" class="ai-action-note" :class="{ bad: !!cloud && !cloud.available }">
           <AppIcon name="warn" :size="13" />
@@ -160,6 +161,17 @@ function clampConf(value: number) {
           <template v-else>
             使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；
             适合验证 / 对比本地模型效果，失败不会影响本地模型与巡检）
+          </template>
+        </p>
+        <p v-else-if="engine === 'hybrid'" class="ai-action-note" :class="{ bad: !!cloud && !cloud.available }">
+          <AppIcon name="warn" :size="13" />
+          <template v-if="cloud && !cloud.available">
+            云端不可用（{{ cloud.error || "板端未配置 DASHSCOPE_API_KEY" }}）：会退回只用本地模型结果
+          </template>
+          <template v-else>
+            先用本地 RKNN 识别：没检出、或置信度 ≥
+            {{ (cloud?.hybrid_high_conf ?? 0.75).toFixed(2) }} 时不请求云端；
+            命中但置信度低时才发云端确认（省流量、降误报）
           </template>
         </p>
       </div>

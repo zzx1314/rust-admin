@@ -770,6 +770,14 @@ fn ai_engine_reaches_points_and_start_models() {
     }));
     assert_eq!(points[0].engine, "cloud");
 
+    let hybrid_points = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{"type": "AI 识别", "scene": "fire", "aiEngine": "hybrid"}]
+        }]
+    }));
+    assert_eq!(hybrid_points[0].engine, "hybrid");
+
     let legacy = parse_ai_points(&json!({
         "points": [{
             "name": "P1",

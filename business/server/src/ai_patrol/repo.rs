@@ -45,7 +45,8 @@ pub(crate) struct AiAction {
     pub(crate) leg_min_box_ratio: f64,
     /// 航段同类别两次告警最小间隔秒数（`aiLegAlertInterval`）
     pub(crate) leg_alert_interval_secs: u64,
-    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
+    /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub(crate) ai_engine: String,
 }
 

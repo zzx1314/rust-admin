@@ -184,12 +184,31 @@ pub(crate) fn parse_leg_alert_interval(value: Option<&Value>) -> u64 {
 }
 
 /// AI 识别的推理引擎归一化：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型，
-/// 阿里云 DashScope 推理验证）。中文 / 别名宽松识别，未知值一律回落到 `local`。
+/// 阿里云 DashScope 推理验证）/ `hybrid`（本地先筛，低置信度才发云端确认）。
+/// 中文 / 别名宽松识别，未知值一律回落到 `local`。
 pub(crate) fn normalize_engine(value: Option<&str>) -> String {
     let text = value
         .map(str::trim)
         .unwrap_or_default()
         .to_ascii_lowercase();
+    // 混合引擎（本地先筛 + 低置信度才云端确认）必须**先于**云端判断：
+    // 中文别名「本地+云端确认」里也含「云端」。
+    if matches!(
+        text.as_str(),
+        "hybrid"
+            | "mixed"
+            | "auto"
+            | "local_first"
+            | "local+cloud"
+            | "local_cloud"
+            | "local-cloud"
+            | "hybrid_confirm"
+    ) || text.contains("混合")
+        || text.contains("本地优先")
+        || (text.contains("本地") && text.contains("云端"))
+    {
+        return "hybrid".to_string();
+    }
     match text.as_str() {
         "cloud" | "ai" | "vlm" | "llm" | "dashscope" | "qwen" => "cloud".to_string(),
         _ if text.contains("云端") || text.contains("大模型") => "cloud".to_string(),

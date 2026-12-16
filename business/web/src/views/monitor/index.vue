@@ -59,7 +59,7 @@ const activeDevice = ref(localStorage.getItem(DEVICE_STORE) || "");
 const overlay = ref<"browser" | "osd">("browser");
 const form = reactive({
   task: "",
-  engine: "local" as "local" | "cloud",
+  engine: "local" as "local" | "cloud" | "hybrid",
   labels: [] as string[],
   conf: 0.35,
   fps: 6
@@ -297,7 +297,12 @@ function applyFormFrom(status0: BackpackStatus) {
   const running = status0.detect.status;
   const taskId = running?.task || form.task || list.find(item => item.ok)?.task || list[0]?.task || "";
   form.task = taskId;
-  form.engine = running?.engine === "cloud" ? "cloud" : "local";
+  form.engine =
+    running?.engine === "cloud"
+      ? "cloud"
+      : running?.engine === "hybrid"
+        ? "hybrid"
+        : "local";
   form.conf = running?.conf ?? list.find(item => item.task === taskId)?.conf ?? 0.35;
   form.fps = running?.fps ?? 6;
   const labels = running?.labels;

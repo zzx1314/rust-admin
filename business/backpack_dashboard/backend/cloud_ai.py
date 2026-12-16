@@ -59,6 +59,7 @@ def public_info():
         "engine": "cloud",
         "model": str(getattr(config, "DASHSCOPE_MODEL", "qwen3.8-omni-flash")),
         "label": "云端视觉大模型（阿里云通义千问）",
+        "hybrid_high_conf": float(getattr(config, "DASHSCOPE_HYBRID_HIGH_CONF", 0.75)),
         "available": has_key,
         "error": "" if has_key else (
             "板端未配置 DASHSCOPE_API_KEY（环境变量或 backend/dashscope_api_key 文件）；"

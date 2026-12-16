@@ -6,6 +6,7 @@
 | --- | --- | --- |
 | 本地 RKNN 模型 | `local`（默认，历史数据不写字段） | 板端 NPU `--serve` 推理进程，行为完全不变 |
 | 云端视觉大模型 | `cloud` | 复用同一个 `scene` 的类别目录，把抓帧发到阿里云 DashScope OpenAI 兼容接口，返回 boxes 后走**同一套** `detect` / `plan_hit` / 数量核对 / 证据图 / 媒体归档 |
+| 本地优先 + 云端确认 | `hybrid` | 先用本地 RKNN 跑：**没检出**或**最高置信度 ≥ `DASHSCOPE_HYBRID_HIGH_CONF`** 不请求云端；命中但置信度低才把这一帧发云端确认，以云端结果为准（云端失败退回本地结果） |
 
 用途：现场想验证本地模型（或某个场景的类别定义）时，给同一个航点 / 实时视频面板切到
 「云端视觉大模型」，在相同停留时长、相同类别、相同阈值下跑一遍，结论进入相同的任务
@@ -22,6 +23,7 @@
 | `DASHSCOPE_TIMEOUT_SECS` | `20` | 单次请求超时（秒） |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
 | `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token |
+| `DASHSCOPE_HYBRID_HIGH_CONF` | `0.75` | 混合引擎（`hybrid`）高置信度阈值：本地通过 `conf` 过滤后的最高分 ≥ 它就不请求云端；低于它才发云端确认 |
 
 板端部署方式（任选其一，别把 key 提交到 git）：
 
@@ -63,12 +65,28 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 - 云端槽没有本地推理进程；`engine=cloud` 时不需要板端 `yolov8_detector` 可执行文件（但仍需要
   ffmpeg 抽帧）；故障不影响其他动作的本地模型。
 
+## 混合引擎（`hybrid`）
+
+路线动作 / 实时视频面板的「推理引擎」新增「本地优先 + 云端确认（混合）」：
+
+- 板端一个 `hybrid` 槽同时有**本地 RKNN 进程**和**云端 worker 线程**（`detect.py::_attach_cloud`），
+  同一帧先过本地；
+- 本地结果按该动作的类别 / `conf` 过滤后：
+  - **没有通过过滤的框** → 直接按「没检出」处理，**不发云端请求**；
+  - **有框且最高置信度 ≥ `DASHSCOPE_HYBRID_HIGH_CONF`** → 直接采用本地结果，**不发云端请求**；
+  - **有框但最高置信度 < 阈值** → 把这一帧交给云端 worker 确认（每路只保留最新帧、受
+    `DASHSCOPE_MIN_INTERVAL_SECS` 限流）；确认结果到了以后以云端 boxes 为准上报，
+    等待期间不上报本地低分框（避免低置信度误报）；
+- 云端请求失败（未配 key / 断网 / 超时）时**退回本地结果**，不会把检出吞掉，也不影响巡检；
+- 云端确认结果同样走 `_emit` / `plan_hit` / 数量核对 / 证据图 / 媒体归档，下游无需改动；
+- 状态接口 `models[*].engine = "hybrid"`，`models[*].cloud` 仍带云端调用统计 / 最后一次错误。
+
 ## 代码地图
 
 | 文件 | 作用 |
 | --- | --- |
 | `business/backpack_dashboard/backend/cloud_ai.py` | key 读取 / 提示词 / DashScope 请求 / JSON 与坐标解析 / `public_info()`（不含 key） |
-| `business/backpack_dashboard/backend/detect.py` | `scan_tasks.cloud`、`_norm_engine`、`_norm_models(... engine=)`、云端槽 `_spawn_cloud` / `_cloud_worker_loop`、`_detect_all` 混合本地 + 云端、`status.engine/cloud` |
+| `business/backpack_dashboard/backend/detect.py` | `scan_tasks.cloud`、`_norm_engine`、`_norm_models(... engine=)`、云端槽 `_spawn_cloud` / `_attach_cloud` / `_cloud_worker_loop`、`_detect_all` 混合本地 + 云端 + `hybrid` 本地先筛/低置信度云端确认、`status.engine/cloud` |
 | `business/backpack_dashboard/backend/agent.py` | `/api/detect/start|config` 透传 `engine` |
 | `business/web/src/components/backpack/AiActionPicker.vue` / `AiPanel.vue` | 路线动作 / 实时视频的「推理引擎」选择器 + `DASHSCOPE_API_KEY` 未配置提示 |
 | `business/server/src/ai_patrol/` | 路线动作 `aiEngine` → `ai_start.models[*].engine`（直连模式顶层 `engine`） |

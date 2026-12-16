@@ -16,7 +16,7 @@ import AppIcon from "@/components/AppIcon.vue";
 const enabled = defineModel<boolean>("enabled", { required: true });
 const overlay = defineModel<"browser" | "osd">("overlay", { required: true });
 const task = defineModel<string>("task", { required: true });
-/** 推理引擎：local = 板端 RKNN；cloud = 云端视觉大模型 */
+/** 推理引擎：local = 板端 RKNN；cloud = 云端视觉大模型；hybrid = 本地先筛 + 云端确认 */
 const engine = defineModel<string>("engine", { required: true });
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
@@ -166,9 +166,19 @@ function applyIfRunning() {
           <option value="cloud">
             云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
           </option>
+          <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
         <p v-if="engine === 'cloud'" class="ai-desc" :class="{ warn: !!cloudBlocked }">
           {{ cloudBlocked || "使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；适合验证 / 对比）" }}
+        </p>
+        <p v-else-if="engine === 'hybrid'" class="ai-desc" :class="{ warn: !!cloud && !cloud.available }">
+          <template v-if="cloud && !cloud.available">
+            云端不可用（{{ cloud.error || "板端未配置 DASHSCOPE_API_KEY" }}）：会退回只用本地模型结果
+          </template>
+          <template v-else>
+            先用本地 RKNN 识别：没检出或置信度 ≥
+            {{ (cloud?.hybrid_high_conf ?? 0.75).toFixed(2) }} 不请求云端，命中但置信度低才发云端确认
+          </template>
         </p>
       </div>
 

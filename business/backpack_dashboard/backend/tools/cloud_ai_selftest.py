@@ -320,11 +320,15 @@ def main():
         r = m2.start(models=[
             {"task": "trash-a", "conf": 0.3, "engine": "local"},
             {"task": "trash-b", "conf": 0.3, "engine": "cloud"},
+            {"task": "trash-c", "conf": 0.3, "engine": "hybrid"},
         ], cams=["cam0"], fps=10)
         check("混合引擎 start 成功", r.get("ok") is True, str(r))
-        engines = {x["task"]: x["engine"] for x in m2.status()["models"]}
-        check("本地只起本地模型，云端槽不 spawn 本地进程",
-              calls == ["trash-a"] and engines == {"trash-a": "local", "trash-b": "cloud"},
+        status_models = {x["task"]: x for x in m2.status()["models"]}
+        engines = {k: x["engine"] for k, x in status_models.items()}
+        check("本地只起本地模型，云端槽不 spawn 本地进程，hybrid 同时挂云端 worker",
+              calls == ["trash-a", "trash-c"]
+              and engines == {"trash-a": "local", "trash-b": "cloud", "trash-c": "hybrid"}
+              and status_models["trash-c"].get("cloud") is not None,
               "%s / %s" % (calls, engines))
         m2.stop()
     finally:
@@ -373,6 +377,128 @@ def main():
     finally:
         detect.MODELS_DIR = old_models_dir
         detect._CACHE.update(old_cache)
+
+    print("== 7. 混合引擎 hybrid：本地先筛，没检出 / 高置信度不请求云端，低置信度才确认 ==")
+    check("hybrid 引擎归一化",
+          detect._norm_engine("hybrid") == "hybrid"
+          and detect._norm_engine("本地+云端确认") == "hybrid"
+          and detect._norm_engine("混合引擎") == "hybrid"
+          and detect._norm_engine("cloud") == "cloud",
+          "%s / %s" % (detect._norm_engine("本地+云端确认"), detect._norm_engine("cloud")))
+    old_cloud_detect2 = cloud_ai.detect
+    old_min_interval = config.DASHSCOPE_MIN_INTERVAL_SECS
+    old_high_conf = config.DASHSCOPE_HYBRID_HIGH_CONF
+    config.DASHSCOPE_MIN_INTERVAL_SECS = 0.0
+    config.DASHSCOPE_HYBRID_HIGH_CONF = 0.75
+    cloud_calls = []
+
+    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None):
+        cloud_calls.append(task)
+        return {"ok": True, "task": task, "cloud": True,
+                "boxes": [{"label": "trash_bin", "score": 0.93,
+                           "x1": 10, "y1": 10, "x2": 200, "y2": 200}],
+                "frame": {"w": 1000, "h": 500}, "infer_ms": 15}
+
+    cloud_ai.detect = fake_cloud_detect2
+
+    def make_hybrid(local_boxes):
+        mh = detect.DetectManager()
+        slot = {
+            "task": "trash", "engine": "hybrid", "proc": None, "q": None,
+            "model": {}, "warnings": [], "info": fake_info,
+            "labels": ["trash_bin"], "conf": 0.3, "cams": [], "cloud": None,
+        }
+        mh._attach_cloud(slot)
+        mh._procs = [slot]
+        mh._request_on = lambda slot, line, timeout=15: {
+            "ok": True, "task": "trash", "boxes": local_boxes,
+            "frame": {"w": 1000, "h": 500}, "infer_ms": 5,
+        }
+        return mh, slot
+
+    def stop_hybrid(slot):
+        cloud = slot.get("cloud") or {}
+        (cloud.get("stop") or threading.Event()).set()
+        (cloud.get("wake") or threading.Event()).set()
+        thread = cloud.get("thread")
+        if thread is not None:
+            thread.join(timeout=2)
+
+    jpg = _jpeg_header(1000, 500)
+    try:
+        # 1) 本地没检出 → 不请求云端
+        cloud_calls.clear()
+        mh, slot = make_hybrid([])
+        out = mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        time.sleep(0.15)
+        check("本地无检出：不请求云端、直接返回本地空结果",
+              len(out) == 1 and out[0][1].get("boxes") == [] and len(cloud_calls) == 0,
+              "out=%s calls=%s" % (len(out), cloud_calls))
+        stop_hybrid(slot)
+
+        # 2) 本地高置信度 → 不请求云端
+        cloud_calls.clear()
+        mh, slot = make_hybrid([{"label": "trash_bin", "score": 0.92,
+                                 "x1": 1, "y1": 1, "x2": 50, "y2": 50}])
+        out = mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        time.sleep(0.15)
+        check("本地高置信度：不请求云端、直接用本地结果",
+              len(out) == 1
+              and out[0][1]["boxes"][0]["score"] == 0.92
+              and len(cloud_calls) == 0,
+              "out=%s calls=%s" % (len(out), cloud_calls))
+        stop_hybrid(slot)
+
+        # 3) 本地低置信度 → 发云端确认，下一帧用云端结果
+        cloud_calls.clear()
+        mh, slot = make_hybrid([{"label": "trash_bin", "score": 0.45,
+                                 "x1": 1, "y1": 1, "x2": 50, "y2": 50}])
+        out = mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        check("本地低置信度：本帧不上报，先发云端确认",
+              len(out) == 0, "out=%s" % (len(out),))
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with slot["cloud"]["lock"]:
+                if slot["cloud"]["result_ready"]:
+                    break
+            time.sleep(0.02)
+        out = mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        check("低置信度命中：云端确认后返回云端结果（只请求 1 次）",
+              len(out) == 1
+              and out[0][1]["boxes"][0]["score"] == 0.93
+              and len(cloud_calls) == 1,
+              "out=%s calls=%s" % (out, cloud_calls))
+        stop_hybrid(slot)
+
+        # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
+        cloud_calls.clear()
+        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None):
+            cloud_calls.append(task)
+            return {"ok": True, "task": task, "cloud": True, "boxes": [],
+                    "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
+                    "cloud_error": "云端推理失败: offline"}
+
+        cloud_ai.detect = fail_cloud_detect
+        mh, slot = make_hybrid([{"label": "trash_bin", "score": 0.45,
+                                 "x1": 1, "y1": 1, "x2": 50, "y2": 50}])
+        mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with slot["cloud"]["lock"]:
+                if slot["cloud"]["result_ready"]:
+                    break
+            time.sleep(0.02)
+        out = mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        check("云端失败：退回本地低置信度结果（不吞检出）",
+              len(out) == 1
+              and out[0][1]["boxes"][0]["score"] == 0.45
+              and len(cloud_calls) == 1,
+              "out=%s calls=%s" % (out, cloud_calls))
+        stop_hybrid(slot)
+    finally:
+        cloud_ai.detect = old_cloud_detect2
+        config.DASHSCOPE_MIN_INTERVAL_SECS = old_min_interval
+        config.DASHSCOPE_HYBRID_HIGH_CONF = old_high_conf
 
     print()
     if failures:
