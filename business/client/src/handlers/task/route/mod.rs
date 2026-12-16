@@ -16,6 +16,7 @@ use crate::task::dispatch::parse_flight_plan;
 use crate::task::report::report_abnormal;
 use crate::task::report::report_progress;
 use crate::task::state::clear_active_task;
+use crate::task::state::clear_active_task_if;
 use crate::zhpro::client::ZhProClient;
 use crate::zhpro::route::FlightPlan;
 use crate::zhpro::route::RouteRunner;
@@ -80,6 +81,11 @@ pub(super) async fn run(
     // 前置校验：业务 `mapId` 不是本体目录名，必须用 4013 列表解析出真实目录。
     // 对不上就不发 5000——否则本体只会回 13898 missing map.yaml。
     if let Err(note) = body_map::prepare(deps, client, &mut plan, meta).await {
+        // 已经点了取消 / 又有更新的下发：别报这条「地图…」的异常（同样的理由见
+        // [`cancelled`]：旧那一次的收尾不能盖掉新一次）
+        if cancelled(deps, meta).await {
+            return;
+        }
         report_progress(deps.out_tx, code, "异常", 0, Some(note), None, None, None).await;
         clear_active_task(deps.active, deps.state).await;
         deps.state.lock().await.finish_dispatch(code);
@@ -176,6 +182,11 @@ pub(super) async fn run(
     }
 
     let (runner, total_points) = prepare_runner(deps, client, plan, locate_timeout, meta).await;
+    // `prepare_runner` 里还会等电量（最多 5s）：这期间平台可能已经点了取消 / 又下发
+    // 了一条。再核一次，别让「取消早就在路上」的那一条仍然把 5000 发出去。
+    if cancelled(deps, meta).await {
+        return;
+    }
     *deps.local_runner.lock().await = Some(runner.clone());
     // runner 已在槽位里：之后平台点取消会直接落到它身上（`Control::Cancel`）
     deps.state.lock().await.finish_dispatch(code);
@@ -184,8 +195,27 @@ pub(super) async fn run(
     finish::spawn(deps, runner, code.to_string(), total_points);
 }
 
-/// 下发途中收到取消 → 按「任务已取消」收口，返回 `true` 表示调用方必须直接 return
+/// 下发途中该收口了吗（收到取消，或这次下发已被更新的下发顶替），返回 `true` 表示
+/// 调用方必须直接 return。
+///
+/// 被顶替时**什么都不报**：同一条任务的旧那次下发（比如 15:59:06 的定位失效自动重试）
+/// 在 `ensure_localized` 里等 10~60s 才醒来，那期间用户可能已经取消并重新下发了一次
+/// （15:59:44）。旧那一次如果照旧上报「任务已取消（下发途中收到，尚未下发给本体）」，
+/// 平台按同一个 `taskCode` 记下来就把新一次已经跑起来的进度全盖成异常 ——
+/// 2026-12-16 `TK-1215-38`：16:00:24 报「已取消」，16:01 新的已经到 P1 并检出告警。
 async fn cancelled(deps: &Deps<'_>, meta: &TaskMeta<'_>) -> bool {
+    if super::superseded(deps.state, meta).await {
+        info!(
+            "任务 {}：这次下发（#{}）已被同一条任务更新的下发顶替，不再下发 5000、也不再上报",
+            meta.code, meta.dispatch_gen
+        );
+        // 取消标记属于这一次下发，一并清掉（新的那一次 `begin_dispatch` 也会清，
+        // 但新的如果被门禁拦下就不会走到那里）
+        let _ = deps.state.lock().await.take_dispatch_cancel(meta.code);
+        clear_active_task_if(deps.active, deps.state, meta.code).await;
+        deps.state.lock().await.finish_dispatch(meta.code);
+        return true;
+    }
     if !deps.state.lock().await.take_dispatch_cancel(meta.code) {
         return false;
     }

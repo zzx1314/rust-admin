@@ -71,6 +71,10 @@ pub(super) struct TaskMeta<'a> {
     pub(super) mode: TaskMode,
     /// 现场「点了开始执行、好久才动」的耗时统计起点：每个阶段都拿它算一笔
     pub(super) started: Instant,
+    /// 这次下发的编号（`RobotState::next_dispatch_generation`）：
+    /// 同一条任务有更新的 `task_dispatch` 到达后，这次下发就「被顶替」了 ——
+    /// 不报任何状态、也不发 5000（否则旧那一次的迟到收尾会把新一次盖成异常）
+    pub(super) dispatch_gen: u64,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -89,6 +93,7 @@ pub(crate) async fn dispatch(
     speaker: &Arc<Speaker>,
     photographer: &Arc<Photographer>,
     thermal: &Arc<Thermal>,
+    dispatch_gen: u64,
 ) {
     let task_code = msg.payload["taskCode"].as_str().unwrap_or("").to_string();
     let task_name = msg.payload["taskName"]
@@ -101,6 +106,7 @@ pub(crate) async fn dispatch(
         name: &task_name,
         mode: TaskMode::parse(task_type),
         started: Instant::now(),
+        dispatch_gen,
     };
     let payload: &Value = &msg.payload;
     info!(
@@ -112,6 +118,16 @@ pub(crate) async fn dispatch(
     // → 客户端这行 → 客户端的 `5000` 完整帧 → 本体的 `5001` / `5009`。
     // （模拟模式下同样会打，用来核对 map / routeData 是否与平台一致）
     info!("task_dispatch 载荷: {payload}");
+
+    // 同一条任务在排队期间又收到了一次更新的下发：这一条已经落后，直接放过，
+    // 一个状态、一个动作都不动（新那一次会拿到 `dispatch_gate` 接着跑）。
+    if superseded(state, &meta).await {
+        info!(
+            "任务 {}：这次下发（#{}）已被同一条任务更新的下发顶替，忽略",
+            meta.code, meta.dispatch_gen
+        );
+        return;
+    }
 
     // ① 先把动作表解析出来（纯解析，不改状态）
     let plans::TaskPlans {
@@ -161,6 +177,13 @@ pub(crate) async fn dispatch(
 
     // ② 门禁：本体状态可信 / 重复下发 / 本体还在忙 / 抢权与急停
     gates::wait_body_status(state).await;
+    if superseded(state, &meta).await {
+        info!(
+            "任务 {}：这次下发（#{}）在等待本体状态期间被更新的下发顶替，忽略",
+            meta.code, meta.dispatch_gen
+        );
+        return;
+    }
 
     let running = gates::Running::observe(local_runner, active).await;
     // 同一条任务已经在跑：平台重复下发 → 忽略（不换上下文、不报异常）。
@@ -181,10 +204,24 @@ pub(crate) async fn dispatch(
         .busy_detail(&client, state, local_mapping, meta.code)
         .await
     {
+        if superseded(state, &meta).await {
+            info!(
+                "任务 {}：这次下发（#{}）在门禁检查期间被更新的下发顶替，忽略",
+                meta.code, meta.dispatch_gen
+            );
+            return;
+        }
         refuse_busy(&deps, &meta, &detail).await;
         return;
     }
     if let Some(reason) = gates::wait_only_ctrl_preempt(state).await {
+        if superseded(state, &meta).await {
+            info!(
+                "任务 {}：这次下发（#{}）在等待控制权回落期间被更新的下发顶替，忽略",
+                meta.code, meta.dispatch_gen
+            );
+            return;
+        }
         let note = gates::refusal_note(&reason);
         warn!("任务 {} 拒绝下发: {note}", meta.code);
         report_progress(out_tx, meta.code, "异常", 0, Some(note), None, None, None).await;
@@ -238,6 +275,14 @@ pub(crate) async fn dispatch(
         TaskMode::Recharge | TaskMode::Undock => body_task::run(&deps, &client, &meta).await,
         TaskMode::Route => route::run(&deps, &client, payload, &meta).await,
     }
+}
+
+/// 这次下发是不是已经被同一条任务更新的 `task_dispatch` 顶替了
+pub(super) async fn superseded(state: &Shared<RobotState>, meta: &TaskMeta<'_>) -> bool {
+    state
+        .lock()
+        .await
+        .dispatch_is_superseded(meta.code, meta.dispatch_gen)
 }
 
 /// ③ 本体还在忙：按 [`BUSY_MARKER`] 的文案拒单。

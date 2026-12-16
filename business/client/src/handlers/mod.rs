@@ -269,6 +269,12 @@ pub(crate) async fn handle_server_message(
         "task_dispatch" => {
             // 抛到后台：主读循环要能继续处理心跳 / 摇杆 / 平台的取消暂停，
             // 不能陪着重定位干等（见 [`dispatch_gate`]）
+            //
+            // 下发编号在**消息到达时**就领：后到的同一条任务下发要能立刻把还在
+            // 慢段里的旧下发标成「已被顶替」，否则旧那一次的迟到收尾会盖掉新一次
+            // （2026-12-16 `TK-1215-38`）。
+            let task_code = msg.payload["taskCode"].as_str().unwrap_or("").to_string();
+            let dispatch_gen = state.lock().await.next_dispatch_generation(&task_code);
             let config = config.clone();
             let out_tx = out_tx.clone();
             let state = state.clone();
@@ -299,6 +305,7 @@ pub(crate) async fn handle_server_message(
                     &speaker,
                     &photographer,
                     &thermal,
+                    dispatch_gen,
                 )
                 .await
             });

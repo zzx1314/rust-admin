@@ -9,6 +9,7 @@ use crate::task::body_map_state::ActiveMapRecord;
 use crate::zhpro::protocol::{Pose, Quaternion};
 use rand::Rng;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
@@ -215,6 +216,16 @@ pub(crate) struct RobotState {
     /// 甚至还没有，取消会丢（狗照样把这一轮跑起来）。这里记一笔，下发流程在
     /// 「建 runner / 发 5000」之前自己收口。
     pub(crate) cancel_while_dispatching: Option<String>,
+    /// 下发编号（只增不减）：每收到一条 `task_dispatch` 领一个
+    ///
+    /// 同一条任务会被反复下发（定位失效自动重试 + 人工「开始执行」）：旧那一次还在
+    /// 慢段里（`ensure_localized` 10~60s），新一次已经排进 `dispatch_gate` 队列。
+    /// 旧那一次醒来后不能再上报（它的「任务已取消（下发途中收到…）」会把新一次已经
+    /// 跑起来的进度盖成异常 —— 2026-12-16 `TK-1215-38` 16:00:24 报「已取消」、16:01
+    /// 新一次已经到 P1 并检出），所以要能认出「我已被更新的下发顶替」。
+    pub(crate) dispatch_seq: u64,
+    /// 每条任务最近一条 `task_dispatch` 的编号（判定「这次下发是否已被顶替」）
+    pub(crate) latest_dispatch: HashMap<String, u64>,
     /// 本体上现有的地图目录名（4013 列表，见 [`crate::maps::refresh_body_maps`]）
     ///
     /// 随心跳 `maps` 上报，平台派单前据此判断「计划要用的地图在不在狗体上」。
@@ -348,6 +359,8 @@ impl RobotState {
             dispatching_task: None,
             dispatching_since: None,
             cancel_while_dispatching: None,
+            dispatch_seq: 0,
+            latest_dispatch: HashMap::new(),
             body_maps: None,
             body_status_at: None,
             body_status_since: None,
@@ -375,6 +388,35 @@ impl RobotState {
         self.status_at
             .map(|at| at.elapsed() < STATUS_FRESH)
             .unwrap_or(false)
+    }
+
+    /// 收到一条 `task_dispatch`：领一个新编号并记成这条任务的最新一次下发。
+    ///
+    /// 在消息到达时就领（不是真正开始下发时才领）：同一条任务后到的下发要能立刻
+    /// 把还在慢段里的旧下发标成「被顶替」，否则旧那一次的迟到收尾会盖掉新一次。
+    pub(crate) fn next_dispatch_generation(&mut self, task_code: &str) -> u64 {
+        self.dispatch_seq += 1;
+        let generation = self.dispatch_seq;
+        // 只留最近的几十条，避免长期运行后地图无限长（每条任务只关心最近一次编号）
+        if self.latest_dispatch.len() >= 64
+            && let Some(oldest) = self
+                .latest_dispatch
+                .iter()
+                .min_by_key(|(_, seq)| **seq)
+                .map(|(code, _)| code.clone())
+        {
+            self.latest_dispatch.remove(&oldest);
+        }
+        self.latest_dispatch
+            .insert(task_code.to_string(), generation);
+        generation
+    }
+
+    /// 这次下发是不是已经被同一条任务更新的 `task_dispatch` 顶替了
+    pub(crate) fn dispatch_is_superseded(&self, task_code: &str, generation: u64) -> bool {
+        self.latest_dispatch
+            .get(task_code)
+            .is_some_and(|latest| *latest > generation)
     }
 
     /// 后台下发开始：记下这条任务正在下发（新一轮清掉上一轮遗留的取消标记）
@@ -2569,6 +2611,26 @@ mod dispatch_cancel_tests {
         state.finish_dispatch("TK-1");
         // runner 已经在槽位里了：`Control::Cancel` 直接落到它身上，这里不该再记
         assert!(!state.cancel_during_dispatch("TK-1"));
+    }
+
+    /// 同一条任务后到的 `task_dispatch` 会把还在慢段里的旧下发标成「已被顶替」
+    /// （2026-12-16 `TK-1215-38`：旧的 16:00:24 才报「下发途中收到取消」，新的 16:01 已经在 P1）。
+    /// 别的任务的编号不影响它。
+    #[test]
+    fn a_newer_dispatch_of_the_same_task_supersedes_the_older_one() {
+        let mut state = robot();
+        let first = state.next_dispatch_generation("TK-1");
+        assert!(!state.dispatch_is_superseded("TK-1", first));
+
+        // 别的任务：不能把 TK-1 这次下发顶掉
+        let other = state.next_dispatch_generation("TK-2");
+        assert!(!state.dispatch_is_superseded("TK-1", first));
+        assert!(!state.dispatch_is_superseded("TK-2", other));
+
+        // 同一条任务的下一次下发：旧那一次变成「已被顶替」
+        let second = state.next_dispatch_generation("TK-1");
+        assert!(state.dispatch_is_superseded("TK-1", first));
+        assert!(!state.dispatch_is_superseded("TK-1", second));
     }
 
     #[test]

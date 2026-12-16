@@ -443,7 +443,7 @@ impl AiPatrol {
         // 只有图上真有它的类别才能拿整帧图当证据，见 [`evidence_for_label`]。
         let mut frame_labels: Option<HashSet<String>> = None;
         // 按类别存的命中帧（`evidence_by_label`）：不同类别各用自己的图。
-        // 整帧图只有一张，图上往往只有其中一类的框（见 [`event_label_evidence`]）。
+        // 整帧图只有一张，图上往往只有其中一类的框（见 [`event_label_paths`]）。
         let mut label_evidence: HashMap<String, (String, String)> = HashMap::new();
         // 挂起检出的兜底上报时刻：一直等不到证据图也要把告警发出去
         let mut pending_deadline: Option<Instant> = None;
@@ -566,20 +566,25 @@ impl AiPatrol {
                                 // 这一类的检出（含已挂起的）都用它自己的图。
                                 // 每帧 `detect` 事件也可能带（航段窗口里第二类命中是在窗口
                                 // 中间才落盘的），别只看 `plan_hit`。
+                                // 路径没变就不读盘（这个字段每帧 `detect` 都带，≈3 帧/秒）。
                                 let mut fresh: Vec<String> = Vec::new();
-                                for (label, found) in event_label_evidence(&event).await {
+                                for (label, path) in event_label_paths(&event) {
                                     // 多模型时板端的键是 `<模型>|<类别>`（同名类别要分开）；
                                     // 这个窗口的每一条流只属于一个模型，剥掉前缀就是裸类别
                                     let label = label_for_this_model(&start.task, &label);
                                     // 路径变了也算「新图」：航段窗口后面走近再写一张时，
                                     // 挂起的告警要立刻拿到新图，不能一直用第一张。
-                                    let changed = match label_evidence.insert(label.clone(), found.clone()) {
-                                        None => true,
-                                        Some(old) => old.0 != found.0,
-                                    };
-                                    if changed {
-                                        fresh.push(label);
+                                    if label_evidence
+                                        .get(&label)
+                                        .is_some_and(|(known, _)| known == &path)
+                                    {
+                                        continue;
                                     }
+                                    let Some(image) = evidence_image_from_path(&path).await else {
+                                        continue;
+                                    };
+                                    label_evidence.insert(label.clone(), (path, image));
+                                    fresh.push(label);
                                 }
                                 // 卡片已经发出去、当时没图（8s 兜底发的那条）：图一到就
                                 // **当场**补一条 `ai_evidence`，别等窗口收尾——航段窗口能开

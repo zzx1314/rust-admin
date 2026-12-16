@@ -775,7 +775,7 @@ pub(crate) struct Leftover {
     /// 拿它给后面那类当证据就是「两条告警一张图」（2026-12-03 现场 AL-1715 / AL-1716）。
     frame_labels: Option<HashSet<String>>,
     /// 本窗口已经随告警发过的证据图路径：航段窗口同类再次告警时不能把上一张
-    /// 旧图再贴一遍（板端落新图后路径会变，见 `event_label_evidence`）。
+    /// 旧图再贴一遍（板端落新图后路径会变，见 `event_label_paths`）。
     used_paths: HashSet<String>,
 }
 
@@ -1555,7 +1555,7 @@ async fn plan_hit_evidence(event: &Value) -> Option<(String, String)> {
     Some((path, image))
 }
 
-/// 任何事件里带的「按类别存的命中帧」（`evidence_by_label`）：`label → (路径, base64)`。
+/// 任何事件里带的「按类别存的命中帧」路径（`evidence_by_label`）：`label → 路径`。
 ///
 /// 同一个航点检出多个类别时，整帧图（[`plan_hit_evidence`]）只能挂一条告警：板端写的
 /// 是「总框数最多的那一帧」，图上往往只有其中一类的框（2026-11-30 现场 AL-1673 /
@@ -1567,21 +1567,22 @@ async fn plan_hit_evidence(event: &Value) -> Option<(String, String)> {
 /// 的 `evidence_paths`）。只看 `plan_hit` 会让这条告警退回整帧图 —— 而那张图是第一类
 /// 的（2026-12-03 现场 AL-1715 / AL-1716 就是这么来的）。
 ///
+/// 这里只拿路径、**不读盘**：这个字段挂在之后每帧 `detect` 事件上（≈3 帧/秒），
+/// 路径没变就去重；调用方只在路径真的变了时才读图 + base64（一张 278 KB 的图
+/// 否则一秒白读三遍，2026-12-16 现场日志里 13s 打了 35 条「证据图随告警上报」）。
+///
 /// 老版本板端没有这个字段 → 空表，调用方退回整帧图（行为与今天一致）。
-async fn event_label_evidence(event: &Value) -> HashMap<String, (String, String)> {
-    let mut out: HashMap<String, (String, String)> = HashMap::new();
+fn event_label_paths(event: &Value) -> Vec<(String, String)> {
     let Some(items) = event.get("evidence_by_label").and_then(Value::as_object) else {
-        return out;
+        return Vec::new();
     };
-    for (label, path) in items {
-        let Some(path) = path.as_str().map(str::trim).filter(|path| !path.is_empty()) else {
-            continue;
-        };
-        if let Some(image) = evidence_image_from_path(path).await {
-            out.insert(label.clone(), (path.to_string(), image));
-        }
-    }
-    out
+    items
+        .iter()
+        .filter_map(|(label, path)| {
+            let path = path.as_str().map(str::trim).filter(|path| !path.is_empty())?;
+            Some((label.clone(), path.to_string()))
+        })
+        .collect()
 }
 
 /// 把「数量核对不一致」告警里的证据图读成 base64（供平台发企业微信图片消息）。
