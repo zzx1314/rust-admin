@@ -213,12 +213,63 @@ export function isPointStageMessage(text?: string | null): boolean {
  */
 export function pointHoldSeconds(point: RoutePoint): number {
   const dwell = Math.max(0, Number(point.dwell) || 0);
-  const record = (point.actions ?? []).reduce((longest, action) => {
-    if (action.type !== "录像采集") return longest;
-    const seconds = Number(action.recordSeconds);
-    return Number.isFinite(seconds) ? Math.max(longest, seconds) : longest;
+  return Math.max(dwell, pointRecordSeconds(point));
+}
+
+/** 与客户端 `actions::record` 同口径：老数据没 `recordSeconds` 时从 `param` 文本里抠秒数 */
+function secondsFromParamText(param?: string | null): number | null {
+  const text = String(param ?? "");
+  const withUnit = text.match(/(\d+)\s*(?:s|S|秒)/);
+  if (withUnit) return Number(withUnit[1]);
+  const bare = text.match(/(\d+)\s*$/);
+  return bare ? Number(bare[1]) : null;
+}
+
+/**
+ * 这个**航点动作**要录多久（秒）：`recordSeconds` 优先，老数据从 `param` 读，夹到 3~300。
+ *
+ * 只算航点上的录像（航段录像不影响停留）；和客户端 `Waypoint::record_seconds` /
+ * 平台保存校验 `domain::route_hold` 同一口径。
+ */
+export function pointRecordSeconds(point: Pick<RoutePoint, "actions">): number {
+  return (point.actions ?? []).reduce((longest, action) => {
+    const kind = String(action.type ?? "");
+    if (!kind.includes("录像") && !kind.includes("摄像")) return longest;
+    const explicit = Number(action.recordSeconds);
+    const raw = Number.isFinite(explicit) && explicit > 0
+      ? explicit
+      : secondsFromParamText(action.param);
+    if (!raw || raw <= 0) return longest;
+    const seconds = Math.min(300, Math.max(3, Math.round(raw)));
+    return Math.max(longest, seconds);
   }, 0);
-  return Math.max(dwell, record);
+}
+
+export interface PointHoldConflict {
+  index: number;
+  name: string;
+  dwell: number;
+  record: number;
+}
+
+/** 停留时长 < 航点录像时长的航点：保存前拦截并告诉用户改哪个数字 */
+export function pointHoldConflicts(data: RouteData): PointHoldConflict[] {
+  const conflicts: PointHoldConflict[] = [];
+  (data.points ?? []).forEach((point, index) => {
+    const dwell = Math.max(0, Number(point.dwell) || 0);
+    const record = pointRecordSeconds(point);
+    if (record > dwell) {
+      conflicts.push({ index, name: point.name || "", dwell, record });
+    }
+  });
+  return conflicts;
+}
+
+export function pointHoldConflictMessage(conflicts: PointHoldConflict[]): string {
+  const list = conflicts
+    .map(item => `P${item.index + 1}「${item.name.trim() || "未命名"}」停留 ${item.dwell}s < 录像 ${item.record}s`)
+    .join("；");
+  return `航点停留时长小于航点录像时长：${list}。客户端实际停留按两者较长的算；请把停留时长调到 ≥ 录像时长，或把录像时长调小到 ≤ 停留时长`;
 }
 
 export function timeOnly(value?: string | null): string {

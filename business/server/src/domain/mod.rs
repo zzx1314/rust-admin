@@ -6,4 +6,5 @@ pub mod coords;
 pub mod gateway_types;
 pub mod geo;
 pub mod models;
+pub mod route_hold;
 pub mod waypoint;

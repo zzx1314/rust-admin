@@ -64,6 +64,12 @@
 写进 `ActiveTask.ai_parallel`；`hold_at_point` 只读它。**探不到就按「不能」**（多等
 一会儿，结论不受影响）。
 
+**保存路线时校验 `dwell ≥ 航点录像 recordSeconds`**（前端路线编辑器 + 平台
+`domain::route_hold`，创建 / 更新都拦）：实际停留是 `max(dwell, recordSeconds)`，
+「停留 10 s + 录像 300 s」会悄悄停满 5 分钟，现场看着像卡住。报错点明哪个航点、
+两个时长各是多少，并给出「调大停留 / 调小录像」两条改法；航段录像不参与校验。
+改这块回归 `tests/route_hold.rs`。
+
 ## 4. 协议字段
 
 | 方向 | 字段 | 含义 |

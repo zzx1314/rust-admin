@@ -72,6 +72,9 @@ import {
   newPoint,
   newRouteData,
   parseRouteData,
+  pointHoldConflictMessage,
+  pointHoldConflicts,
+  pointRecordSeconds,
   resolveAutoHeadings
 } from "@/utils/format";
 import {
@@ -1030,6 +1033,17 @@ const selectedPoint = computed<RoutePoint | null>(() => {
   if (!draft.value || selType.value !== "point") return null;
   return draft.value.data.points[selIdx.value] ?? null;
 });
+
+/** 整条路线里「停留时长 < 航点录像时长」的航点（保存时拦截，面板上也一直提示） */
+const holdConflicts = computed(() =>
+  draft.value ? pointHoldConflicts(draft.value.data) : []
+);
+const selectedPointHoldConflict = computed(
+  () => holdConflicts.value.find(item => item.index === selIdx.value) ?? null
+);
+const selectedPointRecordSeconds = computed(() =>
+  selectedPoint.value ? pointRecordSeconds(selectedPoint.value) : 0
+);
 
 /**
  * 选中航点**实际生效**的到点朝向（度）：自动模式按几何算（朝下一个航点），
@@ -2003,6 +2017,14 @@ async function persist(silent = true) {
     }
   });
   if (!draft.value) return null;
+  // 停留 < 航点录像：实际停留是 max(dwell, recordSeconds)，配 10s 停留 / 300s 录像会
+  // 让狗在点上停 5 分钟。保存（含自动保存 / 发布 / 校验前的补存）先拦下并说明改法。
+  const conflicts = pointHoldConflicts(draft.value.data);
+  if (conflicts.length) {
+    const message = pointHoldConflictMessage(conflicts);
+    ElMessage.error(message);
+    throw new Error(message);
+  }
   const updated = await routeApi.update(draft.value.id, {
     routeName: draft.value.routeName,
     parkId: draft.value.parkId,
@@ -2573,6 +2595,19 @@ function saveAction() {
       return;
     }
   }
+  // 航点录像时长不能超过这个点的停留时长：客户端实际停留取 max(dwell, recordSeconds)，
+  // 不拦的话「停留 10s + 录像 300s」会悄悄停满 5 分钟，现场看着像卡住。
+  const pointRecord = clampSeconds(actionForm.recordSeconds, 3, 300, 15);
+  if (isRecordAction.value && actionKind.value === "point" && selectedPoint.value) {
+    const dwell = Math.max(0, Number(selectedPoint.value.dwell) || 0);
+    if (pointRecord > dwell) {
+      ElMessage.error(
+        `航点 P${selIdx.value + 1}「${selectedPoint.value.name || "未命名"}」停留时长 ${dwell}s 小于录像时长 ${pointRecord}s：` +
+          `请先把停留时长调到 ≥${pointRecord}s，或把录像时长调小到 ≤${dwell}s`
+      );
+      return;
+    }
+  }
   // 可见光拍照：参数就是「哪一路 + 几张」（列表 / 卡片都读 param）
   const photo = isPhotoAction.value && actionKind.value === "point";
   // 补光：两盏灯一个都没勾就是空动作（板端什么都不做），保存时直接拦住
@@ -2670,7 +2705,7 @@ function saveAction() {
     ...(actionForm.lightLed ? { lightLed: true } : {}),
     // 录像：航点录像写时长秒数，航段录像写切片长度（板端同样有上下限，这里是入口校验）
     ...(actionKind.value === "point" && isRecordAction.value
-      ? { recordSeconds: clampSeconds(actionForm.recordSeconds, 3, 300, 15) }
+      ? { recordSeconds: pointRecord }
       : {}),
     ...(actionKind.value === "leg" && isTaskRecordAction.value
       ? { recordSegmentSeconds: clampSeconds(actionForm.recordSegmentSeconds, 30, 1800, 300) }
@@ -3621,6 +3656,20 @@ onBeforeUnmount(() => {
             </div>
           </div>
 
+          <!-- 停留时长 < 航点录像时长：客户端实际停留取两者较长的，保存前会拦下来。 -->
+          <div v-if="holdConflicts.length" class="rt-hint bad">
+            <b><AppIcon name="warn" />本路线有 {{ holdConflicts.length }} 个航点的停留时长短于航点录像时长</b>
+            <div style="margin-top: 4px">
+              <div v-for="item in holdConflicts" :key="`hold-${item.index}`">
+                P{{ item.index + 1 }}「{{ item.name || "未命名" }}」停留 {{ item.dwell }}s &lt; 录像 {{ item.record }}s
+              </div>
+            </div>
+            <div style="margin-top: 4px">
+              客户端实际停留按两者较长的算（会一直等到录完）；请把停留时长调到 ≥ 录像时长，
+              或把录像时长调小到 ≤ 停留时长（否则保存会被拦截）。
+            </div>
+          </div>
+
           <div class="rt-prop">
             <template v-if="activeTab === 'point'">
               <template v-if="selectedPoint">
@@ -3650,9 +3699,25 @@ onBeforeUnmount(() => {
                     type="number"
                     min="0"
                     step="2"
-                    title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s"
+                    title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s；配了航点录像时必须 ≥ 录像时长，否则保存会被拦截"
                   />
                   <span class="muted" style="font-size: 11px">s（2 s 粒度）</span>
+                </div>
+                <div
+                  v-if="selectedPointHoldConflict"
+                  class="rt-hint bad"
+                  style="margin: 2px 0 0"
+                >
+                  本点有 {{ selectedPointHoldConflict.record }}s 航点录像，停留时长需
+                  ≥ {{ selectedPointHoldConflict.record }}s（否则保存会被拦截）
+                </div>
+                <div
+                  v-else-if="selectedPointRecordSeconds > 0"
+                  class="rt-hint"
+                  style="margin: 2px 0 0"
+                >
+                  本点有 {{ selectedPointRecordSeconds }}s 航点录像，当前停留
+                  {{ selectedPoint.dwell }}s；实际停留 {{ Math.max(selectedPoint.dwell, selectedPointRecordSeconds) }}s（取两者较长）
                 </div>
                 <div class="rt-field">
                   <label>到点朝向</label>
@@ -4298,7 +4363,8 @@ onBeforeUnmount(() => {
               step="1"
             />
             <div class="rt-hint" style="margin: 4px 0 0">
-              到达航点后录这么久；中途离开航点会提前收尾（3~300 秒，默认 15 秒）。
+              到达航点后录这么久（3~300 秒，默认 15 秒）。需 <b>≤ 当前航点停留时长</b>：
+              客户端实际停留取「停留时长 / 录像时长」里较长的一个，录像比停留长时保存会被拦截。
             </div>
           </div>
           <!-- 录像源：可多选（每选一路板端起一个 ffmpeg），正前 = 机器狗前置 -->
