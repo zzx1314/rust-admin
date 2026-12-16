@@ -172,6 +172,8 @@ pub struct AiPoint {
     pub hint: String,
     /// 动作 `scene`：编辑器从「实时视频 → AI 识别」模型目录里选的模型包 id
     pub scene: Option<String>,
+    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    pub engine: String,
     /// 动作 `labels`：勾选的识别类别（Agent 的 label `name`）
     pub labels: Vec<String>,
     /// 动作 `threshold` 原文（「置信度 ≥ 0.35」），由服务端解析
@@ -299,6 +301,7 @@ fn ai_point_from_action(
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string),
+        engine: normalize_engine(action),
         labels: action
             .get("labels")
             .and_then(Value::as_array)
@@ -407,6 +410,23 @@ pub fn is_arrival_stage(stage: &str) -> bool {
     )
 }
 
+/// 推理引擎归一化：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）。
+/// 路线动作写得宽一点（`ai` / `云端` / 中文）也认；未知值一律回落 `local`。
+pub(crate) fn normalize_engine(action: &Value) -> String {
+    let raw = action
+        .get("aiEngine")
+        .and_then(Value::as_str)
+        .or_else(|| action.get("engine").and_then(Value::as_str))
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    match raw.as_str() {
+        "cloud" | "ai" | "vlm" | "llm" | "dashscope" | "qwen" => "cloud".to_string(),
+        _ if raw.contains("云端") || raw.contains("大模型") => "cloud".to_string(),
+        _ => "local".to_string(),
+    }
+}
+
 /// 一个航点 / 航段上同时识别的一个模型（`ai_start.models[]`）。
 ///
 /// 板端一个模型一个推理进程、同一帧同时识别，所以一个窗口里可以有多个模型；
@@ -417,6 +437,8 @@ pub struct AiModel {
     pub action_index: i64,
     /// 板端模型名（= 场景 id），`/api/detect/start|config` 的 `models[*].task`
     pub task: String,
+    /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）
+    pub engine: String,
     /// 这个模型勾选的类别（空 = 该模型全部类别）
     pub labels: Vec<String>,
     pub conf: f64,
@@ -442,6 +464,8 @@ pub struct AiStart {
     /// 窗口挂在航点还是航段（决定要不要等本体停稳：航段不需要）
     pub scope: AiScope,
     pub task: String,
+    /// 推理引擎（主视图）：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    pub engine: String,
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,
     pub point_index: i64,
@@ -515,6 +539,7 @@ impl AiStart {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
+            engine: normalize_engine(value),
             task_code: value
                 .get("taskCode")
                 .and_then(Value::as_str)
@@ -603,6 +628,7 @@ impl AiStart {
                                     .and_then(Value::as_i64)
                                     .unwrap_or(index as i64),
                                 task: task.to_string(),
+                                engine: normalize_engine(item),
                                 labels: item
                                     .get("labels")
                                     .and_then(Value::as_array)
@@ -664,6 +690,7 @@ impl AiStart {
             .map(|model| {
                 let mut view = self.clone();
                 view.task = model.task.clone();
+                view.engine = model.engine.clone();
                 view.labels = model.labels.clone();
                 view.conf = model.conf;
                 view.check_type = model.check_type.clone();
@@ -1285,6 +1312,8 @@ impl AiPatrol {
                 "dwell": point.dwell,
                 "hint": point.hint,
                 "scene": point.scene,
+                // 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，推理验证）
+                "aiEngine": point.engine,
                 "labels": point.labels,
                 "threshold": point.threshold,
                 // 任务类型 + 检查数量：服务端会以路线数据为准，这里带上便于
@@ -1985,7 +2014,9 @@ impl HitTracker {
             let rank = ratio.unwrap_or(-1.0);
             let replace = candidates
                 .get(label)
-                .map(|(old_conf, _, old_rank)| rank > *old_rank || (rank == *old_rank && conf > *old_conf))
+                .map(|(old_conf, _, old_rank)| {
+                    rank > *old_rank || (rank == *old_rank && conf > *old_conf)
+                })
                 .unwrap_or(true);
             if replace {
                 candidates.insert(label.to_string(), (conf, rect, rank));
@@ -2019,8 +2050,8 @@ impl HitTracker {
                 }
                 _ => false,
             };
-            let interval_ok = self.interval_secs <= 0.0
-                || now - state.last_alert_at >= self.interval_secs - 1e-9;
+            let interval_ok =
+                self.interval_secs <= 0.0 || now - state.last_alert_at >= self.interval_secs - 1e-9;
             // 同一个目标只报一次（走近放大也不重复报）；别的目标要过了时间间隔才报
             if !same_target && interval_ok {
                 state.last_alert_at = now;

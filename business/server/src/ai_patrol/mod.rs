@@ -400,6 +400,7 @@ impl AiPatrol {
                     "models": window.actions.iter().map(|action| json!({
                         "actionIndex": action.cfg.action_index,
                         "task": action.cfg.scene,
+                        "engine": action.cfg.engine,
                         "labels": action.cfg.labels,
                         "threshold": action.cfg.threshold_text,
                         "checkType": action.cfg.check_type,
@@ -668,6 +669,7 @@ impl AiPatrol {
             cams: action.ai_cameras.clone(),
             leg_min_box_ratio: action.leg_min_box_ratio,
             leg_alert_interval_secs: action.leg_alert_interval_secs,
+            engine: action.ai_engine.clone(),
             secs,
             dwell,
             action_index,

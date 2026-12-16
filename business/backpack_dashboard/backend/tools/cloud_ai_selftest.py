@@ -1,0 +1,359 @@
+#!/usr/bin/env python3
+"""云端视觉大模型引擎自检（不需要真实 API Key / 网络，起本地假 HTTP 服务）。
+
+覆盖：
+- `cloud_ai.api_key()` 环境变量 / key 文件优先级，`public_info()` 不泄露 key；
+- `jpeg_size` 解析 SOF（不用 Pillow）；
+- 提示词只带动作勾选的类别，返回 JSON 解析（含 ```json 代码块 / SSE 流式 / 1..1000 坐标）；
+- 网络错误 / 未配置 key 返回 ok=True + 空框（绝不让云端故障打断巡检）；
+- DetectManager `engine=cloud`：`_norm_models` / 云端槽 / worker / `_emit` / `plan_hit`
+  全链路（不启动 NPU 本地进程，不依赖相机）。
+
+用法（开发机或板端）：
+    python3 backend/tools/cloud_ai_selftest.py
+"""
+import http.server
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.dirname(HERE)
+sys.path.insert(0, BACKEND)
+
+import config  # noqa: E402
+import cloud_ai  # noqa: E402
+import detect  # noqa: E402
+import evidence  # noqa: E402
+
+RAW_JPEG = b"\xff\xd8" + b"stub-jpeg" + b"\xff\xd9"
+
+
+def _jpeg_header(w=1280, h=720):
+    """最小 JPEG：SOI + SOF0（length=17, precision 8, h, w, 3 分量）+ EOI。"""
+    return (
+        b"\xff\xd8"
+        b"\xff\xc0\x00\x11\x08"
+        + h.to_bytes(2, "big")
+        + w.to_bytes(2, "big")
+        + b"\x03\x01\x22\x00\x02\x11\x01\x03\x11\x01"
+        + b"\xff\xd9"
+    )
+
+
+def _serve(handler_cls):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port
+
+
+def main():
+    failures = []
+
+    def check(name, ok, detail=""):
+        print(("  OK   " if ok else "  FAIL ") + name
+              + (("  <- " + detail) if detail and not ok else ""))
+        if not ok:
+            failures.append(name)
+
+    print("== 1. key 来源 / 公共信息（不泄露 key）==")
+    old_env = os.environ.get("DASHSCOPE_API_KEY")
+    old_file = config.DASHSCOPE_API_KEY_FILE
+    root = tempfile.mkdtemp(prefix="cloud_ai_selftest_")
+    key_path = os.path.join(root, "dashscope_api_key")
+    config.DASHSCOPE_API_KEY_FILE = key_path
+    os.environ.pop("DASHSCOPE_API_KEY", None)
+    config.DASHSCOPE_API_KEY = ""
+    check("无 key：不可用 + 有原因", not cloud_ai.public_info()["available"]
+          and "DASHSCOPE_API_KEY" in cloud_ai.public_info()["error"])
+    with open(key_path, "w", encoding="utf-8") as f:
+        f.write("sk-file-test\n")
+    info = cloud_ai.public_info()
+    check("key 文件生效", cloud_ai.api_key() == "sk-file-test" and info["available"])
+    check("public_info 不含 key 明文", "sk-file-test" not in json.dumps(info, ensure_ascii=False))
+    os.environ["DASHSCOPE_API_KEY"] = "sk-env-test"
+    check("环境变量优先于文件", cloud_ai.api_key() == "sk-env-test")
+    os.environ.pop("DASHSCOPE_API_KEY", None)
+
+    print("== 2. JPEG 尺寸 / 提示词 / 解析 ==")
+    w, h = cloud_ai.jpeg_size(_jpeg_header(1280, 720))
+    check("jpeg_size 读 SOF", (w, h) == (1280, 720), str((w, h)))
+    scene_info = {
+        "task": "trash",
+        "labels": [
+            {"name": "trash_bin", "zh": "垃圾桶", "ignored": False},
+            {"name": "garbage", "zh": "垃圾", "ignored": False},
+            {"name": "ignored_cls", "zh": "忽略", "ignored": True},
+        ],
+    }
+    prompt = cloud_ai.build_prompt(scene_info, ["trash_bin"])
+    check("提示词只带勾选类别", "trash_bin" in prompt and "garbage" not in prompt
+          and "ignored_cls" not in prompt, prompt)
+    text = '```json\n{"detections":[{"label":"垃圾桶","confidence":0.92,' \
+           '"box":[0.1,0.2,0.5,0.8]},{"label":"trash_bin","score":0.8,' \
+           '"box":[100,200,900,600]}]}\n```'
+    boxes = cloud_ai.parse_detections(text, scene_info, ["trash_bin"], 1000, 500)
+    check("解析两条（中文类别 / 置信度）", len(boxes) == 2, str(boxes))
+    if len(boxes) == 2:
+        check("label 归一成英文 name", boxes[0]["label"] == "trash_bin"
+              and boxes[1]["label"] == "trash_bin", str(boxes))
+        check("0~1 坐标换算成像素",
+              abs(boxes[0]["x1"] - 100) < 0.1 and abs(boxes[0]["y2"] - 400) < 0.1,
+              str(boxes[0]))
+        check("1..1000 坐标也认",
+              abs(boxes[1]["x1"] - 100) < 0.1 and abs(boxes[1]["x2"] - 900) < 0.1,
+              str(boxes[1]))
+    counts = cloud_ai.parse_detections('{"counts":{"trash_bin":2}}',
+                                       scene_info, ["trash_bin"], 640, 360)
+    check("只有 counts 也生成占位框（数量判定不丢）", len(counts) == 2, str(counts))
+    unknown = cloud_ai.parse_detections('{"detections":[{"label":"cat","box":[0,0,1,1]}]}',
+                                        scene_info, ["trash_bin"], 640, 360)
+    check("列表外类别被忽略", unknown == [], str(unknown))
+
+    print("== 3. 假 DashScope 服务（SSE 文本 → boxes / 失败安全）==")
+    seen_requests = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            seen_requests.append({
+                "path": self.path,
+                "auth": self.headers.get("Authorization"),
+                "body": body,
+            })
+            if body.get("model") == "qwen3.8-omni-flash":
+                content = json.dumps({
+                    "detections": [{
+                        "label": "trash_bin", "confidence": 0.9,
+                        "box": [0.25, 0.25, 0.75, 0.75],
+                    }]
+                }, ensure_ascii=False)
+                chunk = {
+                    "choices": [{"delta": {"content": content}}],
+                }
+                raw = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
+                       "data: [DONE]\n\n").encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            payload = json.dumps({"error": {"message": "mock failure"}}).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    server, port = _serve(Handler)
+    old_url = config.DASHSCOPE_API_URL
+    old_model = config.DASHSCOPE_MODEL
+    old_key = config.DASHSCOPE_API_KEY
+    old_timeout = config.DASHSCOPE_TIMEOUT_SECS
+    config.DASHSCOPE_API_URL = "http://127.0.0.1:%d/compatible-mode/v1" % port
+    config.DASHSCOPE_MODEL = "qwen3.8-omni-flash"
+    config.DASHSCOPE_API_KEY = "sk-local-test"
+    config.DASHSCOPE_TIMEOUT_SECS = 5
+    try:
+        resp = cloud_ai.detect(scene_info, ["trash_bin"], 0.3, _jpeg_header(1000, 500),
+                               task="trash")
+        check("云端调用成功返回 1 框", resp.get("ok") is True
+              and len(resp.get("boxes") or []) == 1, str(resp))
+        req = seen_requests[-1] if seen_requests else {}
+        check("请求路径 / 鉴权 / modalities 正确",
+              req.get("path", "").endswith("/chat/completions")
+              and req.get("auth") == "Bearer sk-local-test"
+              and req.get("body", {}).get("modalities") == ["text"]
+              and req.get("body", {}).get("model") == "qwen3.8-omni-flash",
+              str(req))
+        img_part = ((req.get("body", {}).get("messages") or [{}])[0]
+                    .get("content") or [{}])[0]
+        check("图片以 data URL 传入",
+              str(img_part.get("image_url", {}).get("url", "")).startswith(
+                  "data:image/jpeg;base64,"), str(img_part)[:120])
+
+        config.DASHSCOPE_MODEL = "fail-model"
+        bad = cloud_ai.detect(scene_info, ["trash_bin"], 0.3, _jpeg_header(), task="trash")
+        check("401 不抛异常：ok=True + 空框 + cloud_error",
+              bad.get("ok") is True and bad.get("boxes") == []
+              and "HTTP 401" in str(bad.get("cloud_error")), str(bad))
+        config.DASHSCOPE_MODEL = "qwen3.8-omni-flash"
+
+        # 未配置 key：同样返回 ok=True（不能把巡检打断）
+        config.DASHSCOPE_API_KEY = ""
+        config.DASHSCOPE_API_KEY_FILE = os.path.join(root, "missing-key-file")
+        no_key = cloud_ai.detect(scene_info, ["trash_bin"], 0.3, _jpeg_header(), task="trash")
+        check("缺 key 也 ok=True 且带原因",
+              no_key.get("ok") is True and no_key.get("boxes") == []
+              and "DASHSCOPE_API_KEY" in str(no_key.get("cloud_error")), str(no_key))
+        config.DASHSCOPE_API_KEY = "sk-local-test"
+    finally:
+        server.shutdown()
+        server.server_close()
+        config.DASHSCOPE_API_URL = old_url
+        config.DASHSCOPE_MODEL = old_model
+        config.DASHSCOPE_API_KEY = old_key
+        config.DASHSCOPE_TIMEOUT_SECS = old_timeout
+        config.DASHSCOPE_API_KEY_FILE = old_file
+        if old_env is None:
+            os.environ.pop("DASHSCOPE_API_KEY", None)
+        else:
+            os.environ["DASHSCOPE_API_KEY"] = old_env
+
+    print("== 4. DetectManager `engine=cloud`：无本地进程也能诊断/出结论 ==")
+    # 复用 plan_count_selftest 的桩思路：不跑 ffmpeg / 不写真实媒体目录
+    config.DETECT_JOBS_DIR = os.path.join(root, "detect_jobs")
+    config.MEDIA_DATA_DIR = os.path.join(root, "media")
+    old_sample = config.DETECT_PLAN_COUNT_SAMPLE
+    old_frames = config.DETECT_PLAN_SAVE_FRAMES
+    config.DETECT_PLAN_COUNT_SAMPLE = 1
+    config.DETECT_PLAN_SAVE_FRAMES = 1
+    fake_info = {
+        "task": "trash", "name": "垃圾桶", "desc": "", "nc": 1,
+        "labels": [{"id": 0, "name": "trash_bin", "zh": "垃圾桶",
+                    "color": "#E24B4A", "ignored": False}],
+        "conf": 0.25, "alarm": [], "target": "rk3576",
+        "expected_n_elems": 0, "model_size": 0, "ok": True, "issues": [],
+    }
+    old_find = detect._find_task
+    old_frame_dir = detect.FRAME_DIR
+    old_serve_log = detect.SERVE_LOG
+    old_events_file = detect.EVENTS_FILE
+    old_bin = detect.BIN
+    detect.FRAME_DIR = os.path.join(root, "frames")
+    os.makedirs(detect.FRAME_DIR, exist_ok=True)
+    detect.SERVE_LOG = os.path.join(detect.FRAME_DIR, "serve.log")
+    detect.EVENTS_FILE = os.path.join(detect.FRAME_DIR, "detect_events.jsonl")
+    old_grab_start = detect.DetectManager._start_grabbers
+    old_grab_stop = detect.DetectManager._stop_grabbers
+    old_osd_start = detect.osd.start
+    old_osd_stop = detect.osd.stop
+    old_which = detect.shutil.which
+    old_cloud_detect = cloud_ai.detect
+    old_save_frame = evidence.save_frame
+
+    detect._find_task = lambda task: dict(fake_info, task=task)
+    detect.DetectManager._start_grabbers = lambda self: None
+    detect.DetectManager._stop_grabbers = lambda self: None
+    detect.osd.start = lambda cam: True
+    detect.osd.stop = lambda: None
+    detect.shutil.which = lambda name: "/usr/bin/" + name
+    evidence.save_frame = lambda frame, boxes, w, h, out: (
+        open(out, "wb").write(b"\xff\xd8boxed\xff\xd9") or True)
+
+    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None):
+        return {"ok": True, "task": task, "cloud": True,
+                "boxes": [{"label": "trash_bin", "score": 0.93,
+                           "x1": 100, "y1": 100, "x2": 400, "y2": 300}],
+                "frame": {"w": 1000, "h": 500}, "infer_ms": 12}
+
+    cloud_ai.detect = fake_cloud_detect
+    events = []
+    m = detect.DetectManager()
+    m.set_publisher(lambda msg: events.append(msg))
+    m._grabbers = {"cam0": {"frame": _jpeg_header(1000, 500), "ts": time.time()}}
+    m.cfg["cams"] = ["cam0"]
+    m.cfg["fps"] = 20
+    try:
+        r = m.start(task="trash", labels=["trash_bin"], conf=0.3,
+                    cams=["cam0"], fps=20, plan_id="CLOUD-SELFTEST",
+                    point_index=0, check_type="count", expect_count=1,
+                    models=[{"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
+                             "checkType": "count", "expectCount": 1,
+                             "engine": "cloud"}])
+        check("云端模型 start 成功（不要求本地 detector 二进制）", r.get("ok") is True, str(r))
+        st = m.status()
+        check("status.models[0].engine=cloud & cloud 可见",
+              st["models"][0]["engine"] == "cloud" and st.get("engine") == "cloud", str(st))
+        check("云端模式不创建本地进程", not m._procs[0].get("proc"))
+        deadline = time.time() + 3
+        hit = None
+        while time.time() < deadline:
+            hit = next((e for e in events if e.get("type") == "plan_hit"), None)
+            if hit:
+                break
+            time.sleep(0.05)
+        check("云端结果走通 _emit → plan_hit", hit is not None, str(events[-5:]))
+        if hit:
+            check("数量核对正确（1 == expectCount）",
+                  hit.get("found_count") == 1 and hit.get("count_ok") is True, str(hit))
+            check("plan_hit 带云端相机 / 模型 task",
+                  hit.get("task") == "trash" and hit.get("found_cam") == "cam0", str(hit))
+    finally:
+        m.stop()
+
+    print("== 5. 本地模型与云端模型可同时存在（engine 字段互不干扰）==")
+    old_spawn = detect.DetectManager._spawn_detector
+    old_check = detect.DetectManager._check_contract
+    old_proc_alive = detect.DetectManager._proc_alive
+    old_sched = detect.DetectManager._sched_loop
+    calls = []
+    fake_bin = os.path.join(root, "fake-bin")
+    with open(fake_bin, "w", encoding="utf-8") as f:
+        f.write("#!/bin/sh\n")
+    os.chmod(fake_bin, 0o755)
+    detect.BIN = fake_bin
+    try:
+        def fake_spawn(self, spec):
+            calls.append(spec["task"])
+            return {"task": spec["task"], "proc": None, "q": None,
+                    "engine": "local", "model": {}, "warnings": [],
+                    "info": spec["info"], "labels": spec["labels"],
+                    "conf": spec["conf"], "cams": list(spec.get("cams") or [])}, {"ok": True, "model": {}}
+        detect.DetectManager._spawn_detector = fake_spawn
+        detect.DetectManager._check_contract = staticmethod(lambda model, info: (True, "", []))
+        detect.DetectManager._proc_alive = lambda self: True
+        detect.DetectManager._sched_loop = lambda self: None
+        m2 = detect.DetectManager()
+        m2._grabbers = {"cam0": {"frame": _jpeg_header(1000, 500), "ts": time.time()}}
+        m2.cfg["cams"] = ["cam0"]
+        r = m2.start(models=[
+            {"task": "trash-a", "conf": 0.3, "engine": "local"},
+            {"task": "trash-b", "conf": 0.3, "engine": "cloud"},
+        ], cams=["cam0"], fps=10)
+        check("混合引擎 start 成功", r.get("ok") is True, str(r))
+        engines = {x["task"]: x["engine"] for x in m2.status()["models"]}
+        check("本地只起本地模型，云端槽不 spawn 本地进程",
+              calls == ["trash-a"] and engines == {"trash-a": "local", "trash-b": "cloud"},
+              "%s / %s" % (calls, engines))
+        m2.stop()
+    finally:
+        detect._find_task = old_find
+        detect.FRAME_DIR = old_frame_dir
+        detect.SERVE_LOG = old_serve_log
+        detect.EVENTS_FILE = old_events_file
+        detect.BIN = old_bin
+        detect.DetectManager._start_grabbers = old_grab_start
+        detect.DetectManager._stop_grabbers = old_grab_stop
+        detect.osd.start = old_osd_start
+        detect.osd.stop = old_osd_stop
+        detect.shutil.which = old_which
+        cloud_ai.detect = old_cloud_detect
+        evidence.save_frame = old_save_frame
+        detect.DetectManager._spawn_detector = old_spawn
+        detect.DetectManager._check_contract = old_check
+        detect.DetectManager._proc_alive = old_proc_alive
+        detect.DetectManager._sched_loop = old_sched
+        config.DETECT_PLAN_COUNT_SAMPLE = old_sample
+        config.DETECT_PLAN_SAVE_FRAMES = old_frames
+
+    print()
+    if failures:
+        print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))
+        return 1
+    print("ALL OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -294,7 +294,7 @@ def main():
     m = new_manager()
     seen = []
 
-    def fake_detect_all(path, cam=None):
+    def fake_detect_all(path, cam=None, frame_bytes=None, ts=None):
         seen.append(cam)
         return []
 

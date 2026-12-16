@@ -181,6 +181,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
+        engine: "local".to_string(),
         secs: 20,
         dwell: 10,
         action_index: 0,
@@ -573,6 +574,7 @@ fn dedup_keys_keep_the_actions_apart() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
+        engine: "local".to_string(),
         secs: 13,
         dwell: 5,
         action_index: 0,
@@ -627,6 +629,7 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
+        engine: "local".to_string(),
         secs: 1800,
         dwell: 0,
         action_index: 0,
@@ -642,7 +645,11 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
     };
     let mut tracker = DirectHitTracker::new(&cfg);
     // 远处小框（0.25%）跳过
-    assert!(tracker.take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35).is_empty());
+    assert!(
+        tracker
+            .take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35)
+            .is_empty()
+    );
     // 近框先报
     let first = tracker.take(&frame(101.0, 100.0, 100.0, 350.0, 350.0), 0.35);
     assert_eq!(first.len(), 1);
@@ -661,7 +668,11 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
     let second = tracker.take(&frame(200.0, 600.0, 600.0, 900.0, 900.0), 0.35);
     assert_eq!(second.len(), 1, "后面走近看到别的目标要再报");
     // 紧跟着另一个目标被 60s 间隔压住
-    assert!(tracker.take(&frame(210.0, 0.0, 600.0, 300.0, 900.0), 0.35).is_empty());
+    assert!(
+        tracker
+            .take(&frame(210.0, 0.0, 600.0, 300.0, 900.0), 0.35)
+            .is_empty()
+    );
     // 省流：调小阈值后老平台 / 调试也能把框大小过滤关掉
     cfg.leg_min_box_ratio = 0.0;
     let mut wide = DirectHitTracker::new(&cfg);
@@ -677,10 +688,29 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
 }
 
 #[test]
+fn ai_engine_parses_and_defaults_to_local() {
+    assert_eq!(normalize_engine(Some("cloud")), "cloud");
+    assert_eq!(normalize_engine(Some(" 云端大模型 ")), "cloud");
+    assert_eq!(normalize_engine(Some("local")), "local");
+    assert_eq!(normalize_engine(None), "local");
+    assert_eq!(normalize_engine(Some("unknown")), "local");
+    let point = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "scene": "fire", "aiEngine": "cloud"})],
+    };
+    assert_eq!(point.find_ai_action().unwrap().ai_engine, "cloud");
+    let legacy = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "scene": "fire"})],
+    };
+    assert_eq!(legacy.find_ai_action().unwrap().ai_engine, "local");
+}
+
+#[test]
 fn leg_policy_fields_parse_with_defaults_and_clamps() {
-    assert!(
-        (parse_leg_min_box_ratio(None) - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9
-    );
+    assert!((parse_leg_min_box_ratio(None) - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9);
     assert!((parse_leg_min_box_ratio(Some(&json!("0.05"))) - 0.05).abs() < 1e-9);
     assert_eq!(parse_leg_min_box_ratio(Some(&json!(5.0))), 0.95);
     assert_eq!(parse_leg_min_box_ratio(Some(&json!(-1))), 0.0);

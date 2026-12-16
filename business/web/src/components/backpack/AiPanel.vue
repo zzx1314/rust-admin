@@ -10,18 +10,22 @@
  * 这样「谁在跑、切哪一路」只有页面一处状态，不会两边打架。
  */
 import { computed } from "vue";
-import type { BackpackDetectStatus, BackpackTask } from "@/api/backpack";
+import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import AppIcon from "@/components/AppIcon.vue";
 
 const enabled = defineModel<boolean>("enabled", { required: true });
 const overlay = defineModel<"browser" | "osd">("overlay", { required: true });
 const task = defineModel<string>("task", { required: true });
+/** 推理引擎：local = 板端 RKNN；cloud = 云端视觉大模型 */
+const engine = defineModel<string>("engine", { required: true });
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
 const fps = defineModel<number>("fps", { required: true });
 
 const props = defineProps<{
   tasks: BackpackTask[];
+  /** 云端引擎状态（/api/detect/tasks 的 cloud；不含 API Key） */
+  cloud?: BackpackCloudInfo | null;
   detect: BackpackDetectStatus | null;
   /** 不可用原因（红外 / 无可用源），空串表示可用 */
   disabledReason: string;
@@ -44,6 +48,11 @@ const currentTask = computed(() => props.tasks.find(item => item.task === task.v
 const labelsOfTask = computed(() => currentTask.value?.labels.filter(label => !label.ignored) ?? []);
 const running = computed(() => !!props.detect?.running);
 const aiDisabled = computed(() => props.busy || !!props.disabledReason);
+const cloudBlocked = computed(() =>
+  engine.value === "cloud" && props.cloud && !props.cloud.available
+    ? props.cloud.error || "板端未配置 DASHSCOPE_API_KEY"
+    : ""
+);
 
 const stat = computed(() => {
   const cams = props.detect?.cams ?? [];
@@ -141,6 +150,25 @@ function applyIfRunning() {
         <p v-if="currentTask?.desc" class="ai-desc">{{ currentTask.desc }}</p>
         <p v-if="currentTask && !currentTask.ok" class="ai-note warn">
           <AppIcon name="warn" :size="13" />{{ currentTask.issues.join("；") }}
+        </p>
+      </div>
+
+      <div class="field">
+        <label for="ai-engine">推理引擎</label>
+        <select
+          id="ai-engine"
+          v-model="engine"
+          class="select"
+          :disabled="aiDisabled"
+          @change="applyIfRunning"
+        >
+          <option value="local">本地 RKNN 模型（板端 NPU）</option>
+          <option value="cloud">
+            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
+          </option>
+        </select>
+        <p v-if="engine === 'cloud'" class="ai-desc" :class="{ warn: !!cloudBlocked }">
+          {{ cloudBlocked || "使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；适合验证 / 对比）" }}
         </p>
       </div>
 

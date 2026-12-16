@@ -33,6 +33,9 @@ Environment=AGENT_CORS_ORIGINS=https://39.107.55.13:3443,http://39.107.55.13:300
 # 自带 RKNN runtime（与本目录下 start.sh 的做法一致）
 Environment=LD_LIBRARY_PATH=/opt/xjpt/backpack_dashboard/rknn
 Environment=PYTHONUNBUFFERED=1
+# 可选：云端视觉大模型 API Key 等敏感配置（文件不存在时不报错）
+# 例：DASHSCOPE_API_KEY=sk-... / DASHSCOPE_MODEL=qwen3.8-omni-flash
+EnvironmentFile=-/etc/robodog/backpack-agent.env
 # 板端 OSD 纯 Python 渲染，实测写入跟不上 8fps 时会反压主视频（表现为 AI 那路慢几秒）
 Environment=OSD_FIFO_FPS=4
 # 降帧率：现场四路 USB 相机 MJPG **只报 30fps 的离散帧间隔**（`v4l2-ctl --list-formats-ext`

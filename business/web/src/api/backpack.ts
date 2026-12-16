@@ -60,12 +60,23 @@ export interface BackpackTask {
   issues: string[];
 }
 
+export interface BackpackCloudInfo {
+  provider: string;
+  engine: string;
+  model: string;
+  label: string;
+  available: boolean;
+  error: string;
+}
+
 export interface BackpackTaskList {
   models_dir: string;
   count: number;
   ready: number;
   note: string;
   tasks: BackpackTask[];
+  /** 云端推理引擎状态（引擎选项 = cloud 时用；不含 API Key） */
+  cloud?: BackpackCloudInfo | null;
   error?: string;
 }
 
@@ -112,6 +123,9 @@ export interface BackpackDetectStatus {
   allowed_cams: string[];
   default_cam: string;
   preview_stream: string;
+  /** 当前推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型） */
+  engine?: string;
+  cloud?: BackpackCloudInfo | null;
   osd?: BackpackOsd;
 }
 
@@ -202,6 +216,8 @@ export interface BackpackStartBody {
   conf: number;
   cams: string[];
   fps: number;
+  /** 可选：`local`（默认）/ `cloud`（云端视觉大模型推理验证） */
+  engine?: "local" | "cloud";
 }
 
 /* ------------------------- 直连模式（正式环境） ------------------------- */

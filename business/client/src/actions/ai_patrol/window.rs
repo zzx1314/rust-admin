@@ -292,6 +292,7 @@ impl AiPatrol {
             .map(|view| {
                 let mut item = json!({
                     "task": view.task,
+                    "engine": view.engine,
                     "labels": if view.labels.is_empty() {
                         Value::Null
                     } else {
@@ -313,6 +314,8 @@ impl AiPatrol {
             .collect();
         let mut body = json!({
             "task": primary.task,
+            // 推理引擎：默认 local（不写也可以，显式带上便于板端 / 日志核对）
+            "engine": primary.engine,
             "labels": if primary.labels.is_empty() {
                 Value::Null
             } else {

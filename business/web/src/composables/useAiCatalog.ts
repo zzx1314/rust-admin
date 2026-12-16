@@ -13,7 +13,7 @@
  * 失败不抛异常，由调用方展示 `error` 并给「重新读取」。
  */
 import { ref } from "vue";
-import { loadStatus, type BackpackTask } from "@/api/backpack";
+import { loadStatus, type BackpackCloudInfo, type BackpackTask } from "@/api/backpack";
 
 export interface LiveAiSelection {
   task: string;
@@ -27,6 +27,8 @@ export function useAiCatalog() {
   const error = ref("");
   /** 「实时视频」当前正在跑的识别（场景 + 已勾选类别 + 阈值），用来做航点动作的默认值 */
   const live = ref<LiveAiSelection | null>(null);
+  /** 云端视觉大模型引擎状态（是否配置 DASHSCOPE_API_KEY / 模型名，不含 key） */
+  const cloud = ref<BackpackCloudInfo | null>(null);
 
   async function load(force = false) {
     if (loading.value) return;
@@ -39,6 +41,7 @@ export function useAiCatalog() {
       const data = await loadStatus();
       const list = data.detect.tasks?.tasks ?? [];
       tasks.value = list;
+      cloud.value = data.detect.tasks?.cloud ?? data.detect.status?.cloud ?? null;
       const status = data.detect.status;
       live.value =
         status?.running && status.task
@@ -55,6 +58,7 @@ export function useAiCatalog() {
     } catch (err) {
       tasks.value = [];
       live.value = null;
+      cloud.value = null;
       error.value = err instanceof Error ? err.message : "读取背包 AI 模型目录失败";
     } finally {
       loading.value = false;
@@ -70,5 +74,5 @@ export function useAiCatalog() {
     return (taskOf(id)?.labels ?? []).filter(label => !label.ignored);
   }
 
-  return { tasks, loading, error, live, load, taskOf, labelsOf };
+  return { tasks, loading, error, live, cloud, load, taskOf, labelsOf };
 }

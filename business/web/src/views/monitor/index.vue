@@ -59,6 +59,7 @@ const activeDevice = ref(localStorage.getItem(DEVICE_STORE) || "");
 const overlay = ref<"browser" | "osd">("browser");
 const form = reactive({
   task: "",
+  engine: "local" as "local" | "cloud",
   labels: [] as string[],
   conf: 0.35,
   fps: 6
@@ -296,6 +297,7 @@ function applyFormFrom(status0: BackpackStatus) {
   const running = status0.detect.status;
   const taskId = running?.task || form.task || list.find(item => item.ok)?.task || list[0]?.task || "";
   form.task = taskId;
+  form.engine = running?.engine === "cloud" ? "cloud" : "local";
   form.conf = running?.conf ?? list.find(item => item.task === taskId)?.conf ?? 0.35;
   form.fps = running?.fps ?? 6;
   const labels = running?.labels;
@@ -450,6 +452,7 @@ async function startAi() {
   try {
     const result = await client.value.start({
       task: form.task,
+      engine: form.engine,
       labels: form.labels.length ? form.labels : null,
       conf: form.conf,
       cams: [source.key],
@@ -501,6 +504,7 @@ async function applyConfig() {
   normalizeForm();
   const result = await client.value.config({
     task: form.task,
+    engine: form.engine,
     labels: form.labels.length ? form.labels : null,
     conf: form.conf,
     fps: form.fps
@@ -829,6 +833,7 @@ defineExpose({ refreshStatus });
         <AiPanel
           :enabled="aiRunning"
           :tasks="tasks"
+          :cloud="status?.detect.tasks?.cloud ?? status?.detect.status?.cloud ?? null"
           :detect="detectStatus"
           :disabled-reason="aiDisabledReason"
           :osd-ready="!!status?.osd.ready"
@@ -837,6 +842,7 @@ defineExpose({ refreshStatus });
           :error="actionError"
           v-model:overlay="overlay"
           v-model:task="form.task"
+          v-model:engine="form.engine"
           v-model:labels="form.labels"
           v-model:conf="form.conf"
           v-model:fps="form.fps"

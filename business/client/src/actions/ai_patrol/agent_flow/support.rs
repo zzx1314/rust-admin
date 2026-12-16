@@ -291,6 +291,7 @@ pub(super) fn point() -> AiPoint {
         dwell: 100,
         hint: "灭火器 · 灭火器".to_string(),
         scene: Some("firextinguisher".to_string()),
+        engine: "local".to_string(),
         labels: vec!["extinguisher".to_string()],
         threshold: "置信度 ≥ 0.35".to_string(),
         expect_count: Some(3),

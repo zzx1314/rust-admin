@@ -45,6 +45,8 @@ pub(crate) struct AiAction {
     pub(crate) leg_min_box_ratio: f64,
     /// 航段同类别两次告警最小间隔秒数（`aiLegAlertInterval`）
     pub(crate) leg_alert_interval_secs: u64,
+    /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）
+    pub(crate) ai_engine: String,
 }
 
 impl PointRow {
@@ -108,8 +110,12 @@ impl PointRow {
             // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
             ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
             leg_min_box_ratio: parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
-            leg_alert_interval_secs: parse_leg_alert_interval(
-                action.get("aiLegAlertInterval"),
+            leg_alert_interval_secs: parse_leg_alert_interval(action.get("aiLegAlertInterval")),
+            ai_engine: normalize_engine(
+                action
+                    .get("aiEngine")
+                    .and_then(Value::as_str)
+                    .or_else(|| action.get("engine").and_then(Value::as_str)),
             ),
             scene: action
                 .get("scene")

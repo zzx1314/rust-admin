@@ -570,7 +570,9 @@ async def detect_start(request: Request):
         # 同一帧同时识别（不传 = 老的单模型行为）
         b.get("models"),
         # 航段 AI 证据策略（scope=leg 才生效）：近距框占比阈值 + 同类别最小间隔
-        b.get("scope"), b.get("legAlertInterval"), b.get("legMinBoxRatio"))
+        b.get("scope"), b.get("legAlertInterval"), b.get("legMinBoxRatio"),
+        # 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，按场景类别推理验证）
+        b.get("engine"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -655,7 +657,7 @@ async def detect_config(request: Request):
         b.get("check_type"),
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
-        b.get("legMinBoxRatio"))
+        b.get("legMinBoxRatio"), b.get("engine"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

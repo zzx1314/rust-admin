@@ -13,3 +13,6 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.pyc
+
+# 云端推理 API Key（敏感，板端本地文件，不进仓库）
+backend/dashscope_api_key

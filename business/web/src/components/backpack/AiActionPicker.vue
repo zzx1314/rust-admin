@@ -11,13 +11,15 @@
  * 父组件会让用户手填场景关键词，后端仍有关键词兜底。
  */
 import { computed, watch } from "vue";
-import type { BackpackTask } from "@/api/backpack";
+import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
 import AppIcon from "@/components/AppIcon.vue";
 
 const scene = defineModel<string>("scene", { required: true });
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
+/** 推理引擎：`local` = 板端 RKNN 模型；`cloud` = 云端视觉大模型（推理验证） */
+const engine = defineModel<string>("engine", { required: true });
 
 const props = defineProps<{
   tasks: BackpackTask[];
@@ -25,6 +27,8 @@ const props = defineProps<{
   error: string;
   /** 「实时视频」当前正在跑的识别：同一场景时直接套用它勾选的类别 */
   live?: LiveAiSelection | null;
+  /** 云端引擎状态（板端 /api/detect/tasks 的 cloud 字段） */
+  cloud?: BackpackCloudInfo | null;
 }>();
 
 const emit = defineEmits<{ (event: "retry"): void }>();
@@ -140,6 +144,26 @@ function clampConf(value: number) {
     </p>
 
     <template v-if="tasks.length">
+      <div class="field">
+        <label for="route-ai-engine">推理引擎</label>
+        <select id="route-ai-engine" v-model="engine" class="select">
+          <option value="local">本地 RKNN 模型（板端 NPU）</option>
+          <option value="cloud">
+            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
+          </option>
+        </select>
+        <p v-if="engine === 'cloud'" class="ai-action-note" :class="{ bad: !!cloud && !cloud.available }">
+          <AppIcon name="warn" :size="13" />
+          <template v-if="cloud && !cloud.available">
+            云端引擎不可用：{{ cloud.error || "板端未配置 DASHSCOPE_API_KEY" }}
+          </template>
+          <template v-else>
+            使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；
+            适合验证 / 对比本地模型效果，失败不会影响本地模型与巡检）
+          </template>
+        </p>
+      </div>
+
       <div class="field">
         <label for="route-ai-scene">识别场景（模型包）</label>
         <select id="route-ai-scene" v-model="scene" class="select">

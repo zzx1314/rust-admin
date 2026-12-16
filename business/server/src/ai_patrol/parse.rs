@@ -183,6 +183,20 @@ pub(crate) fn parse_leg_alert_interval(value: Option<&Value>) -> u64 {
         .unwrap_or(DEFAULT_LEG_ALERT_INTERVAL_SECS)
 }
 
+/// AI 识别的推理引擎归一化：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型，
+/// 阿里云 DashScope 推理验证）。中文 / 别名宽松识别，未知值一律回落到 `local`。
+pub(crate) fn normalize_engine(value: Option<&str>) -> String {
+    let text = value
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "cloud" | "ai" | "vlm" | "llm" | "dashscope" | "qwen" => "cloud".to_string(),
+        _ if text.contains("云端") || text.contains("大模型") => "cloud".to_string(),
+        _ => "local".to_string(),
+    }
+}
+
 /// 任务类型归一化：`exist`（检测是否存在）/ `count`（检测数量是否正确）。
 ///
 /// 兼容三种来源：路线编辑器写 `checkType`；老数据只有 `expectCount`（给了数量就按
@@ -577,8 +591,8 @@ impl DirectHitTracker {
                 }
                 _ => false,
             };
-            let interval_ok = self.interval_secs <= 0.0
-                || now - state.last_alert_at >= self.interval_secs - 1e-9;
+            let interval_ok =
+                self.interval_secs <= 0.0 || now - state.last_alert_at >= self.interval_secs - 1e-9;
             if !same_target && interval_ok {
                 state.last_alert_at = now;
                 out.push(HitCandidate {
@@ -639,7 +653,11 @@ pub(crate) fn missing_scene(tasks: Option<&Value>, scene: Option<&str>) -> Optio
             .and_then(Value::as_str)
             .is_some_and(|task| task.eq_ignore_ascii_case(wanted))
     });
-    if found { None } else { Some(wanted.to_string()) }
+    if found {
+        None
+    } else {
+        Some(wanted.to_string())
+    }
 }
 
 /// 把动作参数对到 Agent 的模型场景上。

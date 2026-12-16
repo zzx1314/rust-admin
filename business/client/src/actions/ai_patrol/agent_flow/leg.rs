@@ -12,6 +12,7 @@ fn leg() -> AiPoint {
         dwell: 0,
         hint: "通道占用".to_string(),
         scene: Some("firextinguisher".to_string()),
+        engine: "local".to_string(),
         labels: vec!["extinguisher".to_string()],
         threshold: "置信度 ≥ 0.35".to_string(),
         expect_count: None,

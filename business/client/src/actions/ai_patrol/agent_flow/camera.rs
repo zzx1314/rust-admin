@@ -83,6 +83,7 @@ async fn ai_models_carry_their_own_cameras() {
         AiModel {
             action_index: 0,
             task: "model_a".to_string(),
+            engine: "local".to_string(),
             labels: vec!["extinguisher".to_string()],
             conf: 0.3,
             check_type: "exist".to_string(),
@@ -94,6 +95,7 @@ async fn ai_models_carry_their_own_cameras() {
         AiModel {
             action_index: 1,
             task: "model_b".to_string(),
+            engine: "local".to_string(),
             labels: vec!["smoke".to_string()],
             conf: 0.3,
             check_type: "exist".to_string(),
@@ -118,7 +120,10 @@ async fn ai_models_carry_their_own_cameras() {
             continue;
         };
         for model in models {
-            let task = model.get("task").and_then(Value::as_str).unwrap_or_default();
+            let task = model
+                .get("task")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
             match task {
                 "model_a" => {
                     assert_eq!(model.get("cams"), Some(&json!(["cam1"])), "{kind}: {body}");

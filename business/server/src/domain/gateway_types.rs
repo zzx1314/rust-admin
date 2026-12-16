@@ -264,6 +264,9 @@ pub struct AiPointPayload {
     /// 动作 `aiLegAlertInterval`：航段同类别两次告警的最小间隔（秒）
     #[serde(default)]
     pub leg_alert_interval: Option<u64>,
+    /// 动作 `aiEngine`：推理引擎 `local` / `cloud`（老客户端不发时平台按路线数据为准）
+    #[serde(default)]
+    pub ai_engine: Option<String>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）

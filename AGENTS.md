@@ -1359,6 +1359,16 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 路径点只有 `type/tasks`），所以「差 0.3 m 就收尾」做不到——长期解是向厂商要巡检容差，
 停车点与巡检点解耦的设计见 `business/docs/waypoint-clearance.md`。
 
+**「AI 识别」可选云端视觉大模型做推理验证（2026-12 起）**：路线动作 / 实时视频面板的
+「推理引擎」可选 `local`（默认，板端 RKNN）或 `cloud`（阿里云 DashScope，默认
+`qwen3.8-omni-flash`）。云端引擎**不是新增模型包**：仍选同一个 `scene` 的类别目录，板端
+`cloud_ai.py` 把抓帧发云端返回 boxes，走**同一套** `_emit` / `_plan_frame` / 数量核对 /
+存证 / 媒体归档；本地与云端模型可同窗口混跑（云端独立 worker 线程，不占 NPU、不阻塞本地
+调度）。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
+gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP 错只记日志并返回空框，
+绝不影响本地模型与巡检。链路：`aiEngine` → `ai_start.models[*].engine` / 顶层 `engine`
+→ `/api/detect/start|config`。设计与回归见 `business/docs/cloud-ai.md`。
+
 **航段是「相邻航点直连」，两个点各自干净不等于中间能走**（2026-11-24 广汇二期
 `TK-1124-17`：RT-011 的 P6→P7 是 55 m 直线，其中 39.8 m 横穿平台标的「未知」区，逐点
 校验全过、任务照发，狗开进去后报 `13377`）。同一份栅格现在也逐段采样：

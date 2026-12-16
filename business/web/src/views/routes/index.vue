@@ -253,6 +253,8 @@ const actionForm = reactive({
   retry: 1,
   /** AI 识别：从「实时视频」同一份模型目录里选的模型包 / 类别 / 置信度 */
   scene: "",
+  /** AI 识别：推理引擎（local = 板端 RKNN；cloud = 云端视觉大模型推理验证） */
+  aiEngine: "local" as "local" | "cloud",
   labels: [] as string[],
   aiConf: 0.35,
   /**
@@ -2357,6 +2359,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       threshold: existing.threshold ?? "—",
       retry: existing.retry ?? 1,
       scene: existing.scene ?? "",
+      aiEngine: existing.aiEngine === "cloud" ? "cloud" : "local",
       labels: [...(existing.labels ?? [])],
       aiConf: parseConfidence(existing.threshold),
       checkType:
@@ -2410,6 +2413,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     threshold: meta.threshold ?? "—",
     retry: 1,
     scene: "",
+    aiEngine: "local",
     labels: [],
     aiConf: 0.35,
     checkType: "exist",
@@ -2442,6 +2446,7 @@ function syncActionDefaults() {
   actionForm.param = meta.param;
   actionForm.threshold = meta.threshold ?? "—";
   actionForm.scene = "";
+  actionForm.aiEngine = "local";
   actionForm.labels = [];
   actionForm.aiConf = 0.35;
   actionForm.checkType = "exist";
@@ -2473,12 +2478,18 @@ function composeAiParam() {
     .labelsOf(actionForm.scene)
     .filter(label => actionForm.labels.includes(label.name))
     .map(label => label.zh);
-  return `${task.name} · ${picked.length ? picked.join(" / ") : "全部类别"}`;
+  const engineLabel = actionForm.aiEngine === "cloud" ? " · 云端大模型" : "";
+  return `${task.name}${engineLabel} · ${picked.length ? picked.join(" / ") : "全部类别"}`;
 }
 
 // 选了模型包 / 改了类别或阈值：执行参数自动跟着变（目录不可用时保留手填的关键词）
 watch(
-  [() => actionForm.scene, () => actionForm.labels, () => actionForm.aiConf],
+  [
+    () => actionForm.scene,
+    () => actionForm.labels,
+    () => actionForm.aiConf,
+    () => actionForm.aiEngine
+  ],
   () => {
     if (!isAiAction.value || !aiCatalog.taskOf(actionForm.scene)) return;
     actionForm.param = composeAiParam();
@@ -2622,6 +2633,8 @@ function saveAction() {
         }
       : {}),
     ...(ai && actionForm.scene ? { scene: actionForm.scene } : {}),
+    // 推理引擎：默认 local 不写字段（历史数据行为不变）；选云端才存 `aiEngine: "cloud"`
+    ...(ai && actionForm.aiEngine === "cloud" ? { aiEngine: "cloud" } : {}),
     ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
     // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
     ...(ai ? { checkType: actionForm.checkType } : {}),
@@ -4061,12 +4074,14 @@ onBeforeUnmount(() => {
         <div v-if="isAiAction" class="field" style="grid-column: 1 / -1">
           <AiActionPicker
             v-model:scene="actionForm.scene"
+            v-model:engine="actionForm.aiEngine"
             v-model:labels="actionForm.labels"
             v-model:conf="actionForm.aiConf"
             :tasks="aiCatalog.tasks.value"
             :loading="aiCatalog.loading.value"
             :error="aiCatalog.error.value"
             :live="aiCatalog.live.value"
+            :cloud="aiCatalog.cloud.value"
             @retry="aiCatalog.load(true)"
           />
         </div>

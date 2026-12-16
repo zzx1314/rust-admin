@@ -362,6 +362,11 @@ export interface RoutePointAction {
    */
   scene?: string;
   /**
+   * 「AI 识别」专用：推理引擎。`local`（默认，板端 RKNN）/ `cloud`（云端视觉大模型）。
+   * 云端引擎复用同一 `scene` 的类别目录做推理验证；不写 = `local`。
+   */
+  aiEngine?: "local" | "cloud";
+  /**
    * 「AI 识别」专用：勾选的识别类别（Agent 的 label `name`，与实时视频下发一致）。
    * 为空表示该场景的全部类别。
    */

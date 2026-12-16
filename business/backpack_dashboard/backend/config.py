@@ -216,6 +216,33 @@ DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
 DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
 DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "60"))
 
+# ---- 云端视觉大模型（AI 识别引擎 `engine=cloud`，阿里云 DashScope）----
+# 每个「AI 识别」动作 / 实时视频面板可以选推理引擎：`local`（板端 RKNN）或
+# `cloud`（云端视觉大模型，做推理验证 / 对比）。云端引擎复用同一个场景的类别目录
+# （labels / 中文名），把帧发到 OpenAI 兼容的 chat/completions 接口，返回 boxes 再
+# 走同一套 `detect` / `plan_hit` 存证链路；失败只丢云端结果，不影响本地模型与巡检。
+#
+# API Key 是敏感信息：**不要写进仓库**。优先读环境变量；没配时读下面的文件
+# （默认 backend/dashscope_api_key，已 gitignore，权限建议 600）。
+DASHSCOPE_API_KEY = os.getenv("DASHSCOPE_API_KEY", "").strip()
+DASHSCOPE_API_KEY_FILE = os.getenv(
+    "DASHSCOPE_API_KEY_FILE",
+    os.path.join(_HERE, "dashscope_api_key"),
+)
+# 现场工作空间地址（OpenAI 兼容模式）；换地域 / 换工作空间时只改这个变量
+DASHSCOPE_API_URL = os.getenv(
+    "DASHSCOPE_API_URL",
+    "https://ws-4cmeai8wpju5mdsv.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+).strip().rstrip("/")
+DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "qwen3.8-omni-flash").strip()
+# 单次云端请求超时（秒）：4G 链路慢，但也别把调度线程拖死（云端在独立线程里跑）
+DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "20"))
+# 两次云端请求的最小间隔（秒）：推理一次要 1~3s，不需要每帧都发；
+# 板端只保留每路最新帧，间隔到了拿最新帧去识别。
+DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
+# 返回 JSON 的最大 token；只要求 detections 数组，512 足够。
+DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "512"))
+
 # ---- 航点存证归档目录（中台「同步媒体」从这里取图）----
 # 中台「参数配置 → 板端媒体目录」会随 ai_start 下发（`media_dir`）覆盖它；
 # 这里只是没收到配置时的兜底。客户端「同步媒体」指令按同一个目录扫描回传，

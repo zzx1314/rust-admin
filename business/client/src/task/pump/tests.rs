@@ -1088,6 +1088,7 @@ async fn leg_ai_opens_on_departure_not_on_arrival() {
         dwell: 0,
         hint: "通道占用".to_string(),
         scene: Some("fire".to_string()),
+        engine: "local".to_string(),
         labels: vec!["flame".to_string()],
         threshold: "置信度 ≥ 0.40".to_string(),
         expect_count: None,
@@ -1228,7 +1229,9 @@ async fn navigation_mode_keeps_the_point_window_until_the_next_segment() {
         "停在航点上时要按「已到达航点」上报，平台才不会关窗: {progress:?}"
     );
     assert!(
-        progress.iter().any(|payload| payload["message"] == "航点停留"),
+        progress
+            .iter()
+            .any(|payload| payload["message"] == "航点停留"),
         "段尾收尾帧不能写成「前往航点」（狗还在停留）: {progress:?}"
     );
     assert!(
@@ -1344,6 +1347,7 @@ fn test_ai_point(index: i64) -> AiPoint {
         dwell: 10,
         hint: "汽车".to_string(),
         scene: Some("model_1201".to_string()),
+        engine: "local".to_string(),
         labels: vec!["car".to_string()],
         threshold: "置信度 ≥ 0.60".to_string(),
         expect_count: None,
@@ -1363,6 +1367,7 @@ fn test_ai_leg(index: i64) -> AiPoint {
         dwell: 0,
         hint: "塑料".to_string(),
         scene: Some("plastic".to_string()),
+        engine: "local".to_string(),
         labels: vec!["plastic_bottle".to_string()],
         threshold: "置信度 ≥ 0.60".to_string(),
         expect_count: None,

@@ -289,7 +289,11 @@ async fn newest_evidence_file_skips_stale_and_picks_freshest() {
     ));
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("dogcam_1.jpg"), [0xFF_u8, 0xD8, 0xFF, 0x00]).unwrap();
-    std::fs::write(dir.join("model_b__dogcam_2.jpg"), [0xFF_u8, 0xD8, 0xFF, 0x01]).unwrap();
+    std::fs::write(
+        dir.join("model_b__dogcam_2.jpg"),
+        [0xFF_u8, 0xD8, 0xFF, 0x01],
+    )
+    .unwrap();
     std::fs::write(dir.join("notes.txt"), b"not an image").unwrap();
 
     // 窗口开始时间在未来（= 这些文件都是「上一轮的」）→ 不带图
@@ -670,7 +674,11 @@ fn leg_hits_only_report_close_new_targets_after_the_interval() {
     };
 
     // 远处小框（0.25% 画面）：不报
-    assert!(tracker.take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35).is_empty());
+    assert!(
+        tracker
+            .take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35)
+            .is_empty()
+    );
     // 走近（≥ 2%）：报一条，带框占比
     let first = tracker.take(&frame(101.0, 100.0, 100.0, 350.0, 350.0), 0.35);
     assert_eq!(first.len(), 1, "近距离命中要上报: {first:?}");
@@ -743,8 +751,56 @@ fn leg_policy_fields_reach_ai_start_from_the_platform() {
     assert!((start.leg_min_box_ratio - 0.05).abs() < 1e-9);
     assert_eq!(start.leg_alert_interval_secs, 30);
     // 老平台不带这两个字段：用默认（2% / 60s）
-    let legacy = AiStart::from_value(&json!({"windowId": "AIW-1-0-6"}))
-        .expect("构造老平台开窗指令失败");
+    let legacy =
+        AiStart::from_value(&json!({"windowId": "AIW-1-0-6"})).expect("构造老平台开窗指令失败");
     assert!((legacy.leg_min_box_ratio - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9);
-    assert_eq!(legacy.leg_alert_interval_secs, DEFAULT_LEG_ALERT_INTERVAL_SECS);
+    assert_eq!(
+        legacy.leg_alert_interval_secs,
+        DEFAULT_LEG_ALERT_INTERVAL_SECS
+    );
+}
+
+#[test]
+fn ai_engine_reaches_points_and_start_models() {
+    let points = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{"type": "AI 识别", "scene": "fire", "aiEngine": "cloud"}]
+        }]
+    }));
+    assert_eq!(points[0].engine, "cloud");
+
+    let legacy = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{"type": "AI 识别", "scene": "fire"}]
+        }]
+    }));
+    assert_eq!(legacy[0].engine, "local");
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1",
+        "task": "fire",
+        "engine": "cloud",
+        "models": [{
+            "task": "fire",
+            "engine": "cloud",
+            "labels": ["flame"],
+            "conf": 0.4,
+            "actionIndex": 0
+        }]
+    }))
+    .expect("构造 ai_start");
+    assert_eq!(start.engine, "cloud");
+    assert_eq!(start.model_views()[0].engine, "cloud");
+
+    // 老平台不带 engine：回落到 local
+    let legacy_start = AiStart::from_value(&json!({
+        "windowId": "AIW-2",
+        "task": "fire",
+        "models": [{"task": "fire", "labels": ["flame"], "conf": 0.4}]
+    }))
+    .expect("构造 old ai_start");
+    assert_eq!(legacy_start.engine, "local");
+    assert_eq!(legacy_start.model_views()[0].engine, "local");
 }

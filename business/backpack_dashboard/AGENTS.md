@@ -178,6 +178,31 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 回归：`python3 backend/tools/detect_lifecycle_selftest.py`（第 1 项就是上面那个交错；
 拿旧代码跑会直接复刻现场：`state=running` + `running=false` + `start` 回「已在运行」）。
 
+## 云端视觉大模型推理引擎（`engine=cloud`，2026-12 起）
+
+「AI 识别」动作 / 实时视频面板新增「推理引擎」：`local`（默认，板端 RKNN）/ `cloud`
+（阿里云 DashScope 视觉大模型，默认 `qwen3.8-omni-flash`，用于推理验证 / 对比）。
+**不是新增模型包**：云端引擎复用同一个 `scene` 的类别目录，把抓帧发云端返回
+boxes，再走同一套 `_emit` / `_plan_frame` / 存证 / 媒体归档。
+
+- 配置：`DASHSCOPE_API_KEY` 环境变量或 `backend/dashscope_api_key` 文件（600，已
+gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_TIMEOUT_SECS` /
+`DASHSCOPE_MIN_INTERVAL_SECS` 见 `config.py`；**key 绝不写进仓库 / 接口响应**。
+- 链路：路线动作 `aiEngine` → platform `ai_start.models[*].engine`（直连模式顶层
+  `engine`）→ 客户端 → 板端 `/api/detect/start|config` 的 `engine` / `models[*].engine`；
+  实时视频面板直接带顶层 `engine`。
+- 板端：`cloud_ai.py` 负责请求 / 提示词 / JSON 解析；`detect.py` 的云端槽
+  `_spawn_cloud` 起独立 worker 线程（一个模型一个 worker，不占 NPU、不阻塞本地
+  RKNN 调度；每路只留最新帧，请求间隔 `DASHSCOPE_MIN_INTERVAL_SECS`）；混合模式
+  本地 / 云端模型可同时在一个窗口。
+- 失败安全：缺 key / 断网 / HTTP 错误 / 非法 JSON 一律返回 `ok=True` + 空框，只记
+  限流日志并在 `status.cloud` / `models[*].cloud.error` 展示；**绝不影响本地模型与
+  巡检**。`scan_tasks.cloud` 报告 `available/model/error`（不含 key）。
+
+回归：`python3 backend/tools/cloud_ai_selftest.py`（本地假 DashScope + 云端槽全链路）、
+`python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见
+`business/docs/cloud-ai.md`。
+
 ## 同时识别多个模型（`detect.py` 的 `models`，2026-12-10 起）
 
 一个航点可以配多个「AI 识别」动作：板端**一个模型一个推理进程**（`self._procs` 列表），
