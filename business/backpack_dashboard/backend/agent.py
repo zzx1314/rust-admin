@@ -569,7 +569,7 @@ async def detect_start(request: Request):
         # 一个航点 / 航段配了几个「AI 识别」模型就传几个：每个模型一个推理进程，
         # 同一帧同时识别（不传 = 老的单模型行为）
         b.get("models"),
-        # 航段 AI 证据策略（scope=leg 才生效）：近距框占比阈值 + 同类别最小间隔
+        # 航段 AI 证据策略（scope=leg 才生效）：画面下方 1/3 近距 + 采集间隔
         b.get("scope"), b.get("legAlertInterval"), b.get("legMinBoxRatio"),
         # 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，按场景类别推理验证）
         b.get("engine"))

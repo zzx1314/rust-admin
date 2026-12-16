@@ -79,8 +79,8 @@ async fn leg_window_starts_with_the_plan_without_the_settle_round_trip() {
     assert_eq!(body["check_type"], "count");
 }
 
-/// 航段存在性识别：远处小框不报，走近报一条；同目标不重复；过了间隔看到
-/// 另一处目标再报（`ai_detect` 带 `boxRatio` 便于排查）。
+/// 航段存在性识别：画面上方 2/3 的目标不报；画框进入下方 1/3 报一条；
+/// 10s 采集间隔内不重复，满 10s 再报（`ai_detect` 带 `boxRatio` 便于排查）。
 #[tokio::test]
 async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets() {
     let frame = |ts: f64, x1: f64, y1: f64, x2: f64, y2: f64| {
@@ -95,10 +95,10 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
         )
     };
     let mut events = String::new();
-    events.push_str(&frame(100.0, 0.0, 0.0, 50.0, 50.0)); // 远处 0.25%：不报
-    events.push_str(&frame(101.0, 100.0, 100.0, 350.0, 350.0)); // 近 6.25%：报
-    events.push_str(&frame(102.0, 90.0, 90.0, 360.0, 360.0)); // 同目标变大：不重复
-    events.push_str(&frame(200.0, 600.0, 600.0, 900.0, 900.0)); // 别的目标过了间隔：再报
+    events.push_str(&frame(100.0, 100.0, 100.0, 500.0, 400.0)); // 上方 2/3（即使很大）：不报
+    events.push_str(&frame(101.0, 100.0, 700.0, 350.0, 950.0)); // 下方 1/3（6.25%）：报
+    events.push_str(&frame(106.0, 100.0, 700.0, 350.0, 950.0)); // 10s 间隔内：不重复
+    events.push_str(&frame(111.0, 600.0, 650.0, 900.0, 950.0)); // 满 10s：再报
 
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
     let agent = spawn_agent_with(calls.clone(), events, None, None).await;
@@ -120,7 +120,7 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
         "secs": 2,
         "wasRunning": false,
         "legMinBoxRatio": 0.02,
-        "legAlertInterval": 60,
+        "legAlertInterval": 10,
     }))
     .expect("构造航段开窗指令失败");
     ai.start(&tx, start).await;
@@ -134,7 +134,7 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
     assert_eq!(
         detects.len(),
         2,
-        "远处与同目标不报，近目标 + 后面别的目标各一条: {messages:?}"
+        "上方 2/3 与间隔内不报，近距目标 + 满 10s 再报各一条: {messages:?}"
     );
     assert_eq!(detects[0]["label"], "extinguisher");
     assert_eq!(detects[1]["label"], "extinguisher");
@@ -142,10 +142,9 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
     let r1 = detects[1]["boxRatio"].as_f64().expect("检出要带框占比");
     assert!((r0 - 0.0625).abs() < 1e-9, "{detects:?}");
     assert!((r1 - 0.09).abs() < 1e-9, "{detects:?}");
-    // 板端带计划 + 航段策略参数（scope / legMinBoxRatio / legAlertInterval）
+    // 板端带计划 + 航段策略参数（scope / legAlertInterval）
     let recorded = calls.lock().await.clone();
     let body = &recorded.iter().find(|(kind, _)| kind == "start").unwrap().1;
     assert_eq!(body["scope"], "leg");
-    assert!((body["legMinBoxRatio"].as_f64().unwrap() - 0.02).abs() < 1e-9);
-    assert_eq!(body["legAlertInterval"], 60);
+    assert_eq!(body["legAlertInterval"], 10);
 }

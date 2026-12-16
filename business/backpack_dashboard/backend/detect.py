@@ -435,61 +435,49 @@ def _rect_area(rect):
     return max(0.0, rect[2] - rect[0]) * max(0.0, rect[3] - rect[1])
 
 
-def _rect_iou(a, b):
-    if not a or not b:
-        return 0.0
-    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
-    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    union = _rect_area(a) + _rect_area(b) - inter
-    return inter / union if union > 0 else 0.0
+# 航段「近距离」判定：画框底边落在画面下方 1/3（y2 >= 画面高度 × 2/3）。
+LEG_NEAR_BOTTOM_FRACTION = 2.0 / 3.0
+
+
+def _rect_in_near_zone(rect):
+    return bool(rect) and rect[3] + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION
 
 
 def _leg_evidence_allowed(plan, label, record, own):
-    """航段窗口：只给近距离 + 新目标 / 过了间隔的命中写新证据图。
+    """航段窗口：只给画面下方 1/3（近距离）的命中按采集间隔写新证据图。
 
-    与客户端 `ai_patrol::HitTracker` 同一口径：框太小（远）跳过；同一个目标只写一次；
-    别的目标要距离上次写图满 `leg_alert_interval` 秒（「后面走近了再报其他的」）。
+    与客户端 `ai_patrol::HitTracker` / 服务端 `DirectHitTracker` 同一口径：
+    画框底边还在画面上方 2/3（远）跳过；坐标缺失（老事件）不误杀；
+    同一类别默认每 `leg_alert_interval`（10s）写一张新图。
     状态用帧 ts 计时（不用墙钟），多帧一起到时也稳定。
     """
-    min_ratio = _leg_min_ratio(plan.get("leg_min_box_ratio"))
     interval = _leg_interval(plan.get("leg_alert_interval"))
-    # 同类多个框取最大的那个（最近的）
+    # 同类多个框取近距框里最大的那个（最近的）
     best_rect = None
     best_ratio = -1.0
     for box in own:
         rect = _norm_box(record, box)
-        ratio = _rect_area(rect) if rect else None
-        if ratio is not None and min_ratio > 0 and ratio < min_ratio:
+        if rect is not None and not _rect_in_near_zone(rect):
             continue
-        rank = ratio if ratio is not None else -1.0
+        rank = _rect_area(rect) if rect else -1.0
         if rank > best_ratio:
             best_ratio = rank
             best_rect = rect
     if best_ratio < 0.0 and own and all(_norm_box(record, b) is None for b in own):
-        # 老事件没有坐标：不按大小拦（仍可写首张 / 按间隔更新）
+        # 老事件没有坐标：不知道远近，不拦（仍按间隔更新）
         best_rect = None
     elif best_ratio < 0.0:
         return False
     now = record.get("ts") or time.time()
-    with_plan = plan.setdefault("leg_evidence_state", {})
-    prev = with_plan.get(label)
+    state = plan.setdefault("leg_evidence_state", {})
+    prev = state.get(label)
     if prev is None:
-        with_plan[label] = {"at": now, "rect": best_rect, "seen": now}
+        state[label] = {"at": now}
         return True
-    gap = max(2.5, interval * 2.0)
-    same = (best_rect is not None and prev.get("rect") is not None
-            and now - prev.get("seen", now) <= gap
-            and _rect_iou(prev["rect"], best_rect) >= 0.25)
-    interval_ok = interval <= 0 or now - prev.get("at", now) >= interval
-    ok = (not same) and interval_ok
-    if ok:
+    if interval <= 0 or now - prev.get("at", now) >= interval - 1e-9:
         prev["at"] = now
-    if best_rect is not None and (same or interval_ok):
-        # 同一目标跟着漂移；被间隔压住的「别的目标」不能顶掉已落图目标的位置
-        prev["rect"] = best_rect
-    prev["seen"] = now
-    return ok
+        return True
+    return False
 
 
 def _track_label_evidence(plan, record):
@@ -1561,7 +1549,7 @@ class DetectManager:
                 # 到点自动采集总开关（中台 `media_capture_enabled`，默认关）：关时
                 # 只写 detect_jobs 告警证据图，不攒媒体归档（训练数据）。
                 "capture_enabled": capture,
-                # 航段窗口的证据更新策略（同客户端 HitTracker：近距 + 间隔 + 同目标）
+                # 航段窗口的证据更新策略（同客户端 HitTracker：画面下方 1/3 近距 + 采集间隔）
                 "scope": plan_scope,
                 "leg_alert_interval": leg_interval,
                 "leg_min_box_ratio": leg_ratio,

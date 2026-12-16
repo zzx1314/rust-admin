@@ -292,15 +292,10 @@ const actionForm = reactive({
    */
   aiCameras: [] as string[],
   /**
-   * 「AI 识别」（仅航段）：只报近距离告警 —— 画框面积占整帧的百分比阈值。
-   * 默认 2（= 0.02）；0 = 不按大小过滤。远处小框不上报，走近了再报。
+   * 「AI 识别」（仅航段）：采集 / 上报间隔（秒，默认 10）。
+   * 近距离固定判「画框底边进入画面下方 1/3」；同一类别按这个间隔采集上报。
    */
-  aiLegMinBoxPercent: 2,
-  /**
-   * 「AI 识别」（仅航段）：同类别两次告警的最小间隔（秒，默认 60）。
-   * 同一个目标只报一次；过了间隔看到别的目标才再报。
-   */
-  aiLegAlertInterval: 60,
+  aiLegAlertInterval: 10,
   /**
    * 到点开补光灯（背包板 GPIO，走板端 Agent `/api/lights`）。
    * 离开航点 / 任务结束时自动关；计划勾了「仅夜间自动开灯」时只在夜间开。
@@ -2398,13 +2393,9 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       // 识别相机：新字段 `aiCameras`（多选）优先，老数据只有 `aiCamera` 单路。
       // 留空 = 板端当前那几路（历史路线行为不变）
       aiCameras: actionAiCameras(existing),
-      aiLegMinBoxPercent:
-        Math.round(
-          Math.max(0, Math.min(0.95, Number(existing.aiLegMinBoxRatio ?? 0.02))) * 1000
-        ) / 10,
       aiLegAlertInterval: Math.max(
         0,
-        Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 60)))
+        Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 10)))
       ),
       lightFill: existing.lightFill === true,
       lightLed: existing.lightLed === true,
@@ -2448,8 +2439,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     alertWhenMissing: false,
     notifyWhenCountOk: false,
     aiCameras: [],
-    aiLegMinBoxPercent: 2,
-    aiLegAlertInterval: 60,
+    aiLegAlertInterval: 10,
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -2481,8 +2471,7 @@ function syncActionDefaults() {
   actionForm.alertWhenMissing = false;
   actionForm.notifyWhenCountOk = false;
   actionForm.aiCameras = [];
-  actionForm.aiLegMinBoxPercent = 2;
-  actionForm.aiLegAlertInterval = 60;
+  actionForm.aiLegAlertInterval = 10;
   actionForm.lightFill = false;
   actionForm.lightLed = false;
   actionForm.recordSeconds = 15;
@@ -2683,13 +2672,9 @@ function saveAction() {
     ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
     // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
     ...(ai ? { checkType: actionForm.checkType } : {}),
-    // 航段 AI 策略：只报近距离（框面积占比阈值）+ 同类别最小告警间隔
+    // 航段 AI 策略：近距离固定看画面下方 1/3 + 采集间隔（秒）
     ...(ai && actionKind.value === "leg"
       ? {
-          aiLegMinBoxRatio:
-            Math.round(
-              Math.max(0, Math.min(95, Number(actionForm.aiLegMinBoxPercent) || 0)) * 10
-            ) / 1000,
           aiLegAlertInterval: Math.max(
             0,
             Math.min(3600, Math.round(Number(actionForm.aiLegAlertInterval) || 0))
@@ -4199,19 +4184,7 @@ onBeforeUnmount(() => {
           </div>
           <template v-if="actionKind === 'leg'">
             <div class="field">
-              <label>近距框占比 ≥ <span class="muted">（%，默认 2）</span></label>
-              <input
-                v-model.number="actionForm.aiLegMinBoxPercent"
-                class="input mono"
-                type="number"
-                min="0"
-                max="95"
-                step="0.5"
-                title="画框面积 / 整帧面积低于它的视为远处目标，不上报；0 = 不按大小过滤"
-              />
-            </div>
-            <div class="field">
-              <label>同类告警间隔 <span class="muted">（秒）</span></label>
+              <label>采集间隔 <span class="muted">（秒，默认 10）</span></label>
               <input
                 v-model.number="actionForm.aiLegAlertInterval"
                 class="input mono"
@@ -4219,8 +4192,14 @@ onBeforeUnmount(() => {
                 min="0"
                 max="3600"
                 step="1"
-                title="同一目标只报一次；同类别的不同目标过了这个间隔再报（0 = 不按时间抑制）"
+                title="同一类别的近距离目标按这个间隔采集 / 上报（0 = 不按时间抑制）"
               />
+            </div>
+            <div class="field">
+              <label>近距离判定</label>
+              <div class="rt-hint" style="margin: 0">
+                画框底边进入画面下方 1/3 才算近距离目标
+              </div>
             </div>
           </template>
           <div class="field">
@@ -4267,8 +4246,8 @@ onBeforeUnmount(() => {
               <b>整段识别</b>：狗离开起点航点（航点任务跑完、真正起步）才开识别，
               到达下一个航点（这一段走完）/ 任务终态 / 取消时停；数量核对与「未检出」
               的结论在窗口关闭时给出（走不到 4 秒的极短航段不判「没找到」）。
-              航段上只报近距离目标（按画框占比），同类目标按间隔去重——远处先不报，
-              走近了再报，同一个目标不重复刷屏。
+              航段上只报近距离目标（画框进入画面下方 1/3），按采集间隔（默认 10 秒）
+              上报——画面上方 2/3 的远处目标先不报，走近了再报。
             </template>
             <template v-else>
               <b>到点识别</b>：到达该航点就开始识别（本体转身那几秒只预热、不算结论），

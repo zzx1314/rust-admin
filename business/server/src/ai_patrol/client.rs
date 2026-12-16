@@ -479,7 +479,7 @@ impl AiPatrol {
             // 航点自动采集总开关（中台 `media_capture_enabled`，默认关）：
             // 关时板端只写告警证据图，不再往媒体归档目录攒训练图。
             "captureEnabled": media.enabled,
-            // 航段 AI 识别策略（只对 scope=leg 生效）：近距阈值 + 同类别告警最小间隔
+            // 航段 AI 识别策略（只对 scope=leg 生效）：近距固定看画面下方 1/3 + 采集间隔
             "legMinBoxRatio": primary_cfg.leg_min_box_ratio,
             "legAlertInterval": primary_cfg.leg_alert_interval_secs,
             // 主动作的推理引擎（老客户端 / 老板端只看顶层单模型字段）：
@@ -609,7 +609,7 @@ impl AiPatrol {
             return;
         }
         // 航点窗口同类别整窗只报一次；航段窗口允许同一类别在走近 / 过了时间间隔后
-        // 再次上报（客户端已按近距 + 间隔 + 同目标去重，这里不能把后面那条丢掉）
+        // 再次上报（客户端已按画面下方 1/3 近距 + 采集间隔去重，这里不能把后面那条丢掉）
         if cfg.scope != SCOPE_LEG
             && hits
                 .lock()

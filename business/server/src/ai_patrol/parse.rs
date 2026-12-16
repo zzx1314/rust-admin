@@ -134,17 +134,15 @@ pub(crate) fn parse_expect_count(value: Option<&Value>) -> Option<i64> {
     Some(number.min(999))
 }
 
-/// 航段近距阈值默认：画框面积 / 整帧面积 ≥ 2% 才算走近了
+/// 航段「近距离」判定：画框底边落在画面下方 1/3（`y2 >= 画面高度 × 2/3`）才算近。
+pub(crate) const LEG_NEAR_BOTTOM_FRACTION: f64 = 2.0 / 3.0;
+/// 历史字段 `aiLegMinBoxRatio` 的缺省值（保留 API 兼容，已不参与近距离过滤）。
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
-/// 航段同类别两次告警默认最小间隔（秒）
-pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 60;
-/// 同一个画框（IoU ≥ 0.25）且最近还看得到 = 同一个目标，只报一次
-const SAME_TARGET_IOU: f64 = 0.25;
-fn same_target_gap_secs(interval_secs: f64) -> f64 {
-    (interval_secs * 2.0).max(2.5)
-}
+/// 航段同类别采集 / 上报默认间隔（秒）
+pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 10;
 
 /// 解析航段近距阈值（`aiLegMinBoxRatio`，0~0.95），缺省 / 非法用默认 2%。
+/// 该字段只为兼容老前端 / 老路线数据保留，当前近距离按画面下方 1/3 判定。
 pub(crate) fn parse_leg_min_box_ratio(value: Option<&Value>) -> f64 {
     let Some(value) = value else {
         return DEFAULT_LEG_MIN_BOX_RATIO;
@@ -164,7 +162,7 @@ pub(crate) fn parse_leg_min_box_ratio(value: Option<&Value>) -> f64 {
         .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO)
 }
 
-/// 解析航段告警间隔（`aiLegAlertInterval`，秒，0~3600），缺省 / 非法用默认 60s。
+/// 解析航段采集间隔（`aiLegAlertInterval`，秒，0~3600），缺省 / 非法用默认 10s。
 pub(crate) fn parse_leg_alert_interval(value: Option<&Value>) -> u64 {
     let Some(value) = value else {
         return DEFAULT_LEG_ALERT_INTERVAL_SECS;
@@ -432,14 +430,9 @@ impl NormRect {
     fn area(self) -> f64 {
         ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
     }
-    fn iou(self, other: Self) -> f64 {
-        let ix1 = self.x1.max(other.x1);
-        let iy1 = self.y1.max(other.y1);
-        let ix2 = self.x2.min(other.x2);
-        let iy2 = self.y2.min(other.y2);
-        let inter = ((ix2 - ix1).max(0.0)) * ((iy2 - iy1).max(0.0));
-        let union = self.area() + other.area() - inter;
-        if union > 0.0 { inter / union } else { 0.0 }
+    /// 画框底边是否进入画面下方 1/3。
+    fn in_near_zone(self) -> bool {
+        self.y2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION
     }
 }
 
@@ -484,15 +477,12 @@ pub(crate) struct HitCandidate {
 #[derive(Clone, Debug)]
 struct LegLabelState {
     last_alert_at: f64,
-    last_rect: Option<NormRect>,
-    last_seen_at: f64,
 }
 
 /// 直连模式的窗口检出跟踪：航点窗口仍是「同类别整窗只报一次」，航段窗口按
-/// 「近距阈值 + 时间间隔 + 同目标只报一次」去重（与客户端代调模式同一套口径）。
+/// 「画面下方 1/3 为近距 + 采集间隔（默认 10s）」去重（与客户端代调模式同一套口径）。
 pub(crate) struct DirectHitTracker {
     leg: bool,
-    min_box_ratio: f64,
     interval_secs: f64,
     seen: HashSet<String>,
     leg_seen: std::collections::HashMap<String, LegLabelState>,
@@ -502,7 +492,6 @@ impl DirectHitTracker {
     pub(crate) fn new(config: &WindowConfig) -> Self {
         Self {
             leg: config.scope == SCOPE_LEG,
-            min_box_ratio: config.leg_min_box_ratio,
             interval_secs: config.leg_alert_interval_secs as f64,
             seen: HashSet::new(),
             leg_seen: std::collections::HashMap::new(),
@@ -565,9 +554,9 @@ impl DirectHitTracker {
             };
             let rect = norm_rect(event, item);
             let ratio = rect.map(NormRect::area);
-            if self.min_box_ratio > 0.0
-                && let Some(ratio) = ratio
-                && ratio + 1e-12 < self.min_box_ratio
+            // 只报近距离：画框底边要进入画面下方 1/3；坐标/尺寸缺失时放行
+            if let Some(rect) = rect
+                && !rect.in_near_zone()
             {
                 continue;
             }
@@ -586,14 +575,7 @@ impl DirectHitTracker {
         let mut out = Vec::new();
         for (label, (conf, rect)) in candidates {
             let Some(state) = self.leg_seen.get_mut(&label) else {
-                self.leg_seen.insert(
-                    label.clone(),
-                    LegLabelState {
-                        last_alert_at: now,
-                        last_rect: rect,
-                        last_seen_at: now,
-                    },
-                );
+                self.leg_seen.insert(label.clone(), LegLabelState { last_alert_at: now });
                 out.push(HitCandidate {
                     label,
                     conf,
@@ -603,16 +585,9 @@ impl DirectHitTracker {
                 });
                 continue;
             };
-            let same_target = match (state.last_rect, rect) {
-                (Some(prev), Some(cur)) => {
-                    now - state.last_seen_at <= same_target_gap_secs(self.interval_secs)
-                        && prev.iou(cur) >= SAME_TARGET_IOU
-                }
-                _ => false,
-            };
             let interval_ok =
                 self.interval_secs <= 0.0 || now - state.last_alert_at >= self.interval_secs - 1e-9;
-            if !same_target && interval_ok {
+            if interval_ok {
                 state.last_alert_at = now;
                 out.push(HitCandidate {
                     label: label.clone(),
@@ -622,10 +597,6 @@ impl DirectHitTracker {
                     rect,
                 });
             }
-            if rect.is_some() && (same_target || interval_ok) {
-                state.last_rect = rect;
-            }
-            state.last_seen_at = now;
         }
         out
     }

@@ -41,9 +41,9 @@ pub(crate) struct AiAction {
     ///
     /// 空 = 没配（历史数据）：不下发 `cams`，板端用它自己那一路。
     pub(crate) ai_cameras: Vec<String>,
-    /// 航段近距阈值（`aiLegMinBoxRatio`）：画框面积 / 整帧面积 < 它不上报
+    /// 历史字段（`aiLegMinBoxRatio`）：保留解析兼容，已不参与近距过滤
     pub(crate) leg_min_box_ratio: f64,
-    /// 航段同类别两次告警最小间隔秒数（`aiLegAlertInterval`）
+    /// 航段同类别采集 / 上报间隔秒数（`aiLegAlertInterval`，默认 10）
     pub(crate) leg_alert_interval_secs: u64,
     /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
     /// `hybrid`（本地先筛 + 低置信度才发云端确认）

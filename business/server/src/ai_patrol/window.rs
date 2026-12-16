@@ -125,9 +125,9 @@ pub(crate) struct WindowConfig {
     /// 空 = 没配：**不下发 `cams`**，板端用它自己当前那几路（`DETECT_CAMS`，或
     /// 操作员在「实时视频」手动切的）。见 [`resolve_cameras`]。
     pub(crate) cams: Vec<String>,
-    /// 航段近距阈值：画框面积 / 整帧面积 ≥ 此值才上报（默认 2%）
+    /// 历史字段（`aiLegMinBoxRatio`，保留兼容）：近距离已固定按画面下方 1/3 判定
     pub(crate) leg_min_box_ratio: f64,
-    /// 航段同类别两次告警的最小间隔（秒，默认 60）
+    /// 航段同类别采集 / 上报间隔（秒，默认 10）
     pub(crate) leg_alert_interval_secs: u64,
     /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
     pub(crate) engine: String,

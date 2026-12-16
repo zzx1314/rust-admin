@@ -606,7 +606,7 @@ fn dedup_keys_keep_the_actions_apart() {
     assert_eq!(target.point_index, 2);
 }
 
-/// 航段直连模式策略：远小框不报、近框报一次、同目标不重复、不同目标过间隔再报。
+/// 航段直连模式策略：画面上方 2/3 不报；进入下方 1/3 才报；按 10s 采集间隔上报。
 #[test]
 fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
     let mut cfg = WindowConfig {
@@ -644,40 +644,42 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         })
     };
     let mut tracker = DirectHitTracker::new(&cfg);
-    // 远处小框（0.25%）跳过
+    // 画面上方 2/3（即使很大）跳过
     assert!(
         tracker
-            .take(&frame(100.0, 0.0, 0.0, 50.0, 50.0), 0.35)
+            .take(&frame(100.0, 100.0, 100.0, 500.0, 400.0), 0.35)
             .is_empty()
     );
-    // 近框先报
-    let first = tracker.take(&frame(101.0, 100.0, 100.0, 350.0, 350.0), 0.35);
+    // 进入画面下方 1/3 先报
+    let first = tracker.take(&frame(101.0, 100.0, 700.0, 350.0, 950.0), 0.35);
     assert_eq!(first.len(), 1);
     assert_eq!(first[0].label, "垃圾桶");
-    // 同目标连续帧不重复（即使过了 60s，只要一直看到它）
-    for step in 1..=70 {
+    // 10s 采集间隔内连续帧不重复
+    for step in 1..=8 {
         let ts = 101.0 + step as f64;
-        let (x1, y1, x2, y2) = if step < 60 {
-            (100.0, 100.0, 350.0, 350.0)
-        } else {
-            (60.0, 60.0, 340.0, 340.0)
-        };
-        assert!(tracker.take(&frame(ts, x1, y1, x2, y2), 0.35).is_empty());
+        assert!(
+            tracker
+                .take(&frame(ts, 100.0, 700.0, 350.0, 950.0), 0.35)
+                .is_empty()
+        );
     }
-    // 另一个位置的目标（过了间隔）再报
-    let second = tracker.take(&frame(200.0, 600.0, 600.0, 900.0, 900.0), 0.35);
-    assert_eq!(second.len(), 1, "后面走近看到别的目标要再报");
-    // 紧跟着另一个目标被 60s 间隔压住
+    // 满 10s 再报
+    let second = tracker.take(&frame(111.0, 100.0, 700.0, 350.0, 950.0), 0.35);
+    assert_eq!(second.len(), 1, "满 10s 要再采集上报");
+    // 紧跟着另一个近距目标被采集间隔压住
     assert!(
         tracker
-            .take(&frame(210.0, 0.0, 600.0, 300.0, 900.0), 0.35)
+            .take(&frame(115.0, 600.0, 700.0, 900.0, 950.0), 0.35)
             .is_empty()
     );
-    // 省流：调小阈值后老平台 / 调试也能把框大小过滤关掉
-    cfg.leg_min_box_ratio = 0.0;
-    let mut wide = DirectHitTracker::new(&cfg);
-    assert_eq!(wide.take(&frame(1.0, 0.0, 0.0, 10.0, 10.0), 0.35).len(), 1);
-    // 旧事件没坐标：不按大小误杀
+    // 间隔到了再报
+    assert_eq!(
+        tracker
+            .take(&frame(121.0, 600.0, 700.0, 900.0, 950.0), 0.35)
+            .len(),
+        1
+    );
+    // 旧事件没坐标：不知道远近，不误杀；仍按间隔去重
     let mut legacy = DirectHitTracker::new(&cfg);
     let legacy_event = json!({
         "type": "detect", "cam": "dogcam", "ts": 1.0,
@@ -685,6 +687,21 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
     });
     assert_eq!(legacy.take(&legacy_event, 0.35).len(), 1);
     assert!(legacy.take(&legacy_event, 0.35).is_empty());
+    // 间隔 0 = 不按时间抑制
+    cfg.leg_alert_interval_secs = 0;
+    let mut every = DirectHitTracker::new(&cfg);
+    assert_eq!(
+        every
+            .take(&frame(1.0, 100.0, 700.0, 350.0, 950.0), 0.35)
+            .len(),
+        1
+    );
+    assert_eq!(
+        every
+            .take(&frame(1.5, 100.0, 700.0, 350.0, 950.0), 0.35)
+            .len(),
+        1
+    );
 }
 
 #[test]
@@ -727,6 +744,7 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
         parse_leg_alert_interval(None),
         DEFAULT_LEG_ALERT_INTERVAL_SECS
     );
+    assert_eq!(DEFAULT_LEG_ALERT_INTERVAL_SECS, 10);
     assert_eq!(parse_leg_alert_interval(Some(&json!("30"))), 30);
     assert_eq!(parse_leg_alert_interval(Some(&json!(99999))), 3600);
     assert_eq!(parse_leg_alert_interval(Some(&json!(0))), 0);

@@ -211,10 +211,11 @@ DETECT_JOBS_DIR = os.getenv("DETECT_JOBS_DIR", os.path.join(_HERE, "detect_jobs"
 # 数量核对取「命中后连续 N 帧里各类别的最大值」：单帧遮挡/运动模糊少框时
 # 直接比对会误报告警。1 = 只用命中的那一帧。
 DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
-# 航段 AI 识别证据策略（与客户端 / 平台同一口径）：只给「近距离」的命中落新证据图，
-# 同类别按最小间隔更新（同目标不重复写）；只影响航段窗口（scope=leg）。
+# 航段 AI 识别证据策略（与客户端 / 平台同一口径）：只给「画面下方 1/3」内的
+# 近距离命中落新证据图，同类别按采集间隔（默认 10s）更新；只影响航段窗口（scope=leg）。
+# DETECT_LEG_MIN_BOX_RATIO 为历史字段（保留兼容，已不参与近距过滤）。
 DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
-DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "60"))
+DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "10"))
 
 # ---- 云端视觉大模型（AI 识别引擎 `engine=cloud`，阿里云 DashScope）----
 # 每个「AI 识别」动作 / 实时视频面板可以选推理引擎：`local`（板端 RKNN）或

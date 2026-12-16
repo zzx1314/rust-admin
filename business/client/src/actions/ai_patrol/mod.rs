@@ -79,22 +79,13 @@ const STALE_PLAN_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// SSE 单条缓冲上限：Agent 事件每条几十字节，超过说明流里没有 `\n\n`，丢弃重来
 const SSE_BUF_LIMIT: usize = 64 * 1024;
-/// 航段 AI 识别默认的近距阈值：画框面积 / 整帧面积 ≥ 2% 才算「走近了」。
-///
-/// 为什么航段要按框大小过滤：存在性任务（例如道路垃圾）在狗还离得远时也会命中，
-/// 但远处框只有几个像素，真正走到跟前才看得清；以前一命中就报、整段又只报同一类
-/// 一次，结果是「远处先报一条、走近了反而没消息」。现在航段上只报近距离命中。
+/// 航段 AI 识别「近距离」判定：画框底边落在画面下方 1/3（`y2 >= 画面高度 × 2/3`）才算近。
+/// 远处目标（画框还在画面上方 2/3）不上报，狗走近、目标进入下方 1/3 后再报。
+pub(crate) const LEG_NEAR_BOTTOM_FRACTION: f64 = 2.0 / 3.0;
+/// 历史字段 `aiLegMinBoxRatio` 的缺省值（只保留 API 兼容，已不参与近距离过滤）。
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
-/// 航段同类别两次告警的最小间隔（秒）：避免狗行进途中每帧换目标把群刷爆。
-pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 60;
-/// 同一个画框（IoU ≥ 0.25）且最近还看得到视为**同一个目标**：同一个目标只报一次，
-/// 不会因为越走越近、框越来越大就反复告警；间隔过后看到别的目标才再报。
-const SAME_TARGET_IOU: f64 = 0.25;
-/// 「最近还看得到」的窗口：至少 2.5s，配置了间隔就放宽到 2×间隔（避免稀疏成帧 /
-/// 测试里隔了很久只来两帧同一目标时被误当成新目标反复报）。
-fn same_target_gap_secs(interval_secs: f64) -> f64 {
-    (interval_secs * 2.0).max(2.5)
-}
+/// 航段 AI 识别采集频率（秒）：同一类别默认每 10 秒采集 / 上报一次。
+pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 10;
 /// 到点后最多等这么久「真正停稳」（5009 `patrol.waiting`）。
 ///
 /// 5009 的 `patrol.point_arrived` 只是「位置到了」：本体随后还要原地转到路线里配的
@@ -522,12 +513,10 @@ pub struct AiStart {
     pub was_running: bool,
     /// 这个窗口里要**同时**识别的模型（新平台下发；老平台没有 = 用上面的单模型字段）
     pub models: Vec<AiModel>,
-    /// 航段近距阈值：画框面积 / 整帧面积小于它的框视为远处目标，**不上报**。
-    ///
-    /// 只对 `scope == AiScope::Leg` 生效（航点停留画面里小目标也要报，保持原口径）。
-    /// 0 = 不做大小过滤（兼容 / 调试用，老平台不发时用默认 2%）。
+    /// 历史字段 `aiLegMinBoxRatio`：保留解析 / 下发兼容，**已不参与近距离过滤**
+    /// （近距离改为「画框底边落在画面下方 1/3」）。
     pub leg_min_box_ratio: f64,
-    /// 航段同类别两次告警的最小间隔（秒）。0 = 不按时间抑制（同一目标仍不会重复报）。
+    /// 航段同类别采集 / 上报的间隔（秒，默认 10）。0 = 不按时间抑制。
     pub leg_alert_interval_secs: u64,
     /// 这个窗口属于节点上的第几个「AI 识别」动作（老平台 / 单模型 = 0）。
     /// 只用于回传 `ai_detect` / `ai_alert` / `ai_count` 时标明「归哪个动作」。
@@ -1853,7 +1842,7 @@ pub(crate) fn take_sse_events(buffer: &mut String) -> Vec<String> {
 /// 推上百条同样的框；平台只负责落告警，不再重复判断。
 ///
 /// 这是**航点窗口**的老口径（每个类别整窗只报一次）；航段窗口走 [`HitTracker`]
-/// 的近距 + 时间间隔 + 同目标去重策略。
+/// 的「画面下方 1/3 近距 + 采集间隔」策略。
 fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<Detected> {
     if event.get("type").and_then(Value::as_str) != Some("detect") {
         return Vec::new();
@@ -1908,15 +1897,6 @@ impl NormRect {
     fn area(self) -> f64 {
         ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
     }
-    fn iou(self, other: Self) -> f64 {
-        let ix1 = self.x1.max(other.x1);
-        let iy1 = self.y1.max(other.y1);
-        let ix2 = self.x2.min(other.x2);
-        let iy2 = self.y2.min(other.y2);
-        let inter = ((ix2 - ix1).max(0.0)) * ((iy2 - iy1).max(0.0));
-        let union = self.area() + other.area() - inter;
-        if union > 0.0 { inter / union } else { 0.0 }
-    }
 }
 
 /// 从板端 `detect` 事件的框里取归一化矩形：坐标 / 帧尺寸缺失时返回 `None`
@@ -1947,20 +1927,16 @@ fn box_ratio(event: &Value, item: &Value) -> Option<f64> {
     norm_rect(event, item).map(NormRect::area)
 }
 
-/// 一个类别在航段窗口里的告警/目标痕迹。
+/// 一个类别在航段窗口里的采集痕迹。
 #[derive(Clone, Debug)]
 struct LegLabelState {
     last_alert_at: f64,
-    /// 最近一帧里该类别的画框（持续跟踪同一个目标，避免它慢慢漂出上一条告警框）
-    last_rect: Option<NormRect>,
-    last_seen_at: f64,
 }
 
-/// 检出跟踪：航点窗口沿用「整窗同类别只报一次」；航段窗口按近距 + 时间间隔 +
-/// 同目标去重，允许走近后报别的目标。
+/// 检出跟踪：航点窗口沿用「整窗同类别只报一次」；航段窗口按「画面下方 1/3 为近距」
+/// + 采集间隔（默认 10s）去重。
 pub(crate) struct HitTracker {
     scope: AiScope,
-    min_box_ratio: f64,
     interval_secs: f64,
     seen: HashSet<String>,
     leg: HashMap<String, LegLabelState>,
@@ -1970,7 +1946,6 @@ impl HitTracker {
     pub(crate) fn new(start: &AiStart) -> Self {
         Self {
             scope: start.scope,
-            min_box_ratio: start.leg_min_box_ratio,
             interval_secs: start.leg_alert_interval_secs as f64,
             seen: HashSet::new(),
             leg: HashMap::new(),
@@ -2025,10 +2000,9 @@ impl HitTracker {
             }
             let rect = norm_rect(event, item);
             let ratio = rect.map(NormRect::area);
-            // 只报近距离：框面积占比小于阈值的一律跳过（坐标/尺寸缺失时不知道，放行）
-            if let Some(min_ratio) = Some(self.min_box_ratio).filter(|r| *r > 0.0)
-                && let Some(ratio) = ratio
-                && ratio + 1e-12 < min_ratio
+            // 只报近距离：画框底边要进入画面下方 1/3；坐标/尺寸缺失时不知道远近，放行
+            if let Some(rect) = rect
+                && rect.y2 + 1e-9 < LEG_NEAR_BOTTOM_FRACTION
             {
                 continue;
             }
@@ -2047,14 +2021,7 @@ impl HitTracker {
         for (label, (conf, rect, rank)) in candidates {
             let _ = rank;
             let Some(state) = self.leg.get_mut(&label) else {
-                self.leg.insert(
-                    label.clone(),
-                    LegLabelState {
-                        last_alert_at: now,
-                        last_rect: rect,
-                        last_seen_at: now,
-                    },
-                );
+                self.leg.insert(label.clone(), LegLabelState { last_alert_at: now });
                 out.push(Detected {
                     label,
                     conf,
@@ -2064,17 +2031,9 @@ impl HitTracker {
                 });
                 continue;
             };
-            let same_target = match (state.last_rect, rect) {
-                (Some(prev), Some(cur)) => {
-                    now - state.last_seen_at <= same_target_gap_secs(self.interval_secs)
-                        && prev.iou(cur) >= SAME_TARGET_IOU
-                }
-                _ => false,
-            };
             let interval_ok =
                 self.interval_secs <= 0.0 || now - state.last_alert_at >= self.interval_secs - 1e-9;
-            // 同一个目标只报一次（走近放大也不重复报）；别的目标要过了时间间隔才报
-            if !same_target && interval_ok {
+            if interval_ok {
                 state.last_alert_at = now;
                 out.push(Detected {
                     label: label.clone(),
@@ -2084,12 +2043,6 @@ impl HitTracker {
                     box_ratio: rect.map(NormRect::area),
                 });
             }
-            if rect.is_some() && (same_target || interval_ok) {
-                // 同一目标跟着它漂移；被间隔压住的「别的目标」不能顶掉已告警目标的
-                // 框（否则它下一帧就成了自己的「同目标」、永远等不到告警）。
-                state.last_rect = rect;
-            }
-            state.last_seen_at = now;
         }
         out
     }

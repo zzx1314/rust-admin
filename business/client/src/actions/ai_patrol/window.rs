@@ -324,7 +324,7 @@ impl AiPatrol {
             "conf": primary.conf,
             "fps": start.fps,
             "models": models,
-            // 窗口挂在哪：板端只在航段窗口启用「近距离 + 时间间隔 + 同目标」证据策略
+            // 窗口挂在哪：板端只在航段窗口启用「画面下方 1/3 近距 + 采集间隔」证据策略
             "scope": start.scope.as_str(),
             "legMinBoxRatio": start.leg_min_box_ratio,
             "legAlertInterval": start.leg_alert_interval_secs,
@@ -430,7 +430,7 @@ impl AiPatrol {
         tokio::pin!(notified);
         let deadline = Instant::now() + Duration::from_secs(start.secs.max(1));
         let mut buffer = String::new();
-        // 航点窗口沿用「整窗同类别只报一次」；航段窗口按近距 + 时间间隔 + 同目标去重
+        // 航点窗口沿用「整窗同类别只报一次」；航段窗口按画面下方 1/3 近距 + 采集间隔
         let mut tracker = HitTracker::new(start);
         let mut hits = 0usize;
         // 数量核对告警每个窗口只上报一条（板端 `plan_hit` 也只发一次，双保险）
