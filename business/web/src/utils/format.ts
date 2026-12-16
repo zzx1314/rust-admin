@@ -237,6 +237,13 @@ export function formatDuration(seconds: number): string {
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
 }
 
+/** 累计里程展示：不足 1 km 用米（后端按 0.001 km 精度存），避免 6m 被 `toFixed(1) km` 抹成 0.0 */
+export function formatOdometer(km: number): string {
+  if (!Number.isFinite(km) || km <= 0) return "0 m";
+  if (km < 1) return `${Math.round(km * 1000)} m`;
+  return `${km.toFixed(2)} km`;
+}
+
 export function parseRouteData(raw?: string | null): RouteData {
   if (!raw) {
     return {

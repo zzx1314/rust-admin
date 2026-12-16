@@ -12,6 +12,7 @@ import {
   canGait,
   ctrlSourceMeta,
   formatDuration,
+  formatOdometer,
   isLocReady,
   locStatusMeta,
   motionStatusLabel,
@@ -496,7 +497,7 @@ async function emergencyStop() {
           </div>
           <div class="metric">
             <span><AppIcon name="pin" />累计里程</span>
-            <b>{{ device.odometer.toFixed(1) }}<small> km</small></b>
+            <b>{{ formatOdometer(device.odometer) }}</b>
           </div>
           <div class="metric">
             <span><AppIcon name="wifi" />联网信号</span>
