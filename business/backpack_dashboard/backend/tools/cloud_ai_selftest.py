@@ -347,6 +347,33 @@ def main():
         config.DETECT_PLAN_COUNT_SAMPLE = old_sample
         config.DETECT_PLAN_SAVE_FRAMES = old_frames
 
+    print("== 6. 场景目录不把缓存哨兵 __cloud__ 当成模型包 ==")
+    old_models_dir = detect.MODELS_DIR
+    old_cache = dict(detect._CACHE)
+    fake_models = os.path.join(root, "models")
+    pack = os.path.join(fake_models, "demo")
+    os.makedirs(pack, exist_ok=True)
+    with open(os.path.join(pack, "labels.txt"), "w", encoding="utf-8") as f:
+        f.write("cat\n")
+    with open(os.path.join(pack, "meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": "演示", "labels": {"cat": {"zh": "猫"}},
+                   "target": "rk3576"}, f, ensure_ascii=False)
+    with open(os.path.join(pack, "model.rknn"), "wb") as f:
+        f.write(b"stub")
+    try:
+        detect.MODELS_DIR = fake_models
+        detect._CACHE["sig"] = None
+        detect._CACHE["data"] = None
+        listed = detect.scan_tasks(force=True)
+        names = [t["task"] for t in listed["tasks"]]
+        check("模型目录里没有 __cloud__ 假场景",
+              "__cloud__" not in names and names == ["demo"], str(names))
+        check("真实模型包仍正常列出", listed["tasks"][0]["ok"] is True,
+              str(listed["tasks"][0].get("issues")))
+    finally:
+        detect.MODELS_DIR = old_models_dir
+        detect._CACHE.update(old_cache)
+
     print()
     if failures:
         print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))

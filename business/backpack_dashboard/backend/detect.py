@@ -195,7 +195,9 @@ def scan_tasks(force=False):
     if sig is None:
         error = "模型目录不存在或不可读: %s" % MODELS_DIR
     else:
-        names = sorted({e[0] for e in sig})
+        # `_signature()` 里还塞了 `__cloud__` 这类缓存哨兵（不是模型目录），
+        # 不能当成场景扫 —— 否则目录里会多出一个「__cloud__ · 校验未通过」的假场景。
+        names = sorted({e[0] for e in sig if not str(e[0]).startswith("__")})
         for name in names:
             try:
                 tasks.append(_scan_one(os.path.join(MODELS_DIR, name), name))
