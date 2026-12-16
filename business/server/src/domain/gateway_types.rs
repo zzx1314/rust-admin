@@ -63,7 +63,11 @@ pub struct HeartbeatPayload {
     pub battery: Option<i64>,
     pub temperature: Option<f64>,
     pub position: Option<String>,
+    /// 设备上报的**累计米读数**（老客户端 = 1315 `mile_data`；新客户端 = 含
+    /// `speed` 兜底的客户端估算累计距离）。平台按增量折算成累计公里落 `devices.odometer`。
     pub odometer: Option<f64>,
+    /// 旧客户端上报的是 1315 帧计数（不是分钟）：平台忽略它，
+    /// 今日运行时长统一按心跳间隔由服务端累计（见 `gateway::device`）。
     pub runtime_minutes: Option<i64>,
     pub current_task: Option<String>,
     pub firmware: Option<String>,

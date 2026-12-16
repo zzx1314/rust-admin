@@ -490,6 +490,89 @@ pub async fn notify_park_binding(
     })
     .is_ok()
 }
+/// 心跳间隔超过这个秒数就当作「中间离线过」：这段不计入今日运行时长。
+/// 客户端默认 10s 一次心跳；120s 足够吸收重连 / 网络抖动，又不会把掉线时间算成运行。
+const RUNTIME_MAX_HEARTBEAT_GAP_SECS: i64 = 120;
+/// 里程增量的合理速度上限（m/s）：超过按读数跳变处理（只重设基准，不加进累计）。
+const ODOMETER_MAX_SPEED_MPS: f64 = 5.0;
+
+/// 心跳前读出的累计指标旧值：
+/// `(last_heartbeat, runtime_day, runtime_seconds, odometer_km, odometer_raw_m)`
+type DeviceStatsRow = (Option<String>, Option<String>, i64, f64, Option<f64>);
+
+fn parse_heartbeat_ts(raw: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(raw.trim(), "%Y-%m-%d %H:%M:%S").ok()
+}
+
+/// 今日运行时长（秒）的推进：同一自然日内按两次心跳间隔累加，跨天清零。
+///
+/// - `prev_day` / `prev_seconds` 是库里上一次的 `runtime_day` / `runtime_seconds`；
+/// - 本体离线（`body_online == Some(false)`）期间不累加；
+/// - 心跳间隔超过 [`RUNTIME_MAX_HEARTBEAT_GAP_SECS`]（中间掉线了）不累加；
+/// - 旧客户端上报的 `runtimeMinutes` 是「1315 帧计数」，不可信，直接忽略。
+fn next_runtime_tick(
+    prev_day: Option<&str>,
+    prev_seconds: i64,
+    prev_heartbeat: Option<&str>,
+    now_local: &chrono::DateTime<chrono::Local>,
+    body_online: Option<bool>,
+) -> (String, i64) {
+    let today = now_local.format("%Y-%m-%d").to_string();
+    if prev_day != Some(today.as_str()) {
+        return (today, 0);
+    }
+    let seconds = prev_seconds.max(0);
+    let gap = prev_heartbeat
+        .and_then(parse_heartbeat_ts)
+        .map(|prev| (now_local.naive_local() - prev).num_seconds());
+    match gap {
+        Some(gap)
+            if gap > 0 && gap <= RUNTIME_MAX_HEARTBEAT_GAP_SECS && body_online != Some(false) =>
+        {
+            (today, seconds + gap)
+        }
+        _ => (today, seconds),
+    }
+}
+
+/// 累计里程（公里）的推进：`reported_m` 是设备上报的**累计米读数**
+/// （老客户端 = 1315 `mile_data`；新客户端 = 含 `speed` 兜底的客户端累计值）。
+///
+/// 返回 `(新的累计公里, 新的上次米读数)`。
+///
+/// - 第一次见到读数只记基准（本体的 `mile_data` 是从算法服务启动起算的，不能整笔加进去）；
+/// - 读数上涨且在合理速度内 → 把增量（米 → 公里）加进累计；
+/// - 读数回落（本体重启 / 客户端重启）→ 只把基准挪到新读数，累计不回退；
+/// - 单次跳变超过合理速度（读数异常）→ 只重设基准，不把跳变计进里程。
+fn next_odometer_tick(
+    total_km: f64,
+    last_raw_m: Option<f64>,
+    reported_m: f64,
+    elapsed_secs: Option<i64>,
+) -> (f64, Option<f64>) {
+    let total = if total_km.is_finite() && total_km > 0.0 {
+        total_km
+    } else {
+        0.0
+    };
+    if !reported_m.is_finite() || reported_m < 0.0 {
+        return (total, last_raw_m);
+    }
+    let Some(last) = last_raw_m.filter(|value| value.is_finite() && *value >= 0.0) else {
+        return (total, Some(reported_m));
+    };
+    if reported_m <= last {
+        return (total, Some(reported_m));
+    }
+    let delta_m = reported_m - last;
+    let max_delta_m = ODOMETER_MAX_SPEED_MPS * elapsed_secs.unwrap_or(10).max(1) as f64 + 2.0;
+    if delta_m > max_delta_m {
+        return (total, Some(reported_m));
+    }
+    let next_km = ((total + delta_m / 1000.0) * 1000.0).round() / 1000.0;
+    (next_km, Some(reported_m))
+}
+
 /// 心跳处理
 ///
 /// 运行态（电量/信号/温度/里程/任务）每次覆写；台账类字段（型号/固件/状态）
@@ -502,19 +585,58 @@ pub(crate) async fn handle_heartbeat(
     let db = &state.db;
     let config = &state.config;
     let timestamp = now();
+    let now_local = chrono::Local::now();
     let mut ledger_changed = false;
 
     // 使用带有参数绑定的 SQL 更新
     let timestamp_clone = timestamp.clone();
     let device_id_clone = device_id.to_string();
 
+    // 运行时长 / 累计里程依赖上一次的心跳时刻与读数：先读旧行再覆写。
+    // 读不到行（注册还没落库等异常）就跳过推算，只保留原有字段更新。
+    let existing: Option<DeviceStatsRow> = sqlx::query_as(
+        "SELECT last_heartbeat, runtime_day, runtime_seconds, odometer, odometer_raw
+             FROM devices WHERE device_id = ?1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let (runtime_day, runtime_seconds, odometer_update) = match existing {
+        Some((prev_hb, prev_day, prev_seconds, total_km, raw_m)) => {
+            let (day, seconds) = next_runtime_tick(
+                prev_day.as_deref(),
+                prev_seconds,
+                prev_hb.as_deref(),
+                &now_local,
+                payload.body_online,
+            );
+            let elapsed = prev_hb
+                .as_deref()
+                .and_then(parse_heartbeat_ts)
+                .map(|prev| (now_local.naive_local() - prev).num_seconds());
+            let odometer = payload
+                .odometer
+                .map(|reported| next_odometer_tick(total_km, raw_m, reported, elapsed));
+            (day, seconds, odometer)
+        }
+        None => (now_local.format("%Y-%m-%d").to_string(), 0, None),
+    };
+    let runtime_minutes = runtime_seconds / 60;
+
     // 分别更新各个字段，避免复杂的动态 SQL
-    let _ =
-        sqlx::query("UPDATE devices SET last_heartbeat = ?1, updated_at = ?1 WHERE device_id = ?2")
-            .bind(&timestamp)
-            .bind(device_id)
-            .execute(db)
-            .await;
+    let _ = sqlx::query(
+        "UPDATE devices SET last_heartbeat = ?1, updated_at = ?1, runtime_day = ?2,
+            runtime_seconds = ?3, runtime_minutes = ?4 WHERE device_id = ?5",
+    )
+    .bind(&timestamp)
+    .bind(&runtime_day)
+    .bind(runtime_seconds)
+    .bind(runtime_minutes)
+    .bind(device_id)
+    .execute(db)
+    .await;
 
     if let Some(b) = payload.battery {
         // `battery = 0` 是「读不到」（本体重连后的第一帧 1315，BMS 还没出数），
@@ -567,25 +689,20 @@ pub(crate) async fn handle_heartbeat(
                 .execute(db)
                 .await;
     }
-    if let Some(o) = payload.odometer {
-        let _ =
-            sqlx::query("UPDATE devices SET odometer = ?1, updated_at = ?2 WHERE device_id = ?3")
-                .bind(o)
-                .bind(&timestamp_clone)
-                .bind(&device_id_clone)
-                .execute(db)
-                .await;
-    }
-    if let Some(r) = payload.runtime_minutes {
+    if let Some((total_km, raw_m)) = odometer_update {
         let _ = sqlx::query(
-            "UPDATE devices SET runtime_minutes = ?1, updated_at = ?2 WHERE device_id = ?3",
+            "UPDATE devices SET odometer = ?1, odometer_raw = ?2, updated_at = ?3
+             WHERE device_id = ?4",
         )
-        .bind(r)
+        .bind(total_km)
+        .bind(raw_m)
         .bind(&timestamp_clone)
         .bind(&device_id_clone)
         .execute(db)
         .await;
     }
+    // 心跳里的 `runtimeMinutes` 是旧客户端的 1315 帧计数（不是分钟）：
+    // 运行时长统一由上面的 `next_runtime_tick` 按心跳间隔算，这里不再覆写。
     // 联网信号（板端 WiFi SIGNAL / 4G CSQ 折算，0-100）：页面「设备管理」的「信号」列
     //
     // 只认真实上报的值：没连 WiFi 也没拿到 4G IP / 老客户端不带该字段时保持库里原值，
@@ -1154,13 +1271,12 @@ pub(crate) async fn record_external_control_owner(
             .ok()
             .flatten();
 
-    let _ =
-        sqlx::query("UPDATE devices SET ctrl_owner = ?1, updated_at = ?2 WHERE device_id = ?3")
-            .bind(owner)
-            .bind(timestamp)
-            .bind(device_id)
-            .execute(db)
-            .await;
+    let _ = sqlx::query("UPDATE devices SET ctrl_owner = ?1, updated_at = ?2 WHERE device_id = ?3")
+        .bind(owner)
+        .bind(timestamp)
+        .bind(device_id)
+        .execute(db)
+        .await;
 
     if previous == owner {
         return;
@@ -1329,20 +1445,11 @@ pub(crate) async fn resolve_control_preempt_alert(
 }
 
 /// RoamerX 控制权回到本端 / 被释放：结掉「其他客户端接管」那条告警。
-pub(crate) async fn resolve_control_owner_alert(
-    db: &SqlitePool,
-    device_id: &str,
-    timestamp: &str,
-) {
+pub(crate) async fn resolve_control_owner_alert(db: &SqlitePool, device_id: &str, timestamp: &str) {
     resolve_control_alert(db, device_id, timestamp, &format!("ctrl:{device_id}:owner")).await;
 }
 
-async fn resolve_control_alert(
-    db: &SqlitePool,
-    device_id: &str,
-    timestamp: &str,
-    dedup_key: &str,
-) {
+async fn resolve_control_alert(db: &SqlitePool, device_id: &str, timestamp: &str, dedup_key: &str) {
     let _ = sqlx::query(
         "UPDATE alerts SET status = '已处理', handled_at = ?1
           WHERE status = '未处理' AND alert_code LIKE 'AL-CTRL-%'
@@ -1354,4 +1461,117 @@ async fn resolve_control_alert(
     .bind(dedup_key)
     .execute(db)
     .await;
+}
+
+#[cfg(test)]
+mod runtime_odometer_tests {
+    use super::*;
+    use chrono::{Local, NaiveDateTime, TimeZone};
+
+    fn local_at(ts: &str) -> chrono::DateTime<Local> {
+        let naive = NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S").expect("时间格式");
+        Local
+            .from_local_datetime(&naive)
+            .single()
+            .expect("本地时间")
+    }
+
+    /// 今日运行时长：同一自然日按心跳间隔累计；跨天 / 掉线间隔 / 本体离线不累计
+    #[test]
+    fn runtime_minutes_follow_heartbeat_intervals_and_reset_daily() {
+        let now = local_at("2026-12-16 10:00:10");
+        // 首次心跳（换天）：清零
+        assert_eq!(
+            next_runtime_tick(
+                Some("2026-12-15"),
+                3600,
+                Some("2026-12-15 23:59:50"),
+                &now,
+                Some(true)
+            ),
+            ("2026-12-16".to_string(), 0)
+        );
+        // 同一天正常 10s 间隔：+10s
+        assert_eq!(
+            next_runtime_tick(
+                Some("2026-12-16"),
+                590,
+                Some("2026-12-16 10:00:00"),
+                &now,
+                Some(true)
+            ),
+            ("2026-12-16".to_string(), 600)
+        );
+        // 中间掉线（间隔超过 120s）：不把离线时间算进来
+        assert_eq!(
+            next_runtime_tick(
+                Some("2026-12-16"),
+                600,
+                Some("2026-12-16 09:50:00"),
+                &now,
+                Some(true)
+            ),
+            ("2026-12-16".to_string(), 600)
+        );
+        // 本体离线（bodyOnline=false）：不累计
+        assert_eq!(
+            next_runtime_tick(
+                Some("2026-12-16"),
+                600,
+                Some("2026-12-16 10:00:00"),
+                &now,
+                Some(false)
+            ),
+            ("2026-12-16".to_string(), 600)
+        );
+        // 没有上一帧心跳（刚建档）：只记日期，不加上未知间隔
+        assert_eq!(
+            next_runtime_tick(Some("2026-12-16"), 0, None, &now, Some(true)),
+            ("2026-12-16".to_string(), 0)
+        );
+    }
+
+    /// 累计里程：第一次只记基准；之后按增量（米 → 公里）累加；读数回落 / 跳变只重设基准
+    #[test]
+    fn odometer_accumulates_meter_deltas_and_survives_resets() {
+        // 首次只记基准，不把本体从开机起跑的 12345 m 整笔加进去
+        assert_eq!(
+            next_odometer_tick(0.0, None, 12345.0, Some(10)),
+            (0.0, Some(12345.0))
+        );
+        // 走 10m → +0.01 km
+        assert_eq!(
+            next_odometer_tick(0.0, Some(12345.0), 12355.0, Some(10)),
+            (0.01, Some(12355.0))
+        );
+        // 读数没变（固件 `mile_data` 恒 0 之类）：不变
+        assert_eq!(
+            next_odometer_tick(0.01, Some(12355.0), 12355.0, Some(10)),
+            (0.01, Some(12355.0))
+        );
+        // 本体重启，读数掉回 0：只重设基准，累计不回退
+        assert_eq!(
+            next_odometer_tick(0.01, Some(12355.0), 0.0, Some(10)),
+            (0.01, Some(0.0))
+        );
+        // 重启后走 5m → +0.005 km（保留 1m 精度）
+        assert_eq!(
+            next_odometer_tick(0.01, Some(0.0), 5.0, Some(10)),
+            (0.015, Some(5.0))
+        );
+        // 读数异常跳变（10s 内涨 5000m）：只重设基准，不加进累计
+        assert_eq!(
+            next_odometer_tick(0.015, Some(5.0), 5005.0, Some(10)),
+            (0.015, Some(5005.0))
+        );
+        // 坏读数（NaN / 负数）：整条忽略
+        assert_eq!(
+            next_odometer_tick(0.015, Some(5005.0), f64::NAN, Some(10)),
+            (0.015, Some(5005.0))
+        );
+        assert_eq!(
+            next_odometer_tick(0.015, Some(5005.0), -1.0, Some(10)),
+            (0.015, Some(5005.0))
+        );
+    }
 }

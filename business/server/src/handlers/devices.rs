@@ -16,7 +16,8 @@ use std::time::Duration;
 use tracing::info;
 
 pub(crate) const DEVICE_SELECT: &str = "SELECT d.id, d.device_id, d.model, d.park_id, p.park_name,
-    d.zone_id, z.zone_name, d.status, d.battery, d.signal, d.signal_source, d.temperature, d.runtime_minutes,
+    d.zone_id, z.zone_name, d.status, d.battery, d.signal, d.signal_source, d.temperature,
+    d.runtime_seconds / 60 AS runtime_minutes,
     d.odometer, d.position, d.current_task_name, d.last_heartbeat, d.firmware, d.device_ip,
     d.teleop_holder, d.teleop_at, COALESCE(d.teleop_force, 0) AS teleop_force,
     COALESCE(d.body_online, 0) AS body_online, d.run_mode,
@@ -284,7 +285,16 @@ pub async fn create_device(
     .bind(&timestamp)
     .execute(&state.db)
     .await?;
-    let device = fetch_device(&state, result.last_insert_rowid()).await?;
+    let new_id = result.last_insert_rowid();
+    // 运行时长以 `runtime_seconds` + `runtime_day` 为准（旧 `runtime_minutes` 列只为兼容保留）
+    let minutes = payload.runtime_minutes.unwrap_or(0);
+    let _ = sqlx::query("UPDATE devices SET runtime_seconds = ?1, runtime_day = ?2 WHERE id = ?3")
+        .bind(minutes * 60)
+        .bind(crate::core::db::today())
+        .bind(new_id)
+        .execute(&state.db)
+        .await;
+    let device = fetch_device(&state, new_id).await?;
     sync_device_to_zentai(&state, &device, &claims).await;
     Ok(ApiResponse::ok(device))
 }
@@ -343,6 +353,23 @@ pub async fn update_device(
     .bind(id)
     .execute(&state.db)
     .await?;
+    // 手工设置运行时长 / 里程时同步权威列（时间按今天起算、里程由用户直接给公里数，
+    // 清掉旧的本体米读数基准，避免下一次心跳的增量被当成从旧基准跳变）
+    if let Some(minutes) = payload.runtime_minutes {
+        let _ =
+            sqlx::query("UPDATE devices SET runtime_seconds = ?1, runtime_day = ?2 WHERE id = ?3")
+                .bind(minutes * 60)
+                .bind(crate::core::db::today())
+                .bind(id)
+                .execute(&state.db)
+                .await;
+    }
+    if payload.odometer.is_some() {
+        let _ = sqlx::query("UPDATE devices SET odometer_raw = NULL WHERE id = ?1")
+            .bind(id)
+            .execute(&state.db)
+            .await;
+    }
     let device = fetch_device(&state, id).await?;
     sync_device_to_zentai(&state, &device, &claims).await;
     Ok(ApiResponse::ok(device))

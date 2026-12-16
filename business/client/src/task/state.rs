@@ -94,10 +94,24 @@ pub(crate) struct RobotState {
     last_pose: Option<Pose>,
     /// 上面那帧位姿收到的时刻：判「拍完之后本体有没有再动过」
     pose_at: Option<Instant>,
+    /// 今日运行分钟（实际累计，非帧计数；跨本地自然日自动清零）
     pub(crate) runtime_minutes: i64,
+    /// 上一次 1315 `mile_data` 原始读数（米）：判「本体在动」/ 导航段进度用，**不要**直接当里程上报
     pub(crate) odometer: f64,
     /// 上一次 1315 `mile_data`：判「本体在动」的基准（`None` = 还没有基准，第一帧不算动）
     mile_last: Option<f64>,
+    /// 客户端估算的累计行驶距离（米，随心跳作为 `odometer` 上报）：
+    /// `mile_data` 增量优先；固件 `mile_data` 恒 0（`.246` 实测）时用 1315 `speed` 积分兜底。
+    /// 平台按增量累加成设备累计公里数（见 server `next_odometer_tick`）。
+    distance_m: f64,
+    /// `mile_data` 是否观察到过有效增量（一旦确认可用就只用它，不再用 speed 积分叠一遍）
+    mile_alive: bool,
+    /// 今日运行时长的自然日归属（YYYY-MM-DD，本地时区）
+    runtime_day: String,
+    /// 今日已运行秒数（按 1315 帧间隔 / 心跳间隔累计）
+    runtime_seconds: f64,
+    /// 上一次计入运行时长 / 距离积分的时刻
+    runtime_sample_at: Option<Instant>,
     /// 最近一次「本体自己在动」的时刻（1315 里程在涨）
     ///
     /// 定位看门狗拿它判「有人正在遥控」：`ctrl_source = 1`（APP / 平板）在**待命时也是 1**
@@ -259,6 +273,12 @@ pub(crate) const MOVED_SPEED_MPS: f64 = 0.05;
 /// 1315 `speed.yaw`（rad/s）超过这条也算在动：原地转向时 `x/y` 都接近 0
 pub(crate) const MOVED_TURN_RPS: f64 = 0.15;
 
+/// 里程增量的合理速度上限（m/s）：超过按读数跳变处理（不把跳变计进累计里程）
+pub(crate) const DISTANCE_MAX_SPEED_MPS: f64 = 5.0;
+
+/// `speed` 积分兜底的最大帧间隔（秒）：重连后上一帧的速度早已过期，不再拿它积分
+pub(crate) const SPEED_INTEGRATION_MAX_DT: f64 = 5.0;
+
 /// 电量读数新鲜窗口：超过这么久的最后一条可信读数不再用来做低电守卫
 ///
 /// 与 `BODY_STATUS_FRESH` 分开：本体链路新鲜（1315 照常 1Hz）不代表**电量**可信——
@@ -294,6 +314,11 @@ impl RobotState {
             runtime_minutes: 0,
             odometer: 0.0,
             mile_last: None,
+            distance_m: 0.0,
+            mile_alive: false,
+            runtime_day: chrono::Local::now().format("%Y-%m-%d").to_string(),
+            runtime_seconds: 0.0,
+            runtime_sample_at: None,
             moved_at: None,
             manual_drive_at: None,
             manual_drive_note: None,
@@ -828,6 +853,10 @@ impl RobotState {
     /// `charging_pile_connect`、`mode`、`motion_status`、`speed{}`、`estop{}` 等。
     /// 电量 / 温度 / 里程 / 充电状态全部只从这里取，不做任何推断或随机漂移。
     pub(crate) fn apply_robot_status(&mut self, data: &Value) {
+        let now = Instant::now();
+        let frame_dt = self
+            .body_status_at
+            .map(|at| now.saturating_duration_since(at).as_secs_f64());
         // 链路断过（超过新鲜窗口才回来）：那段时间本体可能被重启 / 被人开走了，
         // 手上的位姿快照不再可信——「返回起点」拿它当目标点会把狗开去别的地方。
         if self
@@ -836,8 +865,9 @@ impl RobotState {
         {
             self.forget_pose();
         }
-        self.body_status_at = Some(Instant::now());
-        self.body_status_since.get_or_insert_with(Instant::now);
+        self.body_status_at = Some(now);
+        self.body_status_since.get_or_insert(now);
+        self.bump_runtime(5.0);
 
         if let Some(battery) = data.get("battery") {
             // 电量：只接受**可信**读数。重连后的第一帧常常是 `power1 = power2 = 0`
@@ -959,17 +989,20 @@ impl RobotState {
         let mut moved_by: Option<&'static str> = None;
         let mut speed_snapshot: Option<[f64; 3]> = None;
         let mut mile_snapshot: Option<(f64, f64)> = None;
+        let mut mile_reading: Option<(f64, Option<f64>)> = None;
         if let Some(mile) = data.get("mile_data").and_then(Value::as_f64) {
             // 里程在涨 = 本体真的在动（人工遥控 / 上一轮任务还没收尾都算）。定位看门狗
             // 据此避开「人正开着狗，我们把位姿重置掉」。第一帧没有基准，只记不判
             // （否则客户端刚起来时里程从 0 跳到 42 m，会白等一整个宽限窗口）。
-            let delta = self.mile_last.map(|last| mile - last);
+            let prev = self.mile_last;
+            let delta = prev.map(|last| mile - last);
             if delta.is_some_and(|delta| delta.abs() >= MOVED_STEP_METERS) {
                 moved_by = Some("mile");
             }
             self.mile_last = Some(mile);
             self.odometer = mile;
             mile_snapshot = Some((mile, delta.unwrap_or_default()));
+            mile_reading = Some((mile, prev));
         }
         // 瞬时速度：现场有些固件的 `mile_data` 恒为 0（`.246` 实测就是），只靠里程
         // 永远判不出「人在开」。1315 `speed{x,y,yaw}` 是 1Hz 瞬时值，m/s / rad/s。
@@ -983,6 +1016,9 @@ impl RobotState {
                 moved_by.get_or_insert("speed");
             }
         }
+        // 累计里程估算：`mile_data` 可用时按增量记；恒 0 的固件用 `speed` 模长积分兜底。
+        let speed_mps = speed_snapshot.map(|[x, y, _]| (x * x + y * y).sqrt());
+        self.note_distance(mile_reading, speed_mps, frame_dt);
 
         // 运动状态 / 急停 / 补光灯：
         //
@@ -1028,8 +1064,55 @@ impl RobotState {
         // 运动采样 / 人工驾驶留痕放到最后：上面的 `motion_status` / `mode` / `ctrl_source`
         // 已经是这一帧的值，采样里才能对上「当时本体是什么状态」（见 `task::move_probe`）。
         self.note_movement(moved_by, speed_snapshot, mile_snapshot);
+    }
 
-        self.runtime_minutes += 1;
+    /// 累计里程估算（米）：`mile_data` 增量优先，里程恒 0 的固件用 `speed` 积分兜底。
+    ///
+    /// 两套不叠加：一旦观察到 `mile_data` 真的在涨（`mile_alive`），就只用它；
+    /// 否则用 `speed` 模长 × 帧间隔。回读回落（本体重启 / 客户端重启 / 固件清零）
+    /// 只把基准挪到新读数，不影响已经累计的 `distance_m`。
+    fn note_distance(
+        &mut self,
+        mile: Option<(f64, Option<f64>)>,
+        speed_mps: Option<f64>,
+        dt_secs: Option<f64>,
+    ) {
+        if let Some((mile, Some(prev))) = mile {
+            let delta = mile - prev;
+            // 合理速度上限：5 m/s；帧间隔按 0~30s 夹取（重连后的第一帧通常 delta 为 0 或回落）
+            let max_delta = DISTANCE_MAX_SPEED_MPS * dt_secs.unwrap_or(1.0).clamp(0.0, 30.0) + 2.0;
+            if delta > 0.0 && delta <= max_delta {
+                self.distance_m += delta;
+                self.mile_alive = true;
+            }
+        }
+        if self.mile_alive {
+            return;
+        }
+        let (Some(speed), Some(dt)) = (speed_mps, dt_secs) else {
+            return;
+        };
+        if dt > 0.0 && dt <= SPEED_INTEGRATION_MAX_DT && speed >= MOVED_SPEED_MPS {
+            self.distance_m += speed * dt;
+        }
+    }
+
+    /// 今日运行时长累计（实际秒，按本地自然日清零）：
+    /// `max_gap_secs` 用来丢掉链路断开后那段间隔（1315 正常 1Hz 取 5s；模拟心跳取 120s）。
+    fn bump_runtime(&mut self, max_gap_secs: f64) {
+        let now = Instant::now();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        if self.runtime_day != today {
+            self.runtime_day = today;
+            self.runtime_seconds = 0.0;
+        } else if let Some(last) = self.runtime_sample_at {
+            let dt = now.saturating_duration_since(last).as_secs_f64();
+            if dt > 0.0 && dt <= max_gap_secs {
+                self.runtime_seconds += dt;
+            }
+        }
+        self.runtime_sample_at = Some(now);
+        self.runtime_minutes = (self.runtime_seconds / 60.0).floor() as i64;
     }
 
     /// 这一帧本体在不在动 → 刷新 `moved_at`，空闲时落「人工驾驶」留痕并采集证据
@@ -1170,7 +1253,8 @@ impl RobotState {
         let drain = if running { 1 } else { 0 };
         self.battery = (self.battery - drain).clamp(0, 100);
         self.temperature = (self.temperature + rng.gen_range(-0.1..0.3)).clamp(20.0, 65.0);
-        self.runtime_minutes += 1;
+        // 模拟模式没有 1315：按心跳节奏（默认 10s）累计真实在线时长
+        self.bump_runtime(120.0);
     }
 
     pub(crate) fn heartbeat(&self) -> HeartbeatPayload {
@@ -1178,7 +1262,9 @@ impl RobotState {
             battery: self.heartbeatable_battery(),
             temperature: f64::trunc(self.temperature * 10.0) / 10.0,
             position: self.position.clone(),
-            odometer: f64::trunc(self.odometer * 10.0) / 10.0,
+            // 上报客户端估算的累计米读数（不是 `mile_data` 原始值，也不是公里）：
+            // 平台按增量累加到设备累计里程（km），并兼容老客户端的 `mile_data` 米值。
+            odometer: f64::trunc(self.distance_m * 10.0) / 10.0,
             runtime_minutes: self.runtime_minutes,
             current_task: self.current_task.clone(),
             firmware: self.firmware.clone(),
@@ -1831,6 +1917,85 @@ mod moved_tests {
             state.manual_drive_for().is_none(),
             "自己跑任务不该被当成被遥控过"
         );
+    }
+
+    /// 累计里程按 `mile_data` 增量累加（不是直接拿读数当公里）；本体重启 / 读数回落不回退累计
+    #[test]
+    fn distance_accumulates_mile_deltas_and_survives_a_body_reboot() {
+        let mut state = robot();
+        state.apply_robot_status(&json!({ "mile_data": 42.0 }));
+        assert_eq!(state.distance_m, 0.0, "第一帧只记基准");
+        state.apply_robot_status(&json!({ "mile_data": 42.5 }));
+        assert!((state.distance_m - 0.5).abs() < 1e-6);
+        assert!(state.mile_alive);
+
+        // 回落（本体 / 固件重启清零）：只挪基准，累计不回退
+        state.apply_robot_status(&json!({ "mile_data": 1.0 }));
+        assert!((state.distance_m - 0.5).abs() < 1e-6);
+        state.apply_robot_status(&json!({ "mile_data": 1.4 }));
+        assert!((state.distance_m - 0.9).abs() < 1e-6);
+
+        let hb = state.heartbeat();
+        assert!(
+            (hb.odometer - 0.9).abs() < 0.05,
+            "心跳上报的是累计里程米读数，实际 {}",
+            hb.odometer
+        );
+    }
+
+    /// 里程恒 0 的固件（`.246`）：用 `speed` 积分兜底；一旦 `mile_data` 可用就只认里程
+    #[test]
+    fn dead_mile_data_falls_back_to_speed_integration() {
+        let mut state = robot();
+        state.apply_robot_status(&json!({ "mile_data": 0.0 }));
+
+        state.body_status_at = Some(Instant::now() - Duration::from_secs(1));
+        state.apply_robot_status(&json!({
+            "mile_data": 0.0,
+            "speed": { "x": 0.5, "y": 0.0, "yaw": 0.0 },
+        }));
+        let moved = state.distance_m;
+        assert!(
+            (0.4..1.0).contains(&moved),
+            "1s × 0.5 m/s 约 0.5m，实际 {moved}"
+        );
+
+        // 静止噪声不累计
+        state.body_status_at = Some(Instant::now() - Duration::from_secs(1));
+        state.apply_robot_status(&json!({
+            "mile_data": 0.0,
+            "speed": { "x": 0.0, "y": 0.0, "yaw": 0.0 },
+        }));
+        assert!((state.distance_m - moved).abs() < 1e-6);
+
+        // 一旦 `mile_data` 真的开始涨：切回里程，后续不再叠加 speed 积分
+        state.body_status_at = Some(Instant::now() - Duration::from_secs(1));
+        state.apply_robot_status(&json!({
+            "mile_data": 0.4,
+            "speed": { "x": 0.9, "y": 0.0, "yaw": 0.0 },
+        }));
+        assert!(state.mile_alive);
+        assert!((state.distance_m - (moved + 0.4)).abs() < 1e-6);
+    }
+
+    /// 今日运行时长按实际秒数累计（不是每帧 +1 分钟）、跨本地自然日清零
+    #[test]
+    fn runtime_minutes_count_actual_seconds_and_reset_on_a_new_day() {
+        let mut state = robot();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        state.runtime_day = today.clone();
+        state.runtime_seconds = 59.0;
+        state.runtime_sample_at = Some(Instant::now() - Duration::from_secs(2));
+        state.apply_robot_status(&json!({ "mile_data": 0 }));
+        assert_eq!(state.runtime_minutes, 1, "59s + 2s 应到 1 分钟");
+
+        // 跨天：旧累计清零
+        state.runtime_day = "2000-01-01".to_string();
+        state.runtime_seconds = 600.0;
+        state.runtime_sample_at = Some(Instant::now() - Duration::from_secs(2));
+        state.apply_robot_status(&json!({ "mile_data": 0 }));
+        assert_eq!(state.runtime_minutes, 0);
+        assert_eq!(state.runtime_day, today);
     }
 }
 

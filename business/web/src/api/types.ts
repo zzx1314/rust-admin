@@ -72,7 +72,9 @@ export interface Device {
   /** 信号来源：wifi / cellular（4G）/ null（老客户端或没连网） */
   signalSource: "wifi" | "cellular" | null;
   temperature: number;
+  /** 今日运行时长（分钟，服务端按心跳实际间隔累计，本地自然日重置） */
   runtimeMinutes: number;
+  /** 累计里程（公里，服务端按设备上报的米读数增量累计，本体重启不回退） */
   odometer: number;
   position: string | null;
   currentTaskName: string | null;

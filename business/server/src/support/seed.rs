@@ -557,6 +557,16 @@ async fn seed_business_data(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     .execute(pool)
     .await?;
 
+    // 演示数据的 `runtime_minutes` 是「今日已运行分钟」：同步到权威列 `runtime_seconds`
+    // （`DEVICE_SELECT` 现在按 `runtime_seconds / 60` 出值）。
+    sqlx::query(
+        "UPDATE devices SET runtime_seconds = runtime_minutes * 60, runtime_day = ?1
+         WHERE runtime_day IS NULL",
+    )
+    .bind(today())
+    .execute(pool)
+    .await?;
+
     seed_routes(pool, &created).await?;
 
     let tasks = [
