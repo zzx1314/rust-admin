@@ -878,32 +878,52 @@ const note = computed(() => {
 
     <!-- 缩放 / 平移工具条（HTML 覆盖层：不跟着地图缩放，永远在同一位置） -->
     <div class="tlm-zoom">
-      <button type="button" title="缩小" @click="zoomAt(view.scale / 1.4)">－</button>
+      <button type="button" class="tlm-zoom-icon" title="缩小" aria-label="缩小" @click="zoomAt(view.scale / 1.4)">
+        <AppIcon name="minus" :size="12" />
+      </button>
       <span class="tlm-zoom-label">{{ zoomLabel }}</span>
-      <button type="button" title="放大" @click="zoomAt(view.scale * 1.4)">＋</button>
-      <button type="button" title="回到全图" @click="resetView">全图</button>
+      <button type="button" class="tlm-zoom-icon" title="放大" aria-label="放大" @click="zoomAt(view.scale * 1.4)">
+        <AppIcon name="plus" :size="12" />
+      </button>
+      <button type="button" title="回到全图" aria-label="回到全图" @click="resetView">
+        <AppIcon name="maximize" :size="12" />全图
+      </button>
       <button
         type="button"
         :disabled="!dog"
         :class="{ on: followDog }"
         title="放大并跟住机器狗（狗走到哪地图跟到哪）"
+        aria-label="定位到机器狗"
         @click="focusDog"
       >
-        定位
+        <AppIcon name="compass" :size="12" />定位
       </button>
       <label v-if="view.scale > 1.05" class="tlm-zoom-follow" title="狗移动时自动把画面中心跟过去">
         <input v-model="followDog" type="checkbox" />跟随
       </label>
     </div>
 
-    <div class="tlm-legend">
-      <span v-if="planLegs"><i style="background: #10b981" />已走过</span>
-      <span v-if="planLegs"><i style="background: #0284c7" />待执行</span>
-      <span><i style="background: #f59e0b" />下一目标</span>
-      <span v-if="skippedSet.size"><i style="background: #ef4444" />已跳过（作业未执行）</span>
-      <span v-if="globalPlan"><i style="background: #6366f1; height: 3px" />本体规划</span>
-      <span v-if="localPlan"><i style="background: #a855f7; height: 3px" />局部规划</span>
-      <span><i style="background: #0284c7; border-radius: 50%" />机器狗</span>
+    <div class="tlm-legend" aria-label="地图图例">
+      <span title="已经走过的航点 / 航段（绿色实线）"><i class="lg-line lg-done" />走过</span>
+      <span title="还没走到的航点 / 航段（蓝色虚线）"><i class="lg-line lg-pending" />待执行</span>
+      <span title="下一个要去的航点（橙色高亮）"><i class="lg-dot lg-next" />下一目标</span>
+      <span v-if="skippedSet.size" title="按异常策略「跳过继续」的航点：作业没有执行">
+        <i class="lg-dot lg-skip" />已跳过
+      </span>
+      <span
+        :class="{ dim: !globalPlan }"
+        :title="
+          globalPlan
+            ? '本体自己规划的绕障路径（绕墙 / 绕走廊，靛蓝实线）'
+            : '本体还没上报规划路径（老客户端 / 固件不推 1405/1407）'
+        "
+      >
+        <i class="lg-line lg-plan" />本体规划
+      </span>
+      <span v-if="localPlan" title="本体局部规划（每帧重算，排障用）">
+        <i class="lg-line lg-local" />局部规划
+      </span>
+      <span title="机器狗实时位置（箭头是朝向）"><i class="lg-dot lg-dog" />机器狗</span>
     </div>
 
     <div v-if="note" class="tlm-note">
@@ -960,6 +980,10 @@ const note = computed(() => {
 }
 
 .tlm-zoom button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
   min-width: 20px;
   height: 19px;
   padding: 0 5px;
@@ -970,6 +994,11 @@ const note = computed(() => {
   font-size: 10px;
   line-height: 1;
   cursor: pointer;
+}
+
+.tlm-zoom button.tlm-zoom-icon {
+  padding: 0;
+  width: 20px;
 }
 
 .tlm-zoom button:hover:not(:disabled) {
@@ -1040,6 +1069,54 @@ const note = computed(() => {
   height: 8px;
   border-radius: 2px;
   display: inline-block;
+  flex: none;
+}
+
+.tlm-legend .lg-line {
+  width: 14px;
+  height: 0;
+  border-radius: 0;
+  background: none;
+  border-top: 2.5px solid transparent;
+}
+
+.tlm-legend .lg-line.lg-done {
+  border-top-color: #10b981;
+}
+
+.tlm-legend .lg-line.lg-pending {
+  border-top-color: #0284c7;
+  border-top-style: dashed;
+}
+
+.tlm-legend .lg-line.lg-plan {
+  border-top-color: #6366f1;
+}
+
+.tlm-legend .lg-line.lg-local {
+  border-top-color: #a855f7;
+  border-top-style: dashed;
+}
+
+.tlm-legend .lg-dot {
+  border-radius: 50%;
+}
+
+.tlm-legend .lg-dot.lg-next {
+  background: #f59e0b;
+  box-shadow: 0 0 0 1.5px #fff, 0 0 0 2.5px #f59e0b;
+}
+
+.tlm-legend .lg-dot.lg-skip {
+  background: #ef4444;
+}
+
+.tlm-legend .lg-dot.lg-dog {
+  background: #0284c7;
+}
+
+.tlm-legend span.dim {
+  opacity: 0.55;
 }
 
 .tlm-note {
