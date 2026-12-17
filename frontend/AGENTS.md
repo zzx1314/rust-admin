@@ -74,6 +74,15 @@ import "./styles/index.scss";
 - Place in `src/components/` with `Re*` prefix (e.g., `ReDialog`, `ReTable`)
 - Icons: use `src/components/ReIcon/`
 
+### UI 提示语（说明文案）
+
+- 字段 / 功能的说明性提示语一律用**信息图标 + 悬停气泡**（标题旁 `AppIcon name="info"`
+  加 `title`，或工具栏已有 `data-tip` 自绘气泡）展示，**不要**写成下拉/输入框下方的常驻
+  `<p class="muted">` 段落（占空间、窄屏被挤掉）
+- 同一段提示文案跨组件复用时抽成共享常量（常量名 `*_HINT`，如 `CLOUD_MODEL_HINT`），
+  不要多处复制；新增说明 / 提示默认按此口径设计
+- 错误 / 阻塞 / 不可用告警属于必须立即可见的反馈，仍应页面内联展示（`warn` / `bad`）
+
 ### Naming Conventions
 
 - Files: `PascalCase` (components), `camelCase` (utilities), `kebab-case` (routes)

@@ -2299,6 +2299,15 @@ RKNN、真相机、Wi-Fi/4G 出口切换不能模拟（要真机）；细节与�
 （仓库 `deploy/backpack-236-frpc/`），`.246` 是 `-p 3006`（`deploy/backpack-246-frpc/`，当前未建立）。
 隧道里**先读 SN 分区再动手**：`cat /dev/mmcblk0p5 | strings | head -1`，别装错机器。
 
+**界面说明 / 提示语一律用「信息图标 + 悬停气泡」，不写成常驻段落**（2026-12 起，
+`business/web` 与 `frontend` 都适用）：字段需要解释时，把文案挂在字段标题旁的
+`AppIcon name="info"` 图标上（沿用 `AiActionPicker.vue` 的 `.ai-action-info` + `title` /
+`AiPanel.vue` 的 `.model-info` 写法；工具栏用已有 `data-tip` 自绘气泡），**不要**在下拉框 /
+输入框下面加 `<p class="muted">` 之类的灰色说明段落——占高度、窄屏会被挤掉、操作员也不看。
+同一段文案跨组件复用时收口到共享常量（如 `business/web/src/api/backpack.ts` 的
+`CLOUD_MODEL_HINT`），别在多个组件各抄一份；以后新增的说明 / 提示都默认按这个口径设计。
+（错误 / 阻塞 / 不可用告警仍用页面内可见的 `warn` / `bad` 提示，不藏进悬停里。）
+
 ## Important Notes
 
 - **Backend**: SQLite database at `backend/data/users.db`; session storage is
