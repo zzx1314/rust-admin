@@ -9,8 +9,9 @@
  * 面板不自己发请求，只把用户操作抛给页面（`start` / `stop` / `apply`），
  * 这样「谁在跑、切哪一路」只有页面一处状态，不会两边打架。
  */
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
+import { useCustomLabels } from "@/composables/useCustomLabels";
 import AppIcon from "@/components/AppIcon.vue";
 
 const enabled = defineModel<boolean>("enabled", { required: true });
@@ -46,6 +47,28 @@ const emit = defineEmits<{
 
 const currentTask = computed(() => props.tasks.find(item => item.task === task.value) ?? null);
 const labelsOfTask = computed(() => currentTask.value?.labels.filter(label => !label.ignored) ?? []);
+
+/** 云端 / 混合引擎允许手动输入板端模型包之外的标签（本地 RKNN 类别固定） */
+const manualEngine = computed(() => engine.value === "cloud" || engine.value === "hybrid");
+const { customLabels, remember: rememberCustomLabel } = useCustomLabels();
+const newLabel = ref("");
+const sceneLabelNames = computed(() => new Set(labelsOfTask.value.map(label => label.name)));
+const customOptions = computed(() => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key) || sceneLabelNames.value.has(text)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (!manualEngine.value) return out;
+  for (const name of labels.value) push(name);
+  for (const name of customLabels.value) push(name);
+  return out;
+});
 const running = computed(() => !!props.detect?.running);
 const aiDisabled = computed(() => props.busy || !!props.disabledReason);
 const cloudBlocked = computed(() =>
@@ -86,12 +109,50 @@ function toggleLabel(name: string) {
 }
 
 function selectAllLabels() {
-  labels.value = labelsOfTask.value.map(label => label.name);
+  labels.value = [...labelsOfTask.value.map(label => label.name), ...customOptions.value];
 }
 
 function clearLabels() {
   labels.value = [];
 }
+
+function toggleCustomLabel(name: string) {
+  toggleLabel(name);
+  applyIfRunning();
+}
+
+/** 添加自定义标签（多个用逗号分隔）：存 localStorage + 立即勾选并热更新 */
+function addCustomLabel() {
+  const parts = newLabel.value
+    .split(/[,，\n]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!parts.length) return;
+  const next = [...labels.value];
+  for (const part of parts) {
+    const value = rememberCustomLabel(part);
+    if (value && !next.includes(value)) next.push(value);
+  }
+  labels.value = next;
+  newLabel.value = "";
+  applyIfRunning();
+}
+
+function onEngineChange() {
+  // 切回本地 RKNN：自定义标签板端模型包认不了，去掉只留场景自带类别
+  if (!manualEngine.value && labelsOfTask.value.length) {
+    labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
+  }
+  applyIfRunning();
+}
+
+// 切场景时：云端 / 混合保留已勾选的自定义标签（新场景目录里没有的那些）
+watch(task, () => {
+  if (!manualEngine.value) return;
+  const known = labelsOfTask.value.map(label => label.name);
+  const keep = labels.value.filter(name => !known.includes(name));
+  if (keep.length) labels.value = [...known, ...keep];
+});
 
 function clampConf(value: number) {
   if (!Number.isFinite(value)) return 0.25;
@@ -160,7 +221,7 @@ function applyIfRunning() {
           v-model="engine"
           class="select"
           :disabled="aiDisabled"
-          @change="applyIfRunning"
+          @change="onEngineChange"
         >
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
@@ -240,6 +301,43 @@ function applyIfRunning() {
             {{ label.zh }}
           </label>
         </div>
+        <template v-if="manualEngine">
+          <div class="ai-label-head ai-custom-head">
+            自定义标签
+            <span class="muted">（云端 / 混合可识别模型包之外的类别；已记住在本机浏览器）</span>
+          </div>
+          <div v-if="customOptions.length" class="ai-labels">
+            <label
+              v-for="name in customOptions"
+              :key="`custom-${name}`"
+              class="ai-label custom"
+              :class="{ on: labels.includes(name) }"
+            >
+              <input
+                type="checkbox"
+                :checked="labels.includes(name)"
+                :disabled="aiDisabled"
+                @change="toggleCustomLabel(name)"
+              />
+              <i style="background: #8c9bb4" />
+              {{ name }}
+            </label>
+          </div>
+          <div class="ai-custom-add">
+            <input
+              v-model="newLabel"
+              class="input"
+              type="text"
+              placeholder="输入标签名（多个用逗号分隔），回车添加"
+              maxlength="64"
+              :disabled="aiDisabled"
+              @keydown.enter.prevent="addCustomLabel"
+            />
+            <button type="button" class="btn" :disabled="aiDisabled" @click="addCustomLabel">
+              添加
+            </button>
+          </div>
+        </template>
       </div>
 
       <div class="field">
@@ -325,6 +423,26 @@ function applyIfRunning() {
 </template>
 
 <style scoped>
+.ai-label.custom {
+  border-style: dashed;
+}
+
+.ai-custom-head {
+  margin-top: 4px;
+}
+
+.ai-custom-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ai-custom-add .input {
+  flex: 1;
+  min-width: 0;
+}
+
 .ai-panel :deep(.card-body) {
   display: flex;
   flex-direction: column;

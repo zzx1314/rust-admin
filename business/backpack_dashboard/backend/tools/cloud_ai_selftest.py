@@ -500,6 +500,18 @@ def main():
         config.DASHSCOPE_MIN_INTERVAL_SECS = old_min_interval
         config.DASHSCOPE_HYBRID_HIGH_CONF = old_high_conf
 
+    # == 8. 云端自定义标签（模型包目录之外的类别）==
+    print("== 8. 云端自定义标签（模型包目录之外的类别）==")
+    info = {"task": "fire", "labels": [{"name": "smoke", "zh": "烟雾"}]}
+    prompt = cloud_ai.build_prompt(info, ["smoke", "custom_flag"])
+    check("自定义标签写进云端提示词", "custom_flag" in prompt, prompt[:160])
+    boxes = cloud_ai.parse_detections(
+        '{"detections":[{"label":"custom_flag","confidence":0.9,"box":[0.1,0.1,0.5,0.5]},'
+        '{"label":"smoke","confidence":0.8,"box":[0.1,0.1,0.5,0.5]}]}',
+        info, ["smoke", "custom_flag"], 1000, 800)
+    check("自定义标签结果能解析且按勾选过滤",
+          [b["label"] for b in boxes] == ["custom_flag", "smoke"], boxes)
+
     print()
     if failures:
         print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))

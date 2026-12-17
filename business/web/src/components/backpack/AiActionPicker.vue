@@ -10,9 +10,10 @@
  * 目录读不到（比如规划时不在园区内网）时组件只报错，不阻断规划：
  * 父组件会让用户手填场景关键词，后端仍有关键词兜底。
  */
-import { computed, watch } from "vue";
+import { computed, ref, watch } from "vue";
 import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
+import { useCustomLabels } from "@/composables/useCustomLabels";
 import AppIcon from "@/components/AppIcon.vue";
 
 const scene = defineModel<string>("scene", { required: true });
@@ -39,6 +40,33 @@ const current = computed(() => props.tasks.find(item => item.task === scene.valu
 const labelList = computed(
   () => current.value?.labels.filter(label => !label.ignored) ?? []
 );
+
+/** 云端 / 混合引擎允许手动输入板端模型包之外的标签（本地 RKNN 的类别是模型包固定的） */
+const manualEngine = computed(() => engine.value === "cloud" || engine.value === "hybrid");
+/** 历史自定义标签（localStorage）：下次打开还能直接勾选 */
+const { customLabels, remember: rememberCustomLabel } = useCustomLabels();
+const newLabel = ref("");
+const sceneLabelNames = computed(() => new Set(labelList.value.map(label => label.name)));
+/**
+ * 自定义标签候选：已勾选的自定义标签（含老数据 / 切场景保留的）+ localStorage 历史，
+ * 排除场景自带类别（那些走上面的勾选列表）。
+ */
+const customOptions = computed(() => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key) || sceneLabelNames.value.has(text)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (!manualEngine.value) return out;
+  for (const name of labels.value) push(name);
+  for (const name of customLabels.value) push(name);
+  return out;
+});
 /**
  * 路线里配的模型包在板端目录里找不到（被删 / 改名）→ 返回那个名字。
  *
@@ -92,7 +120,12 @@ watch(
       conf.value = clampConf(live.conf);
       return;
     }
-    labels.value = task.labels.filter(label => !label.ignored).map(label => label.name);
+    const known = task.labels.filter(label => !label.ignored).map(label => label.name);
+    // 云端 / 混合引擎：切场景时保留已经勾选的自定义标签（板端场景目录里没有的那些）
+    const keepCustom = manualEngine.value
+      ? labels.value.filter(name => !known.includes(name))
+      : [];
+    labels.value = [...known, ...keepCustom];
     if (task.conf >= 0.05 && task.conf <= 0.95) {
       conf.value = Math.round(task.conf * 100) / 100;
     }
@@ -113,6 +146,33 @@ function selectAllLabels() {
 function clearLabels() {
   labels.value = [];
 }
+
+function toggleCustomLabel(name: string) {
+  toggleLabel(name);
+}
+
+/** 添加自定义标签（多个用逗号分隔）：存 localStorage + 立即勾选 */
+function addCustomLabel() {
+  const parts = newLabel.value
+    .split(/[,，\n]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!parts.length) return;
+  const next = [...labels.value];
+  for (const part of parts) {
+    const value = rememberCustomLabel(part);
+    if (value && !next.includes(value)) next.push(value);
+  }
+  labels.value = next;
+  newLabel.value = "";
+}
+
+// 切回本地 RKNN：自定义标签板端模型包认不了，去掉只留场景自带类别
+watch(engine, value => {
+  if (value === "cloud" || value === "hybrid") return;
+  if (!labelList.value.length) return;
+  labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
+});
 
 function clampConf(value: number) {
   if (!Number.isFinite(value)) return 0.35;
@@ -227,6 +287,39 @@ function clampConf(value: number) {
             {{ label.zh }}
           </label>
         </div>
+        <template v-if="manualEngine">
+          <div class="ai-action-head ai-action-custom-head">
+            自定义标签
+            <span class="muted">（云端 / 混合可识别模型包之外的类别；已记住在本机浏览器）</span>
+          </div>
+          <div v-if="customOptions.length" class="ai-action-labels">
+            <label
+              v-for="name in customOptions"
+              :key="`custom-${name}`"
+              class="ai-action-label custom"
+              :class="{ on: labels.includes(name) }"
+            >
+              <input
+                type="checkbox"
+                :checked="labels.includes(name)"
+                @change="toggleCustomLabel(name)"
+              />
+              <i style="background: #8c9bb4" />
+              {{ name }}
+            </label>
+          </div>
+          <div class="ai-action-add">
+            <input
+              v-model="newLabel"
+              class="select"
+              type="text"
+              placeholder="输入标签名（多个用逗号分隔），回车添加"
+              maxlength="64"
+              @keydown.enter.prevent="addCustomLabel"
+            />
+            <button type="button" class="ai-action-add-btn" @click="addCustomLabel">添加</button>
+          </div>
+        </template>
       </div>
 
       <div v-if="!missing" class="field">
@@ -364,6 +457,38 @@ function clampConf(value: number) {
   height: 7px;
   border-radius: 2px;
   flex: none;
+}
+
+.ai-action-label.custom {
+  border-style: dashed;
+}
+
+.ai-action-custom-head {
+  margin-top: 4px;
+}
+
+.ai-action-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ai-action-add .select {
+  flex: 1;
+  min-width: 0;
+}
+
+.ai-action-add-btn {
+  border: 1px solid var(--line);
+  background: #fbfcfe;
+  color: var(--brand);
+  border-radius: 7px;
+  padding: 5px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .ai-action-inline {

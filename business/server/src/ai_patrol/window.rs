@@ -214,10 +214,18 @@ pub(crate) async fn run_window(
         .or_else(|| scene.as_ref().map(|item| item.conf))
         .unwrap_or(0.5)
         .clamp(0.05, 0.95);
-    // 勾选的类别只保留该场景真实存在的，全部失效时退回「全部类别」（`labels: null`）
+    // 本地引擎只保留该场景真实存在的类别；云端 / 混合引擎保留自定义标签
+    // （提示词按类别清单生成，板端模型包没有也能跑）。
     let labels = scene
         .as_ref()
-        .map(|item| scene_labels(tasks_json.as_ref(), &item.task, &config.labels))
+        .map(|item| {
+            scene_labels_for_engine(
+                tasks_json.as_ref(),
+                &item.task,
+                &config.labels,
+                &config.engine,
+            )
+        })
         .unwrap_or_default();
     let cams = config.cams.clone();
     let task_name = scene

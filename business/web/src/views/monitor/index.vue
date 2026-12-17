@@ -537,7 +537,13 @@ watch(
   () => form.task,
   task => {
     if (!task) return;
-    form.labels = labelsOfTask(task).map(label => label.name);
+    const known = labelsOfTask(task).map(label => label.name);
+    // 云端 / 混合引擎：切场景时保留已勾选的自定义标签（新场景目录里没有的那些）
+    const keep =
+      form.engine === "cloud" || form.engine === "hybrid"
+        ? form.labels.filter(name => !known.includes(name))
+        : [];
+    form.labels = [...known, ...keep];
   }
 );
 

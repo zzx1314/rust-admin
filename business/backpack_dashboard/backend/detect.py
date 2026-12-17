@@ -984,6 +984,18 @@ class DetectManager:
                         self._cloud_submit(slot, frame_jpg, cam,
                                            ts if ts is not None else time.time())
                     continue
+                # 4) 配了云端自定义标签（模型包目录里没有的类）：本地永远检不出，
+                #    必须让云端跑（worker 自己限流）；云端结论就绪后上一分支会优先用云端。
+                info_labels = {
+                    l.get("name") for l in (slot.get("info") or {}).get("labels") or []
+                    if isinstance(l, dict)
+                }
+                enabled_labels = slot.get("labels") or []
+                if (not cloud_failed
+                        and any(label not in info_labels for label in enabled_labels)):
+                    if frame_jpg:
+                        self._cloud_submit(slot, frame_jpg, cam,
+                                           ts if ts is not None else time.time())
                 results.append((slot, local_resp))
                 continue
             results.append((slot, local_resp))

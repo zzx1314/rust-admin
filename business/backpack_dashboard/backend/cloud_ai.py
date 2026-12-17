@@ -117,15 +117,43 @@ def jpeg_size(data):
 
 
 def _selected_labels(info, labels):
-    """这个动作要识别的类别：过滤掉 ignored；动作没勾（空）时用场景全部类别。"""
+    """这个动作要识别的类别：过滤掉 ignored；动作没勾（空）时用场景全部类别。
+
+    云端 / 混合模式允许操作员手动输入板端模型包之外的标签（`labels` 里带未知
+    名字）：那些标签没有目录元数据，按原样合成一条（`name` = `zh` = 输入值）
+    写进提示词和允许集合，云端视觉大模型可以认任意类别。
+    """
     all_labels = [
         item for item in (info.get("labels") or [])
         if isinstance(item, dict) and item.get("name") and not item.get("ignored")
     ]
-    wanted = {str(item).strip() for item in (labels or []) if str(item).strip()}
+    wanted = [str(item).strip() for item in (labels or []) if str(item).strip()]
     if not wanted:
         return all_labels
-    return [item for item in all_labels if item.get("name") in wanted]
+    by_name = {}
+    by_lower = {}
+    for item in all_labels:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        by_name[name] = item
+        by_lower[name.lower()] = item
+    out = []
+    seen = set()
+    for raw in wanted:
+        item = by_name.get(raw) or by_lower.get(raw.lower())
+        if item is not None:
+            name = str(item.get("name") or "").strip()
+            if name and name.lower() not in seen:
+                seen.add(name.lower())
+                out.append(item)
+            continue
+        # 自定义标签：模型包目录里没有这个类，按输入原样使用
+        name = raw[:64]
+        if name.lower() not in seen:
+            seen.add(name.lower())
+            out.append({"name": name, "zh": name})
+    return out
 
 
 def build_prompt(info, labels):
@@ -323,6 +351,16 @@ def parse_detections(text, info, labels, frame_w, frame_h):
     data = _parse_json_object(text)
     lookup = _label_lookup(info)
     selected = _selected_labels(info, labels)
+    # 自定义标签（模型包目录里没有的）也要能解析：把它们的 name / zh 补进 lookup
+    for item in selected:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        lookup.setdefault(name, name)
+        lookup.setdefault(name.lower(), name)
+        zh = str(item.get("zh") or "").strip()
+        if zh:
+            lookup.setdefault(zh, name)
     allowed = {str(item.get("name")) for item in selected}
     wanted = {str(item).strip() for item in (labels or []) if str(item).strip()}
     if wanted:

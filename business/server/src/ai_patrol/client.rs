@@ -119,16 +119,6 @@ fn resolve_action(
             .map(|item| item.task.clone())
             .unwrap_or_else(|| hint.clone())
     };
-    let labels = scene
-        .as_ref()
-        .map(|item| scene_labels(tasks, &item.task, &requested_labels))
-        .unwrap_or_default();
-    let threshold = parse_conf(&threshold_text)
-        .or_else(|| parse_conf(&payload.threshold))
-        .or_else(|| scene.as_ref().map(|item| item.conf))
-        .unwrap_or(0.5)
-        .clamp(0.05, 0.95);
-    let cameras = resolve_cameras(&route_cams, client_cams);
     // 推理引擎：路线动作 `aiEngine` 优先；读不到路线（老平台 / 脏数据）时才用客户端
     // `ai_point.aiEngine` 兜底。默认 `local`（历史行为不变）。
     let engine = match action {
@@ -136,6 +126,18 @@ fn resolve_action(
         None if is_start => normalize_engine(payload.ai_engine.as_deref()),
         None => "local".to_string(),
     };
+    // 云端 / 混合引擎允许动作里带自定义标签（板端模型包没有也能跑，见 cloud_ai）；
+    // 本地 RKNN 的类别由模型包 labels.txt 固定，未知类别照旧丢掉。
+    let labels = scene
+        .as_ref()
+        .map(|item| scene_labels_for_engine(tasks, &item.task, &requested_labels, &engine))
+        .unwrap_or_default();
+    let threshold = parse_conf(&threshold_text)
+        .or_else(|| parse_conf(&payload.threshold))
+        .or_else(|| scene.as_ref().map(|item| item.conf))
+        .unwrap_or(0.5)
+        .clamp(0.05, 0.95);
+    let cameras = resolve_cameras(&route_cams, client_cams);
 
     let cfg = WindowConfig {
         device_code: device_code.to_string(),

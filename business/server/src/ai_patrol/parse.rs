@@ -774,15 +774,8 @@ pub(crate) fn resolve_scene(
     None
 }
 
-/// 把动作里勾选的识别类别对到解析出的场景上。
-///
-/// 只保留该场景真实存在（且未被板端标记 `ignored`）的类别名——英文 `name`，
-/// 与「实时视频」下发的 `labels` 是同一套。全部失效时返回空，调用方传
-/// `labels: null` 让 Agent 用该场景的全部类别（比「一个都不识别」安全）。
-pub(crate) fn scene_labels(tasks: Option<&Value>, scene: &str, wanted: &[String]) -> Vec<String> {
-    if wanted.is_empty() {
-        return Vec::new();
-    }
+/// 场景自带类别（`(name, ignored)`）：读不到目录返回空。
+fn scene_label_entries(tasks: Option<&Value>, scene: &str) -> Vec<(String, bool)> {
     let Some(item) = tasks
         .and_then(|value| value.get("tasks"))
         .and_then(Value::as_array)
@@ -793,25 +786,44 @@ pub(crate) fn scene_labels(tasks: Option<&Value>, scene: &str, wanted: &[String]
     else {
         return Vec::new();
     };
-    let known: Vec<&str> = item
-        .get("labels")
+    item.get("labels")
         .and_then(Value::as_array)
         .map(|labels| {
             labels
                 .iter()
-                .filter(|label| {
-                    !label
+                .filter_map(|label| {
+                    let name = label.get("name").and_then(Value::as_str)?;
+                    let ignored = label
                         .get("ignored")
                         .and_then(Value::as_bool)
-                        .unwrap_or(false)
+                        .unwrap_or(false);
+                    Some((name.to_string(), ignored))
                 })
-                .filter_map(|label| label.get("name").and_then(Value::as_str))
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+/// 把动作里勾选的识别类别对到解析出的场景上。
+///
+/// 只保留该场景真实存在（且未被板端标记 `ignored`）的类别名——英文 `name`，
+/// 与「实时视频」下发的 `labels` 是同一套。全部失效时返回空，调用方传
+/// `labels: null` 让 Agent 用该场景的全部类别（比「一个都不识别」安全）。
+pub(crate) fn scene_labels(tasks: Option<&Value>, scene: &str, wanted: &[String]) -> Vec<String> {
+    if wanted.is_empty() {
+        return Vec::new();
+    }
+    let known: Vec<String> = scene_label_entries(tasks, scene)
+        .into_iter()
+        .filter(|(_, ignored)| !ignored)
+        .map(|(name, _)| name)
+        .collect();
+    if known.is_empty() {
+        return Vec::new();
+    }
     let keep: Vec<String> = wanted
         .iter()
-        .filter(|name| known.contains(&name.as_str()))
+        .filter(|name| known.iter().any(|item| item == *name))
         .cloned()
         .collect();
     if keep.len() != wanted.len() {
@@ -822,4 +834,45 @@ pub(crate) fn scene_labels(tasks: Option<&Value>, scene: &str, wanted: &[String]
         );
     }
     keep
+}
+
+/// 按推理引擎过滤勾选类别（在 [`scene_labels`] 之上多认云端自定义标签）：
+///
+/// - `local`（板端 RKNN）：类别由模型包 `labels.txt` 固定，未知类别必须丢掉（老口径）；
+/// - `cloud` / `hybrid`（云端视觉大模型）：提示词是按类别清单生成的，允许操作员手动
+///   输入板端模型包之外的标签（云端可以认任意类别），这些未知标签**原样保留**。
+///
+/// 已知类别照旧过滤 `ignored` 并用目录里的写法；自定义标签 trim / 去空 / 忽略大小写去重。
+pub(crate) fn scene_labels_for_engine(
+    tasks: Option<&Value>,
+    scene: &str,
+    wanted: &[String],
+    engine: &str,
+) -> Vec<String> {
+    if normalize_engine(Some(engine)) == "local" {
+        return scene_labels(tasks, scene, wanted);
+    }
+    let known = scene_label_entries(tasks, scene);
+    let mut out: Vec<String> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for raw in wanted {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let (value, ignored) = match known
+            .iter()
+            .find(|(item, _)| item.eq_ignore_ascii_case(name))
+        {
+            Some((canonical, ignored)) => (canonical.clone(), *ignored),
+            None => (name.to_string(), false),
+        };
+        if ignored {
+            continue;
+        }
+        if seen.insert(value.to_lowercase()) {
+            out.push(value);
+        }
+    }
+    out
 }

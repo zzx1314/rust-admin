@@ -470,6 +470,45 @@ fn labels_are_filtered_to_the_resolved_scene() {
     assert!(scene_labels(Some(&tasks), "meter", &["flame".to_string()]).is_empty());
 }
 
+/// 云端 / 混合引擎允许手动输入板端模型包之外的标签（原样保留）；本地 RKNN 仍只认
+/// 模型包自带的类别（`labels.txt` 固定，多出来的会被板端丢掉）。
+#[test]
+fn cloud_and_hybrid_keep_custom_labels_but_local_filters_them() {
+    let tasks = json!({
+        "tasks": [{
+            "task": "fire", "name": "烟火检测", "ok": true,
+            "labels": [
+                {"name": "smoke", "zh": "烟雾"},
+                {"name": "person", "zh": "人员", "ignored": true}
+            ]
+        }]
+    });
+    let wanted = vec![
+        "smoke".to_string(),
+        " 是否冒烟 ".to_string(),
+        "person".to_string(),
+        "Smoke".to_string(),
+        " ".to_string(),
+    ];
+    assert_eq!(
+        scene_labels_for_engine(Some(&tasks), "fire", &wanted, "local"),
+        vec!["smoke".to_string()],
+        "本地引擎：unknown/ignored 都丢，留目录写法"
+    );
+    for engine in ["cloud", "hybrid", "云端大模型"] {
+        assert_eq!(
+            scene_labels_for_engine(Some(&tasks), "fire", &wanted, engine),
+            vec!["smoke".to_string(), "是否冒烟".to_string()],
+            "{engine}：已知类别用目录写法、自定义标签保留并去重，ignored 仍跳过"
+        );
+    }
+    // 目录读不到（老客户端不带 tasks）时云端仍保留用户输入的标签
+    assert_eq!(
+        scene_labels_for_engine(None, "fire", &[" 自定义类 ".to_string()], "cloud"),
+        vec!["自定义类".to_string()]
+    );
+}
+
 #[test]
 fn point_reads_ai_action_from_route_data() {
     let point = PointRow {

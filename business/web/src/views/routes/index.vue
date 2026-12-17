@@ -2483,10 +2483,11 @@ function syncActionDefaults() {
 function composeAiParam() {
   const task = aiCatalog.taskOf(actionForm.scene);
   if (!task) return actionForm.param;
-  const picked = aiCatalog
-    .labelsOf(actionForm.scene)
-    .filter(label => actionForm.labels.includes(label.name))
-    .map(label => label.zh);
+  const knownLabels = aiCatalog.labelsOf(actionForm.scene);
+  // 勾选的类别：已知的显示中文名；云端 / 混合的自定义标签（目录里没有）原样显示
+  const picked = actionForm.labels
+    .map(name => knownLabels.find(label => label.name === name)?.zh ?? name)
+    .filter(Boolean);
   const engineLabel =
     actionForm.aiEngine === "cloud"
       ? " · 云端大模型"
