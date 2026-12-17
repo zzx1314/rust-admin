@@ -50,7 +50,11 @@ const labelsOfTask = computed(() => currentTask.value?.labels.filter(label => !l
 
 /** 云端 / 混合引擎允许手动输入板端模型包之外的标签（本地 RKNN 类别固定） */
 const manualEngine = computed(() => engine.value === "cloud" || engine.value === "hybrid");
-const { customLabels, remember: rememberCustomLabel } = useCustomLabels();
+const {
+  customLabels,
+  remember: rememberCustomLabel,
+  forget: forgetCustomLabel
+} = useCustomLabels();
 const newLabel = ref("");
 const sceneLabelNames = computed(() => new Set(labelsOfTask.value.map(label => label.name)));
 const customOptions = computed(() => {
@@ -118,6 +122,13 @@ function clearLabels() {
 
 function toggleCustomLabel(name: string) {
   toggleLabel(name);
+  applyIfRunning();
+}
+
+/** 删除一个自定义标签：从勾选里去掉，同时从 localStorage 历史里移除（下次不再出现） */
+function removeCustomLabel(name: string) {
+  forgetCustomLabel(name);
+  labels.value = labels.value.filter(item => item !== name);
   applyIfRunning();
 }
 
@@ -321,6 +332,14 @@ function applyIfRunning() {
               />
               <i style="background: #8c9bb4" />
               {{ name }}
+              <span
+                class="ai-custom-del"
+                role="button"
+                title="删除这个自定义标签（同时从本机历史里移除）"
+                @click.stop.prevent="removeCustomLabel(name)"
+              >
+                ×
+              </span>
             </label>
           </div>
           <div class="ai-custom-add">
@@ -425,6 +444,19 @@ function applyIfRunning() {
 <style scoped>
 .ai-label.custom {
   border-style: dashed;
+}
+
+.ai-custom-del {
+  margin-left: 2px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 1px;
+}
+
+.ai-custom-del:hover {
+  color: var(--danger);
 }
 
 .ai-custom-head {

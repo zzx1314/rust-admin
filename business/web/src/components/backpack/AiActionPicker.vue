@@ -44,7 +44,11 @@ const labelList = computed(
 /** 云端 / 混合引擎允许手动输入板端模型包之外的标签（本地 RKNN 的类别是模型包固定的） */
 const manualEngine = computed(() => engine.value === "cloud" || engine.value === "hybrid");
 /** 历史自定义标签（localStorage）：下次打开还能直接勾选 */
-const { customLabels, remember: rememberCustomLabel } = useCustomLabels();
+const {
+  customLabels,
+  remember: rememberCustomLabel,
+  forget: forgetCustomLabel
+} = useCustomLabels();
 const newLabel = ref("");
 /** 模型目录来源说明（悬停在「识别场景」旁的小图标上显示） */
 const sourceHint = computed(
@@ -173,6 +177,12 @@ function clearLabels() {
 
 function toggleCustomLabel(name: string) {
   toggleLabel(name);
+}
+
+/** 删除一个自定义标签：从勾选里去掉，同时从 localStorage 历史里移除（下次不再出现） */
+function removeCustomLabel(name: string) {
+  forgetCustomLabel(name);
+  labels.value = labels.value.filter(item => item !== name);
 }
 
 /** 添加自定义标签（多个用逗号分隔）：存 localStorage + 立即勾选 */
@@ -318,6 +328,14 @@ function clampConf(value: number) {
               />
               <i style="background: #8c9bb4" />
               {{ name }}
+              <span
+                class="ai-action-del"
+                role="button"
+                title="删除这个自定义标签（同时从本机历史里移除）"
+                @click.stop.prevent="removeCustomLabel(name)"
+              >
+                ×
+              </span>
             </label>
           </div>
           <div class="ai-action-add">
@@ -496,6 +514,19 @@ function clampConf(value: number) {
 
 .ai-action-label.custom {
   border-style: dashed;
+}
+
+.ai-action-del {
+  margin-left: 2px;
+  font-size: 13px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+  padding: 0 1px;
+}
+
+.ai-action-del:hover {
+  color: var(--danger);
 }
 
 .ai-action-custom-head {
