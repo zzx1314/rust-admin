@@ -256,7 +256,7 @@ function clampConf(value: number) {
         <select id="route-ai-engine" v-model="engine" class="select">
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
-            云端视觉大模型（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
           </option>
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
@@ -264,14 +264,14 @@ function clampConf(value: number) {
           <label for="route-ai-cloud-model">云端模型</label>
           <select id="route-ai-cloud-model" v-model="cloudModel" class="select">
             <option value="">
-              板端默认（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+              板端默认（{{ cloud?.model || "qwen3.8-omni-flash" }}）
             </option>
             <option v-for="item in cloudModels" :key="item" :value="item">
               {{ item }}
             </option>
           </select>
           <p class="muted ai-model-hint">
-            不同模型额度 / 速度不同（如 deepseek-v4.1-flash-1214、qwen3.8-omni-flash）；
+            不同模型额度 / 速度不同（如 qwen3.8-omni-flash、deepseek-v4.1-flash-1214）；
             不选则用板端默认模型。选了不可用模型时云端识别会失败（不影响本地模型与巡检）。
           </p>
         </div>

@@ -1361,7 +1361,7 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 
 **「AI 识别」可选云端视觉大模型做推理验证（2026-12 起）**：路线动作 / 实时视频面板的
 「推理引擎」可选 `local`（默认，板端 RKNN）或 `cloud`（阿里云 DashScope，默认
-`deepseek-v4.1-flash-1214`；`DASHSCOPE_MODELS` 配候选清单）。平台可**按动作 / 实时视频
+`qwen3.8-omni-flash`；`DASHSCOPE_MODELS` 候选清单默认 `qwen3.8-omni-flash,deepseek-v4.1-flash-1214`）。平台可**按动作 / 实时视频
 选择云端模型**：路线动作字段 `aiCloudModel` → `ai_start.models[*].model`（直连 / 客户端
 两条路 + 顶层 `model`）→ 板端 `/api/detect/start|config` 的 `model`；空 = 板端默认。
 平台 `GET /api/ai/scenes` 的 `cloud` 从设备上报的目录快照汇总默认 / 候选清单供路线编辑器

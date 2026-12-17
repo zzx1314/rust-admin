@@ -251,7 +251,7 @@ function applyIfRunning() {
         >
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
-            云端视觉大模型（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
           </option>
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
@@ -265,7 +265,7 @@ function applyIfRunning() {
             @change="onCloudModelChange"
           >
             <option value="">
-              板端默认（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+              板端默认（{{ cloud?.model || "qwen3.8-omni-flash" }}）
             </option>
             <option v-for="item in cloudModels" :key="item" :value="item">
               {{ item }}

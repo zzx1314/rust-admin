@@ -2,8 +2,9 @@
 
 用于 AI 识别的「推理验证」：路线动作 / 实时视频里每个「AI 识别」可以选推理引擎
 （`engine = local | cloud`）。`local` 走板端 RKNN 模型进程；`cloud` 复用同一个
-场景的类别目录，把抓到的帧发到云端视觉大模型（默认 `deepseek-v4.1-flash-1214`，
-可用 `DASHSCOPE_MODELS` 配多个候选、每个动作 / 实时视频面板各自选择），
+场景的类别目录，把抓到的帧发到云端视觉大模型（默认 `qwen3.8-omni-flash`，
+可用 `DASHSCOPE_MODELS` 配多个候选、每个动作 / 实时视频面板各自选择，如
+`deepseek-v4.1-flash-1214`），
 把模型返回的 JSON 转成与 RKNN 完全相同的 `detect` / `plan_hit` 证据格式，
 所以告警、数量核对、存证图、媒体归档都不用改。
 
@@ -11,7 +12,7 @@
   DASHSCOPE_API_KEY       API Key（敏感，别写进仓库；也可以放 `backend/dashscope_api_key`）
   DASHSCOPE_API_KEY_FILE  key 文件路径（默认 backend/dashscope_api_key，600 权限）
   DASHSCOPE_API_URL       OpenAI 兼容 base url（默认用户现场 workspace 地址）
-  DASHSCOPE_MODEL         默认模型名（默认 deepseek-v4.1-flash-1214）
+  DASHSCOPE_MODEL         默认模型名（默认 qwen3.8-omni-flash）
   DASHSCOPE_MODELS        可选模型清单（逗号分隔；云端引擎动作 / 页面下拉用）
   DASHSCOPE_TIMEOUT_SECS  单次请求超时（秒）
   DASHSCOPE_MIN_INTERVAL_SECS 两次云端请求的最小间隔（秒，板端节流）
@@ -53,7 +54,7 @@ def api_key():
     return ""
 
 
-DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
+DEFAULT_MODEL = "qwen3.8-omni-flash"
 
 
 def default_model():

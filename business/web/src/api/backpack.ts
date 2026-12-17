@@ -62,8 +62,8 @@ export interface BackpackTask {
 
 /** 板端默认支持的云端模型清单（`cloud.models` 拿不到时的页面兜底） */
 export const DEFAULT_CLOUD_MODELS = [
-  "deepseek-v4.1-flash-1214",
-  "qwen3.8-omni-flash"
+  "qwen3.8-omni-flash",
+  "deepseek-v4.1-flash-1214"
 ];
 
 export interface BackpackCloudInfo {
@@ -231,7 +231,7 @@ export interface BackpackStartBody {
   fps: number;
   /** 可选：`local`（默认）/ `cloud`（云端视觉大模型推理验证）/ `hybrid`（本地先筛 + 云端确认） */
   engine?: "local" | "cloud" | "hybrid";
-  /** 可选：云端模型名（空 = 板端默认 `DASHSCOPE_MODEL`，如 `deepseek-v4.1-flash-1214`） */
+  /** 可选：云端模型名（空 = 板端默认 `DASHSCOPE_MODEL`，如 `qwen3.8-omni-flash`） */
   model?: string;
 }
 

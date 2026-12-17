@@ -235,15 +235,15 @@ DASHSCOPE_API_URL = os.getenv(
     "DASHSCOPE_API_URL",
     "https://ws-4cmeai8wpju5mdsv.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
 ).strip().rstrip("/")
-DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "deepseek-v4.1-flash-1214").strip()
+DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "qwen3.8-omni-flash").strip()
 # 可选模型清单（逗号分隔，页面的「云端模型」下拉用它；`DASHSCOPE_MODEL` 是默认）。
-# 2026-12 起 qwen3.8-omni-flash 免费额度会用尽，默认换成 deepseek-v4.1-flash-1214
-# （有免费额度，支持图像输入；它是推理模型，见 `DASHSCOPE_REASONING_MIN_TOKENS`）。
+# 默认仍是 `qwen3.8-omni-flash`；`deepseek-v4.1-flash-1214` 作为候选（支持图像输入，
+# 它是推理模型，需要的输出 token 更多，见 `DASHSCOPE_REASONING_MIN_TOKENS`）。
 DASHSCOPE_MODELS = [
     item.strip()
     for item in os.getenv(
         "DASHSCOPE_MODELS",
-        "deepseek-v4.1-flash-1214,qwen3.8-omni-flash",
+        "qwen3.8-omni-flash,deepseek-v4.1-flash-1214",
     ).split(",")
     if item.strip()
 ]

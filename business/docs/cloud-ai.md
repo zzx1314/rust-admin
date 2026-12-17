@@ -19,18 +19,19 @@
 | `DASHSCOPE_API_KEY` | 空 | 阿里云 DashScope API Key（**敏感，不要写进仓库**） |
 | `DASHSCOPE_API_KEY_FILE` | `backend/dashscope_api_key` | 没配环境变量时读这个文件（建议 `chmod 600`，已 gitignore） |
 | `DASHSCOPE_API_URL` | 现场 workspace 的 `.../compatible-mode/v1` | OpenAI 兼容 base URL（换地域 / 工作空间改它） |
-| `DASHSCOPE_MODEL` | `deepseek-v4.1-flash-1214` | 板端默认模型名（支持图像输入；空 / 没选模型时用它） |
-| `DASHSCOPE_MODELS` | `deepseek-v4.1-flash-1214,qwen3.8-omni-flash` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
+| `DASHSCOPE_MODEL` | `qwen3.8-omni-flash` | 板端默认模型名（支持图像输入；空 / 没选模型时用它） |
+| `DASHSCOPE_MODELS` | `qwen3.8-omni-flash,deepseek-v4.1-flash-1214` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
 | `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
 | `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token（普通模型） |
 | `DASHSCOPE_REASONING_MIN_TOKENS` | `3072` | **推理模型**（名称含 `deepseek` / `reason` / `thinking`）的最小输出预算：它先输出 `reasoning_content` 与正文共用 `max_tokens`，512 时 `finish_reason=length` 且正文为空；实际取 `max(MAX_TOKENS, 本值)` |
 | `DASHSCOPE_HYBRID_HIGH_CONF` | `0.75` | 混合引擎（`hybrid`）高置信度阈值：本地通过 `conf` 过滤后的最高分 ≥ 它就不请求云端；低于它才发云端确认 |
 
-> 2026-12 起 `qwen3.8-omni-flash` 的免费额度会用尽（HTTP 403 `insufficient_quota:
-> Free quota exhausted`），板端默认换成有免费额度的 `deepseek-v4.1-flash-1214`：
-> 支持图像输入，但它是推理模型，需要的 `max_tokens` 更高（见上表）。模型返回
-> `HTTP 200` 才算成功，额度耗尽 / 不可用由 `cloud_error` 暴露。
+> 默认模型仍是 `qwen3.8-omni-flash`；它的免费额度会用尽（HTTP 403
+> `insufficient_quota: Free quota exhausted`），这时可在平台改选
+> `deepseek-v4.1-flash-1214`（支持图像输入，有免费额度；推理模型需要的
+> `max_tokens` 更高，见上表）。模型返回 `HTTP 200` 才算成功，额度耗尽 / 不可用由
+> `cloud_error` 暴露。
 
 ### 选择云端模型（平台可选，2026-12 起）
 
@@ -57,7 +58,7 @@ chmod 600 /opt/xjpt/backpack_dashboard/backend/dashscope_api_key
 systemctl restart backpack-agent
 
 # 方式 B：写进 systemd EnvironmentFile（文件不存在时不会报错）
-printf 'DASHSCOPE_API_KEY=sk-...\nDASHSCOPE_MODEL=deepseek-v4.1-flash-1214\nDASHSCOPE_MODELS=deepseek-v4.1-flash-1214,qwen3.8-omni-flash\n' \
+printf 'DASHSCOPE_API_KEY=sk-...\nDASHSCOPE_MODEL=qwen3.8-omni-flash\nDASHSCOPE_MODELS=qwen3.8-omni-flash,deepseek-v4.1-flash-1214\n' \
   > /etc/robodog/backpack-agent.env
 chmod 600 /etc/robodog/backpack-agent.env
 systemctl restart backpack-agent

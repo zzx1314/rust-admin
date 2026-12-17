@@ -369,7 +369,7 @@ export interface RoutePointAction {
   aiEngine?: "local" | "cloud" | "hybrid";
   /**
    * 「AI 识别」专用：云端模型名（`aiEngine` 为 `cloud` / `hybrid` 时生效）。
-   * 空 / 不写 = 板端默认 `DASHSCOPE_MODEL`；例如 `deepseek-v4.1-flash-1214`。
+   * 空 / 不写 = 板端默认 `DASHSCOPE_MODEL`（默认 `qwen3.8-omni-flash`）。
    */
   aiCloudModel?: string;
   /**

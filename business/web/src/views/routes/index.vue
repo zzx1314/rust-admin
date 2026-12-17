@@ -257,7 +257,7 @@ const actionForm = reactive({
   scene: "",
   /** AI 识别：推理引擎（local = 板端 RKNN；cloud = 云端视觉大模型；hybrid = 本地先筛 + 云端确认） */
   aiEngine: "local" as "local" | "cloud" | "hybrid",
-  /** AI 识别：云端模型名（空 = 板端默认 DASHSCOPE_MODEL，如 deepseek-v4.1-flash-1214） */
+  /** AI 识别：云端模型名（空 = 板端默认 DASHSCOPE_MODEL，默认 qwen3.8-omni-flash） */
   aiCloudModel: "",
   labels: [] as string[],
   aiConf: 0.35,

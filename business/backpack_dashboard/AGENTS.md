@@ -181,10 +181,10 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 ## 云端视觉大模型推理引擎（`engine=cloud`，2026-12 起）
 
 「AI 识别」动作 / 实时视频面板新增「推理引擎」：`local`（默认，板端 RKNN）/ `cloud` / `hybrid`（本地先筛 + 云端确认：没检出或本地最高置信度 ≥ `DASHSCOPE_HYBRID_HIGH_CONF`（默认 0.75）不请求云端，命中但置信度低才发云端确认；云端失败退回本地结果）
-（阿里云 DashScope 视觉大模型，默认 `deepseek-v4.1-flash-1214`，用于推理验证 / 对比；
-`DASHSCOPE_MODELS` 可配多个候选，平台按动作 `aiCloudModel` / 实时视频面板选模型下发
-`model`；`deepseek` 是推理模型，`max_tokens` 至少 3072，512 会把正文截空，见
-`cloud_ai.max_tokens_for`）。
+（阿里云 DashScope 视觉大模型，默认 `qwen3.8-omni-flash`，用于推理验证 / 对比；
+`DASHSCOPE_MODELS` 可配多个候选（如 `deepseek-v4.1-flash-1214`），平台按动作
+`aiCloudModel` / 实时视频面板选模型下发 `model`；`deepseek` 是推理模型，`max_tokens`
+至少 3072，512 会把正文截空，见 `cloud_ai.max_tokens_for`）。
 **不是新增模型包**：云端引擎复用同一个 `scene` 的类别目录，把抓帧发云端返回
 boxes，再走同一套 `_emit` / `_plan_frame` / 存证 / 媒体归档。
 
