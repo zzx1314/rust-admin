@@ -204,6 +204,26 @@ export function isPointStageMessage(text?: string | null): boolean {
 }
 
 /**
+ * 明确表示「不在航点停留阶段」的进度描述（行进 / 定位 / 返航 / 建图…）。
+ *
+ * 停留期间客户端 5s 定时摘要会写一条「已完成 N/M 个航点」——那不是阶段变化；
+ * 只有这类**行进阶段**的描述才说明「上一次停留已经结束」，扫描到达事件时到此为止。
+ * 暂停 / 恢复（「任务已暂停」/「起步恢复中（本机自动）」）不算离开航点：
+ * 暂停期间还停在同一个点上，恢复后同一次停留继续。
+ */
+const LEFT_POINT_STAGE_MESSAGES = new Set<string>([
+  ...Object.entries(STAGE_LABELS)
+    .filter(([stage]) => !isPointStage(stage))
+    .flatMap(([stage, label]) => [stage, label]),
+  "返回起步点",
+  "已返回起步点"
+]);
+
+export function isLeftPointStageMessage(text?: string | null): boolean {
+  return !!text && LEFT_POINT_STAGE_MESSAGES.has(text);
+}
+
+/**
  * 一次航点停留要等多久（秒）：`max(停留时长, 录像时长)`。
  *
  * 与客户端 `hold_at_point` 同一口径的**下界**：板端单模型、一个点配了多个「AI 识别」

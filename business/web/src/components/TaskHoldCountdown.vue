@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { Route, Task, TaskEvent } from "@/api/types";
 import {
+  isLeftPointStageMessage,
   isPointStage,
   isPointStageMessage,
   parseRouteData,
@@ -68,10 +69,17 @@ function holdAnchorFromEvents(): number | null {
   for (const event of props.events) {
     if (HOLD_ROUND_BREAK_EVENTS.has(event.eventType)) break;
     if (event.eventType !== "progress") continue;
-    if (!isPointStageMessage(event.description)) break;
-    const ms = eventTimeMs(event.createdAt);
-    // 继续往更早找：这一串里**最早**的那条才是「刚到达」
-    if (ms !== null) anchor = ms;
+    if (isPointStageMessage(event.description)) {
+      const ms = eventTimeMs(event.createdAt);
+      // 继续往更早找：这一串里**最早**的那条才是「刚到达」
+      if (ms !== null) anchor = ms;
+      continue;
+    }
+    // 停留期间 5s 定时摘要会写「已完成 N/M 个航点」（不是点阶段文案）：
+    // 不能当成「已经离开航点」把到达事件截断，否则倒计时会时有时无。
+    if (!isLeftPointStageMessage(event.description)) continue;
+    // 明确的行进 / 定位 / 返程阶段：上一次停留已结束，再往前的不能算
+    break;
   }
   return anchor;
 }
@@ -106,7 +114,10 @@ watch(
   () => pointHold.value?.key ?? "",
   key => {
     holdSeenAt.value = key ? { key, at: Date.now() } : null;
-  }
+  },
+  // 重开详情 / 再次展开事件栏时组件是重新挂载的，挂载那一刻已经停在点上：
+  // 不 immediate 的话这一轮 key 不再变化，兜底起点永远是 null（倒计时整段不显示）
+  { immediate: true }
 );
 
 /**
