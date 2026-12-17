@@ -4241,19 +4241,6 @@ onBeforeUnmount(() => {
               未找到目标也告警
             </label>
           </div>
-          <div class="rt-hint" style="grid-column: 1 / -1; margin: 0">
-            <template v-if="actionKind === 'leg'">
-              <b>整段识别</b>：狗离开起点航点（航点任务跑完、真正起步）才开识别，
-              到达下一个航点（这一段走完）/ 任务终态 / 取消时停；数量核对与「未检出」
-              的结论在窗口关闭时给出（走不到 4 秒的极短航段不判「没找到」）。
-              航段上只报近距离目标（画框进入画面下方 1/3），按采集间隔（默认 10 秒）
-              上报——画面上方 2/3 的远处目标先不报，走近了再报。
-            </template>
-            <template v-else>
-              <b>到点识别</b>：到达该航点就开始识别（本体转身那几秒只预热、不算结论），
-              离开航点即停；数量核对与「未检出」看停留时长够不够。
-            </template>
-          </div>
         </template>
         <div v-if="!isSpeakAction" class="field" style="grid-column: 1 / -1">
           <!--
@@ -4267,9 +4254,6 @@ onBeforeUnmount(() => {
               <span class="muted">（读不到模型目录时才用：填模型场景关键词，如「烟火 / 人员」）</span>
             </label>
             <input v-model="actionForm.param" class="input" placeholder="烟火检测 · 火焰 / 烟雾" />
-            <div class="rt-hint" style="margin: 4px 0 0">
-              在上方选到场景后，这一栏会自动换成「场景 · 类别」的只读摘要。
-            </div>
           </template>
           <template v-else>
             <label>
@@ -4564,9 +4548,6 @@ onBeforeUnmount(() => {
             循环时长会被停留先吃掉）。板端 TTS 需联网，<b>不能有空格</b>，
             只支持中文汉字、中文标点与数字，中文 ≤{{ SPEAK_MAX_CHARS }} 字。
           </div>
-        </div>
-        <div v-else class="field" style="grid-column: 1 / -1">
-          <div class="rt-hint" style="margin: 0">该动作在两航点之间移动过程中持续执行，不占用停留时长。</div>
         </div>
         <!-- 航段灯光：与航点动作同一对开关，但时机是「起步开 / 走完这一段关」；同样只有「补光」动作才显示 -->
         <div
