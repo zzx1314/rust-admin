@@ -1021,8 +1021,11 @@
     overflow-x: auto;
     -webkit-overflow-scrolling: touch;
     overscroll-behavior-x: contain;
+    /* 横向手势交给卡片上的 touchmove 自己滑（触屏上 draggable / 原生手势会把横向滑动当成
+       drag 或取消 touch 事件），竖向仍由浏览器滚页面 */
+    touch-action: pan-y;
     padding-bottom: 6px;
-    scroll-snap-type: x proximity;
+    scroll-snap-type: x mandatory;
   }
 
   .kcol {

@@ -379,6 +379,289 @@ async function onDrop(status: string) {
   if (task) await changeStatus(task, status);
 }
 
+// 手机端看板：卡片支持「按住拖动到其他列改状态」，拖到屏幕左右边缘时看板自动滑动；
+// 没按住的横向滑动仍然可以翻列（触屏上 HTML5 draggable 不生效，所以自己接管手势）。
+const kanbanRef = ref<HTMLElement | null>(null);
+const boardTouch = ref(false);
+let boardTouchQuery: MediaQueryList | null = null;
+let boardSwipe: {
+  x: number;
+  y: number;
+  scrollLeft: number;
+  index: number;
+  horizontal: boolean | null;
+} | null = null;
+const BOARD_SWIPE_MIN = 36;
+
+interface CardTouchDrag {
+  task: Task;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  activated: boolean;
+  timer: number;
+  scrollRaf: number;
+  scrollSpeed: number;
+}
+let cardDrag: CardTouchDrag | null = null;
+const dragGhost = ref<{ name: string; x: number; y: number } | null>(null);
+const dragTargetStatus = ref("");
+const dragOriginId = ref<number | null>(null);
+let suppressCardClickUntil = 0;
+
+function syncBoardTouch() {
+  boardTouch.value = boardTouchQuery?.matches ?? false;
+}
+
+function nearestBoardColumn(el: HTMLElement, cols: HTMLElement[]): number {
+  const left = el.getBoundingClientRect().left;
+  let best = 0;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  cols.forEach((col, index) => {
+    const distance = Math.abs(col.getBoundingClientRect().left - left);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      best = index;
+    }
+  });
+  return best;
+}
+
+function onKanbanTouchStart(event: TouchEvent) {
+  const el = kanbanRef.value;
+  if (!el || event.touches.length !== 1) {
+    boardSwipe = null;
+    return;
+  }
+  const cols = Array.from(el.querySelectorAll<HTMLElement>(".kcol"));
+  const touch = event.touches[0];
+  boardSwipe = {
+    x: touch.clientX,
+    y: touch.clientY,
+    scrollLeft: el.scrollLeft,
+    index: cols.length ? nearestBoardColumn(el, cols) : 0,
+    horizontal: null
+  };
+}
+
+function onKanbanTouchMove(event: TouchEvent) {
+  const el = kanbanRef.value;
+  const touch = event.touches[0];
+  if (!el || !touch) return;
+  if (cardDrag) {
+    if (cardDrag.activated) return;
+    // 还没长按激活前就明显移动了：当作普通滑动（翻列 / 滚页面），取消长按拖动
+    if (Math.hypot(touch.clientX - cardDrag.startX, touch.clientY - cardDrag.startY) > 10) {
+      clearCardTouchDrag();
+    } else {
+      return;
+    }
+  }
+  const start = boardSwipe;
+  if (!start) return;
+  const dx = touch.clientX - start.x;
+  const dy = touch.clientY - start.y;
+  if (start.horizontal === null) {
+    // 先看几像素再决定方向，免得竖向滚页面被抢走
+    if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+    if (Math.abs(dx) >= Math.abs(dy) * 1.1) {
+      start.horizontal = true;
+      // 拖动期间先关掉吸附，否则改 scrollLeft 会被立刻弹回列边界，跟不动手指
+      el.style.scrollSnapType = "none";
+    } else {
+      boardSwipe = null;
+      return;
+    }
+  }
+  if (!start.horizontal) return;
+  event.preventDefault();
+  el.scrollLeft = start.scrollLeft - dx;
+}
+
+function onKanbanTouchEnd(event: TouchEvent) {
+  const start = boardSwipe;
+  boardSwipe = null;
+  const el = kanbanRef.value;
+  if (!start || !el) return;
+  if (!start.horizontal) return;
+  el.style.scrollSnapType = "";
+  const touch = event.changedTouches[0];
+  if (!touch) return;
+  const dx = touch.clientX - start.x;
+  if (Math.abs(dx) < BOARD_SWIPE_MIN) {
+    // 滑动不够：回到当前列
+    snapBoardToColumn(el, start.index);
+    return;
+  }
+  const cols = Array.from(el.querySelectorAll<HTMLElement>(".kcol"));
+  if (!cols.length) return;
+  // 拖动距离超过阈值（或拖过了半列）就去下一列 / 上一列
+  const movedColumn = Math.round(el.scrollLeft / Math.max(1, cols[0].offsetWidth + 10));
+  const byDirection = start.index + (dx < 0 ? 1 : -1);
+  const byPosition = Math.max(0, Math.min(cols.length - 1, movedColumn));
+  const target = Math.abs(dx) >= cols[0].offsetWidth * 0.5 ? byPosition : byDirection;
+  snapBoardToColumn(el, Math.max(0, Math.min(cols.length - 1, target)));
+}
+
+function snapBoardToColumn(el: HTMLElement, target: number) {
+  const cols = Array.from(el.querySelectorAll<HTMLElement>(".kcol"));
+  if (!cols.length) return;
+  const index = Math.max(0, Math.min(cols.length - 1, target));
+  const left =
+    cols[index].getBoundingClientRect().left - el.getBoundingClientRect().left + el.scrollLeft;
+  el.scrollTo({ left, behavior: "smooth" });
+}
+
+function onKanbanTouchCancel() {
+  boardSwipe = null;
+  clearCardTouchDrag();
+  if (kanbanRef.value) kanbanRef.value.style.scrollSnapType = "";
+}
+
+function onKanbanClickCapture(event: MouseEvent) {
+  if (Date.now() < suppressCardClickUntil) {
+    event.stopPropagation();
+    event.preventDefault();
+  }
+}
+
+function cardColumnAtPoint(x: number): string {
+  const colEl = kanbanRef.value;
+  if (!colEl) return "";
+  const cols = Array.from(colEl.querySelectorAll<HTMLElement>(".kcol"));
+  let nearest = "";
+  let best = Number.POSITIVE_INFINITY;
+  cols.forEach(col => {
+    const rect = col.getBoundingClientRect();
+    if (!rect.width) return;
+    const distance = Math.abs(x - (rect.left + rect.right) / 2);
+    if (distance < best) {
+      best = distance;
+      nearest = col.dataset.status ?? "";
+    }
+  });
+  return nearest;
+}
+
+function updateCardDrag() {
+  const d = cardDrag;
+  const el = kanbanRef.value;
+  if (!d?.activated || !el) return;
+  const rect = el.getBoundingClientRect();
+  const zone = 60;
+  let speed = 0;
+  if (d.x <= rect.left + zone) speed = -Math.min(1, (rect.left + zone - d.x) / zone);
+  else if (d.x >= rect.right - zone) speed = Math.min(1, (d.x - (rect.right - zone)) / zone);
+  d.scrollSpeed = speed * 10;
+  dragTargetStatus.value = cardColumnAtPoint(d.x);
+  if (Math.abs(d.scrollSpeed) > 0.1 && !d.scrollRaf) {
+    d.scrollRaf = requestAnimationFrame(tickCardDragScroll);
+  }
+}
+
+function tickCardDragScroll() {
+  const d = cardDrag;
+  const el = kanbanRef.value;
+  if (!d?.activated || !el) {
+    if (d) d.scrollRaf = 0;
+    return;
+  }
+  d.scrollRaf = 0;
+  if (Math.abs(d.scrollSpeed) <= 0.1) return;
+  const before = el.scrollLeft;
+  el.scrollLeft = before + d.scrollSpeed;
+  if (el.scrollLeft === before) {
+    d.scrollSpeed = 0;
+    return;
+  }
+  updateCardDrag();
+}
+
+function onCardDragMove(event: TouchEvent) {
+  const d = cardDrag;
+  const touch = event.touches[0];
+  if (!d?.activated || !touch) return;
+  event.preventDefault();
+  d.x = touch.clientX;
+  d.y = touch.clientY;
+  if (dragGhost.value) {
+    dragGhost.value = { ...dragGhost.value, x: d.x, y: d.y };
+  }
+  updateCardDrag();
+}
+
+function onCardDragEnd(event: TouchEvent) {
+  const d = cardDrag;
+  if (!d) return;
+  if (!d.activated) {
+    clearCardTouchDrag();
+    return;
+  }
+  event.preventDefault();
+  suppressCardClickUntil = Date.now() + 400;
+  const touch = event.changedTouches[0];
+  const target = (touch && cardColumnAtPoint(touch.clientX)) || dragTargetStatus.value;
+  const task = d.task;
+  clearCardTouchDrag();
+  if (target && target !== task.taskStatus) void changeStatus(task, target);
+}
+
+function onCardDragCancel() {
+  clearCardTouchDrag();
+}
+
+function clearCardTouchDrag() {
+  const d = cardDrag;
+  if (!d) return;
+  if (d.timer) window.clearTimeout(d.timer);
+  if (d.scrollRaf) cancelAnimationFrame(d.scrollRaf);
+  cardDrag = null;
+  dragGhost.value = null;
+  dragTargetStatus.value = "";
+  dragOriginId.value = null;
+  window.removeEventListener("touchmove", onCardDragMove);
+  window.removeEventListener("touchend", onCardDragEnd);
+  window.removeEventListener("touchcancel", onCardDragCancel);
+}
+
+function activateCardDrag() {
+  const d = cardDrag;
+  if (!d) return;
+  d.timer = 0;
+  d.activated = true;
+  boardSwipe = null;
+  if (kanbanRef.value) kanbanRef.value.style.scrollSnapType = "none";
+  dragGhost.value = { name: d.task.taskName, x: d.x, y: d.y };
+  dragTargetStatus.value = d.task.taskStatus;
+  dragOriginId.value = d.task.id;
+  window.addEventListener("touchmove", onCardDragMove, { passive: false });
+  navigator.vibrate?.(12);
+}
+
+function onCardTouchStart(task: Task, event: TouchEvent) {
+  if (!boardTouch.value || event.touches.length !== 1) return;
+  const targetEl = event.target as HTMLElement | null;
+  // 点在操作按钮上不进入长按拖动（否则点按钮会被当成起拖）
+  if (targetEl?.closest("button, a, input, select, textarea")) return;
+  clearCardTouchDrag();
+  const touch = event.touches[0];
+  const timer = window.setTimeout(() => activateCardDrag(), 180);
+  cardDrag = {
+    task,
+    startX: touch.clientX,
+    startY: touch.clientY,
+    x: touch.clientX,
+    y: touch.clientY,
+    activated: false,
+    timer,
+    scrollRaf: 0,
+    scrollSpeed: 0
+  };
+  window.addEventListener("touchend", onCardDragEnd);
+  window.addEventListener("touchcancel", onCardDragCancel);
+}
+
 async function startTask(task: Task) {
   // dispatch 会真正下发 task_dispatch；设备离线时接口报错，状态不会被改成假「执行中」。
   // 不带 `resume` = 从起点重跑（断点会被清掉），「从断点继续」走 resumeTaskFromBreakpoint
@@ -1427,6 +1710,9 @@ async function refreshPath() {
 }
 
 onMounted(async () => {
+  boardTouchQuery = window.matchMedia("(max-width: 900px), (pointer: coarse)");
+  syncBoardTouch();
+  boardTouchQuery.addEventListener?.("change", syncBoardTouch);
   await load();
   stampNow();
   refreshTimer = window.setInterval(() => void refreshLive(), REFRESH_MS);
@@ -1434,6 +1720,9 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  clearCardTouchDrag();
+  boardTouchQuery?.removeEventListener?.("change", syncBoardTouch);
+  boardTouchQuery = null;
   window.clearInterval(refreshTimer);
   window.clearInterval(pathTimer);
   stopRecordingPullPoll();
@@ -1550,11 +1839,21 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-else-if="viewMode === 'board'" class="kanban">
+    <div
+      v-else-if="viewMode === 'board'"
+      ref="kanbanRef"
+      class="kanban"
+      @click.capture="onKanbanClickCapture"
+      @touchstart.passive="onKanbanTouchStart"
+      @touchmove="onKanbanTouchMove"
+      @touchend="onKanbanTouchEnd"
+      @touchcancel="onKanbanTouchCancel"
+    >
       <div
         v-for="column in columns"
         :key="column.key"
         class="kcol"
+        :class="{ 'drop-target': dragGhost && dragTargetStatus === column.key }"
         :data-status="column.key"
         @dragover.prevent
         @drop="onDrop(column.key)"
@@ -1567,8 +1866,10 @@ onBeforeUnmount(() => {
           v-for="task in tasksOf(column.key)"
           :key="task.id"
           class="task-card"
-          draggable="true"
+          :class="{ dragging: dragOriginId === task.id }"
+          :draggable="!boardTouch"
           @dragstart="onDragStart(task)"
+          @touchstart.passive="onCardTouchStart(task, $event)"
         >
           <div class="tc-top">
             <span class="tag" :class="tagTone(task.taskType)">{{ task.taskType }}</span>
@@ -1721,6 +2022,16 @@ onBeforeUnmount(() => {
         <div v-if="!tasksOf(column.key).length" class="empty-box" style="padding: 24px 0">
           暂无任务
         </div>
+      </div>
+      <!-- 触屏拖动卡片时的跟随浮层（松手放到哪列就改到哪个状态） -->
+      <div
+        v-if="dragGhost"
+        class="touch-drag-ghost"
+        :style="{ left: `${dragGhost.x}px`, top: `${dragGhost.y}px` }"
+      >
+        <AppIcon name="task" />
+        <span>{{ dragGhost.name }}</span>
+        <small v-if="dragTargetStatus">→ {{ dragTargetStatus }}</small>
       </div>
     </div>
 
@@ -2763,6 +3074,55 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 手机端拖动卡片：跟手浮层 + 目标列高亮 */
+.touch-drag-ghost {
+  position: fixed;
+  z-index: 2200;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 78vw;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid #7dd3fc;
+  background: #fff;
+  box-shadow: 0 10px 26px rgb(15 23 42 / 24%);
+  color: var(--text, #0f172a);
+  font-size: 12px;
+  font-weight: 600;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+}
+
+.touch-drag-ghost .ic {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  color: #0284c7;
+}
+
+.touch-drag-ghost span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.touch-drag-ghost small {
+  flex: none;
+  padding: 2px 6px;
+  border-radius: 999px;
+  background: #e0f2fe;
+  color: #0369a1;
+  font-size: 10.5px;
+  font-weight: 700;
+}
+
+.kcol.drop-target {
+  outline: 2px dashed #0284c7;
+  outline-offset: -3px;
+  background: #dbeefe;
+}
+
 /* 详情顶部：实时更新提示 + 全部折叠（内容很长，先给个一键收起） */
 .detail-bar {
   display: flex;
