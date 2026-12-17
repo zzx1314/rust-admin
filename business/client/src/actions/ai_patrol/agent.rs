@@ -145,6 +145,43 @@ pub(crate) async fn send_detect(
     send(out_tx, "ai_detect", detect).await;
 }
 
+/// 上报云端模型调用失败（`ai_error`）：板端 `detect.cloud_error` 不能只在日志里。
+///
+/// 例如阿里云额度用尽（HTTP 403 `insufficient_quota`）时云端每一帧都返回 0 框，
+/// 如果不上报，平台只能看到「一个都没找到」，现场分不清是没目标还是没调通。
+/// 平台收到后写进任务事件流（不落告警、不打断巡检）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_ai_error(
+    out_tx: &mpsc::Sender<WsMessage>,
+    start: &AiStart,
+    engine: &str,
+    model: Option<&str>,
+    error: &str,
+    cam: &str,
+    cam_title: &str,
+) {
+    let mut payload = json!({
+        "windowId": start.window_id,
+        "taskCode": start.task_code,
+        "task": start.task,
+        "actionIndex": start.action_index,
+        "planId": start.plan_id,
+        "pointIndex": start.point_index,
+        "engine": engine,
+        "error": error,
+    });
+    if let Some(model) = model.map(str::trim).filter(|text| !text.is_empty()) {
+        payload["model"] = json!(model);
+    }
+    if !cam.is_empty() {
+        payload["cam"] = json!(cam);
+    }
+    if !cam_title.is_empty() && cam_title != cam {
+        payload["camTitle"] = json!(cam_title);
+    }
+    send(out_tx, "ai_error", payload).await;
+}
+
 /// 补发一张命中帧（`ai_evidence`）：卡片已经发过了，平台只发 `msgtype=image`。
 ///
 /// 只在「告警早就发出去、板端到窗口收尾才把图落盘」时用（见 [`Leftover`]）：

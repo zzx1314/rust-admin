@@ -502,6 +502,25 @@ def parse_detections(text, info, labels, frame_w, frame_h):
     return boxes
 
 
+def _http_error_detail(raw):
+    """把 DashScope 返回的 JSON 错误压缩成一句可读的原因（额度 / key / 限流都看得出来）。"""
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return text[:200]
+    err = obj.get("error") if isinstance(obj, dict) else None
+    if isinstance(err, dict):
+        msg = str(err.get("message") or "").strip()
+        code = str(err.get("code") or err.get("type") or "").strip()
+        parts = [part for part in (msg, ("(%s)" % code) if code else "") if part]
+        if parts:
+            return " ".join(parts)[:200]
+    return text[:200]
+
+
 def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
     """调用云端模型识别一帧，返回与 C++ `--serve` 兼容的响应（**永远 ok=True**）。
 
@@ -582,10 +601,15 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
     except urllib.error.HTTPError as e:
         detail = ""
         try:
-            detail = e.read().decode("utf-8", "replace")[:200]
+            detail = _http_error_detail(e.read().decode("utf-8", "replace")[:400])
         except Exception:
             pass
-        msg = "云端推理 HTTP %s%s" % (e.code, (": " + detail) if detail else "")
+        hint = ""
+        low = detail.lower()
+        if "quota" in low or "insufficient" in low or "余额" in detail or "额度" in detail:
+            hint = "（云端模型额度不足或未开通：请检查阿里云配额，或在动作里换用其它云端模型）"
+        msg = "云端推理 HTTP %s%s%s" % (
+            e.code, (": " + detail) if detail else "", hint)
         _note_error(msg)
         return dict(base, infer_ms=int(round((time.monotonic() - started) * 1000)),
                     cloud_error=msg)

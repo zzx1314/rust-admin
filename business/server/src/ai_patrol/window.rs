@@ -380,6 +380,8 @@ pub(crate) async fn consume_events(
     tokio::pin!(notified);
     let mut buffer = String::new();
     let mut tracker = DirectHitTracker::new(config);
+    // 本窗口已写过的调用失败原因（同一错误只写一条，避免每帧刷时间线）
+    let mut reported_errors: HashSet<String> = HashSet::new();
 
     loop {
         tokio::select! {
@@ -398,6 +400,34 @@ pub(crate) async fn consume_events(
                             let Ok(event) = serde_json::from_str::<Value>(&payload) else {
                                 continue;
                             };
+                            // 云端模型调用失败（额度 / key / 网络 / 超时）：板端把原因放在
+                            // `detect.cloud_error` 上，这里写任务事件流（不落告警、不打断巡检）。
+                            if let Some(error) = event
+                                .get("cloud_error")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                            {
+                                let engine = event
+                                    .get("engine")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                    .unwrap_or(config.engine.as_str());
+                                let model = event
+                                    .get("cloud_model")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                    .or(config.cloud_model.as_deref());
+                                let key = format!(
+                                    "{engine}|{}|{error}",
+                                    model.unwrap_or("")
+                                );
+                                if reported_errors.insert(key) {
+                                    record_ai_error(state, config, engine, model, error).await;
+                                }
+                            }
                             // 板端已判定的「数量不一致」：每个窗口只落一条告警
                             if let Some((expect, found, evidence, cam, cam_title)) =
                                 plan_hit_alert(&event)
@@ -449,6 +479,49 @@ pub(crate) async fn consume_events(
                 }
             }
         }
+    }
+}
+
+/// 云端模型调用失败（额度不足 / key 无效 / 断网 / 超时）→ 写任务事件流。
+///
+/// 不落 `alerts`、不建工单、不推企业微信：它只是「这次识别没有有效结果」的运维留痕，
+/// 不应该被当成一个现场处置事项；但绝不能只在日志里，否则现场只看到「没找到目标」。
+pub(crate) async fn record_ai_error(
+    state: &AppState,
+    config: &WindowConfig,
+    engine: &str,
+    model: Option<&str>,
+    error: &str,
+) {
+    let at = now();
+    let engine_label = if engine == "hybrid" {
+        "云端大模型（混合确认）"
+    } else {
+        "云端大模型"
+    };
+    let model = model.map(str::trim).filter(|text| !text.is_empty());
+    let model_note = match model {
+        Some(name) => format!("「{name}」"),
+        None => String::new(),
+    };
+    let scene_note = config
+        .scene
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(|name| format!("（场景 {name}）"))
+        .unwrap_or_default();
+    let content = format!(
+        "AI 识别调用失败：任务「{}」{}使用的{}{model_note}{scene_note}没有调用成功（{}）；\
+         本次识别没有有效结果，请检查云端额度 / API Key / 网络或改用其它模型",
+        config.task_name,
+        place_label(config),
+        engine_label,
+        error.trim()
+    );
+    info!("{content}");
+    if let Err(error) = insert_task_event(&state.db, config, &at, &content).await {
+        warn!("AI 识别：写调用失败任务事件失败: {error}");
     }
 }
 

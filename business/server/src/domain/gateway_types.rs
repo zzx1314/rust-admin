@@ -319,6 +319,43 @@ pub struct AiDetectPayload {
     pub box_ratio: Option<f64>,
 }
 
+/// 客户端 → 服务端：云端模型调用失败（额度不足 / key 无效 / 网络 / 超时）
+///
+/// 板端 `cloud_ai.detect()` 失败安全地返回 `ok=true + 空框 + cloud_error`，
+/// 客户端把 `detect.cloud_error` 转成这条消息上报。平台只写任务事件流（不落告警、
+/// 不建工单、不打断巡检），否则额度用尽时现场只能看到「一个都没找到」。
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AiErrorPayload {
+    pub window_id: String,
+    /// 失败的是窗口里第几个动作（老客户端不带 = 0）
+    #[serde(default)]
+    pub action_index: Option<i64>,
+    #[serde(default)]
+    pub task_code: String,
+    /// 板端模型名（场景 id）
+    #[serde(default)]
+    pub task: String,
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub point_index: Option<i64>,
+    /// 实际推理引擎（`cloud` / `hybrid`；空 = 按窗口配置）
+    #[serde(default)]
+    pub engine: String,
+    /// 实际请求的云端模型名（空 = 板端默认 `DASHSCOPE_MODEL`）
+    #[serde(default)]
+    pub model: Option<String>,
+    /// 板端返回的错误原文（不泄露 key）
+    #[serde(default)]
+    pub error: String,
+    /// 哪一路相机请求的（板端 `detect.cam`）
+    #[serde(default)]
+    pub cam: String,
+    #[serde(default)]
+    pub cam_title: String,
+}
+
 /// 客户端 → 服务端：识别窗口结束
 #[derive(Debug, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]

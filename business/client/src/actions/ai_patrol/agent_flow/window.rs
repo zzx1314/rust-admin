@@ -225,6 +225,75 @@ async fn unreachable_agent_is_skipped_without_noise() {
     );
 }
 
+/// 云端模型调用失败（额度耗尽 / key 无效 / 断网）：板端 `detect.cloud_error` 必须转成
+/// `ai_error` 报给平台（同一窗口同一错误只报一次），不能只在日志里冒充「没找到」。
+#[tokio::test]
+async fn cloud_error_is_forwarded_to_the_platform_once() {
+    const CLOUD_ERROR: &str = concat!(
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"firextinguisher\",",
+        "\"engine\":\"cloud\",\"cloud_model\":\"deepseek-v4.1-flash-1214\",",
+        "\"cloud_error\":\"云端推理 HTTP 403: Free quota exhausted (insufficient_quota)\",",
+        "\"boxes\":[]}\n\n",
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"firextinguisher\",",
+        "\"engine\":\"cloud\",\"cloud_model\":\"deepseek-v4.1-flash-1214\",",
+        "\"cloud_error\":\"云端推理 HTTP 403: Free quota exhausted (insufficient_quota)\",",
+        "\"boxes\":[]}\n\n",
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(calls.clone(), CLOUD_ERROR.to_string(), None, None).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-cloud-err",
+        "action": "start",
+        "task": "firextinguisher",
+        "engine": "cloud",
+        "model": "deepseek-v4.1-flash-1214",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "planId": "TK-1",
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 1,
+        "wasRunning": false,
+        "models": [{
+            "task": "firextinguisher",
+            "engine": "cloud",
+            "model": "deepseek-v4.1-flash-1214",
+            "labels": ["extinguisher"],
+            "conf": 0.35,
+            "actionIndex": 0
+        }]
+    }))
+    .expect("构造云端模型开窗指令");
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(5)).await;
+
+    let errors: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_error")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(errors.len(), 1, "同一错误只报一次: {messages:?}");
+    assert_eq!(errors[0]["windowId"], "AIW-cloud-err");
+    assert_eq!(errors[0]["planId"], "TK-1");
+    assert_eq!(errors[0]["actionIndex"], 0);
+    assert_eq!(errors[0]["engine"], "cloud");
+    assert_eq!(errors[0]["model"], "deepseek-v4.1-flash-1214");
+    assert!(
+        errors[0]["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("insufficient_quota"),
+        "{errors:?}"
+    );
+    assert!(
+        messages.iter().all(|(kind, _)| kind != "ai_alert"),
+        "调用失败不是数量告警: {messages:?}"
+    );
+}
+
 /// 平台选的云端模型（`aiCloudModel` → `ai_start.models[*].model`）必须原样落到板端
 /// `/api/detect/start|config` 的载荷里，否则板端永远用默认模型。
 #[tokio::test]

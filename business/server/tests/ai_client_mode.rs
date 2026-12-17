@@ -3131,3 +3131,77 @@ async fn ai_cloud_model_reaches_ai_start_models() {
         "每个动作的云端模型要随模型条目下发: {payload}"
     );
 }
+
+/// 云端模型调用失败（额度耗尽 / key 无效 / 断网）：客户端报 `ai_error` → 写任务事件流。
+///
+/// 这不是告警/工单（不落 `alerts`、不建单、不推企业微信），但绝不能吞掉：
+/// 否则现场在时间线上只能看到「未检出 / 数量不一致」，分不清是没目标还是没调通。
+#[tokio::test]
+async fn cloud_model_error_is_reported_in_the_event_stream() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    let error = json!({
+        "msgType": "ai_error",
+        "ts": "2026-11-16 10:00:03",
+        "payload": {
+            "windowId": window_id,
+            "planId": task_code,
+            "taskCode": task_code,
+            "task": "firextinguisher",
+            "actionIndex": 0,
+            "pointIndex": 0,
+            "engine": "cloud",
+            "model": "deepseek-v4.1-flash-1214",
+            "error": "云端推理 HTTP 403: Free quota exhausted (insufficient_quota)",
+            "cam": "dogcam"
+        }
+    });
+    ws.send(Message::Text(error.to_string()))
+        .await
+        .expect("发送 ai_error 失败");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // 同一错误重复上报（客户端 / 老版本兜底）：只写一条
+    ws.send(Message::Text(error.to_string()))
+        .await
+        .expect("发送重复 ai_error 失败");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    let events = event_descriptions(&state).await;
+    let errors: Vec<&String> = events
+        .iter()
+        .filter(|text| text.contains("AI 识别调用失败"))
+        .collect();
+    assert_eq!(errors.len(), 1, "同一错误只写一条任务事件: {events:?}");
+    assert!(
+        errors[0].contains("insufficient_quota")
+            && errors[0].contains("deepseek-v4.1-flash-1214")
+            && errors[0].contains("云端"),
+        "失败事件要带错误原因与模型名: {}",
+        errors[0]
+    );
+    assert_eq!(
+        alert_count(&state).await,
+        0,
+        "调用失败只进事件流，不落告警 / 不建工单"
+    );
+    state.ai_patrol.stop("用例结束").await;
+}

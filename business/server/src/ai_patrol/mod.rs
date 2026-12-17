@@ -96,8 +96,8 @@ use crate::alert::notify::NoticeImage;
 use crate::app::AppState;
 use crate::core::db::now;
 use crate::domain::gateway_types::{
-    AiAlertPayload, AiCountPayload, AiDetectPayload, AiEndPayload, AiEvidencePayload,
-    AiPointPayload, TaskProgressPayload,
+    AiAlertPayload, AiCountPayload, AiDetectPayload, AiEndPayload, AiErrorPayload,
+    AiEvidencePayload, AiPointPayload, TaskProgressPayload,
 };
 use crate::media::backpack;
 use serde_json::{Value, json};
@@ -181,6 +181,8 @@ pub(crate) struct ActionState {
     pub(crate) hits: Arc<Mutex<Vec<Hit>>>,
     /// 本动作是否已报过「数量不一致 / 未检出」：告警只落一条
     pub(crate) alerted: Arc<AtomicBool>,
+    /// 本动作已写进任务事件流的调用失败原因（幂等：客户端 / 直连重复上报不刷屏）
+    pub(crate) errors: Arc<Mutex<HashSet<String>>>,
 }
 
 /// 已经在跑的一个识别窗口
@@ -704,6 +706,7 @@ impl AiPatrol {
                     cfg: config.clone(),
                     hits: hits.clone(),
                     alerted: alerted.clone(),
+                    errors: Arc::new(Mutex::new(HashSet::new())),
                 }],
                 closing: None,
             });

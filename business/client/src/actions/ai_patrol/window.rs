@@ -459,6 +459,8 @@ impl AiPatrol {
         let mut missing: Vec<String> = Vec::new();
         // 本窗口已经随告警发过的证据图路径（航段同类再次告警不能复用旧图）
         let mut used_paths: HashSet<String> = HashSet::new();
+        // 本窗口已经上报过的云端调用错误（同一错误只报一次，避免每帧刷任务事件流）
+        let mut reported_errors: HashSet<String> = HashSet::new();
 
         let stopped_early = loop {
             // 停窗信号（多模型时 `notify_one` 只唤醒一个消费者，见 `Window::cancelled`）
@@ -521,6 +523,59 @@ impl AiPatrol {
                                     .unwrap_or_default();
                                 if !event_task.is_empty() && event_task != start.task {
                                     continue;
+                                }
+                                // 云端模型调用失败（额度 / key / 网络 / 超时）：板端把原因放在
+                                // `detect.cloud_error` 里，这里转成 `ai_error` 报给平台写任务事件流。
+                                // 同一窗口里同一模型同一错误只报一次（云端下一帧还会复现）。
+                                if let Some(error) = event
+                                    .get("cloud_error")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                {
+                                    let engine = event
+                                        .get("engine")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                        .unwrap_or(start.engine.as_str())
+                                        .to_string();
+                                    let model = event
+                                        .get("cloud_model")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                        .map(str::to_string)
+                                        .or_else(|| start.cloud_model.clone());
+                                    let error = error.to_string();
+                                    let key = format!(
+                                        "{engine}|{}|{error}",
+                                        model.as_deref().unwrap_or("")
+                                    );
+                                    if reported_errors.insert(key) {
+                                        warn!(
+                                            "航点 AI 识别：云端模型调用失败（{}）: {error}",
+                                            model.as_deref().unwrap_or("板端默认模型")
+                                        );
+                                        let cam = event
+                                            .get("cam")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        let cam_title = event
+                                            .get("cam_title")
+                                            .and_then(Value::as_str)
+                                            .unwrap_or_default();
+                                        send_ai_error(
+                                            out_tx,
+                                            start,
+                                            &engine,
+                                            model.as_deref(),
+                                            &error,
+                                            cam,
+                                            cam_title,
+                                        )
+                                        .await;
+                                    }
                                 }
                                 // 板端已判定「数量与检查目标数量不一致」：转发成 ai_alert
                                 if let Some(mut alert) = count_alert(&event, start)

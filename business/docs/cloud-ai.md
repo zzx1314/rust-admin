@@ -84,6 +84,11 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 - 未配置 key / 网络失败 / HTTP 4xx5xx / 模型返回非法 JSON → `cloud_ai.detect()` **仍然返回
   `ok=true` + 0 个框**，只记限流日志并在 `status.cloud` / `models[*].cloud.error` 展示原因；
   **绝不抛异常、绝不打断本地模型与巡检任务**；
+- **但错误必须进任务事件流**：`detect` SSE 事件带 `engine` / `cloud_model`，失败时带
+  `cloud_error`（`hybrid` 退回本地结果时也挂上）；客户端把它转成 `ai_error`，平台写一条
+  `task_events`（`AI 识别调用失败：…（云端推理 HTTP 403: Free quota exhausted (insufficient_quota)）`，
+  同一窗口 / 动作 / 模型 / 同一错误只写一条），**不落告警、不建工单、不推企业微信**。
+  额度用尽时以前现场只能看到「没找到目标」，现在时间线上能直接看出是云端没调成功；
 - 云端推理在独立 worker 线程里跑，不阻塞本地 RKNN 调度；同一模型一个 worker，每个相机只保留
   最新帧，两次请求间隔 ≥ `DASHSCOPE_MIN_INTERVAL_SECS`；
 - 云端槽没有本地推理进程；`engine=cloud` 时不需要板端 `yolov8_detector` 可执行文件（但仍需要

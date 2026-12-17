@@ -315,6 +315,33 @@ def main():
                   hit.get("found_count") == 1 and hit.get("count_ok") is True, str(hit))
             check("plan_hit 带云端相机 / 模型 task",
                   hit.get("task") == "trash" and hit.get("found_cam") == "cam0", str(hit))
+
+        # 云端调用失败也必须带 cloud_error 上 SSE（客户端转 ai_error 写任务事件流）
+        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+            return {"ok": True, "task": task, "cloud": True,
+                    "cloud_model": model or "deepseek-v4.1-flash-1214",
+                    "boxes": [], "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
+                    "cloud_error": "云端推理 HTTP 403: Free quota exhausted (insufficient_quota)"}
+
+        cloud_ai.detect = fail_cloud_detect
+        events.clear()
+        deadline = time.time() + 3
+        err_event = None
+        while time.time() < deadline:
+            # 抓帧夹具是静态的，刷新 ts 免得被 FRAME_STALE_SECS 过滤掉
+            m._grabbers["cam0"]["ts"] = time.time()
+            err_event = next(
+                (e for e in events
+                 if e.get("type") == "detect" and e.get("cloud_error")), None)
+            if err_event:
+                break
+            time.sleep(0.05)
+        check("云端调用失败带 cloud_error 上 SSE（含引擎 / 模型）",
+              err_event is not None
+              and "insufficient_quota" in str(err_event.get("cloud_error"))
+              and err_event.get("engine") == "cloud"
+              and err_event.get("cloud_model") == "deepseek-v4.1-flash-1214",
+              str(events[-3:]))
     finally:
         m.stop()
 
@@ -520,6 +547,9 @@ def main():
               and out[0][1]["boxes"][0]["score"] == 0.45
               and len(cloud_calls) == 1,
               "out=%s calls=%s" % (out, cloud_calls))
+        check("hybrid 云端失败也带 cloud_error（交给客户端上报）",
+              len(out) == 1 and "offline" in str(out[0][1].get("cloud_error")),
+              str(out))
         stop_hybrid(slot)
     finally:
         cloud_ai.detect = old_cloud_detect2

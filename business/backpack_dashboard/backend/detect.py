@@ -979,6 +979,12 @@ class DetectManager:
                         results.append((slot, resp))
                         continue
                     cloud_failed = True
+                    # 云端确认失败也要让 SSE 事件带出原因（退回本地结果但别把异常吞掉）：
+                    # 客户端会转成 `ai_error` 进任务事件流（额度 / key / 断网）。
+                    local_resp = dict(local_resp)
+                    local_resp["cloud_error"] = str(resp.get("cloud_error") or "")
+                    if resp.get("cloud_model"):
+                        local_resp["cloud_model"] = resp.get("cloud_model")
                 # 2) 本地没检出 / 最高置信度 >= 阈值 → 不请求云端，直接用本地结果
                 signal = self._hybrid_local_signal(slot, local_resp)
                 high_conf = float(getattr(config, "DASHSCOPE_HYBRID_HIGH_CONF", 0.75))
@@ -2156,6 +2162,18 @@ class DetectManager:
         }
         if label_paths:
             event["evidence_by_label"] = label_paths
+        # 云端引擎信息 + 调用失败原因：`cloud_error` 绝不能只在日志 / status 里
+        # （现场额度耗尽时所有帧都返回 0 框，不看这里就成了「没找到目标」）。
+        # 客户端把 `cloud_error` 转成 `ai_error`，平台写进任务事件流。
+        engine = slot.get("engine") or "local"
+        if engine != "local":
+            event["engine"] = engine
+            cloud_model = resp.get("cloud_model") or slot.get("cloud_model")
+            if cloud_model:
+                event["cloud_model"] = cloud_model
+        cloud_error = str(resp.get("cloud_error") or "").strip()
+        if cloud_error:
+            event["cloud_error"] = cloud_error
         self._emit_sse(event)
 
         now = time.time()

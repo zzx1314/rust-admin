@@ -79,6 +79,11 @@ const EVENTS: &str = concat!(
 );
 
 async fn spawn_fake_agent(calls: Arc<AgentCalls>) -> String {
+    spawn_fake_agent_with_events(calls, EVENTS).await
+}
+
+/// 同 [:spawn_fake_agent]，但换成自定义 SSE 正文（云端错误 / 额度耗尽用例）。
+async fn spawn_fake_agent_with_events(calls: Arc<AgentCalls>, events: &'static str) -> String {
     let app = Router::new()
         .route("/api/detect/tasks", get(|| async { TASKS }))
         .route("/api/detect/status", get(|| async { STATUS }))
@@ -111,11 +116,11 @@ async fn spawn_fake_agent(calls: Arc<AgentCalls>) -> String {
         )
         .route(
             "/api/events",
-            get(|| async {
+            get(move || async move {
                 // 真机 Agent 的 SSE 是长连接：先把事件推完，再挂着不断开。
                 // 这样「窗口收尾」只能由任务终态/到期触发，才能覆盖那条路径。
-                let stream = futures_util::stream::once(async {
-                    Ok::<_, std::io::Error>(EVENTS.as_bytes().to_vec())
+                let stream = futures_util::stream::once(async move {
+                    Ok::<_, std::io::Error>(events.as_bytes().to_vec())
                 })
                 .chain(futures_util::stream::pending());
                 (
@@ -837,6 +842,57 @@ async fn missing_scene_in_server_mode_never_starts_detect() {
             .iter()
             .any(|text| text.contains("model_1207_trash_overflow") && text.contains("板端不存在")),
         "任务时间线要写清是哪个模型包不存在: {events:?}"
+    );
+    drop(temp);
+}
+
+/// 服务端直连模式下，板端云端模型调用失败（额度耗尽）：SSE 的 `detect.cloud_error`
+/// 也要写进任务事件流（同一错误只写一条），不能只在板端 status / 日志里。
+const CLOUD_ERROR_EVENTS: &str = concat!(
+    "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"ts\":1,\"task\":\"fire\",",
+    "\"engine\":\"cloud\",\"cloud_model\":\"deepseek-v4.1-flash-1214\",",
+    "\"cloud_error\":\"云端推理 HTTP 403: Free quota exhausted (insufficient_quota)\",",
+    "\"boxes\":[]}\n\n",
+    "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"ts\":2,\"task\":\"fire\",",
+    "\"engine\":\"cloud\",\"cloud_model\":\"deepseek-v4.1-flash-1214\",",
+    "\"cloud_error\":\"云端推理 HTTP 403: Free quota exhausted (insufficient_quota)\",",
+    "\"boxes\":[]}\n\n",
+);
+
+#[tokio::test]
+async fn cloud_error_in_server_mode_is_written_to_the_task_events() {
+    let calls = Arc::new(AgentCalls::default());
+    let agent = spawn_fake_agent_with_events(calls.clone(), CLOUD_ERROR_EVENTS).await;
+    let _tmp_dir = temp_db("ai-patrol-cloud-error");
+    let dir = _tmp_dir.dir.clone();
+    let temp = TempDb { dir: dir.clone() };
+    let state = state_with_point_ai(Some(agent), "server", dir).await;
+    let task_code = seed_ai_route(&state, true, Some("fire")).await;
+
+    state
+        .ai_patrol
+        .on_progress(
+            &state,
+            "RD-TEST",
+            &arrival(&task_code, "patrol.point_arrived"),
+        )
+        .await;
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    let events: Vec<String> =
+        sqlx::query_scalar("SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id")
+            .fetch_all(&state.db)
+            .await
+            .expect("查任务事件失败");
+    let errors: Vec<&String> = events
+        .iter()
+        .filter(|text| text.contains("AI 识别调用失败"))
+        .collect();
+    assert_eq!(errors.len(), 1, "同一错误只写一条: {events:?}");
+    assert!(
+        errors[0].contains("insufficient_quota") && errors[0].contains("fire"),
+        "任务事件要带错误原因与模型名: {}",
+        errors[0]
     );
     drop(temp);
 }

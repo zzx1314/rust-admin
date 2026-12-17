@@ -428,7 +428,9 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
 - **SSE 事件是外部契约**：`detect` / `detect_clear` / `detect_state` / `detect_error` /
   `plan_hit` / `telemetry` / `button` / `lingsi`。`detect` 带 `cam`（这一帧是哪一路推理
   出来的）与 `cam_title`（`config.CAMERAS` 的中文名，如「左后」）：客户端要把它写进
-  告警正文（「摄像头 左后(cam3)」），现场据此去回看那一路；`plan_hit` 的
+  告警正文（「摄像头 左后(cam3)」），现场据此去回看那一路；云端引擎失败时 `detect`
+  还带 `engine` / `cloud_model` / `cloud_error`（客户端转 `ai_error` 写任务事件流，
+  `hybrid` 退回本地结果时同样要带）；`plan_hit` 的
   `found_cam` / `found_cam_title` 是**结论帧**那一路（数量告警用）。客户端只转 detect 四类，平台 `/api/backpack/events`
   原样透传；新增字段可以，**改/删已有字段要同时改页面与两边测试**。
 - **存证目录分两份，别合并**：

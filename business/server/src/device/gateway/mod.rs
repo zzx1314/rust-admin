@@ -305,6 +305,12 @@ async fn route_message(
                 on_ai_end(ctx, device, message.payload).await;
             }
         }
+        // 云端模型调用失败（额度 / key / 网络）：写任务事件流
+        "ai_error" => {
+            if let Some(device) = registered(device_id.as_deref(), "ai_error") {
+                on_ai_error(ctx, device, message.payload).await;
+            }
+        }
         // ── 板端 Agent 隧道（`agent_tunnel.rs`）──────────────
         // 设备客户端跑在背包那块板子上，`127.0.0.1:8000` 一定通。
         // 它上线时打个招呼，服务端据此知道「这台设备能代调 Agent」。
@@ -683,6 +689,16 @@ async fn on_ai_end(ctx: &ConnectionCtx<'_>, device: &str, payload: Value) {
     ctx.state
         .ai_patrol
         .on_client_end(ctx.state, device, &payload)
+        .await;
+}
+
+/// `ai_error`：云端模型调用失败（额度 / key / 网络 / 超时）→ 写任务事件流。
+async fn on_ai_error(ctx: &ConnectionCtx<'_>, device: &str, payload: Value) {
+    let payload: crate::domain::gateway_types::AiErrorPayload =
+        serde_json::from_value(payload).unwrap_or_default();
+    ctx.state
+        .ai_patrol
+        .on_client_error(ctx.state, device, &payload)
         .await;
 }
 

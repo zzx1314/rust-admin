@@ -201,6 +201,7 @@ fn resolve_action(
             cfg,
             hits: Arc::new(Mutex::new(Vec::new())),
             alerted: Arc::new(AtomicBool::new(false)),
+            errors: Arc::new(Mutex::new(HashSet::new())),
         },
     }
 }
@@ -655,6 +656,72 @@ impl AiPatrol {
             &payload.cam_title,
         )
         .await;
+    }
+
+    /// 客户端回报云端模型调用失败（`ai_error`）：写一条任务事件流（不落告警、不派单）。
+    ///
+    /// 板端 `cloud_ai.detect()` 失败时仍返回 `ok=true + 0 框 + cloud_error`（失败安全），
+    /// 如果平台不把这条拿出来，额度用尽 / key 失效 / 断网在时间线上就只能看到
+    /// 「一个都没找到」——现场分不清是没目标还是模型根本没调通。
+    pub async fn on_client_error(
+        &self,
+        state: &AppState,
+        device_code: &str,
+        payload: &AiErrorPayload,
+    ) {
+        let error = payload.error.trim();
+        if error.is_empty() {
+            return;
+        }
+        let (cfg, errors, engine, model) = {
+            let guard = self.active.lock().await;
+            let Some(window) = guard.as_ref() else {
+                debug!("航点 AI 识别：没有活动窗口，丢弃云端调用失败报告");
+                return;
+            };
+            if window.device_code != device_code
+                || (!window.window_id.is_empty() && window.window_id != payload.window_id)
+            {
+                debug!(
+                    "航点 AI 识别：窗口 {} 已失效，丢弃云端调用失败报告",
+                    payload.window_id
+                );
+                return;
+            }
+            let Some(action) = window.action(payload.action_index) else {
+                debug!(
+                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃云端调用失败报告",
+                    payload.window_id,
+                    payload.action_index.unwrap_or(0)
+                );
+                return;
+            };
+            let engine = payload.engine.trim();
+            let engine = if engine.is_empty() {
+                action.cfg.engine.clone()
+            } else {
+                engine.to_string()
+            };
+            let model = payload
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .or_else(|| action.cfg.cloud_model.clone());
+            (
+                action.cfg.clone(),
+                action.errors.clone(),
+                engine,
+                model,
+            )
+        };
+        let key = format!("{engine}|{}|{error}", model.as_deref().unwrap_or(""));
+        if !errors.lock().await.insert(key) {
+            debug!("航点 AI 识别：云端调用失败 {error} 已记录过，忽略重复上报");
+            return;
+        }
+        record_ai_error(state, &cfg, &engine, model.as_deref(), error).await;
     }
 
     /// 客户端回报窗口结束（`ai_end`）：收尾 + 记一条任务事件。
