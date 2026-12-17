@@ -1,0 +1,915 @@
+/*
+ * 手机端 / 窄屏适配（引入顺序在 prototype.css / app.css 之后，所以能覆盖桌面默认值）。
+ *
+ * 断点：
+ *   ≤900px  侧栏变抽屉、顶栏精简、内容区留白收紧、弹窗改为近全屏（手机 + 竖屏平板）
+ *   ≤640px  表单控件 16px 防 iOS 聚焦放大、看板横向滑动、详情/属性面板单列、登录页上下叠放
+ *
+ * 桌面宽屏规则一律不动（所有覆盖都包在 media query 里）。组件内 scoped 样式
+ * 优先级更高，需要覆盖的写在各自组件的 <style> 媒体查询里；这里是全局 / 共享布局。
+ */
+
+@media (max-width: 900px) {
+  html,
+  body {
+    -webkit-text-size-adjust: 100%;
+  }
+
+  body {
+    font-size: 13px;
+    overscroll-behavior-y: none;
+  }
+
+  .app {
+    min-height: 100vh;
+    min-height: 100dvh;
+  }
+
+  /* ---------- 侧栏：抽屉 ---------- */
+  .sidebar-host {
+    width: 0 !important;
+    position: static;
+    z-index: auto;
+  }
+
+  .sidebar {
+    position: fixed !important;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 238px !important;
+    height: 100vh;
+    height: 100dvh;
+    z-index: 70;
+    transform: translateX(-100%) !important;
+    visibility: hidden !important;
+    transition: transform 0.24s cubic-bezier(0.4, 0, 0.2, 1), visibility 0.24s;
+    padding-bottom: env(safe-area-inset-bottom);
+    box-shadow: 2px 0 22px rgba(8, 20, 36, 0.22);
+  }
+
+  /* 只有抽屉按钮打开（mobile-open）才出现：桌面端「固定展开」的偏好不应让手机侧栏常驻 */
+  .sidebar.mobile-open {
+    transform: none !important;
+    visibility: visible !important;
+  }
+
+  /* prototype.css 在 ≤900 把侧栏文字全部 display:none 了；抽屉打开时要把它们恢复 */
+  .sidebar.open .hide-c {
+    display: inline !important;
+    max-width: none !important;
+    opacity: 1 !important;
+  }
+
+  .sidebar.open .brand-text {
+    display: block !important;
+    max-width: none !important;
+    opacity: 1 !important;
+  }
+
+  .sidebar.open .nav-group-title {
+    display: block !important;
+    max-height: 60px !important;
+    opacity: 1 !important;
+  }
+
+  .sidebar.open .sb-status {
+    display: block !important;
+    max-height: 240px !important;
+    opacity: 1 !important;
+  }
+
+  .sidebar .brand {
+    justify-content: flex-start !important;
+    padding: 0 20px !important;
+  }
+
+  .sidebar .nav-item {
+    justify-content: flex-start !important;
+    padding: 11px 12px !important;
+    min-height: 44px;
+    font-size: 14px;
+  }
+
+  .sidebar-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 69;
+    background: rgba(8, 20, 36, 0.46);
+    -webkit-backdrop-filter: blur(1px);
+    backdrop-filter: blur(1px);
+    animation: fadeIn 0.18s ease;
+  }
+
+  /* ---------- 顶栏 ---------- */
+  .topbar {
+    height: 56px;
+    padding: 0 10px;
+    padding-left: max(10px, env(safe-area-inset-left));
+    padding-right: max(10px, env(safe-area-inset-right));
+    gap: 8px;
+  }
+
+  .tb-toggle {
+    width: 36px;
+    height: 36px;
+    flex: none;
+  }
+
+  .crumb {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 13.5px;
+    overflow: hidden;
+  }
+
+  .crumb > span,
+  .crumb > .ic {
+    display: none;
+  }
+
+  .crumb b {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tb-spacer {
+    display: none;
+  }
+
+  .tb-search,
+  .tb-time {
+    display: none !important;
+  }
+
+  .tb-icon {
+    width: 36px;
+    height: 36px;
+    flex: none;
+  }
+
+  .tb-user {
+    border-left: 0;
+    padding-left: 0;
+    gap: 4px;
+    flex: none;
+  }
+
+  .tb-user > .ic {
+    display: none;
+  }
+
+  .tb-user .u-name,
+  .tb-user .u-role {
+    display: none;
+  }
+
+  .avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+  }
+
+  .popover {
+    position: fixed;
+    left: 10px;
+    right: 10px !important;
+    top: 62px !important;
+    width: auto !important;
+    max-height: calc(100vh - 80px);
+    max-height: calc(100dvh - 80px);
+    overflow-y: auto;
+  }
+
+  .user-pop {
+    position: fixed;
+    right: 10px;
+    top: 62px;
+    width: min(280px, calc(100vw - 20px));
+    max-height: calc(100vh - 80px);
+    max-height: calc(100dvh - 80px);
+    overflow-y: auto;
+  }
+
+  /* ---------- 内容区 ---------- */
+  .content {
+    padding: 14px 12px calc(28px + env(safe-area-inset-bottom));
+    padding-left: max(12px, env(safe-area-inset-left));
+    padding-right: max(12px, env(safe-area-inset-right));
+  }
+
+  .page-head {
+    margin-bottom: 14px;
+    gap: 10px;
+  }
+
+  .page-head > div:first-child {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .page-title {
+    font-size: 18px;
+  }
+
+  .page-sub {
+    font-size: 12px;
+    line-height: 1.6;
+  }
+
+  .head-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .head-actions:empty {
+    display: none;
+  }
+
+  .card-head {
+    padding: 12px 14px;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .card-body {
+    padding: 14px;
+  }
+
+  .card-title {
+    font-size: 13px;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .grid {
+    gap: 12px;
+  }
+
+  .mt18 {
+    margin-top: 12px;
+  }
+
+  .kpi {
+    padding: 13px 14px;
+  }
+
+  .kpi-value {
+    font-size: 23px;
+  }
+
+  .spark {
+    display: none;
+  }
+
+  /* ---------- 按钮 / 表单控件 ---------- */
+  .btn {
+    height: 36px;
+  }
+
+  .btn.sm {
+    height: 32px;
+    padding: 0 9px;
+  }
+
+  .btn.icon {
+    width: 36px;
+  }
+
+  .btn.sm.icon {
+    width: 32px;
+  }
+
+  .seg button {
+    min-height: 32px;
+    padding: 6px 10px;
+  }
+
+  .toolbar {
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .toolbar .search {
+    width: 100%;
+    flex: 1 1 100%;
+  }
+
+  .toolbar .sep {
+    display: none;
+  }
+
+  .toolbar .select {
+    flex: 1 1 128px;
+    min-width: 0;
+    width: auto !important;
+  }
+
+  .toolbar > .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  .stat-strip {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+  }
+
+  .stat-tab {
+    min-width: 0;
+    padding: 10px 12px;
+  }
+
+  .stat-tab:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
+  .stat-tab .st-val {
+    font-size: 18px;
+    margin-top: 4px;
+  }
+
+  .form-grid {
+    gap: 12px;
+  }
+
+  .kv {
+    gap: 10px;
+    font-size: 12px;
+  }
+
+  .kv b {
+    word-break: break-word;
+  }
+
+  /* ---------- 表格：横向滚动，不压扁列 ---------- */
+  .table-wrap {
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+  }
+
+  .table {
+    min-width: 720px;
+  }
+
+  .table th,
+  .table td {
+    padding: 10px 12px;
+  }
+
+  .tfoot {
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .tfoot .el-pagination {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .kcol {
+    padding: 10px;
+    min-height: 160px;
+  }
+
+  .task-card,
+  .wo-card {
+    padding: 12px;
+  }
+
+  /* ---------- Element Plus 弹窗：近全屏 + 主体自己滚 ---------- */
+  .el-overlay-dialog {
+    padding: 0 !important;
+  }
+
+  .el-dialog {
+    width: calc(100vw - 20px) !important;
+    max-width: calc(100vw - 20px) !important;
+    margin: 10px auto !important;
+    max-height: calc(100vh - 20px);
+    max-height: calc(100dvh - 20px);
+    display: flex;
+    flex-direction: column;
+    border-radius: 14px !important;
+  }
+
+  .el-dialog__header {
+    padding: 14px 46px 0 16px;
+    flex: none;
+  }
+
+  .el-dialog__headerbtn {
+    width: 44px;
+    height: 44px;
+    top: 2px;
+    right: 2px;
+    font-size: 18px;
+  }
+
+  .el-dialog__title {
+    font-size: 14.5px;
+  }
+
+  .el-dialog__body {
+    padding: 12px 16px 8px;
+    overflow-y: auto;
+    max-height: calc(100vh - 150px) !important;
+    max-height: calc(100dvh - 150px) !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .el-dialog__footer {
+    padding: 10px 16px calc(12px + env(safe-area-inset-bottom));
+    flex-wrap: wrap;
+    gap: 8px;
+    flex: none;
+  }
+
+  .el-dialog__footer > .btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    justify-content: center;
+  }
+
+  .el-message-box {
+    width: calc(100vw - 32px) !important;
+    max-width: 420px;
+  }
+
+  .el-message-box__btns {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .el-notification {
+    width: calc(100vw - 20px) !important;
+    max-width: none !important;
+  }
+
+  .el-notification.right {
+    right: 10px !important;
+  }
+
+  .el-message {
+    max-width: calc(100vw - 24px);
+  }
+
+  /* ---------- 设备抽屉 ---------- */
+  .drawer {
+    width: 100% !important;
+    max-width: 100% !important;
+  }
+
+  .drawer-head {
+    padding: 14px;
+  }
+
+  .drawer-title {
+    font-size: 14px;
+  }
+
+  .drawer-body {
+    padding: 14px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .drawer-tabs {
+    padding: 0 8px;
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+
+  .drawer-tab {
+    flex: none;
+    padding: 10px 10px;
+  }
+
+  .drawer-foot {
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom));
+    gap: 6px;
+  }
+
+  .drawer-foot .btn {
+    flex: 1 1 calc(50% - 3px);
+    justify-content: center;
+    padding: 0 8px;
+  }
+
+  .teleop-panel {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 12px;
+  }
+
+  /* ---------- 园区 / 地图页 ---------- */
+  .donut-wrap {
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 14px;
+  }
+
+  .donut {
+    width: 116px;
+    height: 116px;
+  }
+
+  .donut::after {
+    inset: 17px;
+  }
+
+  .donut-center b {
+    font-size: 21px;
+  }
+
+  .legend {
+    min-width: 150px;
+  }
+
+  .map-legend {
+    max-width: calc(100% - 28px);
+    gap: 10px;
+    padding: 7px 9px;
+  }
+
+  .map-legend .lg-note {
+    display: none;
+  }
+
+  .map-badge {
+    right: 10px;
+    top: 10px;
+    padding: 6px 9px;
+  }
+
+  .map-devices {
+    padding: 10px 14px;
+  }
+
+  .map-policy-bar {
+    padding: 10px 12px;
+    gap: 8px;
+    font-size: 11.5px;
+  }
+
+  .map-policy-bar .mp-txt {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  /* ---------- 路线编辑器（巡检任务规划） ---------- */
+  .route-summary {
+    position: static;
+    top: auto;
+    padding: 10px 12px;
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .rs-title {
+    gap: 6px;
+  }
+
+  .rs-side {
+    width: 100%;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rs-metrics {
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .route-layout {
+    gap: 12px;
+  }
+
+  .rt-list-panel,
+  .rt-prop-panel,
+  .rt-rail {
+    position: static;
+    top: auto;
+    max-height: none;
+  }
+
+  .rt-list-panel .rp-body {
+    max-height: 300px;
+  }
+
+  .rt-prop {
+    padding: 12px;
+  }
+
+  .rt-toolbar {
+    padding: 6px 8px;
+  }
+
+  .rt-canvas-foot {
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .rt-canvas-foot .cf-hint {
+    flex: 1 1 100%;
+    white-space: normal;
+  }
+
+  .rt-canvas-foot .cf-hint-text {
+    white-space: normal;
+  }
+
+  .rt-canvas-foot .cf-tools {
+    margin-left: 0;
+    flex: 1 1 100%;
+    flex-wrap: wrap;
+  }
+
+  .rt-timeline {
+    padding: 10px 12px;
+  }
+
+  .rt-step {
+    min-width: 100px;
+  }
+
+  .route-skeleton-grid {
+    gap: 12px;
+  }
+
+  .rt-hint {
+    font-size: 11px;
+    line-height: 1.65;
+  }
+
+  /* ---------- 排班 ---------- */
+  .shift-bar {
+    padding: 10px 12px;
+    gap: 8px;
+  }
+
+  .shift-bar .sb-txt {
+    min-width: 0;
+    flex: 1 1 100%;
+  }
+
+  .week-grid {
+    min-width: 760px;
+  }
+
+  /* ---------- 设置页：顶部保存条 ---------- */
+  .settings-head {
+    top: 56px !important;
+  }
+
+  /* ---------- 实时视频 ---------- */
+  .monitor {
+    gap: 12px;
+  }
+
+  .monitor-rail {
+    gap: 8px;
+  }
+
+  .device-pick {
+    max-width: 100%;
+  }
+
+  .device-pick select {
+    max-width: 56vw;
+  }
+
+  .rail-updated {
+    margin-left: 0;
+  }
+
+  .facts {
+    gap: 8px;
+  }
+
+  .fact {
+    padding: 9px 10px;
+  }
+
+  /* ---------- 登录页：品牌区缩成头图，表单紧接其后 ---------- */
+  .login-page {
+    grid-template-columns: 1fr;
+    background: linear-gradient(180deg, #07111f 0, #0d2c4a 40%, var(--bg) 40%, var(--bg) 100%);
+  }
+
+  .login-visual {
+    padding: 24px 20px 42px;
+    gap: 16px;
+    justify-content: flex-start;
+  }
+
+  .login-copy {
+    max-width: none;
+  }
+
+  .login-copy h1 {
+    font-size: 22px;
+    line-height: 1.3;
+  }
+
+  .login-copy p {
+    margin-top: 10px;
+    font-size: 12px;
+    line-height: 1.75;
+  }
+
+  .login-features {
+    margin-top: 14px;
+    gap: 18px;
+  }
+
+  .login-feature b {
+    font-size: 18px;
+  }
+
+  .login-visual > .login-feature:last-child {
+    display: none;
+  }
+
+  .login-form-wrap {
+    padding: 0 16px calc(28px + env(safe-area-inset-bottom));
+    margin-top: -22px;
+  }
+
+  .login-card {
+    width: 100%;
+    max-width: 420px;
+    padding: 24px 18px 22px;
+  }
+}
+
+@media (max-width: 640px) {
+  /* iOS 聚焦 <16px 的输入框会自动放大整页：手机上一律 16px */
+  .input,
+  .select,
+  .textarea,
+  .el-input__inner,
+  .el-textarea__inner,
+  .el-select__wrapper,
+  input:not([type="checkbox"]):not([type="radio"]),
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
+  .input,
+  .select {
+    height: 40px;
+  }
+
+  .textarea {
+    height: 84px;
+  }
+
+  .btn {
+    height: 38px;
+    font-size: 13px;
+  }
+
+  .btn.sm {
+    height: 34px;
+  }
+
+  .tb-toggle,
+  .tb-icon {
+    width: 38px;
+    height: 38px;
+  }
+
+  .page-title {
+    font-size: 17px;
+  }
+
+  .head-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+
+  /* KPI 两列比一列更紧凑（一列会让首屏全是卡片） */
+  .kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .kpi-label {
+    margin-top: 10px;
+    font-size: 11.5px;
+  }
+
+  .kpi-value {
+    font-size: 21px;
+  }
+
+  .kpi-foot {
+    font-size: 10.5px;
+  }
+
+  .g3,
+  .form-grid {
+    grid-template-columns: 1fr;
+  }
+
+  /* 看板：横向滑动列，不用把 4 列竖着叠成很长一页 */
+  .kanban {
+    display: grid;
+    grid-template-columns: none;
+    grid-auto-flow: column;
+    grid-auto-columns: min(84vw, 320px);
+    gap: 10px;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+    overscroll-behavior-x: contain;
+    padding-bottom: 6px;
+    scroll-snap-type: x proximity;
+  }
+
+  .kcol {
+    scroll-snap-align: start;
+  }
+
+  /* 看板 / 列表切换的 seg 允许收缩换行 */
+  .seg {
+    max-width: 100%;
+    overflow-x: auto;
+  }
+
+  .seg button {
+    white-space: nowrap;
+  }
+
+  .rt-field {
+    gap: 8px;
+  }
+
+  .rt-field label {
+    width: 84px;
+    font-size: 12px;
+  }
+
+  .rt-tabs {
+    overflow-x: auto;
+  }
+
+  .rt-tab {
+    flex: 1 0 auto;
+    padding: 0 10px;
+  }
+
+  .rt-sec-title {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .rt-new {
+    min-height: 38px;
+  }
+
+  .call-row .input {
+    flex: 1 1 100%;
+  }
+
+  .call-row {
+    gap: 6px;
+  }
+
+  .call-row .btn {
+    flex: 1 1 auto;
+  }
+
+  .settings-head {
+    position: static !important;
+    top: auto !important;
+    padding: 0 0 10px;
+    margin-bottom: 12px;
+  }
+
+  .facts {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .el-dialog {
+    width: calc(100vw - 16px) !important;
+    max-width: calc(100vw - 16px) !important;
+    margin: 8px auto !important;
+  }
+
+  .settings-foot {
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* 抽屉底部操作区按钮等宽两列已在上方定义，这里只收紧间距 */
+  .drawer-foot .btn {
+    flex: 1 1 calc(50% - 3px);
+  }
+}

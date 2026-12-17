@@ -848,6 +848,39 @@ async function emergencyStop() {
   }
 }
 
+@media (max-width: 640px) {
+  .take-bar {
+    flex-wrap: wrap;
+  }
+
+  .take-bar .btn {
+    flex: 1 1 100%;
+    justify-content: center;
+  }
+
+  .teleop-panel {
+    gap: 8px;
+    padding: 12px 4px;
+  }
+
+  .action-grid {
+    gap: 6px;
+  }
+
+  .action-btn {
+    height: 42px;
+  }
+
+  .speed-btn {
+    width: 40px;
+    height: 32px;
+  }
+
+  .stop-btn {
+    height: 50px;
+  }
+}
+
 .drawer-title {
   font-size: 15px;
   font-weight: 700;

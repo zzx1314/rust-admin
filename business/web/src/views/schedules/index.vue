@@ -862,7 +862,7 @@ onMounted(async () => {
         </div>
       </div>
 
-      <div v-if="viewMode === 'week'" style="padding: 16px">
+      <div v-if="viewMode === 'week'" class="week-scroll">
         <div class="week-grid">
           <div class="wg-h">班次</div>
           <div
@@ -1648,6 +1648,13 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+/* 周视图 8 列在窄屏放不下：外面套一层横向滚动，不要把 7 天压成看不清的小格 */
+.week-scroll {
+  padding: 16px;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
+}
 .copy-range {
   display: flex;
   align-items: center;
@@ -1771,6 +1778,21 @@ onMounted(async () => {
 @media (max-width: 900px) {
   .staff-form-grid {
     grid-template-columns: 1fr 1fr;
+  }
+}
+@media (max-width: 640px) {
+  .week-scroll {
+    padding: 12px;
+  }
+  .staff-form-grid {
+    grid-template-columns: 1fr;
+  }
+  .staff-import-bar {
+    flex-direction: column;
+  }
+  .staff-import-actions {
+    width: 100%;
+    flex-wrap: wrap;
   }
 }
 </style>

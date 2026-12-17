@@ -2883,7 +2883,21 @@ onBeforeUnmount(() => {
   line-height: 1.7;
   color: var(--text-3, #64748b);
 }
+@media (max-width: 900px) {
+  .detail-actions {
+    margin: 16px -16px 0;
+    padding: 10px 16px calc(10px + env(safe-area-inset-bottom));
+  }
+  .detail-actions .btn {
+    flex: 1 1 auto;
+    justify-content: center;
+  }
+}
 @media (max-width: 640px) {
+  .kv-grid {
+    grid-template-columns: repeat(auto-fit, minmax(142px, 1fr));
+    gap: 0 14px;
+  }
   .light-night {
     grid-template-columns: 1fr;
   }

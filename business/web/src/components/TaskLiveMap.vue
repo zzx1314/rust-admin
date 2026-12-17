@@ -1015,6 +1015,28 @@ const note = computed(() => {
   margin-top: 1px;
 }
 
+@media (max-width: 640px) {
+  .tlm-zoom {
+    right: 6px;
+    bottom: 6px;
+    padding: 4px 6px;
+    gap: 4px;
+  }
+  .tlm-zoom button {
+    min-width: 30px;
+    height: 30px;
+    font-size: 12px;
+  }
+  .tlm-zoom-follow {
+    min-height: 30px;
+    padding: 0 2px;
+  }
+  .tlm-legend {
+    max-width: calc(100% - 12px);
+    bottom: 48px;
+  }
+}
+
 .tlm-dog-pulse {
   animation: tlmPulse 2.2s ease-out infinite;
   transform-origin: center;

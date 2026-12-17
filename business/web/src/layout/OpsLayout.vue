@@ -30,6 +30,7 @@ let clockTimer = 0;
 let pollTimer = 0;
 let warmTimer = 0;
 let controlTimer = 0;
+let mobileNavQuery: MediaQueryList | null = null;
 /** 滑动续期检查（令牌快到期时换新，否则每次都空转） */
 let renewTimer = 0;
 /** 多久看一次「令牌是不是快到期了」（真正换新只在剩余不足 2h 时发生） */
@@ -45,7 +46,12 @@ const currentTitle = computed(() => (route.meta.title as string) || "总览驾�
  * （两份宽度都写在 `prototype.css` 的 `.sidebar-host` / `.sidebar` 上）。
  */
 const hoverOpen = ref(false);
-const sidebarOpen = computed(() => !app.sidebarCollapsed || hoverOpen.value);
+/** 手机 / 窄屏：侧栏改为抽屉，点顶栏菜单按钮展开，点遮罩 / 选中菜单 / 切换路由收起 */
+const mobileNavOpen = ref(false);
+const MOBILE_NAV_QUERY = "(max-width: 900px)";
+const sidebarOpen = computed(
+  () => !app.sidebarCollapsed || hoverOpen.value || mobileNavOpen.value
+);
 let hoverTimer = 0;
 /** 收起的收尾延时：给「手抖划出去又划回来」留一点容忍 */
 const HOVER_OUT_MS = 120;
@@ -118,7 +124,21 @@ function tick() {
 }
 
 function go(path: string) {
+  mobileNavOpen.value = false;
   if (route.path !== path) router.push(path);
+}
+
+/** 顶栏菜单按钮：窄屏开抽屉，宽屏仍是固定展开 / 收起图标轨 */
+function onMenuClick() {
+  if (window.matchMedia(MOBILE_NAV_QUERY).matches) {
+    mobileNavOpen.value = !mobileNavOpen.value;
+    return;
+  }
+  app.toggleSidebar();
+}
+
+function onViewportChange(event: MediaQueryListEvent) {
+  if (!event.matches) mobileNavOpen.value = false;
 }
 
 function prefetch(path: string) {
@@ -319,6 +339,7 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === "Escape") {
     bellOpen.value = false;
     userOpen.value = false;
+    mobileNavOpen.value = false;
   }
 }
 
@@ -338,6 +359,8 @@ onMounted(async () => {
   controlTimer = window.setInterval(watchControlSource, 10000);
   document.addEventListener("click", onDocumentClick);
   document.addEventListener("keydown", onKeydown);
+  mobileNavQuery = window.matchMedia(MOBILE_NAV_QUERY);
+  mobileNavQuery.addEventListener("change", onViewportChange);
   // 工单页改了状态就刷新侧边栏红点，不用等下一轮轮询
   window.addEventListener("robodog:workorders-changed", refreshStatus);
   warmTimer = window.setTimeout(warmNavRoutes, 600);
@@ -356,6 +379,8 @@ onBeforeUnmount(() => {
   ctrlDismissed.clear();
   document.removeEventListener("click", onDocumentClick);
   document.removeEventListener("keydown", onKeydown);
+  mobileNavQuery?.removeEventListener("change", onViewportChange);
+  mobileNavQuery = null;
   window.removeEventListener("robodog:workorders-changed", refreshStatus);
 });
 
@@ -364,16 +389,27 @@ watch(
   () => {
     bellOpen.value = false;
     userOpen.value = false;
+    mobileNavOpen.value = false;
   }
 );
 </script>
 
 <template>
   <div class="app">
+    <div
+      v-if="mobileNavOpen"
+      class="sidebar-backdrop"
+      aria-hidden="true"
+      @click="mobileNavOpen = false"
+    />
     <div class="sidebar-host" :class="{ pinned: !app.sidebarCollapsed }">
       <aside
         class="sidebar"
-        :class="{ open: sidebarOpen, pinned: !app.sidebarCollapsed }"
+        :class="{
+          open: sidebarOpen,
+          pinned: !app.sidebarCollapsed,
+          'mobile-open': mobileNavOpen
+        }"
         @mouseenter="onSidebarEnter"
         @mouseleave="onSidebarLeave"
       >
@@ -423,7 +459,13 @@ watch(
 
     <div class="main">
       <header class="topbar">
-        <button class="tb-toggle" title="固定展开 / 收起为图标栏" @click="app.toggleSidebar()">
+        <button
+          class="tb-toggle"
+          title="展开 / 收起导航"
+          :aria-label="mobileNavOpen ? '收起导航' : '展开导航'"
+          :aria-expanded="mobileNavOpen"
+          @click="onMenuClick"
+        >
           <AppIcon name="menu" />
         </button>
         <div class="crumb">
