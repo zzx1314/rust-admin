@@ -84,7 +84,8 @@ def _signature():
         # 云端引擎可用性也进签名：补上 DASHSCOPE_API_KEY 文件后不用重启 Agent，
         # `/api/detect/tasks` 下一次扫描就能看到云端引擎可用。
         cloud = cloud_ai.public_info()
-        entries.append(("__cloud__", cloud["model"], 1 if cloud["available"] else 0, 0))
+        entries.append(("__cloud__", "|".join(cloud.get("models") or [cloud["model"]]),
+                        1 if cloud["available"] else 0, 0))
         return tuple(entries)
     except Exception:
         return None
@@ -642,6 +643,8 @@ class DetectManager:
             "fps": config.DETECT_FPS,
             # 单模型（实时视频）的推理引擎：local = 板端 RKNN，cloud = 云端视觉大模型
             "engine": "local",
+            # 云端模型名（`engine=cloud/hybrid` 时生效；None = 板端默认 DASHSCOPE_MODEL）
+            "model": None,
             # 同时识别的模型包（一个航点 / 航段配了几个「AI 识别」）：
             # [{task, labels, conf, engine, cams}]；空 = 用上面的单模型字段。
             "models": [],
@@ -826,7 +829,8 @@ class DetectManager:
             cloud["last_started"] = time.monotonic()
             cloud["calls"] = int(cloud.get("calls") or 0) + 1
             resp = cloud_ai.detect(slot.get("info") or {}, slot.get("labels"),
-                                   slot.get("conf"), jpg, task=slot.get("task") or "")
+                                   slot.get("conf"), jpg, task=slot.get("task") or "",
+                                   model=cloud.get("model"))
             if not isinstance(resp, dict):
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常"}
@@ -851,6 +855,7 @@ class DetectManager:
         `DASHSCOPE_MIN_INTERVAL_SECS` 限流。
         """
         cloud = {
+            "model": cloud_ai.resolve_model(slot.get("cloud_model")),
             "pending": {},
             "result": None,
             "result_ready": False,
@@ -874,13 +879,14 @@ class DetectManager:
 
     def _spawn_cloud(self, spec):
         """登记一个云端模型槽（不起进程；worker 线程异步请求）。"""
+        cloud_model = cloud_ai.resolve_model(spec.get("model"))
         slot = {
             "task": spec["task"],
             "engine": "cloud",
             "proc": None,
             "q": None,
-            "model": {"cloud": True,
-                      "model": str(getattr(config, "DASHSCOPE_MODEL", "qwen3.8-omni-flash"))},
+            "cloud_model": spec.get("model"),
+            "model": {"cloud": True, "model": cloud_model},
             "warnings": [],
             "info": spec["info"],
             "labels": spec["labels"],
@@ -2193,7 +2199,7 @@ class DetectManager:
               plan_id=None, point_index=None, expect_count=None, check_type=None,
               media_dir=None, save_frames=None, capture_enabled=None, models=None,
               scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-              engine=None):
+              engine=None, model=None):
         """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。
 
         `models`（新）：`[{task, labels, conf, check_type, expect_count, engine}]`，一个
@@ -2206,7 +2212,8 @@ class DetectManager:
                                expect_count, check_type, media_dir, save_frames,
                                capture_enabled, models, scope=scope,
                                leg_alert_interval=leg_alert_interval,
-                               leg_min_box_ratio=leg_min_box_ratio, engine=engine)
+                               leg_min_box_ratio=leg_min_box_ratio, engine=engine,
+                               model=model)
 
     def _needs_cleanup(self):
         """开识别前先收一遍上一轮的残留（死进程）？
@@ -2232,10 +2239,11 @@ class DetectManager:
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],
                 "engine": self.cfg.get("engine", "local"),
+                "model": self.cfg.get("model"),
             }]
 
     def _norm_models(self, models, task, labels, conf, expect_count=None,
-                     check_type=None, engine=None):
+                     check_type=None, engine=None, model=None):
         """把请求里的 `models` 归一化并校验（每个模型必须能加载）。
 
         规则：
@@ -2251,7 +2259,7 @@ class DetectManager:
         raw = [m for m in (models or []) if isinstance(m, dict)]
         if not raw:
             raw = [{"task": task, "labels": labels, "conf": conf,
-                    "engine": engine}]
+                    "engine": engine, "model": model}]
         out = []
         seen = set()
         for item in raw:
@@ -2281,6 +2289,15 @@ class DetectManager:
                           or _spec_value(item, "ai_engine", "aiEngine", None)
                           or engine)
             item_engine = _norm_engine(raw_engine)
+            # 云端模型名（路线动作 `aiCloudModel` → `models[*].model`；实时视频面板
+            # 顶层 `model`）：只对 cloud / hybrid 有意义，空 = 板端默认
+            # `DASHSCOPE_MODEL`；显式指定就原样带下去（不静默换别的模型）。
+            raw_model = (_spec_value(item, "model", "model", None)
+                         or _spec_value(item, "cloud_model", "cloudModel", None)
+                         or _spec_value(item, "ai_cloud_model", "aiCloudModel", None)
+                         or model)
+            item_model = (cloud_ai.resolve_model(raw_model)
+                          if item_engine != "local" else None)
             out.append({
                 "task": name,
                 "labels": list(item_labels) if item_labels else None,
@@ -2290,6 +2307,7 @@ class DetectManager:
                 "expect_count": expect,
                 "cams": item_cams,
                 "engine": item_engine,
+                "model": item_model,
                 "info": info,
             })
             if len(out) >= max(1, int(config.DETECT_MAX_MODELS)):
@@ -2312,7 +2330,9 @@ class DetectManager:
                 "check_type": spec.get("check_type"),
                 "expect_count": spec.get("expect_count"),
                 # 这个模型自己的识别相机（`models[*].cams`）：空 = 不限路
-                "cams": list(spec.get("cams") or [])}
+                "cams": list(spec.get("cams") or []),
+                # 云端模型名（hybrid 槽用；None = 板端默认）
+                "cloud_model": spec.get("model")}
         slot["reader"] = threading.Thread(target=self._reader_loop, args=(slot,),
                                           name="detect-serve-%s" % spec["task"],
                                           daemon=True)
@@ -2327,7 +2347,7 @@ class DetectManager:
                plan_id=None, point_index=None, expect_count=None, check_type=None,
                media_dir=None, save_frames=None, capture_enabled=None, models=None,
                scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-               engine=None):
+               engine=None, model=None):
         with self._lock:
             # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
             # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
@@ -2351,7 +2371,8 @@ class DetectManager:
 
         specs, err = self._norm_models(models, task, labels, conf,
                                        expect_count=expect_count,
-                                       check_type=check_type, engine=engine)
+                                       check_type=check_type, engine=engine,
+                                       model=model)
         if specs is None:
             self._fail(err)
             self.state = "stopped"
@@ -2389,6 +2410,7 @@ class DetectManager:
                     raise RuntimeError(err)
                 slot["engine"] = spec_engine
                 slot["model"] = model
+                slot["cloud_model"] = spec.get("model")
                 slot["warnings"] = warns
                 if spec_engine == "hybrid":
                     # 混合引擎 = 本地 RKNN 进程 + 云端 worker（按本地置信度决定要不要发）
@@ -2437,9 +2459,13 @@ class DetectManager:
                 "cams": window_cams,
                 "fps": max(1, min(config.DETECT_FPS_MAX, int(fps or self.cfg["fps"]))),
                 "engine": primary.get("engine") or "local",
+                "model": (primary.get("cloud_model")
+                          if (primary.get("engine") or "local") != "local" else None),
                 "models": [{"task": s["task"], "labels": s["labels"],
                             "conf": s["conf"],
                             "engine": s.get("engine") or "local",
+                            "model": (s.get("cloud_model")
+                                      if (s.get("engine") or "local") != "local" else None),
                             "cams": list(s.get("cams") or [])}
                            for s in spawned],
             })
@@ -2460,6 +2486,8 @@ class DetectManager:
                        models=[{"task": s["task"], "labels": s["labels"],
                                 "conf": s["conf"],
                                 "engine": s.get("engine") or "local",
+                                "model": (s.get("cloud_model")
+                                          if (s.get("engine") or "local") != "local" else None),
                                 "check_type": s.get("check_type"),
                                 "expect_count": s.get("expect_count"),
                                 "cams": list(s.get("cams") or [])}
@@ -2691,6 +2719,7 @@ class DetectManager:
             self._task_stats = {}
             self.cfg["models"] = []
             self.cfg["engine"] = "local"
+            self.cfg["model"] = None
         # 发一条全局清空事件，前端立即擦掉所有残留框并切回干净流
         self._emit_sse({"type": "detect_clear", "osd": osd.status()})
         if was != "stopped":
@@ -2701,20 +2730,21 @@ class DetectManager:
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
                   media_dir=None, save_frames=None, capture_enabled=None, models=None,
                   scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                  engine=None):
+                  engine=None, model=None):
         """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
         with self._lifecycle:
             return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
                                    expect_count, check_type, media_dir, save_frames,
                                    capture_enabled, models, scope=scope,
                                    leg_alert_interval=leg_alert_interval,
-                                   leg_min_box_ratio=leg_min_box_ratio, engine=engine)
+                                   leg_min_box_ratio=leg_min_box_ratio, engine=engine,
+                                   model=model)
 
     def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                    plan_id=None, point_index=None, expect_count=None, check_type=None,
                    media_dir=None, save_frames=None, capture_enabled=None, models=None,
                    scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                   engine=None):
+                   engine=None, model=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
 
         `models`（新）：一个航点配了几个「AI 识别」模型。集合变了就**重启识别**
@@ -2734,21 +2764,32 @@ class DetectManager:
         with self._lock:
             current_specs = self._model_specs()
             current_primary_engine = (current_specs[0].get("engine") or "local")
-        # 实时视频面板只发顶层 engine（不带 models）：引擎变了就按单模型重建
-        # （云端 worker ↔ 本地 RKNN 进程不能原地热切）。
-        if (effective_models is None and engine is not None
-                and len(current_specs) == 1
-                and _norm_engine(engine) != _norm_engine(current_primary_engine)):
+        # 实时视频面板只发顶层 engine/model（不带 models）：引擎或云端模型变了就按
+        # 单模型重建（云端 worker ↔ 本地 RKNN 进程不能原地热切；模型换了 worker 也
+        # 要重建，否则还在用旧模型发请求）。
+        if effective_models is None and len(current_specs) == 1:
             cur = current_specs[0]
-            effective_models = [{
-                "task": task or cur.get("task") or self.cfg["task"],
-                "labels": labels if labels is not None else cur.get("labels"),
-                "conf": conf if conf is not None else cur.get("conf"),
-                "check_type": check_type if check_type is not None else cur.get("check_type"),
-                "expect_count": expect_count if expect_count is not None else cur.get("expect_count"),
-                "cams": list(cur.get("cams") or []),
-                "engine": engine,
-            }]
+            next_engine = (_norm_engine(engine) if engine is not None
+                           else _norm_engine(current_primary_engine))
+            cur_model = cloud_ai.resolve_model(cur.get("model"))
+            next_model = (cloud_ai.resolve_model(model) if model is not None
+                          else cur_model)
+            engine_changed = (engine is not None
+                              and next_engine != _norm_engine(current_primary_engine))
+            model_changed = (next_engine in ("cloud", "hybrid")
+                             and next_model != cur_model)
+            if engine_changed or model_changed:
+                effective_models = [{
+                    "task": task or cur.get("task") or self.cfg["task"],
+                    "labels": labels if labels is not None else cur.get("labels"),
+                    "conf": conf if conf is not None else cur.get("conf"),
+                    "check_type": check_type if check_type is not None else cur.get("check_type"),
+                    "expect_count": expect_count if expect_count is not None else cur.get("expect_count"),
+                    "cams": list(cur.get("cams") or []),
+                    "engine": next_engine,
+                    "model": (next_model if next_engine in ("cloud", "hybrid")
+                              else None),
+                }]
         # 云端模型换场景：不能用本地进程的 `SWITCH`，按新场景重建 worker。
         if (effective_models is None and task and task != self.cfg["task"]
                 and (current_primary_engine in ("cloud", "hybrid")
@@ -2761,18 +2802,26 @@ class DetectManager:
                 "expect_count": expect_count,
                 "cams": [],
                 "engine": engine or current_primary_engine,
+                "model": (model if model is not None
+                          else current_specs[0].get("model")),
             }]
         if effective_models is not None:
             want, err = self._norm_models(effective_models, task, labels, conf,
                                           expect_count=expect_count,
-                                          check_type=check_type, engine=engine)
+                                          check_type=check_type, engine=engine,
+                                          model=model)
             if want is None:
                 return {"ok": False, "error": err}
             with self._lock:
                 current = [(s["task"], list(s.get("cams") or []),
-                            s.get("engine") or "local") for s in self._procs]
+                            s.get("engine") or "local",
+                            cloud_ai.resolve_model(s.get("cloud_model"))
+                            if (s.get("engine") or "local") != "local" else None)
+                           for s in self._procs]
             if ([(w["task"], list(w.get("cams") or []),
-                  w.get("engine") or "local") for w in want] != current):
+                  w.get("engine") or "local",
+                  w.get("model") if (w.get("engine") or "local") != "local" else None)
+                 for w in want] != current):
                 # 模型集合 / 相机 / 推理引擎变了（换航点 / 换动作）→ 重建器。
                 # `_lifecycle` 是 RLock，这里可以直接调 stop/start。
                 self.stop()
@@ -2782,7 +2831,7 @@ class DetectManager:
                                    effective_models, scope=scope,
                                    leg_alert_interval=leg_alert_interval,
                                    leg_min_box_ratio=leg_min_box_ratio,
-                                   engine=engine)
+                                   engine=engine, model=model)
             # 同一批模型：类别 / 阈值是 Python 侧过滤 + C++ 粗筛，零成本热更新
             by_task = {w["task"]: w for w in want}
             with self._lock:
@@ -2802,9 +2851,11 @@ class DetectManager:
                 self.cfg["labels"] = want[0]["labels"]
                 self.cfg["conf"] = want[0]["conf"]
                 self.cfg["engine"] = want[0].get("engine") or "local"
+                self.cfg["model"] = want[0].get("model")
                 self.cfg["models"] = [{"task": w["task"], "labels": w["labels"],
                                        "conf": w["conf"],
                                        "engine": w.get("engine") or "local",
+                                       "model": w.get("model"),
                                        "cams": list(w.get("cams") or [])}
                                       for w in want]
         if plan_id is not None:
@@ -2814,6 +2865,7 @@ class DetectManager:
                            models=([{"task": w["task"], "labels": w["labels"],
                                      "conf": w["conf"],
                                      "engine": w.get("engine") or "local",
+                                     "model": w.get("model"),
                                      "check_type": w.get("check_type"),
                                      "expect_count": w.get("expect_count"),
                                      "cams": list(w.get("cams") or [])}
@@ -2986,7 +3038,8 @@ class DetectManager:
                     "calls": int((s.get("cloud") or {}).get("calls") or 0),
                     "last_called_at": (s.get("cloud") or {}).get("last_called_at") or 0,
                     "last_infer_ms": (s.get("cloud") or {}).get("last_infer_ms"),
-                    "model": str(getattr(config, "DASHSCOPE_MODEL", "")),
+                    "model": ((s.get("cloud") or {}).get("model")
+                              or cloud_ai.resolve_model(s.get("cloud_model"))),
                 } if (s.get("cloud") or (s.get("engine") or "local") == "cloud") else None),
                 "stats": dict(self._task_stats.get(s["task"]) or {}),
                 "plan": self._plan_summary(self.plans.get(s["task"])),
@@ -2999,8 +3052,11 @@ class DetectManager:
                 "state": self.state,
                 # 进程真实存活：排查「running=false 但 /start 说已在运行」时看它
                 "proc_alive": proc_alive,
-                # 当前推理引擎（实时视频面板回填）：local / cloud
+                # 当前推理引擎（实时视频面板回填）：local / cloud / hybrid
                 "engine": (self.cfg.get("engine") or "local"),
+                # 当前云端模型名（实时视频面板回填；空串 = 板端默认）
+                # ⚠️ 别叫 `model`：下面那个 `model` 是本地 RKNN 模型元数据（dict）
+                "cloud_model": (self.cfg.get("model") or ""),
                 # 云端推理引擎配置快照（不含 key）
                 "cloud": cloud_ai.public_info(),
                 # 同时识别的模型（一个模型一个推理进程）；空 = 没在跑

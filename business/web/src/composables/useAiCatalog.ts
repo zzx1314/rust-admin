@@ -61,7 +61,8 @@ export function useAiCatalog() {
       }));
       devices.value = data.devices ?? [];
       live.value = null;
-      cloud.value = null;
+      // 封面云端推理配置（默认模型 / 可选模型清单）：路线动作「云端模型」下拉用
+      cloud.value = data.cloud ?? null;
       if (!tasks.value.length) {
         error.value =
           "平台 AI 模型库还是空的：还没有设备上报过板端模型目录（设备上线后会自动汇总）";

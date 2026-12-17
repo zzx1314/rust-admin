@@ -309,6 +309,10 @@ impl AiPatrol {
                 if !view.cams.is_empty() {
                     item["cams"] = json!(view.cams);
                 }
+                // 云端模型名（每个动作可不同；空 = 板端默认 DASHSCOPE_MODEL）
+                if let Some(model) = &view.cloud_model {
+                    item["model"] = json!(model);
+                }
                 item
             })
             .collect();
@@ -329,6 +333,10 @@ impl AiPatrol {
             "legMinBoxRatio": start.leg_min_box_ratio,
             "legAlertInterval": start.leg_alert_interval_secs,
         });
+        if let Some(model) = &primary.cloud_model {
+            // 顶层模型名（老 / 单模型回退用；多模型真正生效的是 models[*].model）
+            body["model"] = json!(model);
+        }
         if with_plan {
             body["plan_id"] = json!(start.plan_id);
             body["point_index"] = json!(start.point_index);

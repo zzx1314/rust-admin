@@ -571,8 +571,9 @@ async def detect_start(request: Request):
         b.get("models"),
         # 航段 AI 证据策略（scope=leg 才生效）：画面下方 1/3 近距 + 采集间隔
         b.get("scope"), b.get("legAlertInterval"), b.get("legMinBoxRatio"),
-        # 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，按场景类别推理验证）
-        b.get("engine"))
+        # 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，按场景类别推理验证）；
+        # `model` = 云端模型名（空 = 板端默认 DASHSCOPE_MODEL）
+        b.get("engine"), b.get("model"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -657,7 +658,7 @@ async def detect_config(request: Request):
         b.get("check_type"),
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
-        b.get("legMinBoxRatio"), b.get("engine"))
+        b.get("legMinBoxRatio"), b.get("engine"), b.get("model"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

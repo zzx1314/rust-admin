@@ -48,6 +48,9 @@ pub(crate) struct AiAction {
     /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
     /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub(crate) ai_engine: String,
+    /// 动作 `aiCloudModel`：云端引擎用哪个模型（空 = 板端默认 `DASHSCOPE_MODEL`；
+    /// 例如 `deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash`）
+    pub(crate) ai_cloud_model: Option<String>,
 }
 
 impl PointRow {
@@ -117,6 +120,13 @@ impl PointRow {
                     .get("aiEngine")
                     .and_then(Value::as_str)
                     .or_else(|| action.get("engine").and_then(Value::as_str)),
+            ),
+            ai_cloud_model: normalize_cloud_model(
+                action
+                    .get("aiCloudModel")
+                    .and_then(Value::as_str)
+                    .or_else(|| action.get("cloudModel").and_then(Value::as_str))
+                    .or_else(|| action.get("model").and_then(Value::as_str)),
             ),
             scene: action
                 .get("scene")

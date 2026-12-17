@@ -11,6 +11,7 @@
  * 父组件会让用户手填场景关键词，后端仍有关键词兜底。
  */
 import { computed, ref, watch } from "vue";
+import { DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
 import { useCustomLabels } from "@/composables/useCustomLabels";
@@ -21,6 +22,8 @@ const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
 /** 推理引擎：`local` = 板端 RKNN 模型；`cloud` = 云端视觉大模型；`hybrid` = 本地先筛 + 云端确认 */
 const engine = defineModel<string>("engine", { required: true });
+/** 云端模型名（`cloud` / `hybrid` 时生效；空 = 板端默认 `DASHSCOPE_MODEL`） */
+const cloudModel = defineModel<string>("cloudModel", { default: "" });
 
 const props = defineProps<{
   tasks: BackpackTask[];
@@ -58,6 +61,13 @@ const sourceHint = computed(
     "那只狗缺这个模型包会跳过该动作并在任务时间线留痕，不会换成别的模型跑。"
 );
 /** 推理引擎说明（悬停在「推理引擎」旁的小图标上显示） */
+/** 云端模型下拉选项：板端上报的 `cloud.models`，老板端只给 `cloud.model` */
+const cloudModels = computed(() => {
+  const listed = (props.cloud?.models ?? []).filter(Boolean);
+  if (listed.length) return listed;
+  if (props.cloud?.model) return [props.cloud.model];
+  return DEFAULT_CLOUD_MODELS;
+});
 const engineHint = computed(() => {
   if (engine.value === "cloud") {
     return (
@@ -246,10 +256,25 @@ function clampConf(value: number) {
         <select id="route-ai-engine" v-model="engine" class="select">
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
-            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
+            云端视觉大模型（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
           </option>
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
+        <div v-if="engine === 'cloud' || engine === 'hybrid'" class="field ai-model-field">
+          <label for="route-ai-cloud-model">云端模型</label>
+          <select id="route-ai-cloud-model" v-model="cloudModel" class="select">
+            <option value="">
+              板端默认（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+            </option>
+            <option v-for="item in cloudModels" :key="item" :value="item">
+              {{ item }}
+            </option>
+          </select>
+          <p class="muted ai-model-hint">
+            不同模型额度 / 速度不同（如 deepseek-v4.1-flash-1214、qwen3.8-omni-flash）；
+            不选则用板端默认模型。选了不可用模型时云端识别会失败（不影响本地模型与巡检）。
+          </p>
+        </div>
         <p
           v-if="(engine === 'cloud' || engine === 'hybrid') && cloud && !cloud.available"
           class="ai-action-note bad"
@@ -575,5 +600,15 @@ function clampConf(value: number) {
   background: var(--line-2);
   border-radius: 6px;
   padding: 2px 6px;
+}
+
+.ai-model-field {
+  margin-top: 8px;
+}
+
+.ai-model-hint {
+  margin: 4px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
 }
 </style>

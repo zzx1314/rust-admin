@@ -131,6 +131,8 @@ pub(crate) struct WindowConfig {
     pub(crate) leg_alert_interval_secs: u64,
     /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
     pub(crate) engine: String,
+    /// 云端模型名（`None` = 板端默认 `DASHSCOPE_MODEL`）
+    pub(crate) cloud_model: Option<String>,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论
     ///
@@ -262,6 +264,10 @@ pub(crate) async fn run_window(
         "expect_count": config.expect_count,
         "capture_enabled": capture_enabled,
     });
+    if let Some(model) = &config.cloud_model {
+        // 云端模型名（路线动作 `aiCloudModel`；空 = 板端默认 `DASHSCOPE_MODEL`）
+        body["model"] = json!(model);
+    }
     // 相机只在路线动作里**明确配了**才下发（多选数组）：没配时板端用它自己那几路，
     // 不能拿 `/api/detect/status` 的 `default_cam` 顶上去（那是配置默认值，不是
     // 正在跑的那一路，会把操作员手动切的相机每次开窗都改回 dogcam）。

@@ -2,7 +2,8 @@
 
 用于 AI 识别的「推理验证」：路线动作 / 实时视频里每个「AI 识别」可以选推理引擎
 （`engine = local | cloud`）。`local` 走板端 RKNN 模型进程；`cloud` 复用同一个
-场景的类别目录，把抓到的帧发到云端视觉大模型（默认 `qwen3.8-omni-flash`），
+场景的类别目录，把抓到的帧发到云端视觉大模型（默认 `deepseek-v4.1-flash-1214`，
+可用 `DASHSCOPE_MODELS` 配多个候选、每个动作 / 实时视频面板各自选择），
 把模型返回的 JSON 转成与 RKNN 完全相同的 `detect` / `plan_hit` 证据格式，
 所以告警、数量核对、存证图、媒体归档都不用改。
 
@@ -10,7 +11,8 @@
   DASHSCOPE_API_KEY       API Key（敏感，别写进仓库；也可以放 `backend/dashscope_api_key`）
   DASHSCOPE_API_KEY_FILE  key 文件路径（默认 backend/dashscope_api_key，600 权限）
   DASHSCOPE_API_URL       OpenAI 兼容 base url（默认用户现场 workspace 地址）
-  DASHSCOPE_MODEL         模型名（默认 qwen3.8-omni-flash）
+  DASHSCOPE_MODEL         默认模型名（默认 deepseek-v4.1-flash-1214）
+  DASHSCOPE_MODELS        可选模型清单（逗号分隔；云端引擎动作 / 页面下拉用）
   DASHSCOPE_TIMEOUT_SECS  单次请求超时（秒）
   DASHSCOPE_MIN_INTERVAL_SECS 两次云端请求的最小间隔（秒，板端节流）
 
@@ -51,14 +53,65 @@ def api_key():
     return ""
 
 
+DEFAULT_MODEL = "deepseek-v4.1-flash-1214"
+
+
+def default_model():
+    """默认云端模型（`DASHSCOPE_MODEL`，空则取清单第一个 / 兜底常量）。"""
+    text = str(getattr(config, "DASHSCOPE_MODEL", "") or "").strip()
+    if text:
+        return text
+    models = configured_models()
+    return models[0] if models else DEFAULT_MODEL
+
+
+def configured_models():
+    """可选模型清单：`DASHSCOPE_MODELS` ∪ `DASHSCOPE_MODEL`（默认排最前、去重）。"""
+    out = []
+    for item in [str(getattr(config, "DASHSCOPE_MODEL", "") or "").strip()] + list(
+            getattr(config, "DASHSCOPE_MODELS", None) or []):
+        name = str(item or "").strip()
+        if name and name not in out:
+            out.append(name)
+    return out or [DEFAULT_MODEL]
+
+
+def resolve_model(value=None):
+    """把请求里的模型名归一成真正要调用的模型。
+
+    - 空 / 非字符串 → 板端默认模型；
+    - 显式指定（平台路线动作 / 实时视频面板选的 `model`）→ 原样使用（不静默换成别的
+      模型；不可用就让接口回 `cloud_error` 暴露出来），只做 trim + 长度限制。
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        return default_model()
+    return text[:120]
+
+
+def max_tokens_for(model):
+    """这个模型的输出 token 预算。
+
+    推理模型（deepseek 等）会先输出一大段 `reasoning_content`，共用 `max_tokens`；
+    512 时正文还没开始就被 `length` 截断（2026-12 实测 content 为空），要抬高。
+    """
+    base = int(getattr(config, "DASHSCOPE_MAX_TOKENS", 512))
+    name = str(model or "").lower()
+    if "deepseek" in name or "reason" in name or "thinking" in name:
+        base = max(base, int(getattr(config, "DASHSCOPE_REASONING_MIN_TOKENS", 3072)))
+    return max(1, base)
+
+
 def public_info():
     """给 `/api/detect/tasks` / `/api/detect/status` 的云端引擎信息（**绝不含 key**）。"""
     has_key = bool(api_key())
     return {
         "provider": "dashscope",
         "engine": "cloud",
-        "model": str(getattr(config, "DASHSCOPE_MODEL", "qwen3.8-omni-flash")),
-        "label": "云端视觉大模型（阿里云通义千问）",
+        "model": default_model(),
+        # 页面「云端模型」下拉用；`model` 是默认值，老前端只认它。
+        "models": configured_models(),
+        "label": "云端视觉大模型（阿里云 DashScope）",
         "hybrid_high_conf": float(getattr(config, "DASHSCOPE_HYBRID_HIGH_CONF", 0.75)),
         "available": has_key,
         "error": "" if has_key else (
@@ -448,20 +501,25 @@ def parse_detections(text, info, labels, frame_w, frame_h):
     return boxes
 
 
-def detect(info, labels, conf, jpg, task="", timeout=None):
-    """调用云端模型识别一帧，返回与 C++ `--serve` 兼容的响应（**永远 ok=True**）。"""
+def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+    """调用云端模型识别一帧，返回与 C++ `--serve` 兼容的响应（**永远 ok=True**）。
+
+    `model`：这次用哪个模型（路线动作 `aiCloudModel` / 实时视频面板选的 `model`）；
+    空 = 板端默认 `DASHSCOPE_MODEL`。
+    """
     started = time.monotonic()
     jpg = jpg if isinstance(jpg, (bytes, bytearray)) else b""
     w, h = jpeg_size(jpg)
     if w <= 0 or h <= 0:
         w, h = int(getattr(config, "CAPTURE_WIDTH", 1280)), int(getattr(config, "CAPTURE_HEIGHT", 720))
+    chosen = resolve_model(model)
     base = {
         "ok": True,
         "task": task,
         "boxes": [],
         "frame": {"w": w, "h": h},
         "cloud": True,
-        "cloud_model": str(getattr(config, "DASHSCOPE_MODEL", "qwen3.8-omni-flash")),
+        "cloud_model": chosen,
     }
     key = api_key()
     if not key:
@@ -481,7 +539,7 @@ def detect(info, labels, conf, jpg, task="", timeout=None):
         url += "/chat/completions"
     prompt = build_prompt(info or {}, labels)
     payload = {
-        "model": base["cloud_model"],
+        "model": chosen,
         "messages": [{
             "role": "user",
             "content": [
@@ -499,7 +557,7 @@ def detect(info, labels, conf, jpg, task="", timeout=None):
         "modalities": ["text"],
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": int(getattr(config, "DASHSCOPE_MAX_TOKENS", 512)),
+        "max_tokens": max_tokens_for(chosen),
     }
     req = urllib.request.Request(
         url,

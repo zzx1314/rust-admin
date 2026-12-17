@@ -126,6 +126,13 @@ fn resolve_action(
         None if is_start => normalize_engine(payload.ai_engine.as_deref()),
         None => "local".to_string(),
     };
+    // 云端模型名：路线动作 `aiCloudModel` 优先；读不到路线才用客户端 `ai_point` 兜底；
+    // 空 = 板端默认 `DASHSCOPE_MODEL`（只对 cloud / hybrid 有意义）。
+    let cloud_model = match action {
+        Some(action) => action.ai_cloud_model.clone(),
+        None if is_start => normalize_cloud_model(payload.ai_cloud_model.as_deref()),
+        None => None,
+    };
     // 云端 / 混合引擎允许动作里带自定义标签（板端模型包没有也能跑，见 cloud_ai）；
     // 本地 RKNN 的类别由模型包 labels.txt 固定，未知类别照旧丢掉。
     let labels = scene
@@ -160,6 +167,7 @@ fn resolve_action(
         leg_min_box_ratio,
         leg_alert_interval_secs,
         engine: engine.clone(),
+        cloud_model: cloud_model.clone(),
         secs,
         dwell,
         action_index: index,
@@ -173,6 +181,8 @@ fn resolve_action(
             // 推理引擎：local = 板端 RKNN；cloud = 云端视觉大模型（按这个动作的
             // 场景 / 类别目录做推理验证）
             "engine": engine,
+            // 云端模型名（空 / null = 板端默认 DASHSCOPE_MODEL）
+            "model": cloud_model,
             "checkType": check_type,
             "expectCount": expect_count,
             "alertWhenMissing": alert_when_missing,
@@ -487,6 +497,8 @@ impl AiPatrol {
             // 主动作的推理引擎（老客户端 / 老板端只看顶层单模型字段）：
             // local = 板端 RKNN，cloud = 云端视觉大模型；每模型真正生效的是 models[*].engine
             "engine": primary_model["engine"],
+            // 主动作的云端模型名（每模型真正生效的是 models[*].model）
+            "model": primary_model["model"],
             // **同时识别的模型列表**：一个航点配了几个「AI 识别」就几个，
             // 板端每个模型一个推理进程、同一帧同时识别（新客户端认它；
             // 老客户端只读上面的单模型字段 = 只跑第一个动作，行为不变）。

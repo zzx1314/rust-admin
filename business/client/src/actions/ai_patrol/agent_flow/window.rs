@@ -224,3 +224,60 @@ async fn unreachable_agent_is_skipped_without_noise() {
         "连不上 Agent 时不该往平台发消息（只在本地打 WARN）"
     );
 }
+
+/// 平台选的云端模型（`aiCloudModel` → `ai_start.models[*].model`）必须原样落到板端
+/// `/api/detect/start|config` 的载荷里，否则板端永远用默认模型。
+#[tokio::test]
+async fn cloud_model_reaches_the_board_detect_payload() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls.clone()).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(16);
+    let payload = AiStart::from_value(&json!({
+        "windowId": "AIW-cloud-1",
+        "action": "start",
+        "task": "firextinguisher",
+        "engine": "cloud",
+        "model": "deepseek-v4.1-flash-1214",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "planId": "TK-1",
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 1,
+        "wasRunning": false,
+        "models": [{
+            "task": "firextinguisher",
+            "engine": "cloud",
+            "model": "deepseek-v4.1-flash-1214",
+            "labels": ["extinguisher"],
+            "conf": 0.35,
+            "actionIndex": 0
+        }]
+    }))
+    .expect("构造云端模型开窗指令");
+    ai.start(&tx, payload).await;
+    let _ = drain_until_end(&mut rx, Duration::from_secs(6)).await;
+
+    let calls = calls.lock().await;
+    let detect_bodies: Vec<&Value> = calls
+        .iter()
+        .filter(|(kind, _)| kind == "start" || kind == "config")
+        .map(|(_, body)| body)
+        .collect();
+    assert!(
+        !detect_bodies.is_empty(),
+        "应调用板端 start/config: {calls:?}"
+    );
+    for body in detect_bodies {
+        assert_eq!(
+            body["model"], "deepseek-v4.1-flash-1214",
+            "顶层 model: {body}"
+        );
+        assert_eq!(
+            body["models"][0]["model"], "deepseek-v4.1-flash-1214",
+            "models[*].model: {body}"
+        );
+    }
+}

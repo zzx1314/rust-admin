@@ -60,10 +60,19 @@ export interface BackpackTask {
   issues: string[];
 }
 
+/** 板端默认支持的云端模型清单（`cloud.models` 拿不到时的页面兜底） */
+export const DEFAULT_CLOUD_MODELS = [
+  "deepseek-v4.1-flash-1214",
+  "qwen3.8-omni-flash"
+];
+
 export interface BackpackCloudInfo {
   provider: string;
   engine: string;
+  /** 板端默认模型（`DASHSCOPE_MODEL`） */
   model: string;
+  /** 可选模型清单（页面「云端模型」下拉用；老板端没有时回退 `[model]`） */
+  models?: string[];
   label: string;
   /** 混合引擎阈值：本地最高置信度 >= 它就不再请求云端 */
   hybrid_high_conf?: number;
@@ -127,6 +136,8 @@ export interface BackpackDetectStatus {
   preview_stream: string;
   /** 当前推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认） */
   engine?: string;
+  /** 当前云端模型名（`engine=cloud/hybrid` 时；空 = 板端默认；`model` 是本地模型元数据） */
+  cloud_model?: string;
   cloud?: BackpackCloudInfo | null;
   osd?: BackpackOsd;
 }
@@ -220,6 +231,8 @@ export interface BackpackStartBody {
   fps: number;
   /** 可选：`local`（默认）/ `cloud`（云端视觉大模型推理验证）/ `hybrid`（本地先筛 + 云端确认） */
   engine?: "local" | "cloud" | "hybrid";
+  /** 可选：云端模型名（空 = 板端默认 `DASHSCOPE_MODEL`，如 `deepseek-v4.1-flash-1214`） */
+  model?: string;
 }
 
 /* ------------------------- 直连模式（正式环境） ------------------------- */

@@ -19,11 +19,34 @@
 | `DASHSCOPE_API_KEY` | 空 | 阿里云 DashScope API Key（**敏感，不要写进仓库**） |
 | `DASHSCOPE_API_KEY_FILE` | `backend/dashscope_api_key` | 没配环境变量时读这个文件（建议 `chmod 600`，已 gitignore） |
 | `DASHSCOPE_API_URL` | 现场 workspace 的 `.../compatible-mode/v1` | OpenAI 兼容 base URL（换地域 / 工作空间改它） |
-| `DASHSCOPE_MODEL` | `qwen3.8-omni-flash` | 模型名（支持图像输入） |
-| `DASHSCOPE_TIMEOUT_SECS` | `20` | 单次请求超时（秒） |
+| `DASHSCOPE_MODEL` | `deepseek-v4.1-flash-1214` | 板端默认模型名（支持图像输入；空 / 没选模型时用它） |
+| `DASHSCOPE_MODELS` | `deepseek-v4.1-flash-1214,qwen3.8-omni-flash` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
+| `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
-| `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token |
+| `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token（普通模型） |
+| `DASHSCOPE_REASONING_MIN_TOKENS` | `3072` | **推理模型**（名称含 `deepseek` / `reason` / `thinking`）的最小输出预算：它先输出 `reasoning_content` 与正文共用 `max_tokens`，512 时 `finish_reason=length` 且正文为空；实际取 `max(MAX_TOKENS, 本值)` |
 | `DASHSCOPE_HYBRID_HIGH_CONF` | `0.75` | 混合引擎（`hybrid`）高置信度阈值：本地通过 `conf` 过滤后的最高分 ≥ 它就不请求云端；低于它才发云端确认 |
+
+> 2026-12 起 `qwen3.8-omni-flash` 的免费额度会用尽（HTTP 403 `insufficient_quota:
+> Free quota exhausted`），板端默认换成有免费额度的 `deepseek-v4.1-flash-1214`：
+> 支持图像输入，但它是推理模型，需要的 `max_tokens` 更高（见上表）。模型返回
+> `HTTP 200` 才算成功，额度耗尽 / 不可用由 `cloud_error` 暴露。
+
+### 选择云端模型（平台可选，2026-12 起）
+
+- 配置：`DASHSCOPE_MODELS` 是候选清单，`DASHSCOPE_MODEL` 是默认；`cloud_ai.public_info()`
+  返回 `model`（默认）与 `models`（清单），`GET /api/detect/tasks` / `status.cloud` 都带；
+  平台 `GET /api/ai/scenes` 的 `cloud` 字段从设备上报的模型目录快照里汇总（取最新一份），
+  路线编辑器离线也能选。
+- 路线动作字段 `aiCloudModel`（空 = 板端默认）→ 平台 `ai_start.models[*].model` /
+  顶层 `model`（客户端代调与直连两条路都带）→ 设备客户端 → 板端
+  `/api/detect/start|config` 的 `model` / `models[*].model`；
+- 实时视频面板「云端模型」下拉直接带顶层 `model`（`engine=cloud|hybrid` 时生效）；
+- 板端 `detect.py` 的 `_norm_models` 把模型名存进每个槽（`cloud_model`），云端 worker
+  用它请求；运行中改模型（`/api/detect/config`）会重建云端槽（worker 线程里的模型是
+  固定的，热更新只改别名 / 阈值）；状态 `models[*].cloud.model` 报实际在用的模型。
+- **不静默换模型**：显式选了某个模型就原样发；板端不可用时接口回 `cloud_error`
+  （失败安全仍返回 0 框，不影响本地模型与巡检）。没选（字段空）才用板端默认。
 
 板端部署方式（任选其一，别把 key 提交到 git）：
 
@@ -34,7 +57,7 @@ chmod 600 /opt/xjpt/backpack_dashboard/backend/dashscope_api_key
 systemctl restart backpack-agent
 
 # 方式 B：写进 systemd EnvironmentFile（文件不存在时不会报错）
-printf 'DASHSCOPE_API_KEY=sk-...\nDASHSCOPE_MODEL=qwen3.8-omni-flash\n' \
+printf 'DASHSCOPE_API_KEY=sk-...\nDASHSCOPE_MODEL=deepseek-v4.1-flash-1214\nDASHSCOPE_MODELS=deepseek-v4.1-flash-1214,qwen3.8-omni-flash\n' \
   > /etc/robodog/backpack-agent.env
 chmod 600 /etc/robodog/backpack-agent.env
 systemctl restart backpack-agent
@@ -88,9 +111,9 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 | `business/backpack_dashboard/backend/cloud_ai.py` | key 读取 / 提示词 / DashScope 请求 / JSON 与坐标解析 / `public_info()`（不含 key） |
 | `business/backpack_dashboard/backend/detect.py` | `scan_tasks.cloud`、`_norm_engine`、`_norm_models(... engine=)`、云端槽 `_spawn_cloud` / `_attach_cloud` / `_cloud_worker_loop`、`_detect_all` 混合本地 + 云端 + `hybrid` 本地先筛/低置信度云端确认、`status.engine/cloud` |
 | `business/backpack_dashboard/backend/agent.py` | `/api/detect/start|config` 透传 `engine` |
-| `business/web/src/components/backpack/AiActionPicker.vue` / `AiPanel.vue` | 路线动作 / 实时视频的「推理引擎」选择器 + `DASHSCOPE_API_KEY` 未配置提示 |
-| `business/server/src/ai_patrol/` | 路线动作 `aiEngine` → `ai_start.models[*].engine`（直连模式顶层 `engine`） |
-| `business/client/src/actions/ai_patrol/` | `ai_point.aiEngine` → `ai_start.models[*].engine` → `/api/detect/start|config` |
+| `business/web/src/components/backpack/AiActionPicker.vue` / `AiPanel.vue` | 路线动作 / 实时视频的「推理引擎」+「云端模型」选择器 + `DASHSCOPE_API_KEY` 未配置提示 |
+| `business/server/src/ai_patrol/` | 路线动作 `aiEngine` / `aiCloudModel` → `ai_start.models[*].engine|model`（直连模式顶层 `engine` / `model`）；`handlers/ai_scenes.rs` 顺带汇总 `cloud`（含 `models` 清单） |
+| `business/client/src/actions/ai_patrol/` | `ai_point.aiEngine` / `aiCloudModel` → `ai_start` → `/api/detect/start|config`（`model` / `models[*].model`） |
 
 ## 回归
 

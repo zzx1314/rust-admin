@@ -10,6 +10,7 @@
  * 这样「谁在跑、切哪一路」只有页面一处状态，不会两边打架。
  */
 import { computed, ref, watch } from "vue";
+import { DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import { useCustomLabels } from "@/composables/useCustomLabels";
 import AppIcon from "@/components/AppIcon.vue";
@@ -19,6 +20,8 @@ const overlay = defineModel<"browser" | "osd">("overlay", { required: true });
 const task = defineModel<string>("task", { required: true });
 /** 推理引擎：local = 板端 RKNN；cloud = 云端视觉大模型；hybrid = 本地先筛 + 云端确认 */
 const engine = defineModel<string>("engine", { required: true });
+/** 云端模型名（cloud / hybrid 时生效；空 = 板端默认 `DASHSCOPE_MODEL`） */
+const cloudModel = defineModel<string>("cloudModel", { default: "" });
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
 const fps = defineModel<number>("fps", { required: true });
@@ -80,6 +83,13 @@ const cloudBlocked = computed(() =>
     ? props.cloud.error || "板端未配置 DASHSCOPE_API_KEY"
     : ""
 );
+/** 云端模型下拉选项：板端上报的 `cloud.models`，老板端只给 `cloud.model` */
+const cloudModels = computed(() => {
+  const listed = (props.cloud?.models ?? []).filter(Boolean);
+  if (listed.length) return listed;
+  if (props.cloud?.model) return [props.cloud.model];
+  return DEFAULT_CLOUD_MODELS;
+});
 
 const stat = computed(() => {
   const cams = props.detect?.cams ?? [];
@@ -154,6 +164,11 @@ function onEngineChange() {
   if (!manualEngine.value && labelsOfTask.value.length) {
     labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
   }
+  applyIfRunning();
+}
+
+/** 换云端模型：板端要重建云端 worker，运行中走热更新（`apply`） */
+function onCloudModelChange() {
   applyIfRunning();
 }
 
@@ -236,10 +251,27 @@ function applyIfRunning() {
         >
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
-            云端视觉大模型（{{ cloud?.model || "qwen3.8-omni-flash" }}）
+            云端视觉大模型（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
           </option>
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
+        <div v-if="engine === 'cloud' || engine === 'hybrid'" class="model-row">
+          <label for="ai-cloud-model">云端模型</label>
+          <select
+            id="ai-cloud-model"
+            v-model="cloudModel"
+            class="select"
+            :disabled="aiDisabled"
+            @change="onCloudModelChange"
+          >
+            <option value="">
+              板端默认（{{ cloud?.model || "deepseek-v4.1-flash-1214" }}）
+            </option>
+            <option v-for="item in cloudModels" :key="item" :value="item">
+              {{ item }}
+            </option>
+          </select>
+        </div>
         <p v-if="engine === 'cloud'" class="ai-desc" :class="{ warn: !!cloudBlocked }">
           {{ cloudBlocked || "使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；适合验证 / 对比）" }}
         </p>
@@ -555,6 +587,18 @@ function applyIfRunning() {
   margin: 6px 0 0;
   font-size: 11.5px;
   line-height: 1.55;
+  color: var(--muted);
+}
+
+.model-row {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.model-row label {
+  font-size: 12px;
   color: var(--muted);
 }
 

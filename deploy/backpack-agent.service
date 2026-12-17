@@ -34,7 +34,8 @@ Environment=AGENT_CORS_ORIGINS=https://39.107.55.13:3443,http://39.107.55.13:300
 Environment=LD_LIBRARY_PATH=/opt/xjpt/backpack_dashboard/rknn
 Environment=PYTHONUNBUFFERED=1
 # 可选：云端视觉大模型 API Key 等敏感配置（文件不存在时不报错）
-# 例：DASHSCOPE_API_KEY=sk-... / DASHSCOPE_MODEL=qwen3.8-omni-flash
+# 例：DASHSCOPE_API_KEY=sk-... / DASHSCOPE_MODEL=deepseek-v4.1-flash-1214
+#     DASHSCOPE_MODELS=deepseek-v4.1-flash-1214,qwen3.8-omni-flash
 EnvironmentFile=-/etc/robodog/backpack-agent.env
 # 板端 OSD 纯 Python 渲染，实测写入跟不上 8fps 时会反压主视频（表现为 AI 那路慢几秒）
 Environment=OSD_FIFO_FPS=4

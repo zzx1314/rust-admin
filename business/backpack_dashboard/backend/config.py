@@ -235,14 +235,30 @@ DASHSCOPE_API_URL = os.getenv(
     "DASHSCOPE_API_URL",
     "https://ws-4cmeai8wpju5mdsv.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
 ).strip().rstrip("/")
-DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "qwen3.8-omni-flash").strip()
+DASHSCOPE_MODEL = os.getenv("DASHSCOPE_MODEL", "deepseek-v4.1-flash-1214").strip()
+# 可选模型清单（逗号分隔，页面的「云端模型」下拉用它；`DASHSCOPE_MODEL` 是默认）。
+# 2026-12 起 qwen3.8-omni-flash 免费额度会用尽，默认换成 deepseek-v4.1-flash-1214
+# （有免费额度，支持图像输入；它是推理模型，见 `DASHSCOPE_REASONING_MIN_TOKENS`）。
+DASHSCOPE_MODELS = [
+    item.strip()
+    for item in os.getenv(
+        "DASHSCOPE_MODELS",
+        "deepseek-v4.1-flash-1214,qwen3.8-omni-flash",
+    ).split(",")
+    if item.strip()
+]
 # 单次云端请求超时（秒）：4G 链路慢，但也别把调度线程拖死（云端在独立线程里跑）
-DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "20"))
+# 推理模型（deepseek）思考阶段更久，默认 30s。
+DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "30"))
 # 两次云端请求的最小间隔（秒）：推理一次要 1~3s，不需要每帧都发；
 # 板端只保留每路最新帧，间隔到了拿最新帧去识别。
 DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
 # 返回 JSON 的最大 token；只要求 detections 数组，512 足够。
 DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "512"))
+# 推理模型（名称含 deepseek/reason/thinking）的最小输出 token 预算：它先输出
+# `reasoning_content` 与正文共用 max_tokens，512 时正文还没开始就 finish_reason=length
+# （2026-12 实测 content 为空）；3072 才能把 JSON 输出完整。实际取两者最大值。
+DASHSCOPE_REASONING_MIN_TOKENS = int(os.getenv("DASHSCOPE_REASONING_MIN_TOKENS", "3072"))
 # 混合引擎（`engine=hybrid`）：先用本地 RKNN 跑，命中但最高置信度低于该阈值时
 # 才把帧发云端确认；没检出或本地置信度 >= 该阈值都不请求云端（省流量 / 省延迟）。
 DASHSCOPE_HYBRID_HIGH_CONF = float(os.getenv("DASHSCOPE_HYBRID_HIGH_CONF", "0.75"))

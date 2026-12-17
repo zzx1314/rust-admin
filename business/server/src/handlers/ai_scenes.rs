@@ -108,29 +108,42 @@ pub async fn list_scenes(
     .await
     .map_err(|error| AppError::Internal(format!("读取设备模型目录失败: {error}")))?;
 
-    let devices: Vec<Value> = device_rows
-        .into_iter()
-        .map(|(device_code, tasks, updated_at)| {
-            let list = serde_json::from_str::<Value>(&tasks)
-                .ok()
-                .and_then(|value| value.get("tasks").and_then(Value::as_array).cloned())
-                .unwrap_or_default();
-            let ids: Vec<&str> = list
-                .iter()
-                .filter_map(|item| item.get("task").and_then(Value::as_str))
-                .map(str::trim)
-                .filter(|scene| !scene.is_empty())
-                .collect();
-            json!({
-                "deviceCode": device_code,
-                "scenes": ids,
-                "updatedAt": updated_at,
-            })
-        })
-        .collect();
+    // 云端推理配置（`cloud`：当前默认模型 / 可选模型清单 / 是否配了 key）也从设备
+    // 上传的板端目录快照里汇总：取最新一份带 `cloud` 的（不含 key，只有模型名和
+    // available/error）。路线动作下拉「云端模型」用它；某台狗换了模型清单，
+    // 重新上报后这里就跟着更新（`useAiCatalog` 直接收到）。
+    let mut cloud: Option<(String, Value)> = None;
+    let mut devices: Vec<Value> = Vec::new();
+    for (device_code, tasks, updated_at) in device_rows {
+        let parsed = serde_json::from_str::<Value>(&tasks).ok();
+        if let Some(snapshot) = parsed.as_ref().and_then(|value| value.get("cloud")) {
+            if snapshot.is_object()
+                && cloud
+                    .as_ref()
+                    .is_none_or(|(latest, _)| updated_at >= *latest)
+            {
+                cloud = Some((updated_at.clone(), snapshot.clone()));
+            }
+        }
+        let list = parsed
+            .and_then(|value| value.get("tasks").and_then(Value::as_array).cloned())
+            .unwrap_or_default();
+        let ids: Vec<&str> = list
+            .iter()
+            .filter_map(|item| item.get("task").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|scene| !scene.is_empty())
+            .collect();
+        devices.push(json!({
+            "deviceCode": device_code,
+            "scenes": ids,
+            "updatedAt": updated_at,
+        }));
+    }
 
     Ok(ApiResponse::ok(json!({
         "scenes": scenes,
         "devices": devices,
+        "cloud": cloud.map(|(_, value)| value),
     })))
 }

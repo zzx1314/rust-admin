@@ -271,6 +271,10 @@ pub struct AiPointPayload {
     /// 动作 `aiEngine`：推理引擎 `local` / `cloud`（老客户端不发时平台按路线数据为准）
     #[serde(default)]
     pub ai_engine: Option<String>,
+    /// 动作 `aiCloudModel`：云端引擎用哪个模型（老客户端不发时平台按路线数据为准；
+    /// 空 = 板端默认 `DASHSCOPE_MODEL`）
+    #[serde(default, alias = "cloudModel", alias = "model")]
+    pub ai_cloud_model: Option<String>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）

@@ -3084,3 +3084,50 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     assert!(keys[0].contains(":leg:"), "航段告警键保留 leg: 前缀: {keys:?}");
     state.ai_patrol.stop("用例结束").await;
 }
+
+/// 平台路线动作里选的云端模型（`aiEngine=cloud` + `aiCloudModel`）要随 `ai_start`
+/// 下发到 `models[*].model` 和顶层 `model`；老路线没选模型时不带值（板端用默认）。
+#[tokio::test]
+async fn ai_cloud_model_reaches_ai_start_models() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    let raw: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(&task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("读路线数据失败");
+    let mut route: Value = serde_json::from_str(&raw).expect("解析路线数据失败");
+    route["points"][0]["actions"][0]["aiEngine"] = json!("cloud");
+    route["points"][0]["actions"][0]["aiCloudModel"] = json!("deepseek-v4.1-flash-1214");
+    sqlx::query("UPDATE routes SET route_data = ?1 WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)")
+        .bind(route.to_string())
+        .bind(&task_code)
+        .execute(&state.db)
+        .await
+        .expect("更新路线失败");
+
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let payload = &start["payload"];
+    assert_eq!(payload["engine"], "cloud", "{payload}");
+    assert_eq!(payload["model"], "deepseek-v4.1-flash-1214", "{payload}");
+    assert_eq!(payload["models"][0]["engine"], "cloud", "{payload}");
+    assert_eq!(
+        payload["models"][0]["model"], "deepseek-v4.1-flash-1214",
+        "每个动作的云端模型要随模型条目下发: {payload}"
+    );
+}

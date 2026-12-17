@@ -182,6 +182,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
+        cloud_model: None,
         secs: 20,
         dwell: 10,
         action_index: 0,
@@ -614,6 +615,7 @@ fn dedup_keys_keep_the_actions_apart() {
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
+        cloud_model: None,
         secs: 13,
         dwell: 5,
         action_index: 0,
@@ -669,6 +671,7 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
+        cloud_model: None,
         secs: 1800,
         dwell: 0,
         action_index: 0,
@@ -771,6 +774,36 @@ fn ai_engine_parses_and_defaults_to_local() {
         actions: vec![json!({"type": "AI 识别", "scene": "fire"})],
     };
     assert_eq!(legacy.find_ai_action().unwrap().ai_engine, "local");
+    // 云端模型名：新字段 `aiCloudModel` 优先，老别名 `cloudModel` / `model` 也认
+    assert_eq!(
+        normalize_cloud_model(Some(" deepseek-v4.1-flash-1214 ")),
+        Some("deepseek-v4.1-flash-1214".to_string())
+    );
+    assert_eq!(normalize_cloud_model(Some("  ")), None);
+    let cloud_model = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "scene": "fire",
+                             "aiEngine": "cloud",
+                             "aiCloudModel": "deepseek-v4.1-flash-1214"})],
+    };
+    assert_eq!(
+        cloud_model
+            .find_ai_action()
+            .unwrap()
+            .ai_cloud_model
+            .as_deref(),
+        Some("deepseek-v4.1-flash-1214")
+    );
+    let aliased = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "scene": "fire", "model": "qwen3.8-omni-flash"})],
+    };
+    assert_eq!(
+        aliased.find_ai_action().unwrap().ai_cloud_model.as_deref(),
+        Some("qwen3.8-omni-flash")
+    );
 }
 
 #[test]

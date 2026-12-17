@@ -76,6 +76,10 @@ def main():
     info = cloud_ai.public_info()
     check("key 文件生效", cloud_ai.api_key() == "sk-file-test" and info["available"])
     check("public_info 不含 key 明文", "sk-file-test" not in json.dumps(info, ensure_ascii=False))
+    check("云端模型清单含 deepseek 与 qwen",
+          "deepseek-v4.1-flash-1214" in (info.get("models") or [])
+          and "qwen3.8-omni-flash" in (info.get("models") or []),
+          str(info.get("models")))
     os.environ["DASHSCOPE_API_KEY"] = "sk-env-test"
     check("环境变量优先于文件", cloud_ai.api_key() == "sk-env-test")
     os.environ.pop("DASHSCOPE_API_KEY", None)
@@ -130,7 +134,7 @@ def main():
                 "auth": self.headers.get("Authorization"),
                 "body": body,
             })
-            if body.get("model") == "qwen3.8-omni-flash":
+            if body.get("model") in ("qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"):
                 content = json.dumps({
                     "detections": [{
                         "label": "trash_bin", "confidence": 0.9,
@@ -181,6 +185,21 @@ def main():
         check("图片以 data URL 传入",
               str(img_part.get("image_url", {}).get("url", "")).startswith(
                   "data:image/jpeg;base64,"), str(img_part)[:120])
+
+        # 指定模型（deepseek 推理模型）：请求体用选的模型，max_tokens 抬高（512 会被
+        # reasoning_content 吃掉、正文为空）。
+        picked = cloud_ai.detect(scene_info, ["trash_bin"], 0.3, _jpeg_header(1000, 500),
+                                 task="trash", model="deepseek-v4.1-flash-1214")
+        req2 = seen_requests[-1] if seen_requests else {}
+        check("显式指定模型生效 + 推理模型 max_tokens 抬高",
+              picked.get("cloud_model") == "deepseek-v4.1-flash-1214"
+              and req2.get("body", {}).get("model") == "deepseek-v4.1-flash-1214"
+              and int(req2.get("body", {}).get("max_tokens") or 0) >= 2048
+              and len(picked.get("boxes") or []) == 1, str(req2.get("body", {}))[:300])
+        check("空模型回落板端默认（DASHSCOPE_MODEL）",
+              cloud_ai.resolve_model("") == config.DASHSCOPE_MODEL
+              and cloud_ai.resolve_model(None) == config.DASHSCOPE_MODEL,
+              cloud_ai.resolve_model(""))
 
         config.DASHSCOPE_MODEL = "fail-model"
         bad = cloud_ai.detect(scene_info, ["trash_bin"], 0.3, _jpeg_header(), task="trash")
@@ -251,7 +270,7 @@ def main():
     evidence.save_frame = lambda frame, boxes, w, h, out: (
         open(out, "wb").write(b"\xff\xd8boxed\xff\xd9") or True)
 
-    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None):
+    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
                            "x1": 100, "y1": 100, "x2": 400, "y2": 300}],
@@ -270,11 +289,18 @@ def main():
                     point_index=0, check_type="count", expect_count=1,
                     models=[{"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
                              "checkType": "count", "expectCount": 1,
-                             "engine": "cloud"}])
+                             "engine": "cloud",
+                             "model": "deepseek-v4.1-flash-1214"}])
         check("云端模型 start 成功（不要求本地 detector 二进制）", r.get("ok") is True, str(r))
         st = m.status()
         check("status.models[0].engine=cloud & cloud 可见",
               st["models"][0]["engine"] == "cloud" and st.get("engine") == "cloud", str(st))
+        check("模型名带到云端槽状态（models[*].cloud.model）",
+              (st["models"][0].get("cloud") or {}).get("model") == "deepseek-v4.1-flash-1214",
+              str(st["models"][0].get("cloud")))
+        check("启动后顶栏回填模型名（status.cloud_model，不覆盖本地 model 元数据）",
+              st.get("cloud_model") == "deepseek-v4.1-flash-1214"
+              and isinstance(st.get("model"), dict), str(st.get("cloud_model")))
         check("云端模式不创建本地进程", not m._procs[0].get("proc"))
         deadline = time.time() + 3
         hit = None
@@ -392,7 +418,7 @@ def main():
     config.DASHSCOPE_HYBRID_HIGH_CONF = 0.75
     cloud_calls = []
 
-    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None):
+    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None, model=None):
         cloud_calls.append(task)
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
@@ -472,7 +498,7 @@ def main():
 
         # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
         cloud_calls.clear()
-        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None):
+        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
             cloud_calls.append(task)
             return {"ok": True, "task": task, "cloud": True, "boxes": [],
                     "frame": {"w": 1000, "h": 500}, "infer_ms": 1,

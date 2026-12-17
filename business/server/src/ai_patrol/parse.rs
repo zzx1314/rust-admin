@@ -214,6 +214,16 @@ pub(crate) fn normalize_engine(value: Option<&str>) -> String {
     }
 }
 
+/// 云端模型名归一：空 → `None`（板端默认 `DASHSCOPE_MODEL`）；显式指定就原样保留
+/// （`deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash` …；不可用由板端报错，不静默换模型）。
+pub(crate) fn normalize_cloud_model(value: Option<&str>) -> Option<String> {
+    let text = value.map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return None;
+    }
+    Some(text.chars().take(120).collect())
+}
+
 /// 任务类型归一化：`exist`（检测是否存在）/ `count`（检测数量是否正确）。
 ///
 /// 兼容三种来源：路线编辑器写 `checkType`；老数据只有 `expectCount`（给了数量就按

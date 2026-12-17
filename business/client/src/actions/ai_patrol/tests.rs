@@ -808,4 +808,52 @@ fn ai_engine_reaches_points_and_start_models() {
     .expect("构造 old ai_start");
     assert_eq!(legacy_start.engine, "local");
     assert_eq!(legacy_start.model_views()[0].engine, "local");
+
+    // 云端模型选择：路线动作 `aiCloudModel` → ai_point / ai_start.models[*].model
+    let cloud_points = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{
+                "type": "AI 识别", "scene": "fire", "aiEngine": "cloud",
+                "aiCloudModel": " deepseek-v4.1-flash-1214 "
+            }]
+        }]
+    }));
+    assert_eq!(
+        cloud_points[0].cloud_model.as_deref(),
+        Some("deepseek-v4.1-flash-1214")
+    );
+    let plain = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{"type": "AI 识别", "scene": "fire", "aiEngine": "cloud"}]
+        }]
+    }));
+    assert_eq!(
+        plain[0].cloud_model, None,
+        "没选模型时留空，由板端用默认模型"
+    );
+    let cloud_start = AiStart::from_value(&json!({
+        "windowId": "AIW-3",
+        "task": "fire",
+        "engine": "cloud",
+        "model": "deepseek-v4.1-flash-1214",
+        "models": [{
+            "task": "fire",
+            "engine": "cloud",
+            "model": "deepseek-v4.1-flash-1214",
+            "labels": ["flame"],
+            "conf": 0.4,
+            "actionIndex": 0
+        }]
+    }))
+    .expect("构造云端模型 ai_start");
+    assert_eq!(
+        cloud_start.cloud_model.as_deref(),
+        Some("deepseek-v4.1-flash-1214")
+    );
+    assert_eq!(
+        cloud_start.model_views()[0].cloud_model.as_deref(),
+        Some("deepseek-v4.1-flash-1214")
+    );
 }

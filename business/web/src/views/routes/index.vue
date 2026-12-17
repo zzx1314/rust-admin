@@ -257,6 +257,8 @@ const actionForm = reactive({
   scene: "",
   /** AI 识别：推理引擎（local = 板端 RKNN；cloud = 云端视觉大模型；hybrid = 本地先筛 + 云端确认） */
   aiEngine: "local" as "local" | "cloud" | "hybrid",
+  /** AI 识别：云端模型名（空 = 板端默认 DASHSCOPE_MODEL，如 deepseek-v4.1-flash-1214） */
+  aiCloudModel: "",
   labels: [] as string[],
   aiConf: 0.35,
   /**
@@ -2379,6 +2381,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
           : existing.aiEngine === "hybrid"
             ? "hybrid"
             : "local",
+      aiCloudModel: existing.aiCloudModel ?? "",
       labels: [...(existing.labels ?? [])],
       aiConf: parseConfidence(existing.threshold),
       checkType:
@@ -2429,6 +2432,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     retry: 1,
     scene: "",
     aiEngine: "local",
+    aiCloudModel: "",
     labels: [],
     aiConf: 0.35,
     checkType: "exist",
@@ -2461,6 +2465,7 @@ function syncActionDefaults() {
   actionForm.threshold = meta.threshold ?? "—";
   actionForm.scene = "";
   actionForm.aiEngine = "local";
+  actionForm.aiCloudModel = "";
   actionForm.labels = [];
   actionForm.aiConf = 0.35;
   actionForm.checkType = "exist";
@@ -2668,6 +2673,10 @@ function saveAction() {
     ...(ai && actionForm.scene ? { scene: actionForm.scene } : {}),
     // 推理引擎：默认 local 不写字段（历史数据行为不变）；云端 / 混合才存 `aiEngine`
     ...(ai && actionForm.aiEngine !== "local" ? { aiEngine: actionForm.aiEngine } : {}),
+    // 云端模型：空 = 板端默认；选过才存（云端 / 混合引擎才有效）
+    ...(ai && actionForm.aiEngine !== "local" && actionForm.aiCloudModel
+      ? { aiCloudModel: actionForm.aiCloudModel }
+      : {}),
     ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
     // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
     ...(ai ? { checkType: actionForm.checkType } : {}),
@@ -4127,6 +4136,7 @@ onBeforeUnmount(() => {
           <AiActionPicker
             v-model:scene="actionForm.scene"
             v-model:engine="actionForm.aiEngine"
+            v-model:cloud-model="actionForm.aiCloudModel"
             v-model:labels="actionForm.labels"
             v-model:conf="actionForm.aiConf"
             :tasks="aiCatalog.tasks.value"

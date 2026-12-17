@@ -181,23 +181,28 @@ rsync -av business/backpack_dashboard/rknn/ root@192.168.41.246:/opt/xjpt/backpa
 ## 云端视觉大模型推理引擎（`engine=cloud`，2026-12 起）
 
 「AI 识别」动作 / 实时视频面板新增「推理引擎」：`local`（默认，板端 RKNN）/ `cloud` / `hybrid`（本地先筛 + 云端确认：没检出或本地最高置信度 ≥ `DASHSCOPE_HYBRID_HIGH_CONF`（默认 0.75）不请求云端，命中但置信度低才发云端确认；云端失败退回本地结果）
-（阿里云 DashScope 视觉大模型，默认 `qwen3.8-omni-flash`，用于推理验证 / 对比）。
+（阿里云 DashScope 视觉大模型，默认 `deepseek-v4.1-flash-1214`，用于推理验证 / 对比；
+`DASHSCOPE_MODELS` 可配多个候选，平台按动作 `aiCloudModel` / 实时视频面板选模型下发
+`model`；`deepseek` 是推理模型，`max_tokens` 至少 3072，512 会把正文截空，见
+`cloud_ai.max_tokens_for`）。
 **不是新增模型包**：云端引擎复用同一个 `scene` 的类别目录，把抓帧发云端返回
 boxes，再走同一套 `_emit` / `_plan_frame` / 存证 / 媒体归档。
 
 - 配置：`DASHSCOPE_API_KEY` 环境变量或 `backend/dashscope_api_key` 文件（600，已
-gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_TIMEOUT_SECS` /
+gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
+`DASHSCOPE_TIMEOUT_SECS` / `DASHSCOPE_REASONING_MIN_TOKENS` /
 `DASHSCOPE_MIN_INTERVAL_SECS` 见 `config.py`；**key 绝不写进仓库 / 接口响应**。
-- 链路：路线动作 `aiEngine` → platform `ai_start.models[*].engine`（直连模式顶层
-  `engine`）→ 客户端 → 板端 `/api/detect/start|config` 的 `engine` / `models[*].engine`；
-  实时视频面板直接带顶层 `engine`。
+- 链路：路线动作 `aiEngine` / `aiCloudModel` → platform `ai_start.models[*].engine` /
+  `model`（直连模式顶层 `engine` / `model`）→ 客户端 → 板端
+  `/api/detect/start|config` 的 `engine` / `model` / `models[*].engine|model`；
+  实时视频面板直接带顶层 `engine` / `model`。模型名空 = 板端默认 `DASHSCOPE_MODEL`。
 - 板端：`cloud_ai.py` 负责请求 / 提示词 / JSON 解析；`detect.py` 的云端槽
   `_spawn_cloud` 起独立 worker 线程（一个模型一个 worker，不占 NPU、不阻塞本地
   RKNN 调度；每路只留最新帧，请求间隔 `DASHSCOPE_MIN_INTERVAL_SECS`）；混合模式
   本地 / 云端模型可同时在一个窗口。
 - 失败安全：缺 key / 断网 / HTTP 错误 / 非法 JSON 一律返回 `ok=True` + 空框，只记
   限流日志并在 `status.cloud` / `models[*].cloud.error` 展示；**绝不影响本地模型与
-  巡检**。`scan_tasks.cloud` 报告 `available/model/error`（不含 key）。
+  巡检**。`scan_tasks.cloud` 报告 `available/model/models/error`（不含 key）。
 
 回归：`python3 backend/tools/cloud_ai_selftest.py`（本地假 DashScope + 云端槽全链路）、
 `python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见

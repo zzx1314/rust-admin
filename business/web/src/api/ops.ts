@@ -1,5 +1,5 @@
 import { del, download, get, getBlob, post, put, upload } from "./http";
-import type { BackpackTask } from "./backpack";
+import type { BackpackCloudInfo, BackpackTask } from "./backpack";
 import type { RequestOptions } from "./http";
 import type {
   AccountOption,
@@ -63,6 +63,8 @@ export interface AiSceneLibrary {
   scenes: BackpackTask[];
   /** 每台上报过目录的设备及其可用场景（只做可用性排查，不参与编辑拦截） */
   devices: AiSceneLibraryDevice[];
+  /** 云端推理配置（最新上报的板端目录里的 `cloud`：默认 / 可选模型清单 / 是否可用） */
+  cloud?: BackpackCloudInfo | null;
 }
 export const aiApi = {
   scenes: () => get<AiSceneLibrary>("/ai/scenes")

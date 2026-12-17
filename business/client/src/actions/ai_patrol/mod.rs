@@ -166,6 +166,9 @@ pub struct AiPoint {
     /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
     /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub engine: String,
+    /// 动作 `aiCloudModel`：云端引擎用哪个模型（空 = 板端 `DASHSCOPE_MODEL` 默认；
+    /// 例如 `deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash`）
+    pub cloud_model: Option<String>,
     /// 动作 `labels`：勾选的识别类别（Agent 的 label `name`）
     pub labels: Vec<String>,
     /// 动作 `threshold` 原文（「置信度 ≥ 0.35」），由服务端解析
@@ -294,6 +297,7 @@ fn ai_point_from_action(
             .filter(|value| !value.is_empty())
             .map(str::to_string),
         engine: normalize_engine(action),
+        cloud_model: normalize_cloud_model(action),
         labels: action
             .get("labels")
             .and_then(Value::as_array)
@@ -437,6 +441,20 @@ pub(crate) fn normalize_engine(action: &Value) -> String {
     }
 }
 
+/// 云端模型名：路线动作 `aiCloudModel`（新字段）/ `cloudModel` / `model` 都认。
+/// 空 / 非字符串 → `None`（板端用自己的默认模型）。
+pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
+    for key in ["aiCloudModel", "cloudModel", "model"] {
+        if let Some(text) = action.get(key).and_then(Value::as_str) {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.chars().take(120).collect());
+            }
+        }
+    }
+    None
+}
+
 /// 一个航点 / 航段上同时识别的一个模型（`ai_start.models[]`）。
 ///
 /// 板端一个模型一个推理进程、同一帧同时识别，所以一个窗口里可以有多个模型；
@@ -449,6 +467,8 @@ pub struct AiModel {
     pub task: String,
     /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
     pub engine: String,
+    /// 云端引擎用哪个模型（`models[*].model`；空 = 板端默认 `DASHSCOPE_MODEL`）
+    pub cloud_model: Option<String>,
     /// 这个模型勾选的类别（空 = 该模型全部类别）
     pub labels: Vec<String>,
     pub conf: f64,
@@ -477,6 +497,8 @@ pub struct AiStart {
     /// 推理引擎（主视图）：`local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
     /// `hybrid`（本地先筛 + 低置信度才发云端确认）
     pub engine: String,
+    /// 云端模型名（顶层 `model`；空 = 板端默认 `DASHSCOPE_MODEL`）
+    pub cloud_model: Option<String>,
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,
     pub point_index: i64,
@@ -549,6 +571,7 @@ impl AiStart {
                 .unwrap_or_default()
                 .to_string(),
             engine: normalize_engine(value),
+            cloud_model: normalize_cloud_model(value),
             task_code: value
                 .get("taskCode")
                 .and_then(Value::as_str)
@@ -638,6 +661,7 @@ impl AiStart {
                                     .unwrap_or(index as i64),
                                 task: task.to_string(),
                                 engine: normalize_engine(item),
+                                cloud_model: normalize_cloud_model(item),
                                 labels: item
                                     .get("labels")
                                     .and_then(Value::as_array)
@@ -700,6 +724,7 @@ impl AiStart {
                 let mut view = self.clone();
                 view.task = model.task.clone();
                 view.engine = model.engine.clone();
+                view.cloud_model = model.cloud_model.clone();
                 view.labels = model.labels.clone();
                 view.conf = model.conf;
                 view.check_type = model.check_type.clone();
@@ -1334,6 +1359,8 @@ impl AiPatrol {
                 "scene": point.scene,
                 // 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，推理验证）
                 "aiEngine": point.engine,
+                // 云端模型名（空 = 板端默认 DASHSCOPE_MODEL）
+                "aiCloudModel": point.cloud_model,
                 "labels": point.labels,
                 "threshold": point.threshold,
                 // 任务类型 + 检查数量：服务端会以路线数据为准，这里带上便于
