@@ -813,6 +813,11 @@ pub(crate) struct Leftover {
     used_paths: HashSet<String>,
 }
 
+/// 某一类的某张证据图是不是已经随告警 / 补图发过（键 = 类别 + 路径）。
+pub(crate) fn evidence_used(label: &str, path: &str, used: &HashSet<String>) -> bool {
+    used.contains(&format!("{label}\0{path}"))
+}
+
 /// 只把**这个类别还没发过**的证据图交出去：航段同类别再次告警不能贴上一张旧图，
 /// 但不同类别共用同一张整帧图（老板端没有按类别存证）是正常回退，不能互相挡掉。
 pub(crate) fn take_fresh_evidence<'a>(

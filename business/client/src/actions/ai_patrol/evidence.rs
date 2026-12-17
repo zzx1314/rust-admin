@@ -339,4 +339,64 @@ impl AiPatrol {
         let image = evidence_image_from_path(&path).await?;
         Some((path, image))
     }
+
+    /// 同一类别在航段窗口里再次告警时刷新按类别的证据图。
+    ///
+    /// 板端这一帧是「先发 `detect` 事件、后把新图落盘」（`_emit` 在 `_plan_frame`
+    /// 之前），事件里带的 `evidence_by_label` 还是上一张；云端引擎下一帧可能要几十秒
+    /// 才回来，窗口收尾时 `label_evidence` 里仍存着已经发过的旧路径。磁盘上已经有
+    /// 新图时这里重新扫一张最新的，否则兜底 / 收尾都会因为「这一类已经有图」跳过，
+    /// 告警只能发一条没有图的卡片（2026-12-17 AL-2594 / AL-2600 现场）。
+    pub(crate) async fn refresh_label_evidence(
+        &self,
+        start: &AiStart,
+        label: &str,
+        since: SystemTime,
+        label_evidence: &mut HashMap<String, (String, String)>,
+        used: &HashSet<String>,
+    ) {
+        let needs = match label_evidence.get(label) {
+            None => true,
+            Some((path, _)) => evidence_used(label, path, used),
+        };
+        if needs {
+            self.rescan_label_evidence(start, label, since, label_evidence, used)
+                .await;
+        }
+    }
+
+    /// 同 [`Self::refresh_label_evidence`]，但只在**已有记录是发过的旧路径**时重扫
+    /// （首张图还是按老口径等事件路径 / `plan_hit`，不抢在卡片前把盘上的图读走）。
+    pub(crate) async fn refresh_stale_label_evidence(
+        &self,
+        start: &AiStart,
+        label: &str,
+        since: SystemTime,
+        label_evidence: &mut HashMap<String, (String, String)>,
+        used: &HashSet<String>,
+    ) {
+        let stale = label_evidence
+            .get(label)
+            .is_some_and(|(path, _)| evidence_used(label, path, used));
+        if stale {
+            self.rescan_label_evidence(start, label, since, label_evidence, used)
+                .await;
+        }
+    }
+
+    async fn rescan_label_evidence(
+        &self,
+        start: &AiStart,
+        label: &str,
+        since: SystemTime,
+        label_evidence: &mut HashMap<String, (String, String)>,
+        used: &HashSet<String>,
+    ) {
+        let Some(found) = self.label_evidence(start, label, since).await else {
+            return;
+        };
+        if !evidence_used(label, &found.0, used) {
+            label_evidence.insert(label.to_string(), found);
+        }
+    }
 }

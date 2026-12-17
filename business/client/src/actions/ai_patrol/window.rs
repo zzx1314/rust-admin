@@ -486,7 +486,17 @@ impl AiPatrol {
                         evidence = Some(found);
                     }
                     for detected in std::mem::take(&mut pending) {
-                        // 这一类自己那张图优先；没有就不拿别人的画面顶替
+                        // 这一类自己那张图优先；没有就不拿别人的画面顶替。
+                        // 旧路径已经发过（航段同类再次告警）时先重扫磁盘，板端新图可能
+                        // 就在盘上、只是这一帧的 `evidence_by_label` 还是上一张。
+                        self.refresh_stale_label_evidence(
+                            start,
+                            &detected.label,
+                            since,
+                            &mut label_evidence,
+                            &used_paths,
+                        )
+                        .await;
                         let found = evidence_for_label(
                             &detected.label,
                             &label_evidence,
@@ -723,6 +733,14 @@ impl AiPatrol {
                                     }
                                     for detected in std::mem::take(&mut pending) {
                                         // 每类用自己的图；没有自己的图就不拿别人的画面顶替
+                                        self.refresh_stale_label_evidence(
+                                            start,
+                                            &detected.label,
+                                            since,
+                                            &mut label_evidence,
+                                            &used_paths,
+                                        )
+                                        .await;
                                         let found = evidence_for_label(
                                             &detected.label,
                                             &label_evidence,
@@ -753,6 +771,28 @@ impl AiPatrol {
                                         && !label_evidence.contains_key(&detected.label)
                                     {
                                         evidence = self.window_evidence(start, since, 1).await;
+                                    }
+                                    // 旧路径本窗口已经发过：板端航段同类再次命中时会落一张新图，
+                                    // 而这一帧事件里的 `evidence_by_label` 还是上一张（先发事件后写盘）。
+                                    // 盘上已有新图就先换掉，别把这次告警一直挂到 8s 兜底 / 收尾。
+                                    let stale = evidence_for_label(
+                                        &detected.label,
+                                        &label_evidence,
+                                        evidence.as_ref(),
+                                        &frame_labels,
+                                    )
+                                    .is_some_and(|(path, _)| {
+                                        evidence_used(&detected.label, path, &used_paths)
+                                    });
+                                    if stale {
+                                        self.refresh_stale_label_evidence(
+                                            start,
+                                            &detected.label,
+                                            since,
+                                            &mut label_evidence,
+                                            &used_paths,
+                                        )
+                                        .await;
                                     }
                                     let found = evidence_for_label(
                                         &detected.label,
@@ -891,12 +931,10 @@ impl AiPatrol {
             .map(|detected| &detected.label)
             .chain(missing.iter())
         {
-            if label_evidence.contains_key(label) {
-                continue;
-            }
-            if let Some(found) = self.label_evidence(start, label, since).await {
-                label_evidence.insert(label.clone(), found);
-            }
+            // 缺图就扫；旧路径已经发过也要重扫（航段同类再次告警会写新图），
+            // 只在「已经有图且还没发过」时才跳过。
+            self.refresh_label_evidence(start, label, since, &mut label_evidence, &used_paths)
+                .await;
         }
         for detected in pending {
             // 每类用自己的图（扫到 / 事件里给过）；拿不准图上有没有它就只发卡片

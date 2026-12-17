@@ -525,6 +525,191 @@ async fn late_evidence_is_filled_per_label_when_the_window_closes() {
     assert_eq!(decode("trash_bin"), trash_bytes);
 }
 
+/// 航段窗口同一类别再次告警：板端这一帧先发 `detect`（`evidence_by_label` 还是上一张），
+/// 随后才把新图写盘；客户端不能因为 `label_evidence` 里存着已经发过的旧路径就不带图。
+///
+/// 2026-12-17 现场 AL-2594：航段 1→2 的第二次「检出 Box」卡片后面没有图。
+#[tokio::test]
+async fn leg_repeat_alert_rescans_the_new_label_frame_when_the_event_still_carries_the_old_path() {
+    let root = temp_jobs_dir("labels-leg-repeat");
+    let labels_dir = root.join("TK-1").join("pt0").join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let old = labels_dir.join("Box_20261217_100000.jpg");
+    let new = labels_dir.join("Box_20261217_100020.jpg");
+    let old_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x31];
+    let new_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x32];
+    std::fs::write(&old, old_bytes).expect("写旧图失败");
+
+    let frame = |ts: f64| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "detect", "cam": "dogcam", "task": "firextinguisher",
+                "ts": ts, "frame_w": 1000.0, "frame_h": 1000.0,
+                "boxes": [{"label": "Box", "zh": "Box", "conf": 0.9,
+                            "x1": 100.0, "y1": 700.0, "x2": 350.0, "y2": 950.0}],
+                // 板端先发事件后写盘：这一帧的路径还是上一张
+                "evidence_by_label": {"Box": old.to_string_lossy().to_string()},
+            })
+        )
+    };
+    let writer = new.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = std::fs::write(&writer, new_bytes);
+    });
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(
+        calls,
+        frame(100.0),
+        Some((Duration::from_millis(300), frame(120.0))),
+        None,
+    )
+    .await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-3",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "pointName": "航段 1→2",
+        "planId": "TK-1",
+        "checkType": "exist",
+        "labels": ["Box"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 3,
+        "wasRunning": false,
+        "legAlertInterval": 10,
+    }))
+    .expect("构造航段开窗指令失败");
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(
+        detects.len(),
+        2,
+        "两次间隔满 10s 的检出各报一条: {messages:?}"
+    );
+    assert_eq!(
+        detects[0]["evidence"].as_str().unwrap_or_default(),
+        old.to_string_lossy(),
+        "第一次用旧图"
+    );
+    assert_eq!(
+        detects[1]["evidence"].as_str().unwrap_or_default(),
+        new.to_string_lossy(),
+        "第二次要用板端新写的那张，不能因为旧路径发过就不带图: {messages:?}"
+    );
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(
+            detects[1]["evidenceImage"]
+                .as_str()
+                .expect("第二次要有图字节"),
+        )
+        .expect("证据图应是合法 base64");
+    assert_eq!(decoded, new_bytes, "发出去的必须是新图");
+}
+
+/// 板端新图在窗口收尾（`stop` 触发 `_plan_flush`）才落盘：挂起的第二次检出要在
+/// 收尾时重扫 `labels/` 补上，不能因为 `label_evidence` 里还存着上一张（已发过）就跳过。
+///
+/// 2026-12-17 现场 AL-2600：窗口关了，Bag 的第二次告警只有卡片没有图。
+#[tokio::test]
+async fn leg_repeat_alert_rescans_the_new_label_frame_when_it_lands_at_window_close() {
+    let root = temp_jobs_dir("labels-leg-repeat-close");
+    let labels_dir = root.join("TK-1").join("pt0").join("labels");
+    std::fs::create_dir_all(&labels_dir).expect("建存证目录失败");
+    let old = labels_dir.join("Bag_20261217_100000.jpg");
+    let new = labels_dir.join("Bag_20261217_100020.jpg");
+    let old_bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x41];
+    std::fs::write(&old, old_bytes).expect("写旧图失败");
+
+    let frame = |ts: f64| {
+        format!(
+            "data: {}\n\n",
+            json!({
+                "type": "detect", "cam": "dogcam", "task": "firextinguisher",
+                "ts": ts, "frame_w": 1000.0, "frame_h": 1000.0,
+                "boxes": [{"label": "Bag", "zh": "Bag", "conf": 0.9,
+                            "x1": 100.0, "y1": 700.0, "x2": 350.0, "y2": 950.0}],
+                "evidence_by_label": {"Bag": old.to_string_lossy().to_string()},
+            })
+        )
+    };
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    // 停识别时板端 `_plan_flush` 写出新图（与现场窗口关闭时新图才落盘同一条路）
+    let agent = spawn_agent_with(
+        calls,
+        format!("{}{}", frame(100.0), frame(120.0)),
+        None,
+        Some(new.clone()),
+    )
+    .await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-4",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "pointName": "航段 1→2",
+        "planId": "TK-1",
+        "checkType": "exist",
+        "labels": ["Bag"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 1,
+        "wasRunning": false,
+        "legAlertInterval": 10,
+    }))
+    .expect("构造航段开窗指令失败");
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "收尾补发挂起的第二次检出: {messages:?}");
+    assert_eq!(
+        detects[1]["evidence"].as_str().unwrap_or_default(),
+        new.to_string_lossy(),
+        "收尾要重扫 labels/ 拿到新图: {messages:?}"
+    );
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(
+            detects[1]["evidenceImage"]
+                .as_str()
+                .expect("第二次要有图字节"),
+        )
+        .expect("证据图应是合法 base64");
+    assert_eq!(decoded, vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]);
+}
+
 /// 一帧检出的 SSE 事件（假 Agent 的事件流片段）
 fn detect_event(label: &str, conf: f64) -> Value {
     json!({
