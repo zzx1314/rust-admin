@@ -1873,31 +1873,49 @@ onBeforeUnmount(() => {
           </select>
         </div>
         <div class="field">
-          <label>发布状态</label>
+          <label>
+            发布状态
+            <span
+              class="rt-info"
+              :title="
+                taskForm.publishStatus === '草稿'
+                  ? '只保存、不自动执行：建好不下发、设备上线也不补发，发布后才按计划时间跑'
+                  : '已发布：到点自动下发（人工「开始执行」随时可跑）'
+              "
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <select v-model="taskForm.publishStatus" class="select">
             <option v-for="status in PUBLISH_STATUSES" :key="status">{{ status }}</option>
           </select>
-          <div class="rt-hint" style="margin: 4px 0 0">
-            <template v-if="taskForm.publishStatus === '草稿'">
-              只保存、不自动执行：建好不下发、设备上线也不补发，发布后才按计划时间跑
-            </template>
-            <template v-else>已发布：到点自动下发（人工「开始执行」随时可跑）</template>
-          </div>
         </div>
         <div class="field">
-          <label>跑完去哪（返航开关）</label>
+          <label>
+            跑完去哪（返航开关）
+            <span
+              class="rt-info"
+              title="默认跟随路线：闭环路线跑完自动返回起点。「原地待命」会停在最后一个航点，需要人再去处理；「返回充电点」要求地图已设置回充点。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <select v-model="taskForm.endTask" class="select">
             <option v-for="item in END_ACTIONS" :key="item.value" :value="item.value">
               {{ item.label }}
             </option>
           </select>
-          <div class="rt-hint" style="margin: 4px 0 0">
-            默认跟随路线：闭环路线跑完自动返回起点。「原地待命」会停在最后一个航点，
-            需要人再去处理；「返回充电点」要求地图已设置回充点。
-          </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>定位容错（长直道 / 特征重复路段）</label>
+          <label>
+            定位容错（长直道 / 特征重复路段）
+            <span
+              class="rt-info"
+              :title="`定位失效时平台自动从断点重新派单（没有断点就从起点重跑），最多重试 ${taskForm.locateRetries} 次；单次重定位最多等 ${taskForm.locateTimeoutSecs} 秒。走廊 / 长直道建议超时 90~180 秒。`"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <div class="locate-card">
             <div class="locate-row">
               <span class="locate-label">重试次数</span>
@@ -1921,15 +1939,18 @@ onBeforeUnmount(() => {
               />
               <span class="locate-unit">秒</span>
             </div>
-            <p class="locate-tip">
-              定位失效时平台自动从断点重新派单（没有断点就从起点重跑），最多重试
-              {{ taskForm.locateRetries }} 次；单次重定位最多等
-              {{ taskForm.locateTimeoutSecs }} 秒。走廊 / 长直道建议超时 90~180 秒。
-            </p>
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>自动开灯（补光灯 / LED）</label>
+          <label>
+            自动开灯（补光灯 / LED）
+            <span
+              class="rt-info"
+              title="勾了任意一盏就以计划为准：路线里航点动作的「到点开灯 / 离开关灯」不再生效，灯从任务开始一直亮到任务结束（终态 / 取消）。两盏都不勾 = 沿用航点动作的老行为。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <div class="light-card">
             <div class="light-switches">
               <label
@@ -1955,7 +1976,15 @@ onBeforeUnmount(() => {
               </label>
             </div>
             <div v-if="taskForm.lightNightOnly" class="light-night">
-              <span class="light-night-label">夜间时段</span>
+              <span class="light-night-label">
+                夜间时段
+                <span
+                  class="rt-info"
+                  title="留空 = 板端默认 18:00 - 06:00 · 可跨零点（如 22:00 - 06:00）· 判夜在板端本地时间"
+                >
+                  <AppIcon name="info" :size="13" />
+                </span>
+              </span>
               <div class="light-night-times">
                 <el-time-select
                   v-model="taskForm.lightNightStart"
@@ -1975,14 +2004,7 @@ onBeforeUnmount(() => {
                   clearable
                 />
               </div>
-              <p class="light-night-tip">
-                留空 = 板端默认 18:00 - 06:00 · 可跨零点（如 22:00 - 06:00）· 判夜在板端本地时间
-              </p>
             </div>
-            <p class="light-note">
-              勾了任意一盏就<b>以计划为准</b>：路线里航点动作的「到点开灯 / 离开关灯」不再生效，
-              灯从任务开始一直亮到任务结束（终态 / 取消）。两盏都不勾 = 沿用航点动作的老行为。
-            </p>
           </div>
         </div>
         <div class="field">
@@ -2040,7 +2062,21 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>计划时间段 <em v-if="isPeriodic">*</em></label>
+          <label>
+            计划时间段 <em v-if="isPeriodic">*</em>
+            <span
+              class="rt-info"
+              :title="
+                !isPeriodic
+                  ? `「${taskForm.executeMode}」创建后立即下发，不需要计划时间`
+                  : taskForm.planEnd && taskForm.planStart && taskForm.planEnd < taskForm.planStart
+                    ? `跨零点执行：${taskForm.planStart} 开始，次日 ${taskForm.planEnd} 结束`
+                    : '只在时间段内到点自动下发，设备就绪后不会提前跑'
+              "
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <div class="time-range" :class="{ disabled: !isPeriodic }">
             <el-time-select
               v-model="taskForm.planStart"
@@ -2059,13 +2095,6 @@ onBeforeUnmount(() => {
               end="23:59"
               placeholder="结束"
             />
-          </div>
-          <div class="rt-hint" style="margin: 4px 0 0">
-            <template v-if="!isPeriodic">「{{ taskForm.executeMode }}」创建后立即下发，不需要计划时间</template>
-            <template v-else-if="taskForm.planEnd && taskForm.planStart && taskForm.planEnd < taskForm.planStart">
-              跨零点执行：{{ taskForm.planStart }} 开始，次日 {{ taskForm.planEnd }} 结束
-            </template>
-            <template v-else>只在时间段内到点自动下发，设备就绪后不会提前跑</template>
           </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
@@ -2493,9 +2522,11 @@ onBeforeUnmount(() => {
             >
               <AppIcon name="camera" />{{ photoLoading ? "加载中…" : `加载全部（还有 ${detailPhotos.length - photoRequested} 张）` }}
             </button>
-            <span class="rt-hint" style="margin: 0">
-              点开看大图 / 下载。照片是<b>背包相机</b>在到点那一刻抓的（航点动作「可见光拍照」的
-              抓拍源可选机器狗前置 / 背包四路 / 红外）。
+            <span
+              class="rt-info"
+              title="点开看大图 / 下载。照片是背包相机在到点那一刻抓的（航点动作「可见光拍照」的抓拍源可选机器狗前置 / 背包四路 / 红外）。"
+            >
+              <AppIcon name="info" :size="13" />
             </span>
           </div>
         </template>

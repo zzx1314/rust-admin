@@ -298,7 +298,15 @@ onMounted(async () => {
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title"><AppIcon name="bell" />通知策略</div>
+            <div class="card-title">
+              <AppIcon name="bell" />通知策略
+              <span
+                class="rt-info"
+                title="企业微信推送地址在「企业微信群机器人」里配置，填好即生效；推什么内容由上面的开关决定。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </div>
             <span class="card-sub">决定「推什么、什么时候推」</span>
           </div>
           <div class="card-body">
@@ -314,24 +322,22 @@ onMounted(async () => {
                 @click="toggle(item.key)"
               />
             </div>
-            <div class="rt-hint" style="margin-top: 14px">
-              企业微信推送地址在「企业微信群机器人」里配置，填好即生效；
-              推什么内容由上面的开关决定。
-            </div>
             <div class="divider" />
             <div class="field">
-              <label>告警白名单（忽略的故障码）</label>
+              <label>
+                告警白名单（忽略的故障码）
+                <span
+                  class="rt-info"
+                  title="这里列出的本体故障码不落告警、不建工单、不推企业微信（事件流仍留一行，方便排查「本体确实报过」）。逗号分隔填数字即可，留空 = 全部告警照旧；默认压掉 12608（RS 与 lidar 时间不同步，每 ~90s 一条）与 13440（导航指令非法，跟着 13897 能力占用出现）两条高频噪音。"
+                >
+                  <AppIcon name="info" :size="13" />
+                </span>
+              </label>
               <input
                 v-model="values.alert_ignore_fault_codes"
                 class="input"
                 placeholder="12608,13440"
               />
-              <span class="hint-sm">
-                这里列出的本体故障码<b>不落告警、不建工单、不推企业微信</b>（事件流仍留一行，
-                方便排查「本体确实报过」）。逗号分隔填数字即可，留空 = 全部告警照旧；默认压掉
-                <code>12608</code>（RS 与 lidar 时间不同步，每 ~90s 一条）与
-                <code>13440</code>（导航指令非法，跟着 13897 能力占用出现）两条高频噪音。
-              </span>
             </div>
             <FoldSection v-model:open="notesOpen" title="每个开关的完整口径（点开看）">
               <ul class="note-list">
@@ -347,29 +353,46 @@ onMounted(async () => {
       <div class="settings-col">
         <div class="card">
           <div class="card-head">
-            <div class="card-title"><AppIcon name="video" />视频中继</div>
+            <div class="card-title">
+              <AppIcon name="video" />视频中继
+              <span
+                class="rt-info"
+                title="背包实时视频走「平台中继」时，板端起流的默认档位在这里定。现场出公网主要走 4G 模块，默认用省流档；链路更差时板端会自己再降一档。改完保存立即生效，正在看的流几秒内就地换档（播放器不重连，只短暂等一个关键帧）。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </div>
             <span class="card-sub">背包实时视频的起流档位</span>
           </div>
           <div class="card-body">
-            <p class="card-note">
-              背包实时视频走「平台中继」时，板端起流的<b>默认档位</b>在这里定。现场出公网主要走
-              4G 模块，默认用省流档；链路更差时板端会自己再降一档。改完保存立即生效，正在看的流
-              几秒内就地换档（播放器不重连，只短暂等一个关键帧）。
-            </p>
             <div class="field relay-field">
-              <label>默认档位</label>
+              <label>
+                默认档位
+                <span
+                  class="rt-info"
+                  :title="`${currentRelayTier.hint}。档位对应的分辨率 / 帧率 / 码率由板端 backpack-relay 的 RELAY_* 环境变量细化（高清 1280x720@20/1200k、省流 640x360@12/500k、极省流 320x180@8/200k）；板端 relay 未升级到支持页内配置的版本时这个设置不生效，仍用板端环境变量里的档位。`"
+                >
+                  <AppIcon name="info" :size="13" />
+                </span>
+              </label>
               <select v-model="values.video_relay_profile" class="select">
                 <option v-for="tier in relayTiers" :key="tier.value" :value="tier.value">
                   {{ tier.label }}
                 </option>
               </select>
-              <span class="hint-sm">{{ currentRelayTier.hint }}</span>
             </div>
             <div class="divider" />
             <div class="setting-row">
               <div class="setting-text">
-                <b>按上行带宽自动降档</b>
-                <p>开启（默认）：上行吃不下当前档位时板端自动再降一档；关闭则锁死在选定档位，只保留「上行彻底断掉」时的重连保护。</p>
+                <b>
+                  按上行带宽自动降档
+                  <span
+                    class="rt-info"
+                    title="开启（默认）：上行吃不下当前档位时板端自动再降一档；关闭则锁死在选定档位，只保留「上行彻底断掉」时的重连保护。"
+                  >
+                    <AppIcon name="info" :size="13" />
+                  </span>
+                </b>
               </div>
               <button
                 class="switch"
@@ -378,28 +401,25 @@ onMounted(async () => {
                 @click="toggle('video_relay_auto_degrade')"
               />
             </div>
-            <p class="hint-sm">
-              档位对应的分辨率 / 帧率 / 码率由板端 <code>backpack-relay</code> 的
-              <code>RELAY_*</code> 环境变量细化（高清 1280x720@20/1200k、省流 640x360@12/500k、
-              极省流 320x180@8/200k）；板端 relay 未升级到支持页内配置的版本时这个设置不生效，
-              仍用板端环境变量里的档位。
-            </p>
           </div>
         </div>
 
         <div class="card">
           <div class="card-head">
-            <div class="card-title"><AppIcon name="bell" />企业微信群机器人</div>
+            <div class="card-title">
+              <AppIcon name="bell" />企业微信群机器人
+              <span
+                class="rt-info"
+                title="企微群右上角「···」→ 添加群机器人 → 复制 webhook 地址 → 粘贴到下面保存即可（地址本身就是凭据，页面只显示掩码）。保存后不用重启服务，先点右上角「发送测试消息」验证：失败会直接显示企业微信返回的 errcode。输入框留空不会清除已有配置——只有粘贴新地址并保存才会覆盖；点「显示原文」可以找回上次填的完整地址（仅管理员，日志里不记地址）。平台配置优先于部署时的环境变量 ROBODOG_WECOM_WEBHOOK；「清除」后回退到环境变量。改了群机器人（删掉再重建会换 key）记得回来重新粘一次。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </div>
             <button class="btn" :disabled="testing" @click="sendTest">
               <AppIcon name="send" />{{ testing ? "发送中…" : "发送测试消息" }}
             </button>
           </div>
           <div class="card-body">
-            <p class="card-note">
-              企微群右上角「···」→ 添加群机器人 → 复制 webhook 地址 → 粘贴到下面保存即可
-              （地址本身就是凭据，页面只显示掩码）。保存后不用重启服务，先点右上角
-              「发送测试消息」验证：失败会直接显示企业微信返回的 errcode。
-            </p>
             <div class="webhook-box">
               <div class="webhook-status">
                 <span class="push-badge" :class="webhookStatus?.configured ? 'ok' : 'warn'">
@@ -440,14 +460,6 @@ onMounted(async () => {
                   清除
                 </button>
               </div>
-              <p class="hint-sm">
-                输入框留空<b>不会</b>清除已有配置 —— 只有粘贴新地址并保存才会覆盖；
-                点「显示原文」可以找回上次填的完整地址（仅管理员，日志里不记地址）。
-              </p>
-              <p class="hint-sm">
-                平台配置优先于部署时的环境变量 <code>ROBODOG_WECOM_WEBHOOK</code>；
-                「清除」后回退到环境变量。改了群机器人（删掉再重建会换 key）记得回来重新粘一次。
-              </p>
             </div>
             <div
               v-if="webhookStatus && !webhookStatus.enabled"
