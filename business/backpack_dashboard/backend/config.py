@@ -253,6 +253,10 @@ DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "30"))
 # 两次云端请求的最小间隔（秒）：推理一次要 1~3s，不需要每帧都发；
 # 板端只保留每路最新帧，间隔到了拿最新帧去识别。
 DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
+# 云端模型思考模式（DashScope 的 `enable_thinking` 不是 OpenAI 标准字段，直接放在
+# 请求体顶层，相当于 OpenAI SDK 的 `extra_body`）。默认关闭：识别只要一段 JSON，
+# 思考过程只会多花 token / 拖慢响应；需要时设成 `1`。
+DASHSCOPE_ENABLE_THINKING = os.getenv("DASHSCOPE_ENABLE_THINKING", "0") == "1"
 # 返回 JSON 的最大 token；只要求 detections 数组，512 足够。
 DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "512"))
 # 推理模型（名称含 deepseek/reason/thinking）的最小输出 token 预算：它先输出

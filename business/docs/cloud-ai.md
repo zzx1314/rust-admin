@@ -24,6 +24,10 @@
 | `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
 | `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token（普通模型） |
+| `DASHSCOPE_ENABLE_THINKING` | `0`（关） | 是否让云端模型思考。请求体顶层带 `enable_thinking: false`（DashScope 非标准字段，raw JSON 直接放顶层，相当于 OpenAI SDK 的 `extra_body`）；设 `1` 打开 |
+
+请求为非流式 OpenAI Chat Completions，带结构化输出 `response_format: {"type":"json_object"}`
+（提示词里已要求只输出一个 JSON 对象）；不再使用 SSE。
 | `DASHSCOPE_REASONING_MIN_TOKENS` | `3072` | **推理模型**（名称含 `deepseek` / `reason` / `thinking`）的最小输出预算：它先输出 `reasoning_content` 与正文共用 `max_tokens`，512 时 `finish_reason=length` 且正文为空；实际取 `max(MAX_TOKENS, 本值)` |
 | `DASHSCOPE_HYBRID_HIGH_CONF` | `0.75` | 混合引擎（`hybrid`）高置信度阈值：本地通过 `conf` 过滤后的最高分 ≥ 它就不请求云端；低于它才发云端确认 |
 

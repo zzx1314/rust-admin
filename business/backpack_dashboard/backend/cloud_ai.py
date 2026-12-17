@@ -14,6 +14,9 @@
   DASHSCOPE_API_URL       OpenAI 兼容 base url（默认用户现场 workspace 地址）
   DASHSCOPE_MODEL         默认模型名（默认 qwen3.8-omni-flash）
   DASHSCOPE_MODELS        可选模型清单（逗号分隔；云端引擎动作 / 页面下拉用）
+  DASHSCOPE_ENABLE_THINKING 是否让云端模型思考（默认 0/关：请求体顶层带
+                          enable_thinking=false；DashScope 的非标准字段，
+                          OpenAI SDK 里对应 extra_body）
   DASHSCOPE_TIMEOUT_SECS  单次请求超时（秒）
   DASHSCOPE_MIN_INTERVAL_SECS 两次云端请求的最小间隔（秒，板端节流）
 
@@ -572,11 +575,15 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
                 {"type": "text", "text": prompt},
             ],
         }],
-        # 与用户现场 curl 一致：Qwen3.8-Omni-Flash 仅支持文本输出，不设置 audio；
-        # 走 SSE 流式，`_extract_content` 同时兼容普通 JSON。
+        # 与用户现场 curl 一致：Qwen3.8-Omni-Flash 仅支持文本输出，不设置 audio。
         "modalities": ["text"],
-        "stream": True,
-        "stream_options": {"include_usage": True},
+        # 结构化输出：要求模型直接返回一个 JSON 对象（提示词里也已写明只输出 JSON），
+        # 不再走 SSE 流式，一次性等完整响应（`_extract_content` 仍兼容 SSE 文本）。
+        "response_format": {"type": "json_object"},
+        # 关思考：`enable_thinking` 是 DashScope 的非标准字段，走 raw JSON 时直接
+        # 放请求体顶层（OpenAI Python SDK 里是 extra_body）。关掉后模型只输出
+        # 正文，更快更省 token。
+        "enable_thinking": bool(getattr(config, "DASHSCOPE_ENABLE_THINKING", False)),
         "max_tokens": max_tokens_for(chosen),
     }
     req = urllib.request.Request(
@@ -585,7 +592,7 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
         headers={
             "Authorization": "Bearer " + key,
             "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json",
+            "Accept": "application/json",
         },
         method="POST",
     )

@@ -119,7 +119,7 @@ def main():
                                         scene_info, ["trash_bin"], 640, 360)
     check("列表外类别被忽略", unknown == [], str(unknown))
 
-    print("== 3. 假 DashScope 服务（SSE 文本 → boxes / 失败安全）==")
+    print("== 3. 假 DashScope 服务（非流式 JSON / 结构化输出 → boxes / 失败安全）==")
     seen_requests = []
 
     class Handler(http.server.BaseHTTPRequestHandler):
@@ -142,12 +142,15 @@ def main():
                     }]
                 }, ensure_ascii=False)
                 chunk = {
-                    "choices": [{"delta": {"content": content}}],
+                    "choices": [{
+                        "message": {"role": "assistant", "content": content},
+                        "finish_reason": "stop",
+                    }],
+                    "object": "chat.completion",
                 }
-                raw = ("data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
-                       "data: [DONE]\n\n").encode("utf-8")
+                raw = json.dumps(chunk, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
-                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(raw)))
                 self.end_headers()
                 self.wfile.write(raw)
@@ -174,10 +177,13 @@ def main():
         check("云端调用成功返回 1 框", resp.get("ok") is True
               and len(resp.get("boxes") or []) == 1, str(resp))
         req = seen_requests[-1] if seen_requests else {}
-        check("请求路径 / 鉴权 / modalities 正确",
+        check("请求路径 / 鉴权 / modalities / 结构化输出 / 关思考 正确",
               req.get("path", "").endswith("/chat/completions")
               and req.get("auth") == "Bearer sk-local-test"
               and req.get("body", {}).get("modalities") == ["text"]
+              and req.get("body", {}).get("response_format") == {"type": "json_object"}
+              and "stream" not in req.get("body", {})
+              and req.get("body", {}).get("enable_thinking") is False
               and req.get("body", {}).get("model") == "qwen3.8-omni-flash",
               str(req))
         img_part = ((req.get("body", {}).get("messages") or [{}])[0]
