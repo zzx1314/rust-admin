@@ -1508,7 +1508,7 @@ function onCanvasClick(event: MouseEvent) {
   // 贴着已有航点：那是想选中它，不是想在这里插一个零长度航段
   const near = nearestPointIndex(event, 12);
   if (near !== null) {
-    selectPoint(near);
+    selectPoint(near, true);
     ElMessage.info(`这里已有航点 P${near + 1}，已选中它（要插点请点航段中间）`);
     return;
   }
@@ -1781,16 +1781,45 @@ function onCanvasUp(event?: PointerEvent) {
   dragIndex.value = null;
   if (!justDragged.value) {
     history.value.pop();
-    selectPoint(index);
+    selectPoint(index, true);
   } else {
     justDragged.value = false;
   }
 }
 
-function selectPoint(index: number) {
+/**
+ * 手机上从画布选中航点 / 航段后，把属性面板滚进视野（窄屏面板排在地图 / 时间线下面）。
+ *
+ * 不滚的话点完航点看起来「没反应」——属性在下面两屏外，还得自己往下翻。
+ * 如果操作员之前把属性面板收起了，顺手展开；只影响窄屏，桌面端不滚动页面。
+ */
+function revealPropsOnMobile() {
+  if (!window.matchMedia("(max-width: 900px)").matches) return;
+  if (propCollapsed.value) {
+    propCollapsed.value = false;
+    writeLayoutFlag(PROP_STORE, false);
+  }
+  void nextTick(() => {
+    const panel = document.querySelector<HTMLElement>(".rt-col-prop");
+    if (!panel) return;
+    const top = panel.getBoundingClientRect().top + window.scrollY - 64;
+    window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+  });
+}
+
+/** 属性面板上的「地图」按钮（仅窄屏显示）：滚回编辑器画布，方便继续点选 / 拖航点 */
+function scrollToMapOnMobile() {
+  const canvas = document.querySelector<HTMLElement>(".rt-col-main");
+  if (!canvas) return;
+  const top = canvas.getBoundingClientRect().top + window.scrollY - 64;
+  window.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+}
+
+function selectPoint(index: number, revealProps = false) {
   selType.value = "point";
   selIdx.value = index;
   activeTab.value = "point";
+  if (revealProps) revealPropsOnMobile();
 }
 
 /**
@@ -1840,6 +1869,7 @@ function selectLeg(index: number) {
   selType.value = "leg";
   selIdx.value = index;
   activeTab.value = "leg";
+  revealPropsOnMobile();
 }
 
 function setTab(tab: "point" | "leg") {
@@ -3442,7 +3472,7 @@ onBeforeUnmount(() => {
                     @pointerenter="hoverIdx = index"
                     @pointerleave="hoverIdx = null"
                     @pointerdown="onPointDown($event, index)"
-                    @click.stop="selectPoint(nearestPointIndex($event) ?? index)"
+                    @click.stop="selectPoint(nearestPointIndex($event) ?? index, true)"
                     @dblclick.stop="focusPoint(index)"
                   >
                     <!-- 隐形的点击区：18px 屏幕半径，两个点叠得很近时由「取最近」定夺 -->
@@ -3633,7 +3663,17 @@ onBeforeUnmount(() => {
         <div class="rp rt-prop-panel">
           <div class="rp-head">
             <b><AppIcon name="settings" />属性配置</b>
-            <span class="tag blue">{{ draft.routeCode }}</span>
+            <div class="rp-head-actions">
+              <span class="tag blue">{{ draft.routeCode }}</span>
+              <button
+                type="button"
+                class="rt-back-map"
+                title="回到编辑器地图（继续点选 / 拖航点）"
+                @click="scrollToMapOnMobile"
+              >
+                <AppIcon name="route" />地图
+              </button>
+            </div>
           </div>
           <div class="rt-tabs">
             <button class="rt-tab" :class="{ on: activeTab === 'point' }" @click="setTab('point')">

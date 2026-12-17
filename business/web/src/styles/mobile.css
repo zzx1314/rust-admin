@@ -9,6 +9,11 @@
  * 优先级更高，需要覆盖的写在各自组件的 <style> 媒体查询里；这里是全局 / 共享布局。
  */
 
+/* 属性面板里的「回到地图」只在窄屏出现（桌面左侧画布一直可见） */
+.rt-back-map {
+  display: none;
+}
+
 @media (max-width: 900px) {
   html,
   body {
@@ -586,20 +591,109 @@
     flex-wrap: wrap;
   }
 
+  /* ⚠ 窄屏必须是 minmax(0,1fr) + 子项 min-width:0：单列 `1fr` 会被内部
+     nowrap 工具条 / 横向滚动时间线的 min-content 撑成上千像素，地图按 1381px
+     渲染、手机上只看到左上角一小块（还会导致整页横向滚动）。 */
   .route-layout {
+    grid-template-columns: minmax(0, 1fr) !important;
+    gap: 12px;
+  }
+
+  .route-layout > *,
+  .rt-col-list,
+  .rt-col-main,
+  .rt-col-prop {
+    min-width: 0;
+  }
+
+  .route-skeleton-grid {
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: 12px;
   }
 
   .rt-list-panel,
-  .rt-prop-panel,
-  .rt-rail {
+  .rt-prop-panel {
     position: static;
     top: auto;
     max-height: none;
   }
 
+  /* 收起态的左栏原来是竖排图标轨（竖排路线名 + 居中按钮），窄屏铺满宽度后
+     内容会跑到屏幕外、只剩一块空白卡片。手机上改成一行横条：展开 / 数量 / 路线名 / 新建 */
+  .rt-rail {
+    position: static;
+    top: auto;
+    width: 100%;
+    max-height: none;
+    flex-direction: row;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .rt-rail-btn {
+    width: 38px;
+    height: 38px;
+  }
+
+  .rt-rail-count {
+    font-size: 11.5px;
+    flex: none;
+  }
+
+  .rt-rail-name {
+    writing-mode: horizontal-tb;
+    text-orientation: mixed;
+    flex: 1 1 auto;
+    min-width: 0;
+    max-height: none;
+    margin: 0;
+    font-size: 12.5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .rt-list-panel .rp-body {
-    max-height: 300px;
+    max-height: 240px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 面板标题不许被右侧说明挤成竖排（「执行时序」变「执行时 / 序」） */
+  .rp-head {
+    flex-wrap: wrap;
+    gap: 6px 10px;
+  }
+
+  .rp-head b {
+    white-space: nowrap;
+    flex: none;
+  }
+
+  .rp-head .card-sub {
+    flex: 1 1 auto;
+    min-width: 0;
+    line-height: 1.5;
+  }
+
+  /* 属性面板里回地图的快捷按钮（窄屏面板在地图下面，滚下来改完属性一键回去） */
+  .rt-back-map {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 32px;
+    padding: 0 10px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: #fff;
+    color: var(--brand);
+    font-size: 11.5px;
+    font-weight: 600;
+  }
+
+  .rt-back-map .ic {
+    width: 13px;
+    height: 13px;
   }
 
   .rt-prop {
@@ -607,12 +701,87 @@
   }
 
   .rt-toolbar {
-    padding: 6px 8px;
+    padding: 8px;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  /* 工具条在手机上是两行：第一行「模式 + 右侧模拟执行 / 属性」，第二行工具图标。
+     密度分级（dense-1/2）原本为笔记本窄列准备，会把文字和按钮压到 26~28px，
+     触屏太小 —— 这里恢复文字与 36px 触控尺寸，并允许工具组自然换行。 */
+  .rt-tool-group {
+    flex: 1 1 100%;
+    order: 3;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .rt-tool-sep {
+    display: none;
+  }
+
+  .rt-toolbar-end {
+    margin-left: auto;
+  }
+
+  .rt-tool,
+  .rt-tool.rt-ico,
+  .rt-col-main.dense-1 .rt-tool.rt-ico,
+  .rt-col-main.dense-1 .rt-toolbar-end .rt-tool,
+  .rt-col-main.dense-2 .rt-toolbar-end .rt-tool {
+    width: 36px;
+    height: 36px;
+    padding: 0;
+    justify-content: center;
+  }
+
+  .rt-toolbar-end .rt-tool,
+  .rt-col-main.dense-1 .rt-toolbar-end .rt-tool {
+    width: auto;
+    padding: 0 10px;
+    gap: 5px;
+  }
+
+  .rt-toolbar-end .rt-tool.rt-ico {
+    width: 36px;
+    padding: 0;
+  }
+
+  .rt-col-main.dense-1 .rt-toolbar-end .rt-btn-label,
+  .rt-col-main.dense-2 .rt-toolbar-end .rt-btn-label,
+  .rt-col-main.dense-2 .rt-seg .rt-btn-label {
+    display: inline !important;
+  }
+
+  .rt-col-main .rt-seg button,
+  .rt-col-main.dense-2 .rt-seg button {
+    width: auto !important;
+    height: 36px;
+    padding: 0 11px;
+    font-size: 12.5px;
+  }
+
+  .rt-tool {
+    font-size: 12px;
+  }
+
+  .rt-tool .ic {
+    width: 15px;
+    height: 15px;
+  }
+
+  /* 警告条不再压在画布上（手机上 364px 宽的地图会被吃掉半张）：挪成画布下方一行 */
+  .rt-canvas-warn {
+    position: static;
+    max-width: none;
+    margin: 0 8px 8px;
+    font-size: 11px;
   }
 
   .rt-canvas-foot {
     flex-wrap: wrap;
-    row-gap: 6px;
+    row-gap: 8px;
+    padding: 8px 10px;
   }
 
   .rt-canvas-foot .cf-hint {
@@ -622,12 +791,39 @@
 
   .rt-canvas-foot .cf-hint-text {
     white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    overflow: hidden;
   }
 
   .rt-canvas-foot .cf-tools {
     margin-left: 0;
     flex: 1 1 100%;
     flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  /* 底图状态（示意图 / ROS 栅格）在手机上让位给缩放条 + 图例，一行放得下 */
+  .rt-canvas-foot .cf-state {
+    display: none;
+  }
+
+  .rt-zoom button {
+    min-width: 34px;
+    height: 32px;
+    font-size: 16px;
+  }
+
+  .rt-zoom .fit {
+    font-size: 12px;
+    padding: 0 9px;
+  }
+
+  .cf-legend-btn {
+    height: 32px;
+    padding: 0 10px;
+    font-size: 11.5px;
   }
 
   .rt-timeline {
@@ -635,11 +831,7 @@
   }
 
   .rt-step {
-    min-width: 100px;
-  }
-
-  .route-skeleton-grid {
-    gap: 12px;
+    min-width: 112px;
   }
 
   .rt-hint {
