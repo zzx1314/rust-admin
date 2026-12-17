@@ -29,6 +29,8 @@ const props = defineProps<{
   live?: LiveAiSelection | null;
   /** 云端引擎状态（板端 /api/detect/tasks 的 cloud 字段） */
   cloud?: BackpackCloudInfo | null;
+  /** 平台模型库已汇总的设备数（只用于说明文字） */
+  deviceCount?: number;
 }>();
 
 const emit = defineEmits<{ (event: "retry"): void }>();
@@ -130,7 +132,15 @@ function clampConf(value: number) {
     </p>
 
     <p v-else class="ai-action-note ok">
-      <AppIcon name="scan" :size="13" />模型目录来自「实时视频 → AI 识别」，类别与现场识别完全一致。
+      <AppIcon name="scan" :size="13" />
+      模型目录来自<b>平台 AI 模型库</b>（已汇总 {{ deviceCount ?? 0 }} 台设备上报的板端目录）：
+      路线模板不绑定某只狗，离线也能编辑。
+    </p>
+
+    <p class="ai-action-note">
+      <AppIcon name="warn" :size="13" />
+      执行时按任务实际下发到的那只狗自己的板端目录解析：那只狗缺这个模型包会跳过该动作并在
+      任务时间线留痕，不会换成别的模型跑。
     </p>
 
     <p v-if="liveMatch" class="ai-action-note ok">

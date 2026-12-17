@@ -230,6 +230,12 @@ pub(crate) struct RobotState {
     ///
     /// 随心跳 `maps` 上报，平台派单前据此判断「计划要用的地图在不在狗体上」。
     pub(crate) body_maps: Option<Vec<String>>,
+    /// 板端 AI 模型目录（`GET /api/detect/tasks` 原样，60s 刷新一次）
+    ///
+    /// 随心跳 `aiCatalog` 上报：平台据此汇总「平台 AI 模型库」并记录这台狗装了哪些
+    /// 模型包；路线模板编辑只读平台库，不连板端（见业务平台 `handlers/ai_scenes.rs`）。
+    /// 读不到时保持 `None`（平台保留上次快照，不知道 ≠ 没有）。
+    pub(crate) ai_catalog: Option<Value>,
     /// 最近一次收到本体 1315 的时刻：超过 `BODY_STATUS_FRESH` 视为本体掉线
     pub(crate) body_status_at: Option<Instant>,
     /// **第一次**收到 1315 的时刻（之后不再刷新）
@@ -362,6 +368,7 @@ impl RobotState {
             dispatch_seq: 0,
             latest_dispatch: HashMap::new(),
             body_maps: None,
+            ai_catalog: None,
             body_status_at: None,
             body_status_since: None,
             mode: "sim",
@@ -1329,6 +1336,7 @@ impl RobotState {
             // 因为信号来自背包板子而不是本体
             signal: None,
             signal_source: None,
+            ai_catalog: self.ai_catalog.clone(),
         }
     }
 }

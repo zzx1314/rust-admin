@@ -2582,7 +2582,8 @@ function saveAction() {
     const scene = actionForm.scene.trim();
     if (scene && !aiCatalog.taskOf(scene)) {
       ElMessage.error(
-        `模型包「${scene}」在板端已不存在（被删除或改名），请重新选择识别场景`
+        `模型包「${scene}」不在平台 AI 模型库（各设备上报的板端目录汇总）里（可能已被删除或改名），` +
+          `请重新选择识别场景；如果确实要用新模型包，先让装有它的设备上线并上报一次目录`
       );
       return;
     }
@@ -3635,6 +3636,10 @@ onBeforeUnmount(() => {
             <b><AppIcon name="warn" />本路线有 {{ staleAiActions.length }} 个「AI 识别」动作
               引用了板端已不存在的模型包</b>
             <div style="margin-top: 4px">
+              按<b>平台 AI 模型库</b>（各设备上报的板端目录汇总）检查；多狗各有各的模型包，
+              执行时按实际下发那只狗的目录解析，缺的会跳过并写任务时间线。
+            </div>
+            <div style="margin-top: 4px">
               <div v-for="(item, index) in staleAiActions" :key="`stale-${index}`">
                 {{ item.label }} · {{ item.scene }}
               </div>
@@ -4119,6 +4124,7 @@ onBeforeUnmount(() => {
             :error="aiCatalog.error.value"
             :live="aiCatalog.live.value"
             :cloud="aiCatalog.cloud.value"
+            :device-count="aiCatalog.devices.value.length"
             @retry="aiCatalog.load(true)"
           />
         </div>

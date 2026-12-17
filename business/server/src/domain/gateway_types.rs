@@ -112,6 +112,10 @@ pub struct HeartbeatPayload {
     pub signal: Option<i64>,
     /// 信号来源：`wifi` / `cellular`（4G），与 `signal` 成对上报
     pub signal_source: Option<String>,
+    /// 板端 AI 模型目录（`GET /api/detect/tasks` 原样）：平台据此更新「平台 AI 模型库」
+    /// 与这台狗的可用场景快照（见 `handlers::ai_scenes`）。老客户端不带 → 保留上次快照。
+    #[serde(default)]
+    pub ai_catalog: Option<Value>,
 }
 
 /// 服务端 → 客户端：心跳确认

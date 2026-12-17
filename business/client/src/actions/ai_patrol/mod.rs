@@ -982,6 +982,17 @@ impl AiPatrol {
         &self.agent
     }
 
+    /// 读一次板端模型目录（`GET /api/detect/tasks` 原样），给心跳上报平台用。
+    ///
+    /// 只读不启停识别：平台把它汇总成「平台 AI 模型库」（路线编辑期的数据源）并记录
+    /// 这台狗装了哪些场景。Agent 连不上 / AI 已关闭时返回 `Err`，调用方保持上一次快照。
+    pub(crate) async fn fetch_catalog(&self) -> Result<Value, String> {
+        if !self.enabled {
+            return Err("AI 识别已关闭".to_string());
+        }
+        self.fetch_json("/api/detect/tasks").await
+    }
+
     /// 当前是否有识别窗口（测试与排查用）
     #[cfg(test)]
     async fn status_active(&self) -> bool {

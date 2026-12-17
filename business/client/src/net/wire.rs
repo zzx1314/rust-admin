@@ -94,6 +94,12 @@ pub(crate) struct HeartbeatPayload {
     /// 信号来源：`wifi` / `cellular`（4G），与 `signal` 成对上报
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) signal_source: Option<String>,
+    /// 板端 AI 模型目录（`GET /api/detect/tasks` 原样，60s 刷新一次）
+    ///
+    /// 平台据此更新「平台 AI 模型库」（路线编辑器只读它，不依赖任何狗在线）以及
+    /// 这台狗当前可用的场景快照；读不到时不带该字段（平台保留上次快照）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) ai_catalog: Option<Value>,
 }
 
 /// 任务进度上报

@@ -836,6 +836,11 @@ pub(crate) async fn handle_heartbeat(
         .execute(db)
         .await;
     }
+    // 板端 AI 模型目录快照（客户端 60s 一次读 `/api/detect/tasks` 上报）：并入平台
+    // AI 模型库，路线编辑器只读平台库、不依赖任何狗在线；执行期仍以这只狗自己的目录为准。
+    if let Some(catalog) = payload.ai_catalog.as_ref() {
+        crate::handlers::ai_scenes::remember_catalog(db, device_id, catalog).await;
+    }
     if let Some(fw) = payload
         .firmware
         .as_deref()

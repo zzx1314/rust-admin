@@ -5,8 +5,8 @@ use crate::core::error::ApiResponse;
 use crate::device::gateway;
 use crate::device::gateway::DeviceConnections;
 use crate::handlers::{
-    alerts, dashboard, devices, ingest, maps, media, notifications, parks, routes, schedules,
-    service, settings, tasks, teleop, workorders, zones,
+    ai_scenes, alerts, dashboard, devices, ingest, maps, media, notifications, parks, routes,
+    schedules, service, settings, tasks, teleop, workorders, zones,
 };
 use crate::alert::notify::Notifier;
 use crate::media::phone_audio;
@@ -103,6 +103,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/auth/refresh", post(refresh_handler))
         // 责任人「关联平台账号」下拉：只读账号元数据（不含敏感列）
         .route("/accounts", get(list_accounts))
+        // 平台 AI 模型库（各设备上报的板端模型目录汇总；路线编辑器只读它，不连狗）
+        .route("/ai/scenes", get(ai_scenes::list_scenes))
         .route("/parks", get(parks::list_parks).post(parks::create_park))
         .route(
             "/parks/{id}",

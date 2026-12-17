@@ -1,4 +1,5 @@
 import { del, download, get, getBlob, post, put, upload } from "./http";
+import type { BackpackTask } from "./backpack";
 import type { RequestOptions } from "./http";
 import type {
   AccountOption,
@@ -49,6 +50,22 @@ export const authApi = {
    * 业务平台的 JWT 是绝对过期的（默认 24h），没有这一步的话操作员每天必被踢一次。
    */
   refresh: () => post<LoginResponse>("/auth/refresh")
+};
+
+/** 平台 AI 模型库（各设备上报的板端模型目录汇总）：路线编辑器只读它，不连狗 */
+export interface AiSceneLibraryDevice {
+  deviceCode: string;
+  scenes: string[];
+  updatedAt: string;
+}
+export interface AiSceneLibrary {
+  /** 板端场景 JSON（`task` / `name` / `labels` / `conf` …），与板端 `/api/detect/tasks` 同形 */
+  scenes: BackpackTask[];
+  /** 每台上报过目录的设备及其可用场景（只做可用性排查，不参与编辑拦截） */
+  devices: AiSceneLibraryDevice[];
+}
+export const aiApi = {
+  scenes: () => get<AiSceneLibrary>("/ai/scenes")
 };
 
 export const parkApi = {

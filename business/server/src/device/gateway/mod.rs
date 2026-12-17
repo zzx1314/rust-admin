@@ -601,6 +601,7 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
         sdk_node_available: None,
         signal: None,
         signal_source: None,
+        ai_catalog: None,
     });
     handle_heartbeat(state, device, &payload).await;
     // 本体就绪后才补发待执行任务：注册时通常还没连上本体，
@@ -657,6 +658,10 @@ async fn on_task_progress(ctx: &ConnectionCtx<'_>, device: &str, payload: Value)
 /// `ai_point`：走到带「AI 识别」动作的航点 → 开识别窗口（客户端代调模式）。
 async fn on_ai_point(ctx: &ConnectionCtx<'_>, device: &str, payload: Value) {
     let payload: AiPointPayload = serde_json::from_value(payload).unwrap_or_default();
+    // 顺手把这次上报的板端模型目录并入「平台 AI 模型库」（路线编辑不再依赖某只狗在线）
+    if let Some(catalog) = payload.tasks.as_ref() {
+        crate::handlers::ai_scenes::remember_catalog(&ctx.state.db, device, catalog).await;
+    }
     ctx.state
         .ai_patrol
         .on_client_point(ctx.state, device, &payload)
