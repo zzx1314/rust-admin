@@ -278,7 +278,6 @@ function clampConf(value: number) {
             {{ item.name }}（{{ item.nc }} 类）{{ item.ok ? "" : " · 校验未通过" }}
           </option>
         </select>
-        <p v-if="current?.desc" class="ai-action-desc">{{ current.desc }}</p>
         <p v-if="current && !current.ok" class="ai-action-note bad">
           <AppIcon name="warn" :size="13" />{{ current.issues.join("；") }}
         </p>
