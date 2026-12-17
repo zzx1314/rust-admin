@@ -50,6 +50,7 @@ import {
   thermalRegionLabel,
   thermalThresholdText
 } from "@/utils/constants";
+import { PinchTracker } from "@/utils/pinch";
 import { normalizeSpeakText } from "@/utils/speak";
 import {
   FAIL_MAX_RETRIES,
@@ -1233,6 +1234,12 @@ const NUDGE_METERS = 0.05;
 let panOrigin = { x: 0, y: 0, panX: 0, panY: 0, moved: false, button: 0 };
 /** 平移结束时吞掉随之而来的那次 click（否则 Shift+拖拽会顺手落一个航点） */
 let swallowClick = false;
+/** 双指缩放手势（触屏）：第二根手指落下后接管，避免和单指平移 / 拖航点互相打架 */
+const pinch = new PinchTracker();
+/** 双指手势开始时，两指中点下面的内容坐标（手不动时它必须一直待在两指中点下） */
+let pinchOrigin: { zoom: number; contentX: number; contentY: number } | null = null;
+/** 双指手势结束后的一小段时间内，不让随后的 click 生效（否则会误加 / 误选航点） */
+let tapSuppressUntil = 0;
 
 const viewTransform = computed(
   () => `translate(${panX.value} ${panY.value}) scale(${zoom.value})`
@@ -1399,6 +1406,87 @@ function zoomBy(factor: number) {
   zoomAt(zoom.value * factor);
 }
 
+function tapSuppressed() {
+  return performance.now() < tapSuppressUntil;
+}
+
+function suppressTaps() {
+  tapSuppressUntil = performance.now() + 350;
+}
+
+/**
+ * 双指手势开始：记下起点视图与两指中点下的内容锚点，并取消单指可能的平移 / 拖航点。
+ * 拖航点到一半时第二根手指落下：已经移动过的算一次正常编辑（快照保留），
+ * 还没动过的把刚压入的快照弹掉（避免「撤销」白退一步）。
+ */
+function beginPinch() {
+  if (!draft.value || !canvasRef.value) {
+    pinch.reset();
+    return;
+  }
+  const startMid = pinch.startMid;
+  const vb = viewBoxCoords({ clientX: startMid.x, clientY: startMid.y });
+  pinchOrigin = {
+    zoom: zoom.value,
+    contentX: (vb.x - panX.value) / zoom.value,
+    contentY: (vb.y - panY.value) / zoom.value
+  };
+  panning.value = false;
+  if (dragIndex.value !== null) {
+    if (!justDragged.value) history.value.pop();
+    else justDragged.value = false;
+    dragIndex.value = null;
+  }
+  swallowClick = true;
+  suppressTaps();
+  // 两根手指都抓在 svg 上：滑出画布也能继续算，不会中途断掉
+  for (const id of pinch.ids()) {
+    try {
+      canvasRef.value?.setPointerCapture?.(id);
+    } catch {
+      // 指针已经抬起（极短的触摸）时 setPointerCapture 会抛错，忽略即可
+    }
+  }
+}
+
+/**
+ * 双指缩放 / 平移（触屏）。
+ *
+ * 用捕获阶段挂在 `<svg>` 上：航点自己的 `onPointDown` 里有 `stopPropagation`，
+ * 冒泡阶段收不到第二根手指，双指落在航点上就永远拼不成手势。
+ * 与滚轮 / 按钮同一套锚点公式：两指中点（连位移一起算）下的内容不动。
+ */
+function onPinchDown(event: PointerEvent) {
+  if (!draft.value) return;
+  // 双指缩放只跟踪触摸 / 手写笔：鼠标按下松开在外面就可能留下脏指针
+  if (event.pointerType === "mouse") return;
+  const started = pinch.down(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (!started) return;
+  beginPinch();
+  event.preventDefault();
+}
+
+function onPinchMove(event: PointerEvent) {
+  const frame = pinch.move(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (!frame || !pinchOrigin) return;
+  const next = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, pinchOrigin.zoom * frame.ratio));
+  const mid = viewBoxCoords({ clientX: frame.mid.x, clientY: frame.mid.y });
+  applyView(
+    next,
+    mid.x - pinchOrigin.contentX * next,
+    mid.y - pinchOrigin.contentY * next
+  );
+}
+
+function onPinchUp(event: PointerEvent) {
+  const ended = pinch.up(event.pointerId);
+  if (!ended) return;
+  pinchOrigin = null;
+  // 双指拾起后浏览器可能还会补一条 click：吞掉它，别在添加模式里多落一个航点
+  swallowClick = true;
+  suppressTaps();
+}
+
 function resetView() {
   applyView(1, 0, 0);
 }
@@ -1412,7 +1500,7 @@ function onWheel(event: WheelEvent) {
 }
 
 /** 屏幕 → viewBox（800×460 用户坐标，**未含**缩放平移） */
-function viewBoxCoords(event: MouseEvent | PointerEvent | WheelEvent) {
+function viewBoxCoords(event: { clientX: number; clientY: number }) {
   const svg = canvasRef.value;
   if (!svg) return { x: 0, y: 0 };
   const ctm = svg.getScreenCTM?.();
@@ -1441,7 +1529,7 @@ function svgCoords(event: MouseEvent | PointerEvent) {
 }
 
 function onCanvasDown(event: PointerEvent) {
-  if (!draft.value) return;
+  if (!draft.value || pinch.pinching) return;
   const target = event.target as Element | null;
   const onWaypoint = Boolean(target?.closest?.(".wp-hit"));
   // 航段命中带 / 「N 项」角标 / 返航角标同样是「可点选的目标」：在它们上面按下左键
@@ -1489,8 +1577,8 @@ function snapPoint(point: { x: number; y: number }) {
 }
 
 function onCanvasClick(event: MouseEvent) {
-  // 刚平移过：这一下 click 是拖拽的尾巴，不能当「新增航点」
-  if (swallowClick) {
+  // 刚平移 / 双指缩放结束：这一下 click 是手势的尾巴，不能当「新增航点」
+  if (swallowClick || tapSuppressed()) {
     swallowClick = false;
     return;
   }
@@ -1713,6 +1801,12 @@ watch(mode, () => {
 
 function onPointDown(event: PointerEvent, index: number) {
   if (!draft.value) return;
+  if (pinch.pinching) {
+    // 第二根手指落在航点上：这时已经在做双指缩放了，不要再起一轮拖航点
+    event.preventDefault();
+    event.stopPropagation();
+    return;
+  }
   event.stopPropagation();
   event.preventDefault();
   snapshot();
@@ -1737,6 +1831,7 @@ function focusSelected() {
 }
 
 function onCanvasMove(event: PointerEvent) {
+  if (pinch.pinching) return;
   if (panning.value) {
     const view = viewBoxCoords(event);
     const dx = view.x - panOrigin.x;
@@ -1764,6 +1859,7 @@ function onCanvasMove(event: PointerEvent) {
 }
 
 function onCanvasUp(event?: PointerEvent) {
+  if (pinch.pinching) return;
   if (panning.value) {
     panning.value = false;
     // 只有左键平移会跟着一个 click；中键平移不会，不能把标记留下吞下一次点选
@@ -1870,6 +1966,17 @@ function selectLeg(index: number) {
   selIdx.value = index;
   activeTab.value = "leg";
   revealPropsOnMobile();
+}
+
+/** 双指手势刚结束时浏览器可能补一条 click：吞掉它，不误选航点 / 航段 */
+function onPointClick(event: MouseEvent, index: number) {
+  if (tapSuppressed()) return;
+  selectPoint(nearestPointIndex(event) ?? index, true);
+}
+
+function onLegClick(index: number) {
+  if (tapSuppressed()) return;
+  selectLeg(index);
 }
 
 function setTab(tab: "point" | "leg") {
@@ -2913,6 +3020,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(skeletonTimer);
   window.clearTimeout(nudgeTimer);
   window.removeEventListener("keydown", onNudgeKey);
+  pinch.reset();
   // 还在 400ms 防抖窗口里就离开页面：立刻补一次写库，别把最后一次动作改动丢掉
   if (autoSaveTimer) {
     window.clearTimeout(autoSaveTimer);
@@ -3253,6 +3361,10 @@ onBeforeUnmount(() => {
               role="img"
               aria-label="巡检路线编辑画布"
               @click="onCanvasClick"
+              @pointerdown.capture="onPinchDown"
+              @pointermove.capture="onPinchMove"
+              @pointerup.capture="onPinchUp"
+              @pointercancel.capture="onPinchUp"
               @pointerdown="onCanvasDown"
               @pointermove="onCanvasMove"
               @pointerup="onCanvasUp"
@@ -3345,14 +3457,14 @@ onBeforeUnmount(() => {
                         :x2="canvasPoints[index + 1].cx"
                         :y2="canvasPoints[index + 1].cy"
                         vector-effect="non-scaling-stroke"
-                        @click.stop="selectLeg(index)"
+                        @click.stop="onLegClick(index)"
                       />
                       <g
                         v-if="screenGap(canvasPoints[index], canvasPoints[index + 1]) >= LEG_BADGE_MIN_GAP"
                         class="leg-badge"
                         style="cursor: pointer"
                         :transform="`translate(${(canvasPoints[index].cx + canvasPoints[index + 1].cx) / 2},${(canvasPoints[index].cy + canvasPoints[index + 1].cy) / 2 - 17}) scale(${labelScale})`"
-                        @click.stop="selectLeg(index)"
+                        @click.stop="onLegClick(index)"
                       >
                         <rect
                           x="-20"
@@ -3402,7 +3514,7 @@ onBeforeUnmount(() => {
                       :x2="canvasPoints[0].cx"
                       :y2="canvasPoints[0].cy"
                       vector-effect="non-scaling-stroke"
-                      @click.stop="selectLeg(draft.data.legs.length)"
+                      @click.stop="onLegClick(draft.data.legs.length)"
                     />
                     <g
                       v-if="
@@ -3414,7 +3526,7 @@ onBeforeUnmount(() => {
                       class="leg-badge"
                       style="cursor: pointer"
                       :transform="`translate(${(canvasPoints[draft.data.points.length - 1].cx + canvasPoints[0].cx) / 2},${(canvasPoints[draft.data.points.length - 1].cy + canvasPoints[0].cy) / 2 - 2}) scale(${labelScale})`"
-                      @click.stop="selectLeg(draft.data.legs.length)"
+                      @click.stop="onLegClick(draft.data.legs.length)"
                     >
                       <rect
                         x="-18"
@@ -3472,7 +3584,7 @@ onBeforeUnmount(() => {
                     @pointerenter="hoverIdx = index"
                     @pointerleave="hoverIdx = null"
                     @pointerdown="onPointDown($event, index)"
-                    @click.stop="selectPoint(nearestPointIndex($event) ?? index, true)"
+                    @click.stop="onPointClick($event, index)"
                     @dblclick.stop="focusPoint(index)"
                   >
                     <!-- 隐形的点击区：18px 屏幕半径，两个点叠得很近时由「取最近」定夺 -->
@@ -3574,10 +3686,10 @@ onBeforeUnmount(() => {
               <AppIcon name="info" />
               <span class="cf-hint-text">
                 <template v-if="mode === 'add'">
-                  点空白追加航点 · 点航段中间插点 · 拖拽航点移动 · 滚轮缩放 · 拖空白平移
+                  点空白追加航点 · 点航段中间插点 · 拖拽航点移动 · 滚轮 / 双指缩放 · 拖空白平移
                 </template>
                 <template v-else>
-                  点航点 / 航段编辑属性 · 双击航点放大定位 · 滚轮缩放 · 拖空白平移
+                  点航点 / 航段编辑属性 · 双击航点放大定位 · 滚轮 / 双指缩放 · 拖空白平移
                 </template>
               </span>
             </span>

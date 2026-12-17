@@ -10,6 +10,7 @@ import {
   parseMapPosition
 } from "@/utils/coords";
 import { parseRouteData } from "@/utils/format";
+import { PinchTracker } from "@/utils/pinch";
 import RouteBaseMap from "./RouteBaseMap.vue";
 import AppIcon from "./AppIcon.vue";
 
@@ -30,8 +31,9 @@ import AppIcon from "./AppIcon.vue";
  * 位置 / 路径都是地图米制坐标，与下发到本体的 `goals[].position` 同一坐标系，
  * 所以只要本体载的就是这张图，点位就不会偏。
  *
- * **缩放 / 拖动**：滚轮以光标为中心放大（1x~8x），左键拖动平移，右下角有
- * ＋ / － / 全图 / 定位到狗；放大后可以勾「跟随狗」，狗走到哪地图跟到哪。
+ * **缩放 / 拖动**：滚轮 / 双指捏合以光标（两指中点）为中心放大（1x~8x），
+ * 左键 / 单指拖动平移，右下角有 ＋ / － / 全图 / 定位到狗；放大后可以勾「跟随狗」，
+ * 狗走到哪地图跟到哪。
  * 与路线编辑器（`views/routes/index.vue`）同一个交互习惯，但它那边还要点选航点，
  * 这里的图层全是只读的，所以左键拖动是安全的（没有可点元素会被吞掉）。
  */
@@ -339,6 +341,10 @@ const dragging = ref(false);
 /** 放大后是否自动把狗放在画面中心（盯一只在远处跑的狗时很有用） */
 const followDog = ref(false);
 let dragOrigin: { x: number; y: number; tx: number; ty: number } | null = null;
+/** 双指缩放手势（触屏）：第二根手指落下后接管，避免和单指拖动 / 跟随互相打架 */
+const pinch = new PinchTracker();
+/** 双指手势开始时，两指中点下面的内容坐标（手不动时它必须一直待在两指中点下） */
+let pinchOrigin: { scale: number; contentX: number; contentY: number } | null = null;
 
 const contentTransform = computed(
   () => `translate(${view.tx.toFixed(2)} ${view.ty.toFixed(2)}) scale(${view.scale.toFixed(3)})`
@@ -463,8 +469,39 @@ function onDoubleClick(event: MouseEvent) {
   zoomAt(view.scale * 1.6, point.x, point.y);
 }
 
+/** 双指手势开始：记下起点视图与两指中点下的内容锚点，并取消单指拖动 */
+function beginPinch() {
+  const startMid = pinch.startMid;
+  const vb = toViewBox({ clientX: startMid.x, clientY: startMid.y });
+  pinchOrigin = {
+    scale: view.scale,
+    contentX: (vb.x - view.tx) / view.scale,
+    contentY: (vb.y - view.ty) / view.scale
+  };
+  dragOrigin = null;
+  dragging.value = false;
+  followDog.value = false;
+}
+
 function onPointerDown(event: PointerEvent) {
-  // 只接左键：右键留给浏览器菜单，中键滚动条在弹窗里也用不到
+  // 只接主键 / 触摸：右键留给浏览器菜单，中键滚动条在弹窗里也用不到
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  // 双指缩放只跟踪触摸 / 手写笔：鼠标按下松开在外面就可能留下脏指针
+  if (event.pointerType !== "mouse") {
+    pinch.down(event.pointerId, { x: event.clientX, y: event.clientY });
+    if (pinch.pinching) {
+      beginPinch();
+      // 两根手指都抓在 svg 上：滑出画布也能继续算，不会中途断掉
+      for (const id of pinch.ids()) {
+        try {
+          svgRef.value?.setPointerCapture(id);
+        } catch {
+          // 指针已经抬起（极短的触摸）时 setPointerCapture 会抛错，忽略即可
+        }
+      }
+      return;
+    }
+  }
   if (event.button !== 0) return;
   // 1x 时整图已铺满，拖也没得拖（clampView 会把它拉回原位），直接不进入拖动
   if (view.scale <= MIN_SCALE + 0.001) return;
@@ -477,7 +514,18 @@ function onPointerDown(event: PointerEvent) {
 }
 
 function onPointerMove(event: PointerEvent) {
-  if (!dragOrigin) return;
+  const frame = pinch.move(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (frame && pinchOrigin) {
+    // 双指捏合：按距离比例缩放，并让起点中点下的内容一直跟着现在两指的中点走
+    const next = Math.min(MAX_SCALE, Math.max(MIN_SCALE, pinchOrigin.scale * frame.ratio));
+    const vb = toViewBox({ clientX: frame.mid.x, clientY: frame.mid.y });
+    view.scale = next;
+    view.tx = vb.x - pinchOrigin.contentX * next;
+    view.ty = vb.y - pinchOrigin.contentY * next;
+    clampView();
+    return;
+  }
+  if (pinch.pinching || !dragOrigin) return;
   const rect = svgRef.value?.getBoundingClientRect();
   if (!rect || !rect.width) return;
   // 屏幕像素 → viewBox 单位（地图容器是自适应的，不能直接加减像素）
@@ -487,7 +535,10 @@ function onPointerMove(event: PointerEvent) {
   clampView();
 }
 
-function onPointerUp() {
+function onPointerUp(event: PointerEvent) {
+  const ended = pinch.up(event.pointerId);
+  if (ended) pinchOrigin = null;
+  // 双指手势结束后剩下的那根手指也不接着拖（dragOrigin 在 beginPinch 已清空）
   dragOrigin = null;
   dragging.value = false;
 }
@@ -566,12 +617,12 @@ const note = computed(() => {
 </script>
 
 <template>
-  <div class="tlm" title="滚轮缩放；放大后按住左键拖动（右下角可回到全图 / 定位到狗）">
+  <div class="tlm" title="滚轮 / 双指捏合缩放；放大后按住左键 / 单指拖动（右下角可回到全图 / 定位到狗）">
     <svg
       ref="svgRef"
       viewBox="0 0 800 460"
       role="img"
-      aria-label="任务执行实时地图（滚轮缩放，按住左键拖动）"
+      aria-label="任务执行实时地图（滚轮 / 双指捏合缩放，按住拖动）"
       :class="{ 'tlm-panning': dragging, 'tlm-zoomable': view.scale > 1.05 }"
       @wheel.prevent="onWheel"
       @pointerdown="onPointerDown"
