@@ -1144,24 +1144,59 @@ const note = computed(() => {
 }
 
 @media (max-width: 640px) {
-  .tlm-zoom {
-    right: 6px;
-    bottom: 6px;
-    padding: 4px 6px;
-    gap: 4px;
+  /* 手机端地图只有 200px 高左右：图例和缩放条不再压在图上（会把地图挡住一半），
+     改成排在地图下面（同一个卡片内），地图完整露出。 */
+  .tlm {
+    display: flex;
+    flex-direction: column;
+    line-height: 1.4;
   }
+
+  .tlm svg {
+    order: 1;
+  }
+
+  .tlm-zoom {
+    position: static;
+    order: 2;
+    align-self: stretch;
+    justify-content: flex-end;
+    margin: 6px 8px 0;
+    padding: 0;
+    gap: 4px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+
   .tlm-zoom button {
     min-width: 30px;
     height: 30px;
     font-size: 12px;
   }
+
+  .tlm-zoom button.tlm-zoom-icon {
+    width: 30px;
+    padding: 0;
+  }
+
   .tlm-zoom-follow {
     min-height: 30px;
     padding: 0 2px;
   }
+
   .tlm-legend {
-    max-width: calc(100% - 12px);
-    bottom: 48px;
+    position: static;
+    order: 3;
+    max-width: none;
+    margin: 6px 8px 8px;
+    padding: 0;
+    gap: 4px 10px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    font-size: 11px;
   }
 }
 
