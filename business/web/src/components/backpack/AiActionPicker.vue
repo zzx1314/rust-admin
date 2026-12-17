@@ -11,7 +11,7 @@
  * 父组件会让用户手填场景关键词，后端仍有关键词兜底。
  */
 import { computed, ref, watch } from "vue";
-import { DEFAULT_CLOUD_MODELS } from "@/api/backpack";
+import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
 import { useCustomLabels } from "@/composables/useCustomLabels";
@@ -261,7 +261,12 @@ function clampConf(value: number) {
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
         <div v-if="engine === 'cloud' || engine === 'hybrid'" class="field ai-model-field">
-          <label for="route-ai-cloud-model">云端模型</label>
+          <label for="route-ai-cloud-model" class="ai-action-scene-head">
+            云端模型
+            <span class="ai-action-info" :title="CLOUD_MODEL_HINT" aria-label="云端模型说明">
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <select id="route-ai-cloud-model" v-model="cloudModel" class="select">
             <option value="">
               板端默认（{{ cloud?.model || "qwen3.8-omni-flash" }}）
@@ -270,10 +275,6 @@ function clampConf(value: number) {
               {{ item }}
             </option>
           </select>
-          <p class="muted ai-model-hint">
-            不同模型额度 / 速度不同（如 qwen3.8-omni-flash、deepseek-v4.1-flash-1214）；
-            不选则用板端默认模型。选了不可用模型时云端识别会失败（不影响本地模型与巡检）。
-          </p>
         </div>
         <p
           v-if="(engine === 'cloud' || engine === 'hybrid') && cloud && !cloud.available"
@@ -606,9 +607,4 @@ function clampConf(value: number) {
   margin-top: 8px;
 }
 
-.ai-model-hint {
-  margin: 4px 0 0;
-  font-size: 11.5px;
-  line-height: 1.5;
-}
 </style>

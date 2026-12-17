@@ -66,6 +66,11 @@ export const DEFAULT_CLOUD_MODELS = [
   "deepseek-v4.1-flash-1214"
 ];
 
+/** 「云端模型」下拉的说明文案（用信息图标悬停展示，不要写成常驻段落） */
+export const CLOUD_MODEL_HINT =
+  "不同模型额度 / 速度不同（如 qwen3.8-omni-flash、deepseek-v4.1-flash-1214）；" +
+  "不选则用板端默认模型。选了不可用模型时云端识别会失败（不影响本地模型与巡检）。";
+
 export interface BackpackCloudInfo {
   provider: string;
   engine: string;

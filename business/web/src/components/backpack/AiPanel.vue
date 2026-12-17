@@ -10,7 +10,7 @@
  * 这样「谁在跑、切哪一路」只有页面一处状态，不会两边打架。
  */
 import { computed, ref, watch } from "vue";
-import { DEFAULT_CLOUD_MODELS } from "@/api/backpack";
+import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import { useCustomLabels } from "@/composables/useCustomLabels";
 import AppIcon from "@/components/AppIcon.vue";
@@ -256,7 +256,12 @@ function applyIfRunning() {
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
         <div v-if="engine === 'cloud' || engine === 'hybrid'" class="model-row">
-          <label for="ai-cloud-model">云端模型</label>
+          <label for="ai-cloud-model" class="model-label">
+            云端模型
+            <span class="model-info" :title="CLOUD_MODEL_HINT" aria-label="云端模型说明">
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <select
             id="ai-cloud-model"
             v-model="cloudModel"
@@ -597,9 +602,23 @@ function applyIfRunning() {
   gap: 4px;
 }
 
-.model-row label {
+.model-row .model-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 12px;
   color: var(--muted);
+}
+
+.model-info {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: help;
+}
+
+.model-info:hover {
+  color: var(--brand);
 }
 
 .ai-desc.warn {
