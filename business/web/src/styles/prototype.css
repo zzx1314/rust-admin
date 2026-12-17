@@ -698,6 +698,9 @@ button{cursor:pointer}
 /* 配置问题（不是提示）：路线里引用了板端已不存在的 AI 模型包 —— 那个动作不会执行，
    不能跟普通提示一个颜色（现场看漏就会「任务全绿、那个点什么都没识别」）。 */
 .rt-hint.bad{background:#fff7ed;border-color:#fed7aa;color:#b45309}
+/* 说明图标：悬停显示详细提示（替代占地方的常驻提示文字） */
+.rt-info{display:inline-flex;align-items:center;margin-left:4px;color:var(--muted);cursor:help;vertical-align:-2px}
+.rt-info:hover{color:var(--brand)}
 .sim-dog{filter:drop-shadow(0 2px 5px rgba(2,132,199,.45))}
 .rt-val-item{display:flex;align-items:center;gap:8px;padding:9px 0;border-bottom:1px dashed var(--line-2);font-size:11.5px}
 .rt-val-item .ic{width:14px;height:14px}

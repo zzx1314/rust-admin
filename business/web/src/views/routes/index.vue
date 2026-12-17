@@ -74,7 +74,6 @@ import {
   parseRouteData,
   pointHoldConflictMessage,
   pointHoldConflicts,
-  pointRecordSeconds,
   resolveAutoHeadings
 } from "@/utils/format";
 import {
@@ -1029,9 +1028,6 @@ const holdConflicts = computed(() =>
 const selectedPointHoldConflict = computed(
   () => holdConflicts.value.find(item => item.index === selIdx.value) ?? null
 );
-const selectedPointRecordSeconds = computed(() =>
-  selectedPoint.value ? pointRecordSeconds(selectedPoint.value) : 0
-);
 
 /**
  * 选中航点**实际生效**的到点朝向（度）：自动模式按几何算（朝下一个航点），
@@ -1932,6 +1928,14 @@ async function makeAllHeadingsAuto() {
 
 /** 选中航点的异常策略（缺省 / 认不出来 = 终止任务，历史行为不变） */
 const selectedFailPolicy = computed(() => parseFailPolicy(selectedPoint.value?.onFail));
+
+/** 异常策略说明（悬停在标签旁小图标上显示） */
+const failPolicyTitle = computed(() => {
+  const base = failPolicyHint(selectedPoint.value?.onFail);
+  return selectedFailPolicy.value.mode !== "abort"
+    ? `${base} 任务时间线会记下「自动重试 / 已跳过」，可在任务详情「取消」中止。`
+    : base;
+});
 
 /**
  * 切换选中航点的异常策略。
@@ -3686,14 +3690,22 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div class="rt-field">
-                  <label>停留时长</label>
+                  <label>
+                    停留时长
+                    <span
+                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                      title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s；配了航点录像时必须 ≥ 录像时长，否则保存会被拦截"
+                      aria-label="停留时长说明"
+                    >
+                      <AppIcon name="info" :size="13" />
+                    </span>
+                  </label>
                   <input
                     v-model.number="selectedPoint.dwell"
                     class="input"
                     type="number"
                     min="0"
                     step="2"
-                    title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s；配了航点录像时必须 ≥ 录像时长，否则保存会被拦截"
                   />
                   <span class="muted" style="font-size: 11px">s（2 s 粒度）</span>
                 </div>
@@ -3704,14 +3716,6 @@ onBeforeUnmount(() => {
                 >
                   本点有 {{ selectedPointHoldConflict.record }}s 航点录像，停留时长需
                   ≥ {{ selectedPointHoldConflict.record }}s（否则保存会被拦截）
-                </div>
-                <div
-                  v-else-if="selectedPointRecordSeconds > 0"
-                  class="rt-hint"
-                  style="margin: 2px 0 0"
-                >
-                  本点有 {{ selectedPointRecordSeconds }}s 航点录像，当前停留
-                  {{ selectedPoint.dwell }}s；实际停留 {{ Math.max(selectedPoint.dwell, selectedPointRecordSeconds) }}s（取两者较长）
                 </div>
                 <div class="rt-field">
                   <label>到点朝向</label>
@@ -3740,30 +3744,39 @@ onBeforeUnmount(() => {
                   </span>
                 </div>
                 <div v-else class="rt-field">
-                  <label>机身偏航角</label>
+                  <label>
+                    机身偏航角
+                    <span
+                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                      title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向（建图出发时的朝向）；下发为本体路径点的 orientation 四元数。整条路线改回自动朝向可用画布工具栏「全部自动朝向」。"
+                      aria-label="机身偏航角说明"
+                    >
+                      <AppIcon name="info" :size="13" />
+                    </span>
+                  </label>
                   <input
                     v-model.number="selectedPoint.heading"
                     class="input"
                     type="number"
                     min="0"
                     max="360"
-                    title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向（建图出发时的朝向）；下发为本体路径点的 orientation 四元数"
                   />
                   <span class="muted" style="font-size: 11px">° 到点转头</span>
                 </div>
-                <div
-                  v-if="headingModeOf(selectedPoint) === 'manual' && hasManualHeading"
-                  class="rt-hint"
-                  style="margin: 2px 0 0"
-                >
-                  整条路线改成自动朝向：画布工具栏「全部自动朝向」
-                </div>
                 <div class="rt-field">
-                  <label>异常策略</label>
+                  <label>
+                    异常策略
+                    <span
+                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                      :title="failPolicyTitle"
+                      aria-label="异常策略说明"
+                    >
+                      <AppIcon name="info" :size="13" />
+                    </span>
+                  </label>
                   <select
                     class="input"
                     :value="selectedFailPolicy.mode"
-                    title="本体没能完成这个航点（规划失败 / 到点作业失败）时的处理方式；由业务平台按断点重新下发执行"
                     @change="setFailMode(($event.target as HTMLSelectElement).value as FailMode)"
                   >
                     <option v-for="item in FAIL_POLICY_OPTIONS" :key="item.value" :value="item.value">
@@ -3784,13 +3797,6 @@ onBeforeUnmount(() => {
                   />
                   <span class="muted" style="font-size: 11px">次（1~{{ FAIL_MAX_RETRIES }}）</span>
                 </div>
-                <div class="rt-hint" style="margin: 2px 0 0">
-                  {{ failPolicyHint(selectedPoint.onFail) }}
-                  <template v-if="selectedFailPolicy.mode !== 'abort'">
-                    任务时间线会记下「自动重试 / 已跳过」，可在任务详情「取消」中止。
-                  </template>
-                </div>
-
                 <div class="rt-sec-title">
                   <span>该点执行动作（{{ pointActions.length }}）</span><AppIcon name="task" />
                 </div>
@@ -3876,7 +3882,16 @@ onBeforeUnmount(() => {
                 </div>
 
                 <div class="rt-sec-title">
-                  <span>行进中持续任务（{{ legActions.length }}）</span><AppIcon name="activity" />
+                  <span>
+                    行进中持续任务（{{ legActions.length }}）
+                    <span
+                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                      title="段任务在两点之间移动期间持续执行（如 AI 识别、录像采集、语音播报），与航点瞬时动作互补。AI 识别在起步（离开起点航点）时开始、到达下一个航点停止；数量核对 / 未检出的结论在窗口关闭时给出。在航段中间插入途经点后，原段任务留在前半段（它跟着起点航点走），要让后半段也跑同一套任务，用上面的「复制上一段任务」。"
+                      aria-label="行进中持续任务说明"
+                    >
+                      <AppIcon name="info" :size="13" />
+                    </span>
+                  </span><AppIcon name="activity" />
                 </div>
                 <div v-for="(action, index) in legActions" :key="`la-${index}`" class="act-card">
                   <div class="act-top">
@@ -3933,12 +3948,6 @@ onBeforeUnmount(() => {
                 >
                   <AppIcon name="file" />复制上一段任务（{{ draft.data.legs[selIdx - 1].actions.length }} 项）
                 </button>
-                <div class="rt-hint">
-                  段任务在两点之间移动期间持续执行（如 AI 识别、录像采集、语音播报），与航点瞬时动作互补。
-                  <b>AI 识别</b>在起步（离开起点航点）时开始、到达下一个航点停止；数量核对 / 未检出的结论在窗口关闭时给出。
-                  在航段中间插入途经点后，<b>原段任务留在前半段</b>（它跟着起点航点走），
-                  要让后半段也跑同一套任务，用上面的「复制上一段任务」。
-                </div>
               </template>
               <div v-else class="empty-box">请在画布中点选一段航段</div>
             </template>
@@ -4149,6 +4158,13 @@ onBeforeUnmount(() => {
             <label>
               识别相机
               <span class="muted">（可多选，最多 {{ AI_CAMERA_MAX }} 路）</span>
+              <span
+                style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                title="选几路板端就同时识别几路（NPU 单模型分时轮询，每路帧率 ≈ 3 fps / 路数）。机器狗前置被遮挡 / 朝墙时把背包相机也勾上；不勾 = 用板端当前那几路（不会覆盖操作员在实时视频里手动切的）。"
+                aria-label="识别相机说明"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
             </label>
             <div style="display: flex; gap: 16px; flex-wrap: wrap">
               <label v-for="camera in AI_CAMERAS" :key="camera.value" class="chk">
@@ -4159,11 +4175,6 @@ onBeforeUnmount(() => {
                 />
                 {{ camera.label }}
               </label>
-            </div>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              选几路板端就同时识别几路（NPU 单模型分时轮询，每路帧率 ≈ 3 fps / 路数）。
-              机器狗前置被遮挡 / 朝墙时把背包相机也勾上；
-              <b>不勾</b> = 用板端当前那几路（不会覆盖操作员在实时视频里手动切的）。
             </div>
           </div>
           <template v-if="actionKind === 'leg'">
@@ -4180,10 +4191,12 @@ onBeforeUnmount(() => {
               />
             </div>
             <div class="field">
-              <label>近距离判定</label>
-              <div class="rt-hint" style="margin: 0">
-                画框底边进入画面下方 1/3 才算近距离目标
-              </div>
+              <label>
+                近距离判定
+                <span class="rt-info" title="画框底边进入画面下方 1/3 才算近距离目标">
+                  <AppIcon name="info" :size="13" />
+                </span>
+              </label>
             </div>
           </template>
           <div class="field">
@@ -4270,7 +4283,15 @@ onBeforeUnmount(() => {
           </div>
           <!-- 红外测温：告警阈值是数字输入框（℃，读数 ≥ 阈值就上报），区域可选 -->
           <div v-if="isThermalAction" class="field">
-            <label>告警阈值（℃）</label>
+            <label>
+              告警阈值（℃）
+              <span
+                class="rt-info"
+                :title="`板端读到的温度 ≥ 这个值就上报（平台落告警 + 推企业微信）。默认 ${THERMAL_DEFAULT_THRESHOLD}℃：按被测物正常温度的 1.2~1.5 倍取；超过 ${THERMAL_LOW_RANGE_MAX}℃ 时板端会把热成像模组自动切到高量程（0~400℃）；范围 ${THERMAL_MIN_THRESHOLD}~${THERMAL_MAX_THRESHOLD}℃。`"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <input
               v-model.number="actionForm.thermalThreshold"
               class="input mono"
@@ -4279,21 +4300,19 @@ onBeforeUnmount(() => {
               :max="THERMAL_MAX_THRESHOLD"
               step="0.5"
               placeholder="如 65"
-              title="板端读到的温度 ≥ 这个值就上报（平台落告警 + 推企业微信）"
             />
-            <div class="rt-hint" style="margin: 4px 0 0">
-              默认 {{ THERMAL_DEFAULT_THRESHOLD }}℃：按被测物正常温度的 1.2~1.5 倍取。
-              超过 {{ THERMAL_LOW_RANGE_MAX }}℃ 时板端会把热成像模组自动切到高量程（0~400℃）。
-              范围 {{ THERMAL_MIN_THRESHOLD }}~{{ THERMAL_MAX_THRESHOLD }}℃。
-            </div>
           </div>
           <div v-if="isThermalAction" class="field">
-            <label>测温区域</label>
-            <select
-              v-model="actionForm.thermalRegion"
-              class="select"
-              title="全屏最高温不需要在模组上配区域；指定区域要先在热成像模组页面里画好"
-            >
+            <label>
+              测温区域
+              <span
+                class="rt-info"
+                title="全屏最高温不需要在模组上配区域；指定区域要先在热成像模组自己的页面上画好，平台只按编号读。到点由板端读热成像模组的区域温度（模组不在线只记日志，巡检继续）。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
+            <select v-model="actionForm.thermalRegion" class="select">
               <option :value="null">全屏最高温（推荐）</option>
               <option
                 v-for="index in THERMAL_REGION_MAX + 1"
@@ -4303,14 +4322,18 @@ onBeforeUnmount(() => {
                 测温区域 {{ index }}
               </option>
             </select>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              到点由板端读热成像模组的区域温度（模组不在线只记日志，巡检继续）；
-              指定区域要先在热成像模组自己的页面上配好，平台只按编号读。
-            </div>
           </div>
           <!-- 录像：航点录多久 / 航段切多长（板端 ffmpeg，客户端到点 / 起步起停） -->
           <div v-if="isRecordAction && actionKind === 'point'" class="field">
-            <label>录制时长（秒）</label>
+            <label>
+              录制时长（秒）
+              <span
+                class="rt-info"
+                title="到达航点后录这么久（3~300 秒，默认 15 秒）。需 ≤ 当前航点停留时长：客户端实际停留取「停留时长 / 录像时长」里较长的一个，录像比停留长时保存会被拦截。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <input
               v-model.number="actionForm.recordSeconds"
               class="input mono"
@@ -4319,10 +4342,6 @@ onBeforeUnmount(() => {
               max="300"
               step="1"
             />
-            <div class="rt-hint" style="margin: 4px 0 0">
-              到达航点后录这么久（3~300 秒，默认 15 秒）。需 <b>≤ 当前航点停留时长</b>：
-              客户端实际停留取「停留时长 / 录像时长」里较长的一个，录像比停留长时保存会被拦截。
-            </div>
           </div>
           <!-- 录像源：可多选（每选一路板端起一个 ffmpeg），正前 = 机器狗前置 -->
           <div
@@ -4333,6 +4352,12 @@ onBeforeUnmount(() => {
             <label>
               录像相机
               <span class="muted">（可多选，最多 {{ RECORD_MAX_CAMERAS }} 路）</span>
+              <span
+                class="rt-info"
+                title="每选一路板端就多起一个 ffmpeg（互不影响），回传后在任务详情「任务录像」里按相机区分。不选 = 板端默认源（正前）；4G 上多一路就多占一份上行。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
             </label>
             <div style="display: flex; gap: 16px; flex-wrap: wrap">
               <label v-for="camera in RECORD_CAMERAS" :key="camera.value" class="chk">
@@ -4344,26 +4369,32 @@ onBeforeUnmount(() => {
                 {{ camera.label }}
               </label>
             </div>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              每选一路板端就多起一个 ffmpeg（互不影响），回传后在任务详情「任务录像」里按相机区分。
-              <b>不选 = 板端默认源（正前）</b>；4G 上多一路就多占一份上行。
-            </div>
           </div>
 
           <!-- 可见光拍照：抓拍源 + 张数（板端 Agent 从本机 mediamtx 抓 JPEG） -->
           <div v-if="isPhotoAction" class="field">
-            <label>抓拍相机</label>
+            <label>
+              抓拍相机
+              <span class="rt-info" title="到点由板端从本机 mediamtx 抓一张 JPEG（不经本体，也不占 NPU）。">
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <select v-model="actionForm.photoCamera" class="select">
               <option v-for="camera in PHOTO_CAMERAS" :key="camera.value" :value="camera.value">
                 {{ camera.label }}
               </option>
             </select>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              到点由板端从本机 mediamtx 抓一张 JPEG（不经本体，也不占 NPU）。
-            </div>
           </div>
           <div v-if="isPhotoAction" class="field">
-            <label>抓拍张数</label>
+            <label>
+              抓拍张数
+              <span
+                class="rt-info"
+                :title="`1~${PHOTO_MAX_FRAMES} 张（默认 1）；多帧按板端 2fps 拉开，用来避开运动模糊。照片在任务结束后回传到平台「任务照片」。`"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <input
               v-model.number="actionForm.photoFrames"
               class="input mono"
@@ -4371,17 +4402,20 @@ onBeforeUnmount(() => {
               min="1"
               :max="PHOTO_MAX_FRAMES"
               step="1"
-              title="多帧按板端 2fps 拉开，用来避开运动模糊"
             />
-            <div class="rt-hint" style="margin: 4px 0 0">
-              1~{{ PHOTO_MAX_FRAMES }} 张（默认 1）；多帧按 2fps 拉开，照片在任务结束后
-              回传到平台「任务照片」。
-            </div>
           </div>
 
           <!-- 语音播报：话术 + 循环时长（板端聆思 TTS，客户端到点调 /api/speak） -->
           <div v-if="isSpeakAction" class="field" style="grid-column: 1 / -1">
-            <label>播报内容 <em>*</em></label>
+            <label>
+              播报内容 <em>*</em>
+              <span
+                class="rt-info"
+                :title="`到达航点时由板端 TTS 念出来（需要背包联网）。不能有空格，只支持中文汉字、中文标点与数字，中文 ≤${SPEAK_MAX_CHARS} 字；没填内容就不播报。`"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <div style="display: flex; gap: 8px; flex-wrap: wrap">
               <select
                 class="select"
@@ -4402,14 +4436,17 @@ onBeforeUnmount(() => {
                 maxlength="40"
               />
             </div>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              到达航点时由板端 TTS 念出来（需要背包联网）。<b>不能有空格</b>，
-              只支持中文汉字、中文标点与数字，中文 ≤{{ SPEAK_MAX_CHARS }} 字。
-              没填内容就不播报。
-            </div>
           </div>
           <div v-if="isSpeakAction" class="field">
-            <label>循环播报时长（秒）</label>
+            <label>
+              循环播报时长（秒）
+              <span
+                class="rt-info"
+                :title="`0 = 只说一次；填秒数 = 循环播报（板端到点自动停，离开航点会提前停，上限 ${SPEAK_MAX_SECS} 秒）。`"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <input
               v-model.number="actionForm.speakSeconds"
               class="input mono"
@@ -4417,12 +4454,7 @@ onBeforeUnmount(() => {
               min="0"
               :max="SPEAK_MAX_SECS"
               step="10"
-              title="0 = 只说一次；>0 = 循环播这么久"
             />
-            <div class="rt-hint" style="margin: 4px 0 0">
-              0 = 只说一次；填秒数 = 循环播报（板端到点自动停，离开航点会提前停，上限
-              {{ SPEAK_MAX_SECS }} 秒）。
-            </div>
           </div>
 
           <!-- 航点灯光：只有动作类型「补光」才显示（老数据里其它类型上已配的灯也放出来，能改掉） -->
@@ -4430,6 +4462,12 @@ onBeforeUnmount(() => {
             <label>
               到点开灯
               <span class="muted">（背包板上的补光灯 / LED 灯带，离开航点与任务结束时自动关）</span>
+              <span
+                class="rt-info"
+                title="只有动作类型选「补光」才显示这两个勾；老路线里其它类型动作上已经配的灯仍会生效，在这里可以取消。计划里配了「自动开灯」时以计划为准：这里的到点开灯 / 离开关灯都不生效，灯从任务开始一直亮到结束。计划里没配才按这里走——而计划勾了「仅夜间」时，只有夜间时段（板端默认 18:00-06:00）到达该航点才真的开灯，白天到达由板端直接跳过；补光灯与 LED 各自独立配置。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
             </label>
             <div style="display: flex; gap: 18px; flex-wrap: wrap">
               <label class="chk" title="板端拉高补光灯 GPIO；与摄像头触发脚同号或 FILL_LIGHT_GPIO=-1 时板端会拒绝，日志里有原因">
@@ -4441,14 +4479,6 @@ onBeforeUnmount(() => {
                 开 LED 灯带
               </label>
             </div>
-            <div class="rt-hint" style="margin: 4px 0 0">
-              <b>只有动作类型选「补光」才显示这两个勾</b>；老路线里其它类型动作上已经配的灯仍会生效，
-              在这里可以取消。<br />
-              <b>计划里配了「自动开灯」时以计划为准</b>：这里的到点开灯 / 离开关灯都不生效，
-              灯从任务开始一直亮到结束。计划里没配才按这里走——
-              而计划勾了「仅夜间」时，只有夜间时段（板端默认 18:00-06:00）到达该航点才真的开灯，
-              白天到达由板端直接跳过；补光灯与 LED 各自独立配置。
-            </div>
           </div>
           <div class="field">
             <label>失败重试次数</label>
@@ -4456,7 +4486,15 @@ onBeforeUnmount(() => {
           </div>
         </template>
         <div v-else-if="isTaskRecordAction" class="field" style="grid-column: 1 / -1">
-          <label>切片长度（秒）</label>
+          <label>
+            切片长度（秒）
+            <span
+              class="rt-info"
+              title="只录这一段：狗离开起点航点（航点任务跑完、真正起步）开始录，到达下一个航点（这一段走完）就停——一段路一个（或几路）mp4，按这个长度切片回传（30~1800 秒，默认 300 秒；4G 上一段越短越不怕断网）。想在中间某段也录，就在那一段上也配一条「录像采集」。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <input
             v-model.number="actionForm.recordSegmentSeconds"
             class="input mono"
@@ -4465,16 +4503,16 @@ onBeforeUnmount(() => {
             max="1800"
             step="30"
           />
-          <div class="rt-hint" style="margin: 4px 0 0">
-            <b>只录这一段</b>：狗离开起点航点（航点任务跑完、真正起步）开始录，
-            到达下一个航点（这一段走完）就停——一段路一个（或几路）mp4，
-            按这个长度切片回传（30~1800 秒，默认 300 秒；4G 上一段越短越不怕断网）。
-            想在中间某段也录，就在那一段上也配一条「录像采集」。
-          </div>
           <!-- 录像源（航段录像）：与航点录像共用同一份 `recordCameras` 字段 -->
           <label style="margin-top: 12px">
             录像相机
             <span class="muted">（可多选，最多 {{ RECORD_MAX_CAMERAS }} 路）</span>
+            <span
+              class="rt-info"
+              title="这一段按这几路同时录（每路自己切片、自己回传）。不选 = 板端默认源（正前）；路数越多板端占用越大，4G 专线上建议先只录正前。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
           </label>
           <div style="display: flex; gap: 16px; flex-wrap: wrap">
             <label v-for="camera in RECORD_CAMERAS" :key="camera.value" class="chk">
@@ -4486,13 +4524,17 @@ onBeforeUnmount(() => {
               {{ camera.label }}
             </label>
           </div>
-          <div class="rt-hint" style="margin: 4px 0 0">
-            这一段按这几路同时录（每路自己切片、自己回传）。<b>不选 = 板端默认源（正前）</b>；
-            路数越多板端占用越大，4G 专线上建议先只录正前。
-          </div>
         </div>
         <div v-else-if="isSpeakAction" class="field" style="grid-column: 1 / -1">
-          <label>播报内容 <em>*</em></label>
+          <label>
+            播报内容 <em>*</em>
+            <span
+              class="rt-info"
+              :title="`狗离开起点航点（航点任务跑完、真正起步）时开始播，走完这一段（到达下一个航点）/ 任务终态 / 取消时停——到点那一刻不播（那时还要跑 AI 识别 / 拍照 / 停留，循环时长会被停留先吃掉）。板端 TTS 需联网，不能有空格，只支持中文汉字、中文标点与数字，中文 ≤${SPEAK_MAX_CHARS} 字。`"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
           <div style="display: flex; gap: 8px; flex-wrap: wrap">
             <select
               class="select"
@@ -4525,12 +4567,6 @@ onBeforeUnmount(() => {
               step="30"
               title="0 = 起步时说一次；>0 = 行进中循环播这么久"
             />
-          </div>
-          <div class="rt-hint" style="margin: 4px 0 0">
-            狗离开起点航点（航点任务跑完、真正起步）时开始播，走完这一段（到达下一个航点）/
-            任务终态 / 取消时停——到点那一刻不播（那时还要跑 AI 识别 / 拍照 / 停留，
-            循环时长会被停留先吃掉）。板端 TTS 需联网，<b>不能有空格</b>，
-            只支持中文汉字、中文标点与数字，中文 ≤{{ SPEAK_MAX_CHARS }} 字。
           </div>
         </div>
         <!-- 航段灯光：与航点动作同一对开关，但时机是「起步开 / 走完这一段关」；同样只有「补光」动作才显示 -->

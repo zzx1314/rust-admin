@@ -46,6 +46,30 @@ const manualEngine = computed(() => engine.value === "cloud" || engine.value ===
 /** 历史自定义标签（localStorage）：下次打开还能直接勾选 */
 const { customLabels, remember: rememberCustomLabel } = useCustomLabels();
 const newLabel = ref("");
+/** 模型目录来源说明（悬停在「识别场景」旁的小图标上显示） */
+const sourceHint = computed(
+  () =>
+    `模型目录来自平台 AI 模型库（已汇总 ${props.deviceCount ?? 0} 台设备上报的板端目录），` +
+    "路线模板不绑定某只狗、离线也能编辑。执行时按任务实际下发到的那只狗自己的板端目录解析：" +
+    "那只狗缺这个模型包会跳过该动作并在任务时间线留痕，不会换成别的模型跑。"
+);
+/** 推理引擎说明（悬停在「推理引擎」旁的小图标上显示） */
+const engineHint = computed(() => {
+  if (engine.value === "cloud") {
+    return (
+      "使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；" +
+      "适合验证 / 对比本地模型效果，失败不会影响本地模型与巡检）"
+    );
+  }
+  if (engine.value === "hybrid") {
+    return (
+      "先用本地 RKNN 识别：没检出、或置信度 ≥ " +
+      `${(props.cloud?.hybrid_high_conf ?? 0.75).toFixed(2)} 时不请求云端；` +
+      "命中但置信度低时才发云端确认（省流量、降误报）"
+    );
+  }
+  return "本地 RKNN 模型在板端 NPU 上推理（默认，延迟最低，不依赖联网）";
+});
 const sceneLabelNames = computed(() => new Set(labelList.value.map(label => label.name)));
 /**
  * 自定义标签候选：已勾选的自定义标签（含老数据 / 切场景保留的）+ localStorage 历史，
@@ -183,7 +207,7 @@ function clampConf(value: number) {
 <template>
   <div class="ai-action">
     <p v-if="loading" class="ai-action-note">
-      <AppIcon name="refresh" :size="13" />正在从背包读取 AI 模型目录（与「实时视频」同一套）…
+      <AppIcon name="refresh" :size="13" />正在读取平台 AI 模型库…
     </p>
 
     <p v-else-if="error" class="ai-action-note bad">
@@ -191,19 +215,7 @@ function clampConf(value: number) {
       <button type="button" class="ai-action-retry" @click="emit('retry')">重新读取</button>
     </p>
 
-    <p v-else class="ai-action-note ok">
-      <AppIcon name="scan" :size="13" />
-      模型目录来自<b>平台 AI 模型库</b>（已汇总 {{ deviceCount ?? 0 }} 台设备上报的板端目录）：
-      路线模板不绑定某只狗，离线也能编辑。
-    </p>
-
-    <p class="ai-action-note">
-      <AppIcon name="warn" :size="13" />
-      执行时按任务实际下发到的那只狗自己的板端目录解析：那只狗缺这个模型包会跳过该动作并在
-      任务时间线留痕，不会换成别的模型跑。
-    </p>
-
-    <p v-if="liveMatch" class="ai-action-note ok">
+    <p v-if="liveMatch" class="ai-action-note quiet">
       <AppIcon name="activity" :size="13" />已沿用「实时视频」当前识别中的场景与类别（{{ labels.length }} 类）。
     </p>
 
@@ -215,7 +227,12 @@ function clampConf(value: number) {
 
     <template v-if="tasks.length">
       <div class="field">
-        <label for="route-ai-engine">推理引擎</label>
+        <label for="route-ai-engine" class="ai-action-scene-head">
+          推理引擎
+          <span class="ai-action-info" :title="engineHint" aria-label="推理引擎说明">
+            <AppIcon name="info" :size="13" />
+          </span>
+        </label>
         <select id="route-ai-engine" v-model="engine" class="select">
           <option value="local">本地 RKNN 模型（板端 NPU）</option>
           <option value="cloud">
@@ -223,31 +240,26 @@ function clampConf(value: number) {
           </option>
           <option value="hybrid">本地优先 + 云端确认（混合）</option>
         </select>
-        <p v-if="engine === 'cloud'" class="ai-action-note" :class="{ bad: !!cloud && !cloud.available }">
+        <p
+          v-if="(engine === 'cloud' || engine === 'hybrid') && cloud && !cloud.available"
+          class="ai-action-note bad"
+        >
           <AppIcon name="warn" :size="13" />
-          <template v-if="cloud && !cloud.available">
-            云端引擎不可用：{{ cloud.error || "板端未配置 DASHSCOPE_API_KEY" }}
-          </template>
-          <template v-else>
-            使用阿里云 DashScope 云端视觉大模型推理（需要板端联网，延迟比本地高；
-            适合验证 / 对比本地模型效果，失败不会影响本地模型与巡检）
-          </template>
-        </p>
-        <p v-else-if="engine === 'hybrid'" class="ai-action-note" :class="{ bad: !!cloud && !cloud.available }">
-          <AppIcon name="warn" :size="13" />
-          <template v-if="cloud && !cloud.available">
-            云端不可用（{{ cloud.error || "板端未配置 DASHSCOPE_API_KEY" }}）：会退回只用本地模型结果
-          </template>
-          <template v-else>
-            先用本地 RKNN 识别：没检出、或置信度 ≥
-            {{ (cloud?.hybrid_high_conf ?? 0.75).toFixed(2) }} 时不请求云端；
-            命中但置信度低时才发云端确认（省流量、降误报）
-          </template>
+          {{
+            engine === "cloud"
+              ? `云端引擎不可用：${cloud.error || "板端未配置 DASHSCOPE_API_KEY"}`
+              : `云端不可用（${cloud.error || "板端未配置 DASHSCOPE_API_KEY"}）：会退回只用本地模型结果`
+          }}
         </p>
       </div>
 
       <div class="field">
-        <label for="route-ai-scene">识别场景（模型包）</label>
+        <label for="route-ai-scene" class="ai-action-scene-head">
+          识别场景（模型包）
+          <span class="ai-action-info" :title="sourceHint" aria-label="模型目录说明">
+            <AppIcon name="info" :size="13" />
+          </span>
+        </label>
         <select id="route-ai-scene" v-model="scene" class="select">
           <option v-if="missing" :value="missing">
             {{ missing }} · 板端已不存在（请重选）
@@ -361,6 +373,29 @@ function clampConf(value: number) {
 
 .ai-action-note.ok {
   color: #0c6f9c;
+}
+
+.ai-action-note.quiet {
+  font-size: 11px;
+  color: var(--muted);
+  opacity: 0.8;
+}
+
+.ai-action-scene-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ai-action-info {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: help;
+}
+
+.ai-action-info:hover {
+  color: var(--brand);
 }
 
 .ai-action-note.bad {
