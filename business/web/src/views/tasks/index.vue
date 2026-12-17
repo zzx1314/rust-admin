@@ -3118,15 +3118,24 @@ onBeforeUnmount(() => {
   word-break: break-word;
 }
 
-/* 弹窗窄到放不下两栏（企业微信内置浏览器 / 笔记本半屏 / 平板）：
-   回上下两栏，事件栏紧跟在正文后面，不抽掉内容 */
+/* 弹窗窄到放不下两栏（企业微信内置浏览器 / 笔记本半屏 / 平板 / 手机）：
+   回上下两栏；事件栏不再坠到正文最底下（那里要滑过地图 / 信息 / 录像…才好翻到），
+   改成排在顶部「详情条」下面、地图上面，限制高度自己滚动，默认一眼就能看到最新事件。 */
 @media (max-width: 1000px) {
   .detail-body {
     grid-template-columns: minmax(0, 1fr);
   }
   .detail-events-rail {
     position: static;
-    max-height: 280px;
+    order: -1;
+    max-height: 200px;
+    margin-bottom: 4px;
+  }
+}
+
+@media (max-width: 640px) {
+  .detail-events-rail {
+    max-height: 168px;
   }
 }
 
