@@ -156,7 +156,7 @@ UI 没把「最后一点是停车位」说清楚、卡住之后没有兜底。�
 下发时作为路线末尾多追加一个无动作的途径点，`end_task = 0` 就停在那里。
 现在没做的原因：会多一个点位下标，`task_progress` 的「N/N」、航点 AI 窗口
 （按 `waypointIndex` 索引动作）都要跟着对齐，属于跨平台/客户端/板端的改动，
-要先设计再动（见 `AGENTS.md` 里关于 `waypointIndex` 的那段事故记录）。
+要先设计再动（见 `docs/agent-playbook.md` 里关于 `waypointIndex` 的那段事故记录）。
 
 ## 7. 回归
 

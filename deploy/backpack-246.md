@@ -1176,7 +1176,7 @@ install -m 0755 /opt/robodog/client/robodog-device-client.bak-20261204-1858 \
 ```
 
 ⚠️ 重启后板上 `loc` 报 `210(定位失败)`（`Relocalization failed, please reset`），与本次
-发布无关（12-04 白天起就是这个状态）：按 `AGENTS.md` 的看门狗口径，`210` **不会**自动
+发布无关（12-04 白天起就是这个状态）：按 `docs/agent-playbook.md` 的看门狗口径，`210` **不会**自动
 重载地图，需要人工把狗摆回地图范围 / 遥控器摆好位姿后点「重新定位」，否则任务会栽在
 定位守卫。
 

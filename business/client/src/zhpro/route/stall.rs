@@ -165,7 +165,7 @@ pub(super) fn planning_fault_codes(faults: &[i64]) -> Vec<i64> {
 
 /// 「正在前往哪个航点」（0 基原始下标）：`last_arrived` 是**最近到过**的点，不是目标。
 ///
-/// `waypointIndex` / 断点的语义都是「最近到过的航点」（见 `AGENTS.md` 里那段事故记录），
+/// `waypointIndex` / 断点的语义都是「最近到过的航点」（见 `docs/agent-playbook.md` 里那段事故记录），
 /// 所以「卡住的是哪个点」= 到过 + 1；一个点都还没到（`None` / 负值）时就是本轮起点
 /// `origin`（断点续跑要按原始下标算，不能当 0）。
 pub(super) fn stalled_target(last_arrived: Option<i64>, origin: usize, total: usize) -> usize {

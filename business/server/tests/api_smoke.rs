@@ -1323,7 +1323,7 @@ async fn dispatch_gate_explains_capability_busy_instead_of_blaming_remote() {
     .unwrap();
     // 这条用例验的是 `ctrl_source=3` 自己的文案：设备上不能同时挂着别的任务，
     // 否则占用门禁（`device_busy_block_reason`）会先说「还有一条任务」（那是它对，
-    // 见根 AGENTS.md「`ctrl_source=3` 让位给占用门禁」）。种子里的 RD-001 自带一条
+    // 见 `docs/agent-playbook.md`「`ctrl_source=3` 让位给占用门禁」）。种子里的 RD-001 自带一条
     // 执行中的「A区上午例行巡检」，这里先收尾。
     sqlx::query(
         "UPDATE tasks SET task_status = '已完成'
