@@ -796,8 +796,27 @@ ssh root@192.168.41.246 'bash /tmp/check-nav-mode.sh'
 
 ### 12.2 根因
 
-整机重启后 `.234`（Orin NX）RTC 掉电，系统时间回到 `1970-01-01`，而 `.1` 时间是
-正确的 2026-12-18。`zenoh-route` 对跨机数据做时间戳校验（容差 500ms），于是 `.1` 发的
+**触发条件（2026-12-18 15:56–15:58 的时间同步改动）**：原本 `.1` / `.234` 都有本地
+GPS/PPS 参考源，改成全部走 NTP 后，时间链变成：
+
+```text
+互联网 NTP → 背包 .200 → .1 → .234
+```
+
+改动细节（有备份可查）：
+- `.1`：`chrony.conf.bak-20261218` 里的 `refclock SHM 0 refid GPS`、
+  `refclock PPS /dev/pps0 lock GPS ...` 被注释，改成 `server 192.168.234.200 iburst prefer`；
+- `.234`：`chrony.conf.bak-20261218` 里的 `refclock PPS /dev/pps0 prefer ...` 被注释，
+  新增 `server 192.168.234.200 iburst`；
+- 背包 `.200`：加 `allow 192.168.234.0/24` + `server ntp.aliyun.com iburst prefer`。
+
+> 这次改动本身是有原因的：`.1` 切到 `.200` 时被步进了 **-63.449s**，说明旧 GPS/PPS
+> 给的时间是偏的。但改动后，三台同时重启时：背包要等约 90s 才能从 aliyun 同步、
+> `.1` 的 `start_gpsd_chrony.sh` 要重试 30×10s（约 5 分钟）才强制同步，`.234` 只能跟着等。
+
+**直接原因**：整机重启后 `.234`（Orin NX）RTC 不保时间，系统时间回到 `1970-01-01`
+（实测 `hwclock -w` 写入后重启仍是 1970，疑似 RTC 电池没电），而 `.1` 时间是正确的
+2026-12-18。`zenoh-route` 对跨机数据做时间戳校验（容差 500ms），于是 `.1` 发的
 **所有**数据都被丢弃：
 
 ```text
@@ -853,7 +872,14 @@ ssh robot@192.168.234.234 'robot-launch restart robot-alg-manager'
 
 ### 12.5 防复发
 
-1. **chrony 开机立即步进**：在 `.234` 的 `/etc/chrony/chrony.conf` 增加（2026-12-18 已加，
+1. **背包 `.200` 开机即可授时（2026-12-18 已加）**：`/etc/chrony/chrony.conf` 加
+   ```text
+   local stratum 10
+   ```
+   背包 RTC 正常，开机先用本地时间以 stratum 10 立即对外授时，等 `ntp.aliyun.com`
+   同步后自动切回真实 stratum；这样 `.1` / `.234` 不再等“背包先连上互联网”。
+   （已重启 chrony，验证 `.234` 可查 `192.168.234.200` 返回 NTP 时间。）
+2. **chrony 开机立即步进**：在 `.234` 的 `/etc/chrony/chrony.conf` 增加（2026-12-18 已加，
    备份 `chrony.conf.bak.20261218164905`）：
    ```text
    initstepslew 1 192.168.234.1 192.168.234.200
@@ -861,7 +887,7 @@ ssh robot@192.168.234.234 'robot-launch restart robot-alg-manager'
    ⚠️ **实测三台同时重启时不够**：`.1` / 背包机的 NTP 服务还没起来，chrony 启动 8s 内
    找不到可用源（`chronyd: No suitable source for initstepslew`），随后仍要等约 4~9 分钟
    才自动步进；而且步进后 zenoh session 已失效，不会自愈。
-2. **开机时间守护（必需）**：`.234` 上已装 `robodog-time-guard.service`
+3. **开机时间守护（必需）**：`.234` 上已装 `robodog-time-guard.service`
    （脚本 `/usr/local/sbin/robodog-time-guard.sh`，日志
    `/home/robot/.robot_launch_logs/robodog-time-guard.log`）：
    - 开机发现年份 < 2024 时，每 5s 轮询 `.1` / `.200` 的 NTP（UDP 123，Python 自带库，
@@ -869,7 +895,23 @@ ssh robot@192.168.234.234 'robot-launch restart robot-alg-manager'
    - 等 `robot-launch` 的 eggs 起来后自动 `robot-launch restart zenoh-route` +
      `robot-launch restart robot-alg-manager`，把失效的跨机 session 拉回来；
    - 时间本来就正常时直接退出，不动任何进程。
-3. **查 `.234` RTC 电池**：如果重启后时间仍回 1970，说明 RTC 电池没电/主板问题，
+4. **可选：缩短 `.1` 的强制同步等待**：`/opt/app_launch/start_gpsd_chrony.sh` 里
+   `MAX_RETRIES=30`（×10s = 5 分钟）偏长；背包加了 `local stratum 10` 后一般用不到，
+   但仍建议改成 6~10 次。
+5. **查 `.234` RTC 电池**：如果重启后时间仍回 1970，说明 RTC 电池没电/主板问题，
    换电池；软件兜底（time-guard）只能缩短坏窗口，不能替代硬件。
-4. 排查任何「一直没载图 / 4013 超时 / loc_status=0」前，**先 `date` 一眼**，
+6. **不要盲目恢复 GPS/PPS**：旧配置下 `.1` 时间偏了 63 秒；除非确认 GPS/PPS 已修准，
+   否则保持现在的 NTP 链 + 背包 `local stratum`。
+7. 排查任何「一直没载图 / 4013 超时 / loc_status=0」前，**先 `date` 一眼**，
    别一上来就按 §8 重启 `robot-launch`（时间不对时重启完还是坏的）。
+
+### 12.6 为什么之前重启没暴露
+
+之前 `.1` / `.234` 有本地 GPS/PPS 参考源，开机很快就有时间，`.1` 能立刻对外授时，
+`.234` 在算法栈起来前后就同步好了；改成 NTP 链后，三台同时重启时 `.234` 要在 1970 年
+停留 4~9 分钟，而这段时间 `zenoh-route` / `robot_gateway` / `robot-alg-manager` 已经启动，
+跨机数据全被时间戳校验丢掉且 session 不会自愈，问题才暴露出来。
+
+> 2026-12-18 17:05 重启实测时间线：背包 17:05:34 启动 → 17:07:02 选上 aliyun →
+> `.1` 17:10:33 才被 `time_sync` 强制同步 → `.1` 17:10:40 同步 → `.234` 17:10:45 步进。
+> 这 4.5 分钟里 4013/5009 全断。
