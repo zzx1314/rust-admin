@@ -1111,10 +1111,19 @@ impl RouteRunner {
             // ② 要排除「本体自己在跑、只是规划器拒绝出轨迹」：那种情况故障码
             // （[`PLANNING_FAULT_CODES`]）每 5s 一条，补暂停/恢复不但没用，还会顺带切一次
             // 导航模式（重置已收敛的定位，可能白载一份 6.5~8.8 GB 的图）。
-            if !starting && !moved && !task.is_terminal() && !clock.is_paused() {
+            // `moved` 可能是**溜车**造成的：控制权没交回本体任务时，车在坡上滑下去，
+            // 5009 `progress` / 1315 里程照样在涨。所以只有控制权已对齐（或未知）时，
+            // 才用 `!moved` 关掉「原地不动」分支；控制权没对齐时不管动没动都要进看门狗，
+            // 否则会一直等到段预算到期，最后只报一句笼统的「导航任务超时」。
+            if !starting && !task.is_terminal() && !clock.is_paused() {
                 let (ctrl_source, robot_mode) = self.body_control().await;
+                let control_unaligned = ctrl_source.is_some_and(|source| source != 3);
                 // 段内一厘米没动多久（与「本段要求它动多久」取小，见 `body_still_for`）
-                let stood_still_for = still.map(|still| still.min(accepted_at.elapsed()));
+                let stood_still_for = if moved {
+                    None
+                } else {
+                    still.map(|still| still.min(accepted_at.elapsed()))
+                };
                 let stood_still = stood_still_for.is_some_and(|still| still >= stall_grace);
                 let blocked = if stood_still && ctrl_source == Some(3) {
                     // 本体自己在跑、规划器却一直报规划类故障：那是「这个点进不去」
@@ -1128,7 +1137,7 @@ impl RouteRunner {
                     false
                 };
                 let should_watch = is_travel_stage(&task.stage)
-                    && ((stood_still && !blocked) || ctrl_source.is_some_and(|source| source != 3));
+                    && (control_unaligned || (stood_still && !blocked));
                 if should_watch {
                     let waited = accepted_at.elapsed();
                     if waited >= stall_timeout {
@@ -1145,10 +1154,15 @@ impl RouteRunner {
                     if !nudged && waited >= stall_grace {
                         nudged = true;
                         warn!(
-                            "导航段起步卡住：{}s 内底盘一点没动（lifecycle={} stage={} \
+                            "导航段起步卡住：{}s 内{}（lifecycle={} stage={} \
                              progress={:?} {} 模式={:?}，1315 已 {}s 没动）：强制拿控制权，\
                              再补一次「暂停 → 继续」",
                             waited.as_secs(),
+                            if control_unaligned {
+                                "控制权没交回本体任务（即使有位移也可能是溜车）"
+                            } else {
+                                "底盘一点没动"
+                            },
                             task.lifecycle,
                             task.stage,
                             task.progress,

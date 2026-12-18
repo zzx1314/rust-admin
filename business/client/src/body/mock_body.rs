@@ -212,6 +212,13 @@ pub struct MockOptions {
     /// 前两段（11:14:07 / 11:14:42）同一套帧是受理后 0.1~0.3s 就变 3 —— 所以这不是
     /// 「客户端漏发」，而是「发了没被采纳」。
     pub navigation_mode_switch_ignored: bool,
+    /// 导航任务受理后底盘没被驱动，但狗在**溜车**：5009 `progress` 与 1315 里程照常涨，
+    /// `ctrl_source` / `mode` 不变。
+    ///
+    /// 2026-12-17 `TK-1217-40` 现场：到点停在坡上后往下滑了约 2 m，nav2 还在报
+    /// `navigation.navigating`、progress 涨到 27%，`MotionWatch` 就把「起步卡住」
+    /// 误判成「已经在走」，看门狗整段没触发。用来回归这种假位移不能盖住控制权未对齐。
+    pub navigation_slips_while_stalled: bool,
     /// 一上来 RoamerX owner 就是别的客户端（`client_id` 固定成这个值）。
     /// 配 [`Self::task_frames_require_control`] 用：不先发 `1204` 什么都做不了。
     pub owner_client_id: Option<u32>,
@@ -350,6 +357,61 @@ pub async fn start_stalled_navigation_ignoring_mode_switch(
             stall_navigation: StallNavigation::UntilNudge,
             ctrl_source: Some(1),
             navigation_mode_switch_ignored: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：导航段受理后**控制权没交回本体任务、车在坡上溜**（`progress` / 里程在涨），
+/// 收到 `5006` 恢复才真正接手（`ctrl_source=3`）。
+///
+/// 复刻 2026-12-17 `TK-1217-40`：到点停坡上后往后滑约 2 m，假位移让 `MotionWatch`
+/// 判成 `moved`，旧逻辑因此跳过「控制权没对齐」的起步看门狗，直到 180 s 段预算到期
+/// 只报一句笼统的「导航任务超时」。用来回归「溜车不能盖住控制权未交回本体任务」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_slipping_navigation_ignoring_mode_switch(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::UntilNudge,
+            ctrl_source: Some(1),
+            navigation_mode_switch_ignored: true,
+            navigation_slips_while_stalled: true,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+/// 起假本体：导航段受理后**控制权没交回、车一直在溜**（`progress` / 里程在涨），
+/// 补 `5004 → 5006` 也不动 —— 用来回归最终结论是「没驱动底盘 + ctrl_source=1」，
+/// 而不是被假位移放行后报一句笼统的「导航任务超时」。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_slipping_navigation_never_driven(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            stall_navigation: StallNavigation::Forever,
+            ctrl_source: Some(1),
+            navigation_mode_switch_ignored: true,
+            navigation_slips_while_stalled: true,
             ..Default::default()
         },
     )
@@ -798,6 +860,9 @@ struct MockState {
     /// `1302 cmd=62` 是否**永远**被丢弃（见 [`MockOptions::navigation_mode_switch_ignored`]）：
     /// 只有 `5006` 恢复才把控制权交给本体任务。
     navigation_mode_switch_ignored: bool,
+    /// 导航任务卡住时是否模拟「溜车」：progress / 里程在涨但控制权没在任务里
+    /// （见 [`MockOptions::navigation_slips_while_stalled`]）。
+    navigation_slips_while_stalled: bool,
     /// 导航任务受理后多久自行失败（见 [`MockOptions::navigation_fail_after`]）。
     navigation_fail_after: Option<Duration>,
 }
@@ -839,6 +904,7 @@ impl MockState {
             mode_switch_resets_loc: options.mode_switch_resets_loc,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
             navigation_mode_switch_ignored: options.navigation_mode_switch_ignored,
+            navigation_slips_while_stalled: options.navigation_slips_while_stalled,
             navigation_fail_after: options.navigation_fail_after,
         }
     }
@@ -867,6 +933,17 @@ impl MockState {
                 task.event_seq += 1;
                 failed_now = true;
             } else {
+                // 溜车：控制权没交回本体任务，但车在坡上往下滑 → 5009 `progress` 与 1315
+                // 里程都会变（`MotionWatch` 会判成 `moved`）。任务本身没有推进，也不结束。
+                if task.kind == 2
+                    && task.lifecycle == "running"
+                    && task.ends_at.is_none()
+                    && self.navigation_slips_while_stalled
+                {
+                    task.progress = (task.progress + 5.0).min(95.0);
+                    self.odometer += MOCK_METERS_PER_TICK;
+                    return;
+                }
                 let Some(ends_at) = task.ends_at else {
                     return;
                 };

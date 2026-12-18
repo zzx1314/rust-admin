@@ -1225,6 +1225,122 @@ async fn navigation_segment_rechecks_the_takeover_after_the_5000() {
     );
 }
 
+/// 控制权没交回本体任务，但车在坡上**溜车**让 `progress` / 里程涨起来：
+/// 假位移不能把「控制权未对齐」的起步看门狗挡掉。
+///
+/// 2026-12-17 `TK-1217-40` 现场：到点停在坡上后往后滑约 2 m（`progress` 涨到 27%、
+/// 里程也在变），`MotionWatch` 判成 `moved=true`，旧逻辑因此绕过了看门狗；nav2 的
+/// 转向指令全被丢，直到 180 s 段预算到期只报一句「导航任务超时」。
+#[tokio::test]
+async fn slipping_navigation_without_task_control_still_nudges() {
+    let (host, events) = crate::body::mock_body::start_slipping_navigation_ignoring_mode_switch(
+        0,
+        Duration::from_millis(100),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    // 1315 一直说 ctrl_source=1 / mode=remote，而且 1302 被固件丢掉；
+    // 5009 progress 由假本体每 500ms 涨 5 点（溜车）。
+    runner.set_state(robot_state_with(1, 12.4).await).await;
+    // 宽限 1.5s > 两次 5009 快照：确保溜车先让 `moved=true`，再考验看门狗
+    runner
+        .set_start_watchdog(Duration::from_millis(1500), Duration::from_secs(8))
+        .await;
+
+    let plan = plan("原地待命");
+    let entry = point("A", 0.0);
+    let target = point("B", 80.8);
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(12),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
+    )
+    .await
+    .expect("溜车不能把起步看门狗挡掉，应该补暂停/恢复而不是等到段预算");
+    assert!(
+        outcome.is_ok(),
+        "5006 之后本体接手，这一段应当成功: {outcome:?}"
+    );
+
+    let log = events.lock().await.clone();
+    let pause = log
+        .iter()
+        .position(|event| event == "5004")
+        .unwrap_or_else(|| panic!("控制权没对齐 + 溜车时也必须补一次暂停（5004）：{log:?}"));
+    assert!(
+        log.iter().skip(pause + 1).any(|event| *event == "5006"),
+        "暂停之后必须补恢复（5006）：{log:?}"
+    );
+    assert_eq!(
+        log.iter().filter(|event| *event == "5004").count(),
+        1,
+        "看门狗只该踢一次：{log:?}"
+    );
+}
+
+/// 控制权没交回本体任务、车一直在溜（`moved=true`）且 `5006` 也不动：结论必须是
+/// 「没驱动底盘 + ctrl_source」，不能因为假位移放行就只报「导航任务超时」。
+#[tokio::test]
+async fn slipping_navigation_without_task_control_reports_no_drive() {
+    let (host, _events) = crate::body::mock_body::start_slipping_navigation_never_driven(
+        0,
+        Duration::from_millis(100),
+        vec![],
+        true,
+    )
+    .await
+    .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_state(robot_state_with(1, 12.4).await).await;
+    // 宽限 1.2s 留给假本体先溜出 `moved=true`，3s 内看门狗给结论（段预算默认 180s）
+    runner
+        .set_start_watchdog(Duration::from_millis(1200), Duration::from_secs(3))
+        .await;
+
+    let plan = plan("原地待命");
+    let entry = point("A", 0.0);
+    let target = point("B", 80.8);
+    let error = tokio::time::timeout(
+        Duration::from_secs(10),
+        runner.run_navigation_segment(
+            &plan,
+            Some(&entry),
+            std::slice::from_ref(&target),
+            1,
+            2,
+            false,
+        ),
+    )
+    .await
+    .expect("溜车不能拖到段预算 180s 才给结论")
+    .expect_err("本体一直不接手，这一段必须失败");
+    assert!(
+        error.contains("没驱动底盘"),
+        "文案要说清是底盘没被驱动，而不是「超时」: {error}"
+    );
+    assert!(
+        error.contains("ctrl_source=1"),
+        "要写清是谁占着控制权: {error}"
+    );
+    assert!(
+        !error.contains("导航任务超时"),
+        "已经能判定「没驱动底盘」了，不许再报成「超时」: {error}"
+    );
+}
+
 /// `ctrl_source=3`（本体自己在跑任务）且三个「在走」信号全哑时，看门狗也不能沉默。
 ///
 /// 现场 2026-12-10 `TK-1208-34`：5009 一路 `running / navigation.navigating`、
