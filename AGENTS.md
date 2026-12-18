@@ -90,7 +90,7 @@ Any config key can be overridden with `APP_<SECTION>__<KEY>`.
 **任务执行期间不要发版**（发业务前端也会重启后端、踢设备连接）。
 背包主力机 `.236`（`ssh -p 3002 root@39.107.55.13`），备用 `.246`（`-p 3006`）；进机器先读 SN 分区
 `cat /dev/mmcblk0p5 | strings | head -1`。现场机器人本体 `192.168.234.234`（Orin）/ `.1`（RK3588）见
-`deploy/robodog-body.md`（急停卡死 §10）。`.246` 不在现场时可用 `deploy/backpack-sim/` 复刻。
+`deploy/robodog-body.md`（急停卡死 §10；`.234` 时钟回退 1970 导致 4013/5009 全断 §12）。`.246` 不在现场时可用 `deploy/backpack-sim/` 复刻。
 
 ## 关键约束速查（改模块前先 grep playbook）
 

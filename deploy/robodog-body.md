@@ -305,6 +305,7 @@ journalctl -u robodog-device-client --since "-5 min" | grep -E 'sdk_node|急停|
 | `13504 内部节点异常` | 先修 `sdk_node` 链路 | 常为上下游连带 | 链路恢复后观察是否消失 |
 | 平台定位徽标「未就绪」、`position=0.0, 0.0` | `.234` `robot-alg-manager.stderr` | 一直在刷 `still waiting for topic /robot_type` | 按 §8.4 有序重启 `.234`（先确认 `.1` 稳定） |
 | 点「重新定位」报 `等待 4013 响应超时` | 同上 | alg-manager 未初始化，地图服务没起 | 同上（§8） |
+| 一直不载图 / 任务全被拒 `等待 4013 响应超时`，`loc_status=255/0` | `.234` `date` + `zenoh-route.stdout` | 时间是 1970 年 / 日志刷 `exceeding delta 500ms` | 校时 + 重启 `zenoh-route` + `robot-alg-manager`（§12） |
 | 任务从**第 2 个点**起全是 `13897 capability busy` | 客户端版本 | `journalctl -u robodog-device-client \| grep 13897`；日志里每个点是独立的 `5000` | 旧版客户端逐点下发且不释放能力。换 ≥2026-11-13 的客户端（分段下发 + 建任务前等 `5009 task_state=idle`），见 §7 |
 | `/dev/shm` 反复 100%，清完十几分钟又满 | `.1` `df -h /dev/shm` + `sudo lsof +L1` | 大量 48MB `*.zenoh`（被 `rmw_zenohd`/各节点持有） | zenoh 池 48MB→8MB + 装 `/dev/shm` 守护，见 §7 |
 
@@ -425,10 +426,11 @@ sudo systemctl restart robot-launch
 > 「未就绪」，点「重新定位」直接报错，任务因为定位没收敛而跑不动。
 > **记住：这条链的根因在 `.234`，不在平台、也不在 `.1` 的运动控制。**
 
-> **⏱ 30 秒结论**：地图/定位起不来时，99% 是 `.234` 的 `robot-alg-manager` 卡在
-> `still waiting for topic /robot_type`（它要等 `.1` 报机型，两台同时重启就会错过）。
-> 处置只有一条：**先确认 `.1` 健康且没在反复重启 → `ssh robot@192.168.234.234 'sudo systemctl restart robot-launch'`
-> → 等 40 秒 → 平台点「重新定位」**。
+> **⏱ 30 秒结论**：地图/定位起不来时，先看 `.234` 的 `date`（是不是 1970 年，见 §12），
+> 再确认是不是 `.234` 的 `robot-alg-manager` 卡在 `still waiting for topic /robot_type`
+> （它要等 `.1` 报机型，两台同时重启就会错过）。
+> 处置：**先确认 `.1` 健康且没在反复重启 → `ssh robot@192.168.234.234 'sudo systemctl restart robot-launch'`
+> → 等 40 秒 → 平台点「重新定位」**；时间回退 1970 时按 §12 先校时再重启 zenoh-route。
 
 ### 8.1 三个层次的症状（从上往下）
 
@@ -460,6 +462,10 @@ sudo systemctl restart robot-launch
 ### 8.3 三步判定（5 分钟内确认是不是这个问题）
 
 ```bash
+# ⓪ .234：系统时间是不是 1970 年（2026-12-18 起先查这条，见 §12）
+ssh robot@192.168.234.234 'date'
+#   1970 年 → 直接跳 §12：zenoh 会因时间戳差 >500ms 丢掉 .1 的全部数据
+
 # ① .234：alg-manager 是不是卡在等 /robot_type（关键判据）
 ssh robot@192.168.234.234 'tail -c 300 /home/robot/.robot_launch_logs/robot-alg-manager.stderr'
 #   卡住 → 反复出现 "still waiting for topic /robot_type ..."
@@ -774,3 +780,86 @@ ssh root@192.168.41.246 'bash /tmp/check-nav-mode.sh'
 
 > 别拿「跑一次巡检（`kind=4`）不崩」当证据：巡检同样订阅 `/navigation_state`，
 > 11-14 那次就是**巡检报 822 次反序列化错误但没崩、一开导航就连续崩 15 次**（§3.3）。
+
+---
+
+## 12. 第四起：`.234` 时钟回退到 1970，4013/5009 全断（2026-12-18）
+
+### 12.1 现象
+
+- 平台设备在线，但 `loc_status=255`（后变 `0`），**一直没载图**；点「重新定位」报
+  `重定位失败：等待 4013 响应超时`。
+- 客户端每次派单都在地图门禁被拒：
+  `任务 TK-1218-41 的地图不在本体上，拒绝下发: 等待 4013 响应超时`；
+  平台按「跳过继续」每 20s 重派，航点一路被跳掉。
+- 客户端日志同时刷：`没有可信的 5009 快照 / 本体离线；status=255`。
+
+### 12.2 根因
+
+整机重启后 `.234`（Orin NX）RTC 掉电，系统时间回到 `1970-01-01`，而 `.1` 时间是
+正确的 2026-12-18。`zenoh-route` 对跨机数据做时间戳校验（容差 500ms），于是 `.1` 发的
+**所有**数据都被丢弃：
+
+```text
+[1970-01-01T00:09:26Z] ERROR zenoh ... Error treating timestamp for received Data
+  (incoming ... 2026-12-18T08:43:33Z exceeding delta 500ms is rejected:
+   2026-12-18T08:43:33Z vs. now: 1970-01-01T00:09:26Z)
+```
+
+后果链：`/robot_type` 到不了 `.234` → `robot-alg-manager` 卡在
+`waiting for topic /robot_type from rk3588 ...` → 4012/4013 地图列表、5009 任务状态
+都出不来 → 客户端门禁拒绝派单、看门狗认为本体离线。
+
+> ⚠️ 两个坑：
+> 1. **chrony 不会立刻纠正**：`chrony.conf` 里虽然有 `.1` / `.200` 两个源和 `makestep 1 3`，
+>    但 56 年的偏差会被源选择当作 falseticker，实测重启后约 **9 分钟**才步进
+>    （`chronyd: System clock was stepped by ...`）。这段时间线上就是坏的。
+> 2. **时间拉正后也不会自愈**：原来的 zenoh session 已失效，`.234` 上 `ros2 topic list`
+>    仍看不到 `/robot_type`，`robot-alg-manager` 仍在等——必须重启进程。
+
+### 12.3 判定（1 分钟）
+
+```bash
+# ① .234 时间
+ssh robot@192.168.234.234 'date'                     # 1970 年 = 确诊
+
+# ② zenoh 是否在丢 .1 的数据
+ssh robot@192.168.234.234 'tail -2 /home/robot/.robot_launch_logs/zenoh-route.stdout'
+#   → exceeding delta 500ms is rejected ... vs. now: 1970-...
+
+# ③ 时间拉正后还要看跨机 topic 是否恢复
+ssh robot@192.168.234.234 '
+  source /opt/ros/humble/setup.bash; export RMW_IMPLEMENTATION=rmw_zenoh_cpp ROS_DOMAIN_ID=24
+  timeout 8 ros2 topic list | grep robot_type'       # 空 = zenoh session 还是坏的
+```
+
+### 12.4 处置（顺序）
+
+```bash
+# 1) .234 校时（用背包机/运控机的正确时间）+ 写 RTC
+ssh robot@192.168.234.234 "echo 1 | sudo -S date -s @$(date +%s); echo 1 | sudo -S hwclock -w; date"
+
+# 2) 重启 zenoh 路由，恢复跨机 topic（此时 ros2 topic list 应能看到 /robot_type）
+ssh robot@192.168.234.234 'robot-launch restart zenoh-route'
+#   校验：ros2 topic echo /robot_type --once  → data: XGWHSPD
+
+# 3) 重启算法管理（解除 get_robot_type.py 的等待，拉起 robot_alg_manager_node）
+ssh robot@192.168.234.234 'robot-launch restart robot-alg-manager'
+#   校验：robot-alg-manager.stdout 出现 MapList type=4012 ... code=0 msg=ok
+#        客户端日志收到 4013（5 张地图）与 5009（task_state=idle loc=0）
+```
+
+> 机器人空闲时做这些操作是安全的；**任务执行中不要重启**。
+
+### 12.5 防复发
+
+1. **chrony 开机立即步进**：在 `.234` 的 `/etc/chrony/chrony.conf` 增加（2026-12-18 已加，
+   备份 `chrony.conf.bak.20261218164905`）：
+   ```text
+   initstepslew 1 192.168.234.1 192.168.234.200
+   ```
+   这样开机直接按 `.1` / 背包机时间步进，不用等约 9 分钟。
+2. **查 `.234` RTC 电池**：如果下次重启时间仍回 1970，说明 RTC 电池没电/主板问题，
+   换电池；软件兜底（`initstepslew`）只能缩短坏窗口，不能替代硬件。
+3. 排查任何「一直没载图 / 4013 超时 / loc_status=0」前，**先 `date` 一眼**，
+   别一上来就按 §8 重启 `robot-launch`（时间不对时重启完还是坏的）。
