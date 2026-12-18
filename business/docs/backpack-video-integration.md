@@ -115,7 +115,9 @@ OSD、SSE、JSONL 三处复用，平台前端不要自己再数框，直接用 `
   否则 OSD 起不来，只能回退浏览器叠加（demo 有 8s 启动确认窗口 + 6s 切流确认）。
 - 画布 FIFO 写帧率（8fps）不能追平视频 30fps，否则 overlay 反压主视频，表现为「AI 那路慢几秒」。
 - 红外不支持 AI；dogcam 未配置源时 demo 会自动把 AI 目标改成 cam0。
-- 改中文类别名后必须重跑 `backend/tools/gen_cjk_font.py`，否则画面上是空心方框。
+- 字库默认烘焙 GB2312 + 模型 meta.json 的中文别名，改类别名 / 手输自定义标签通常不用重跑；
+  只有 GB2312 之外的生僻字才需要重跑 `backend/tools/gen_cjk_font.py`，否则画面上是空心方框
+  （`/api/detect/status` 的 `osd.missing_glyphs` 会列出缺字；回归 `backend/tools/font_selftest.py`）。
 
 ---
 

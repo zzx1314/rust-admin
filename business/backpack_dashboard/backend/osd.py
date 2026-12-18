@@ -130,7 +130,7 @@ LABEL_H = 19         # 标签条高度：16px 字模 + 上下留白（放大到�
 LINE_PX = 1          # 画布上框线宽（放大后 2px）
 MAX_TEXT = 32        # 标签最多显示字符数（中文按 1 字符算）
 
-# 字库缺字记录：改了 meta.json 的中文名却没重跑 gen_cjk_font.py 时，
+# 字库缺字记录：标签里出现字库没烘焙的字（GB2312 之外的生僻字 / 繁体等）时，
 # 对应位置会画空心方框，这里把字收集起来通过 /api/detect/status 报给前端。
 _MISSING = set()
 _MISS_LOCK = threading.Lock()

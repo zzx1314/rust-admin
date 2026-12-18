@@ -232,9 +232,13 @@ SSE / 落盘的 `event["counts"]` 另给 `{模型类别名: 本帧数量}`，平
 |---|---|---|
 | `DETECT_SHOW_COUNT` | `1` | 显示「N处」；设 `0` 只显示中文类名 |
 | `DETECT_SHOW_CONF` | `1` | 默认在末尾追加置信度（例「火焰 3处 0.90」）；设 `0` 关闭 |
-| `DETECT_LABEL_UNIT` | `处` | 数量单位；改成别的汉字后需重跑字库生成脚本 |
+| `DETECT_LABEL_UNIT` | `处` | 数量单位；常用汉字已内置，正常不用重跑字库 |
 
-**改中文名 / 加新场景后必须重跑字库**（字模离线烘焙，运行时不会读字体）：
+字库默认烘焙了 **GB2312 全字符集**（6763 常用简体汉字 + 682 标点/符号）+ ASCII 32~126 +
+所有 `rknn/models/*/meta.json` 的中文别名，共 7539 个字模。所以改模型中文名、加新场景、
+云端 / 混合引擎里手输自定义标签（例「停车位」「未戴安全帽」）通常**都不用重跑字库**。
+
+只有标签里出现 GB2312 之外的生僻字 / 繁体 / emoji 时才需要重跑（字模离线烘焙，运行时不会读字体）：
 
 ```bash
 # 在开发机执行（需要 Pillow 与一个中文字体；Windows 默认用 SimHei）
@@ -242,10 +246,11 @@ python backend/tools/gen_cjk_font.py
 # 把新生成的 backend/cjk_font.py 同步到板端，重启 agent
 ```
 
-字库由该脚本扫描 `rknn/models/*/meta.json` 的全部中文别名自动生成，当前 299 个字模（204 汉字 + 95 个 ASCII，覆盖 COCO80 等 10 个场景）。
 **漏同步或新增汉字**时：该字在画面上显示为空心方框，状态栏列出 `中文字库缺字：…`；
 若整个 `cjk_font.py` 没同步，会自动降级回旧英文字库（汉字显示 `?`）并在状态栏告警。
 部署时 `backend/cjk_font.py` 必须与 `osd.py` 一起拷过去。
+改生成脚本 / 换字体后用 `python3 backend/tools/font_selftest.py` 回归（覆盖 meta 中文名 +
+常见自定义标签，如「停车位」——线上就曾因为手输这个标签缺「停」字）。
 
 相关配置：`DETECT_DEFAULT_CAM`（默认 `dogcam`，**只是请求里不带 `cams` 时的兜底**：
 航点 / 航段用哪几路由路线动作 `aiCameras`（多选）决定，见
@@ -346,7 +351,8 @@ curl -s http://127.0.0.1:8000/api/detect/status \
 > 合并进 `stream.py` 的主推流 ffmpeg（彻底去掉二次编码与第二次 mediamtx 转发）。
 > preview 仍是二次编码流，dogcam 还多经 relay 一次编码，评估端到端延时要把这两段算进去。
 > 标签文字已是「中文类名 + 同类数量」（16×16 预烘焙点阵，板端无需字体文件）；
-> 改中文名后记得重跑 `backend/tools/gen_cjk_font.py`，详见上文「中文标签与同类数量」。
+> 字库默认覆盖 GB2312 + 各场景中文别名，加自定义中文标签通常不用重跑；
+> 详见上文「中文标签与同类数量」与 `backend/tools/font_selftest.py`。
 
 ## 摄像头 2P 端子触发测试（`CAM_TRIGGER_GPIO`）
 
