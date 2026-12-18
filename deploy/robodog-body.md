@@ -858,8 +858,18 @@ ssh robot@192.168.234.234 'robot-launch restart robot-alg-manager'
    ```text
    initstepslew 1 192.168.234.1 192.168.234.200
    ```
-   这样开机直接按 `.1` / 背包机时间步进，不用等约 9 分钟。
-2. **查 `.234` RTC 电池**：如果下次重启时间仍回 1970，说明 RTC 电池没电/主板问题，
-   换电池；软件兜底（`initstepslew`）只能缩短坏窗口，不能替代硬件。
-3. 排查任何「一直没载图 / 4013 超时 / loc_status=0」前，**先 `date` 一眼**，
+   ⚠️ **实测三台同时重启时不够**：`.1` / 背包机的 NTP 服务还没起来，chrony 启动 8s 内
+   找不到可用源（`chronyd: No suitable source for initstepslew`），随后仍要等约 4~9 分钟
+   才自动步进；而且步进后 zenoh session 已失效，不会自愈。
+2. **开机时间守护（必需）**：`.234` 上已装 `robodog-time-guard.service`
+   （脚本 `/usr/local/sbin/robodog-time-guard.sh`，日志
+   `/home/robot/.robot_launch_logs/robodog-time-guard.log`）：
+   - 开机发现年份 < 2024 时，每 5s 轮询 `.1` / `.200` 的 NTP（UDP 123，Python 自带库，
+     不依赖 chrony），拿到正确时间后 `date -s` + `hwclock -w`；
+   - 等 `robot-launch` 的 eggs 起来后自动 `robot-launch restart zenoh-route` +
+     `robot-launch restart robot-alg-manager`，把失效的跨机 session 拉回来；
+   - 时间本来就正常时直接退出，不动任何进程。
+3. **查 `.234` RTC 电池**：如果重启后时间仍回 1970，说明 RTC 电池没电/主板问题，
+   换电池；软件兜底（time-guard）只能缩短坏窗口，不能替代硬件。
+4. 排查任何「一直没载图 / 4013 超时 / loc_status=0」前，**先 `date` 一眼**，
    别一上来就按 §8 重启 `robot-launch`（时间不对时重启完还是坏的）。
