@@ -110,21 +110,25 @@ const pointHold = computed(() => {
 
 /** 事件流对不上时的兜底起点：第一次看到这个阶段算起 */
 const holdSeenAt = ref<{ key: string; at: number } | null>(null);
-watch(
-  () => pointHold.value?.key ?? "",
-  key => {
-    holdSeenAt.value = key ? { key, at: Date.now() } : null;
-  },
-  // 重开详情 / 再次展开事件栏时组件是重新挂载的，挂载那一刻已经停在点上：
-  // 不 immediate 的话这一轮 key 不再变化，兜底起点永远是 null（倒计时整段不显示）
-  { immediate: true }
-);
+
+/**
+ * 这一停的本地起点：本地时钟口径下估计的「刚到达航点」时刻。
+ *
+ * 不能每次拿到新快照都把已停时长重算一遍：`robotUpdatedAt` 是服务器**写入**时刻
+ * （秒级时间戳），而前端是 ~5s 轮询后才看到它 —— 「服务器写入 → 前端轮询到」的
+ * 延迟每次都不一样（0~5s，叠加秒级取整）。直接算 `(syncMs - arrivalMs) + (now - receivedAt)`
+ * 会让进度条每轮刷新都后退/前跳一下（总秒数大差不差，但条子来回抖）。
+ * 这里每个快照只反推一个「到达时刻」的本地估计 `receivedAt - (syncMs - arrivalMs)`，
+ * 取**最早**的那个当起点（传输延迟只会把它算晚、不会算早），之后只往前修正、绝不后退，
+ * 进度条因此单调走完。
+ */
+const holdStartLocal = ref<{ key: string; at: number } | null>(null);
 
 /**
  * 服务器时间轴的「最后一帧进度」：`robotUpdatedAt` + 本地收到的时刻。
  *
  * 倒计时不能拿 `createdAt` 直接减 `Date.now()`（两边时区 / 时钟可能不一致），
- * 而是「（最后一帧进度 − 到达事件）服务器时间差 + 本地收到最后一帧之后过了多久」。
+ * 所以只用服务器时间差（`robotUpdatedAt − 到达事件`）来反推到达的本地时刻。
  */
 const lastServer = ref<{ at: string; receivedAt: number } | null>(null);
 watch(
@@ -132,6 +136,46 @@ watch(
   at => {
     lastServer.value = at ? { at, receivedAt: Date.now() } : null;
   },
+  { immediate: true }
+);
+
+/** 由最新快照反推的「到达时刻（本地时钟）」；算不出来给 null */
+const serverArrivalLocal = computed(() => {
+  const hold = pointHold.value;
+  if (!hold) return null;
+  const arrivalMs = holdAnchorFromEvents();
+  const sync = lastServer.value;
+  const syncMs = sync ? eventTimeMs(sync.at) : null;
+  if (arrivalMs === null || !sync || syncMs === null) return null;
+  return sync.receivedAt - (syncMs - arrivalMs);
+});
+
+/** 起点只往前修正（更早的估计 = 更接近真实到达时刻） */
+function noteHoldStart(key: string, candidate: number, now: number) {
+  const at = Math.min(candidate, now);
+  const existing = holdStartLocal.value;
+  if (existing && existing.key === key && existing.at <= at) return;
+  holdStartLocal.value = { key, at };
+}
+
+watch(
+  [() => pointHold.value?.key ?? "", serverArrivalLocal],
+  ([key, candidate]) => {
+    if (!key) {
+      holdSeenAt.value = null;
+      holdStartLocal.value = null;
+      return;
+    }
+    const now = Date.now();
+    if (!holdSeenAt.value || holdSeenAt.value.key !== key) {
+      holdSeenAt.value = { key, at: now };
+      holdStartLocal.value = null;
+    }
+    const seenAt = holdSeenAt.value.at;
+    noteHoldStart(key, candidate === null ? seenAt : Math.min(seenAt, candidate), now);
+  },
+  // 重开详情 / 再次展开事件栏时组件是重新挂载的，挂载那一刻已经停在点上：
+  // 不 immediate 的话这一轮 key 不再变化，兜底起点永远是 null（倒计时整段不显示）
   { immediate: true }
 );
 
@@ -168,14 +212,13 @@ const holdView = computed(() => {
 function elapsedHoldSeconds(): number | null {
   const hold = pointHold.value;
   if (!hold) return null;
-  const arrivalMs = holdAnchorFromEvents();
-  const sync = lastServer.value;
-  const syncMs = sync ? eventTimeMs(sync.at) : null;
-  if (arrivalMs !== null && sync !== null && syncMs !== null) {
-    // 服务器时间差（无时区偏移）+ 本地收到最后一帧之后的时间
-    return Math.max(0, (syncMs - arrivalMs) / 1000 + (holdNow.value - sync.receivedAt) / 1000);
+  // 起点是上面定好的「到达时刻」本地估计，之后只靠本地时钟往前走 ——
+  // 新快照只会把起点往前修正（补上漏算的那点延迟），不会把进度条往回拉。
+  const start = holdStartLocal.value;
+  if (start && start.key === hold.key) {
+    return Math.max(0, (holdNow.value - start.at) / 1000);
   }
-  // 没有服务器参考点（老客户端 / 事件已滚出）时才用「第一次看到这个阶段」兜底
+  // 连事件 / 服务器参考点都没有时才用「第一次看到这个阶段」兜底
   if (holdSeenAt.value?.key === hold.key) {
     return Math.max(0, (holdNow.value - holdSeenAt.value.at) / 1000);
   }
