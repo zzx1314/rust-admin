@@ -779,16 +779,30 @@ pub(crate) async fn handle_heartbeat(
         .execute(db)
         .await;
     }
-    if let Some(task) = &payload.current_task {
-        let _ = sqlx::query(
-            "UPDATE devices SET current_task_name = ?1, updated_at = ?2 WHERE device_id = ?3",
-        )
-        .bind(task)
-        .bind(&timestamp_clone)
-        .bind(&device_id_clone)
-        .execute(db)
-        .await;
-    }
+    // 「当前任务」只认可平台台账里**仍在执行**的那条任务，不能直接信心跳里的名字：
+    // 心跳可能是任务收尾前就构造好的（刚报「已完成」把 current_task_name 清成「—」，
+    // 紧接着到达的旧心跳又把它写回上一轮任务名），而之后心跳不带任务时又不会清，
+    // 设备页就会一直挂着一条已经结束的任务（2026-12-18 现场 0202222672400046）。
+    // 以 `tasks` 里的活动任务为准，还能顺手把历史残留的「当前任务」清掉。
+    let active_task_name: Option<String> = sqlx::query_scalar(
+        "SELECT t.task_name FROM tasks t
+           JOIN devices d ON d.id = t.device_id
+          WHERE d.device_id = ?1 AND t.task_status IN ('执行中', '已暂停')
+          ORDER BY t.id DESC LIMIT 1",
+    )
+    .bind(device_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    let _ = sqlx::query(
+        "UPDATE devices SET current_task_name = ?1, updated_at = ?2 WHERE device_id = ?3",
+    )
+    .bind(active_task_name.as_deref().unwrap_or("—"))
+    .bind(&timestamp_clone)
+    .bind(&device_id_clone)
+    .execute(db)
+    .await;
     // 定位状态与当前生效地图：设备详情页据此判断「狗在不在地图上」
     if let Some(loc) = payload.loc_status {
         let _ =

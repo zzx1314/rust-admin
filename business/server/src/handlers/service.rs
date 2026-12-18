@@ -502,9 +502,12 @@ pub async fn runtime_snapshot(state: &AppState, device_code: &str) -> Result<Val
         .await
         .contains_key(device_code);
 
+    // 只返回正在执行 / 暂停着的任务：以前不过滤状态，最新一条历史任务（已完成 /
+    // 异常 / 待执行）会被当成「当前任务」显示在设备运行态里，看起来像狗还在跑。
     let current: Option<CurrentTaskRow> = sqlx::query_as(
         "SELECT task_code, task_name, task_status, progress, plan_start, plan_end \
-         FROM tasks WHERE device_id = ?1 ORDER BY id DESC LIMIT 1",
+         FROM tasks WHERE device_id = ?1 AND task_status IN ('执行中', '已暂停') \
+         ORDER BY id DESC LIMIT 1",
     )
     .bind(device.id)
     .fetch_optional(&state.db)
