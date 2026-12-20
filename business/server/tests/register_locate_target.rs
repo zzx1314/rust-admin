@@ -214,6 +214,107 @@ async fn register_ack_resolves_a_dir_name_back_to_the_business_map_id() {
     assert_eq!(ack["mapDir"], "2026_11_27_09_54_17", "{ack}");
 }
 
+/// 换园区后 `active_map_id` 还是旧园区的图：不能把它当目标图下发，要回退园区基线。
+///
+/// 2026-12-20 现场：设备 0202222672400046 从园区 12 改到 16 后，`active_map_id` 仍停在
+/// 园区 12 的旧图（它只在客户端确认载图收敛后才被覆写），每次重连 `register_ack` 都把
+/// 旧图当目标图，与园区 16 的任务图抢「本体同一时刻只允许载一张图」的槽位。
+#[tokio::test]
+async fn register_ack_ignores_an_active_map_from_another_park() {
+    let (state, _temp) = test_state().await;
+    // 种子数据：园区 1 基线 MAP-ZJ-01@v2.1，园区 2 基线 MAP-LG-01@v1.4
+    let (park_id, map_id) = seeded_park_and_map(&state, "2026_11_27_09_54_17").await;
+    let other_park_map: String = sqlx::query_scalar(
+        "SELECT id FROM map_versions WHERE park_id IS NOT NULL AND park_id <> ?1
+         ORDER BY park_id, id LIMIT 1",
+    )
+    .bind(park_id)
+    .fetch_one(&state.db)
+    .await
+    .expect("种子数据里应有另一个园区的地图");
+    sqlx::query("UPDATE parks SET map_version_id = ?1 WHERE id = ?2")
+        .bind(&map_id)
+        .bind(park_id)
+        .execute(&state.db)
+        .await
+        .expect("设置园区基线失败");
+    let port = spawn_server(state.clone()).await;
+
+    let (mut ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(ack["success"], true, "{ack}");
+    ws.close(None).await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // 换园区后旧园区的地图还留在设备台账上（2026-12-20 现场状态）
+    sqlx::query("UPDATE devices SET park_id = ?1, active_map_id = ?2 WHERE device_id = ?3")
+        .bind(park_id)
+        .bind(&other_park_map)
+        .bind(DEVICE_CODE)
+        .execute(&state.db)
+        .await
+        .expect("写台账失败");
+
+    let (_ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(
+        ack["mapId"], map_id,
+        "旧园区的 active_map_id 不能当目标图，应回退当前园区基线: {ack}"
+    );
+    assert_eq!(ack["mapDir"], "2026_11_27_09_54_17", "{ack}");
+}
+
+/// 共用地图（`park_map_bindings` 绑进来、主归属在别的园区）仍算当前园区的可用图：
+/// 设备上报它时应保留，不能因为主归属不在本园区就丢掉。
+#[tokio::test]
+async fn register_ack_keeps_an_active_map_bound_to_the_park() {
+    let (state, _temp) = test_state().await;
+    let (park_id, map_id) = seeded_park_and_map(&state, "2026_11_27_09_54_17").await;
+    let other_park_map: String = sqlx::query_scalar(
+        "SELECT id FROM map_versions WHERE park_id IS NOT NULL AND park_id <> ?1
+         ORDER BY park_id, id LIMIT 1",
+    )
+    .bind(park_id)
+    .fetch_one(&state.db)
+    .await
+    .expect("种子数据里应有另一个园区的地图");
+    sqlx::query("UPDATE map_versions SET source_ref = ?1 WHERE id = ?2")
+        .bind("/ota/alg_data/map/history_map/2026_12_14_14_24_12")
+        .bind(&other_park_map)
+        .execute(&state.db)
+        .await
+        .expect("写 source_ref 失败");
+    sqlx::query(
+        "INSERT INTO park_map_bindings (park_id, map_version_id, is_default, sort_order, created_at)
+         VALUES (?1, ?2, 0, 1, '2026-12-20 00:00:00')",
+    )
+    .bind(park_id)
+    .bind(&other_park_map)
+    .execute(&state.db)
+    .await
+    .expect("绑定共用地图失败");
+    let port = spawn_server(state.clone()).await;
+
+    let (mut ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(ack["success"], true, "{ack}");
+    ws.close(None).await.ok();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    sqlx::query("UPDATE devices SET park_id = ?1, active_map_id = ?2 WHERE device_id = ?3")
+        .bind(park_id)
+        .bind(&other_park_map)
+        .bind(DEVICE_CODE)
+        .execute(&state.db)
+        .await
+        .expect("写台账失败");
+
+    let (_ws, ack) = register(port, DEVICE_CODE).await;
+    assert_eq!(
+        ack["mapId"], other_park_map,
+        "共用地图绑定到当前园区后，设备上报它应该保留: {ack}"
+    );
+    assert_eq!(ack["mapDir"], "2026_12_14_14_24_12", "{ack}");
+    assert_ne!(ack["mapId"], map_id, "不应回退到默认图: {ack}");
+}
+
 /// 顺带回归：注册帧仍在（`/api/health` 之外的 Router 装配没被改坏）
 #[tokio::test]
 async fn router_still_serves_health() {

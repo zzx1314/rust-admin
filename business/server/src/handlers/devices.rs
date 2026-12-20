@@ -328,8 +328,8 @@ pub async fn update_device(
         "UPDATE devices SET device_id = ?1, model = ?2, park_id = ?3, zone_id = ?4,
             status = ?5, battery = ?6, temperature = ?7, runtime_minutes = ?8,
             odometer = ?9, position = ?10, current_task_name = ?11, last_heartbeat = ?12,
-            firmware = ?13, device_ip = ?14, updated_at = ?15
-         WHERE id = ?16",
+            firmware = ?13, device_ip = ?14, updated_at = ?15, active_map_id = ?16
+         WHERE id = ?17",
     )
     .bind(if payload.device_id.trim().is_empty() {
         existing.device_id
@@ -350,6 +350,13 @@ pub async fn update_device(
     .bind(payload.firmware.or(existing.firmware))
     .bind(payload.device_ip.or(existing.device_ip))
     .bind(now())
+    // 换园区时清掉旧园区的地图台账：它只在客户端确认载图成功后才被覆写，留着就会
+    // 被 `register_ack` / 「重新定位」当成设备该载的图（2026-12-20 现场自锁循环）
+    .bind(if park_changed {
+        None
+    } else {
+        existing.active_map_id
+    })
     .bind(id)
     .execute(&state.db)
     .await?;
@@ -726,17 +733,13 @@ pub async fn locate_device(
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(str::to_string);
-    let map_id = match (requested, device.active_map_id.clone(), device.park_id) {
-        (Some(map_id), _, _) => Some(map_id),
-        (None, Some(active), _) => Some(active),
-        (None, None, Some(park_id)) => sqlx::query_scalar::<_, Option<String>>(
-            "SELECT map_version_id FROM parks WHERE id = ?1",
-        )
-        .bind(park_id)
-        .fetch_optional(&state.db)
-        .await?
-        .flatten(),
-        _ => None,
+    let map_id = match requested {
+        Some(map_id) => Some(map_id),
+        // 显式 mapId 优先；否则走与 `register_ack` 同一套解析（设备上报的图仍属于当前
+        // 园区绑定集合才认，否则回退园区基线）
+        None => crate::device::gateway::locate_target_map(&state.db, &device)
+            .await
+            .map(|(map_id, _)| map_id),
     };
     let Some(map_id) = map_id else {
         return Err(AppError::BadRequest(

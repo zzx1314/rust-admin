@@ -412,33 +412,72 @@ async fn route_message(
     }
 }
 
+/// 从「设备上报的地图」与「园区地图基线（默认图在前）」里挑目标图。
+///
+/// 判据：只有**能确定**该图已属于别的园区（换园区后 `active_map_id` 还是旧园区的已登记地图）
+/// 才回退园区基线；其余情况保留设备上报值：
+/// - 仍在当前园区（绑定 / 基线 / 主归属）→ 认；
+/// - 老客户端报的是本体目录名 → 反查业务 ID 后再判归属；
+/// - 压根认不回来（未登记的老目录）→ 原样下发，交给客户端 4013 核对（旧行为）；
+/// - 园区一张图都没绑 → 保留设备上报值。
+///
+/// ⚠️ `active_map_id` 只在客户端**确认载图收敛**后才被心跳覆写（`device.rs`）；换园区 /
+/// 载图失败时它会一直停在上一个园区的旧图上。不判归属的话每次重连都会把旧图当目标图
+/// 下发，还和任务要的图抢「本体同一时刻只允许载一份地图」的槽位
+/// （2026-12-20 现场：园区 12 旧图压住园区 16 的巡检任务）。
+async fn choose_target_map(
+    db: &SqlitePool,
+    park_id: i64,
+    active: Option<&str>,
+    park_maps: &[String],
+) -> Option<String> {
+    let Some(active) = active.map(str::trim).filter(|v| !v.is_empty()) else {
+        return park_maps.first().cloned();
+    };
+    if park_maps.iter().any(|map| map == active) {
+        return Some(active.to_string());
+    }
+    // 老客户端 / 早期看门狗报的是本体目录名：反查业务 ID 后再判归属
+    let resolved = crate::maps::mapdir::map_by_dir(db, active)
+        .await
+        .ok()
+        .flatten();
+    let candidate = resolved.as_deref().unwrap_or(active);
+    if crate::maps::park_has_map(db, park_id, candidate)
+        .await
+        .unwrap_or(true)
+    {
+        return Some(candidate.to_string());
+    }
+    // 已登记的业务 ID 但不属于当前园区 = 换园区后的陈旧台账：回退园区基线。
+    // 认不回来的未登记目录不在此列：保留原样下发，交给客户端 4013 核对。
+    if resolved.is_none() && !crate::maps::is_known_map(db, active).await.unwrap_or(true) {
+        return Some(active.to_string());
+    }
+    park_maps.first().cloned()
+}
+
 /// 设备「应该载哪张图」：`devices.active_map_id`（上次上报）→ 园区地图基线。
 ///
 /// 返回 `(业务地图 ID, 本体目录名)`：后者由 `map_versions.source_ref` 推出，缺了就用
 /// 业务 ID 合成名（客户端还会用 4013 列表核对，对不上就不会发 `4030`）。
-async fn locate_target_map(
+pub(crate) async fn locate_target_map(
     db: &SqlitePool,
     device: &crate::domain::models::Device,
 ) -> Option<(String, String)> {
-    let map_id = match device
+    let active = device
         .active_map_id
         .as_deref()
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        Some(active) => active.to_string(),
-        None => {
-            let park_id = device.park_id?;
-            sqlx::query_scalar::<_, Option<String>>(
-                "SELECT map_version_id FROM parks WHERE id = ?1",
-            )
-            .bind(park_id)
-            .fetch_optional(db)
-            .await
-            .ok()
-            .flatten()
-            .flatten()?
+        .filter(|value| !value.is_empty());
+    let map_id = match device.park_id {
+        Some(park_id) => {
+            let park_maps = crate::maps::park_baseline_maps(db, park_id)
+                .await
+                .unwrap_or_default();
+            choose_target_map(db, park_id, active, &park_maps).await?
         }
+        None => active?.to_string(),
     };
     // ① 就是业务地图 ID：拿到真实目录名
     let source_ref: Option<Option<String>> =
