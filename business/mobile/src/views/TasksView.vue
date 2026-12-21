@@ -5,6 +5,7 @@ import EmptyState from "@/components/EmptyState.vue";
 import MobileShell from "@/components/MobileShell.vue";
 import SheetModal from "@/components/SheetModal.vue";
 import StatusTag from "@/components/StatusTag.vue";
+import MobileFrontCamera from "@/components/MobileFrontCamera.vue";
 import { deviceApi, routeApi, taskApi } from "@/api/ops";
 import type { Device, Route, RouteData, Task, TaskEvent } from "@/api/types";
 import { showToast } from "@/api/http";
@@ -554,6 +555,23 @@ watch(statusFilter, () => {
 
     <!-- 任务详情 / 监控 -->
     <SheetModal v-if="detailTask" :title="`任务详情 · ${detailTask.taskCode}`" @close="closeDetail">
+      <!-- 监控画面：与设备详情 / 实时视频同源同路（背包 dogcam） -->
+      <div class="task-video">
+        <div class="task-video-head">
+          <span><AppIcon name="video" :size="15" />实时监控</span>
+          <span class="small muted">{{ detailTask.deviceCode || "未绑定设备" }}</span>
+        </div>
+        <MobileFrontCamera
+          v-if="detailTask.deviceCode"
+          :device="detailTask.deviceCode"
+          :title="`${detailTask.deviceCode} · 前置摄像头`"
+        />
+        <div v-else class="task-video-empty">
+          <AppIcon name="video" :size="24" />
+          <span>任务未绑定执行设备，暂无视频源</span>
+        </div>
+      </div>
+
       <div class="kv">
         <span class="k">任务名称</span>
         <span class="v">{{ detailTask.taskName }}</span>
@@ -710,3 +728,40 @@ watch(statusFilter, () => {
     </SheetModal>
   </MobileShell>
 </template>
+
+<style scoped>
+.task-video {
+  margin-bottom: 10px;
+}
+
+.task-video-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.task-video-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.task-video-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  aspect-ratio: 16 / 9;
+  border-radius: 10px;
+  border: 1px dashed var(--line);
+  background: var(--muted-bg);
+  color: var(--muted);
+  font-size: 12px;
+}
+</style>
