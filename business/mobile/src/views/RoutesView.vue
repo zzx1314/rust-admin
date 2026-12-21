@@ -510,6 +510,19 @@ function selectPoint(index: number) {
   activeTab.value = "point";
 }
 
+/** 起点 / 途经 / 终点的配色（与桌面端路线编辑器一致） */
+function pointColor(index: number) {
+  const last = (draft.value?.data.points.length ?? 1) - 1;
+  if (index === 0) return "#0d9488";
+  if (index === last) return "#0f172a";
+  return "#0284c7";
+}
+
+function pointLabel(name?: string) {
+  const text = name || "";
+  return text.length > 9 ? `${text.slice(0, 9)}…` : text;
+}
+
 function selectStep(step: { kind: "point" | "leg"; idx: number }) {
   selectedIdx.value = step.idx;
   activeTab.value = step.kind === "leg" ? "leg" : "point";
@@ -961,78 +974,115 @@ onMounted(() => {
               preserveAspectRatio="none"
               opacity="0.9"
             />
-            <!-- 航段 -->
+            <!-- 航段：参考桌面端，屏幕恒定粗细 + 虚线 -->
             <polyline
               v-if="mainPolyline"
               :points="mainPolyline"
               fill="none"
-              stroke="#0369a1"
-              stroke-width="5"
+              stroke="#0284c7"
+              stroke-width="3"
+              stroke-dasharray="9 7"
               stroke-linejoin="round"
               stroke-linecap="round"
-              opacity="0.8"
+              opacity="0.85"
+              vector-effect="non-scaling-stroke"
             />
             <polyline
               v-if="returnPolyline"
               :points="returnPolyline"
               fill="none"
-              stroke="#06b6d4"
-              stroke-width="4"
-              stroke-dasharray="10 8"
+              stroke="#94a3b8"
+              stroke-width="2.4"
+              stroke-dasharray="4 7"
               stroke-linecap="round"
+              opacity="0.85"
+              vector-effect="non-scaling-stroke"
             />
-            <!-- 航点 -->
-            <g v-for="(item, index) in canvasPoints" :key="index">
-              <circle
-                v-if="index === selectedIdx"
-                :cx="item.x"
-                :cy="item.y"
-                r="26"
-                fill="none"
-                stroke="#0369a1"
-                stroke-width="3"
-                opacity="0.35"
-              />
+            <!-- 航点：与桌面端同一套视觉（白底 + 彩色内点 + 编号 + 朝向箭头 + 名称牌） -->
+            <g
+              v-for="(item, index) in canvasPoints"
+              :key="index"
+              class="route-point"
+              :transform="`translate(${item.x},${item.y}) scale(${1 / zoom})`"
+              @pointerdown.stop="startPointDrag(index, $event)"
+            >
+              <!-- 透明点击区（触屏不至于点不中，但不影响视觉大小） -->
+              <circle r="18" fill="transparent" pointer-events="all" />
+              <!-- 到点朝向：画布 y 轴向下，SVG 旋转取负 -->
+              <g v-if="draft" :transform="`rotate(${-headingOf(draft.data, index)})`" opacity="0.9">
+                <line
+                  x1="11"
+                  y1="0"
+                  x2="20"
+                  y2="0"
+                  :stroke="activeTab === 'point' && selectedIdx === index ? '#f59e0b' : '#0ea5e9'"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                />
+                <path
+                  d="M20 0 l-5 -3 v6 z"
+                  :fill="activeTab === 'point' && selectedIdx === index ? '#f59e0b' : '#0ea5e9'"
+                />
+              </g>
               <circle
                 v-if="simulateOpen && index === simulateIndex"
-                :cx="item.x"
-                :cy="item.y"
-                r="30"
+                r="15"
                 fill="#06b6d4"
-                opacity="0.28"
+                opacity="0.22"
               />
               <circle
-                :cx="item.x"
-                :cy="item.y"
-                r="18"
-                :fill="index === selectedIdx ? '#0369a1' : '#ffffff'"
-                :stroke="index === 0 ? '#047857' : index === canvasPoints.length - 1 ? '#b91c1c' : '#0369a1'"
-                stroke-width="4"
-                @pointerdown.stop="startPointDrag(index, $event)"
+                v-if="activeTab === 'point' && selectedIdx === index"
+                r="16"
+                fill="none"
+                stroke="#f59e0b"
+                stroke-width="1.8"
+                stroke-dasharray="3.5 2.5"
               />
+              <circle r="10" fill="#fff" :stroke="pointColor(index)" stroke-width="2" />
+              <circle r="5" :fill="pointColor(index)" />
               <text
-                :x="item.x"
-                :y="item.y + 6"
+                y="2.5"
+                font-size="7"
+                fill="#fff"
                 text-anchor="middle"
-                font-size="18"
-                font-weight="600"
-                :fill="index === selectedIdx ? '#ffffff' : '#0369a1'"
+                font-weight="700"
                 pointer-events="none"
               >
                 {{ index + 1 }}
               </text>
-              <text
-                v-if="labelsVisible"
-                :x="item.x"
-                :y="item.y - 28"
-                text-anchor="middle"
-                font-size="18"
-                fill="#0f172a"
-                pointer-events="none"
-              >
-                {{ item.point.name || `P${index + 1}` }}
-              </text>
+              <g v-if="labelsVisible" :transform="`translate(0,${index % 2 ? -24 : 22})`">
+                <rect
+                  x="-46"
+                  y="-9"
+                  width="92"
+                  height="18"
+                  rx="5"
+                  fill="#fff"
+                  :stroke="activeTab === 'point' && selectedIdx === index ? '#f59e0b' : '#e2e8f0'"
+                />
+                <text
+                  y="3.5"
+                  font-size="9.5"
+                  fill="#334155"
+                  text-anchor="middle"
+                  font-weight="600"
+                  pointer-events="none"
+                >
+                  {{ pointLabel(item.point.name || `P${index + 1}`) }}
+                </text>
+              </g>
             </g>
+            <text
+              v-if="!canvasPoints.length"
+              x="400"
+              y="230"
+              font-size="14"
+              fill="#94a3b8"
+              text-anchor="middle"
+              pointer-events="none"
+            >
+              {{ mode === "add" ? "点击画布添加第一个航点" : "还没有航点：先切到「加点」再点画布" }}
+            </text>
           </svg>
 
           <div class="zoom-controls">
@@ -1505,6 +1555,11 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.route-point {
+  cursor: pointer;
+  touch-action: none;
+}
+
 .route-mode-tip {
   display: flex;
   align-items: center;
