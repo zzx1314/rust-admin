@@ -91,8 +91,13 @@ API 基址解析优先级（`src/utils/runtime.ts`）：
 - 生产环境只允许 `https://`，请求拦截器（`src/api/http.ts`）与登录页都会校验，`http://` 会被拒绝；
 - Tauri 生产 CSP（`src-tauri/tauri.conf.json`）的 `connect-src` / `img-src` 只放行 `https://39.107.55.13:3443`；
 - Android 9+ 默认禁止明文 HTTP，开发如需连内网 http 只在 `pnpm dev`（Vite 代理）下使用。
-- ⚠️ 业务平台 3443 是**自签证书**（`deploy/external-hz/README.md`）：手机 / 模拟器需先安装并信任该 CA，
-  否则 WebView 的 HTTPS 请求会报证书错误；或把服务切到受信任 CA 签发的域名证书。
+- ⚠️ 业务平台 3443 是**自签证书**（`deploy/external-hz/README.md`）：Android 壳已通过
+  `android/robodog-ca.pem` + `scripts/patch-android-tls.sh` 把平台证书作为 App 私有信任锚
+  写入 `network_security_config`（同时禁止明文 HTTP），并给 `MainActivity` 注入
+  `android:windowSoftInputMode="adjustResize"`（避免 ColorOS 等 OEM 上软键盘被压成 0 高度、
+  点输入框不弹键盘）。`pnpm android:dev` / `android:build` 会自动执行该脚本；
+  `pnpm android:init` 重建 `gen/android` 后请重新执行 `pnpm android:patch-tls`。
+  iOS 需在描述文件中配置 ATS 例外或把 CA 装进设备描述文件。
 
 开发调试：`pnpm dev` 时页面在 `http://localhost:5180`，`/api` 由 Vite 代理到本机业务平台
 `127.0.0.1:3100`（`.env.development`），不需要改生产配置。

@@ -94,7 +94,7 @@ async function submit() {
           @click="showServer = !showServer"
         >
           <AppIcon name="settings" :size="14" />
-          服务器地址{{ showServer ? "（收起）" : "（Tauri 打包需填写）" }}
+          服务器地址{{ showServer ? "（收起）" : "（生产 HTTPS，可修改）" }}
         </button>
         <div v-if="showServer" style="margin-top: 6px">
           <input

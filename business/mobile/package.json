@@ -13,11 +13,12 @@
     "tauri:dev": "tauri dev",
     "tauri:build": "tauri build",
     "android:init": "tauri android init",
-    "android:dev": "tauri android dev",
-    "android:build": "tauri android build",
+    "android:dev": "bash scripts/patch-android-tls.sh && tauri android dev",
+    "android:build": "bash scripts/patch-android-tls.sh && tauri android build",
     "ios:init": "tauri ios init",
     "ios:dev": "tauri ios dev",
-    "ios:build": "tauri ios build"
+    "ios:build": "tauri ios build",
+    "android:patch-tls": "bash scripts/patch-android-tls.sh"
   },
   "dependencies": {
     "axios": "^1.9.0",
