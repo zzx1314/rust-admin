@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, reactive, ref, watch } from "vue";
 import AppIcon from "@/components/AppIcon.vue";
 import EmptyState from "@/components/EmptyState.vue";
 import MobileShell from "@/components/MobileShell.vue";
@@ -21,6 +21,7 @@ import type {
 } from "@/api/types";
 import { showToast } from "@/api/http";
 import { confirmAction } from "@/utils/confirm";
+import { useCustomLabels } from "@/composables/useCustomLabels";
 import {
   ACTION_LIB,
   cloneRouteData,
@@ -33,6 +34,7 @@ import {
 } from "@/utils/constants";
 import {
   AI_CAMERAS,
+  DEFAULT_CLOUD_MODELS,
   PHOTO_CAMERAS,
   PHOTO_MAX_FRAMES,
   RECORD_CAMERAS,
@@ -614,7 +616,35 @@ const aiFormLabels = computed(() => labelsOfScene(aiCatalog.tasks, actionForm.sc
 const aiCloudModels = computed(() => {
   const cloud = aiCatalog.cloud;
   if (Array.isArray(cloud?.models) && cloud.models.length) return cloud.models;
-  return cloud?.model ? [cloud.model] : [];
+  return cloud?.model ? [cloud.model] : DEFAULT_CLOUD_MODELS;
+});
+/** 云端 / 混合引擎允许手动输入模型包之外的标签（本地 RKNN 类别固定） */
+const manualEngine = computed(
+  () => actionForm.aiEngine === "cloud" || actionForm.aiEngine === "hybrid"
+);
+const {
+  customLabels,
+  remember: rememberCustomLabel,
+  forget: forgetCustomLabel
+} = useCustomLabels();
+const newAiLabel = ref("");
+const sceneLabelNames = computed(() => new Set(aiFormLabels.value.map(label => label.name)));
+/** 自定义标签候选：已勾选的自定义标签 + 本机历史（排除场景自带类别） */
+const customLabelOptions = computed(() => {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const text = raw.trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key) || sceneLabelNames.value.has(text)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (!manualEngine.value) return out;
+  for (const name of actionForm.labels) push(name);
+  for (const name of customLabels.value) push(name);
+  return out;
 });
 const actionPreview = computed(() =>
   actionParamSummary(actionForm, actionKind.value, aiCatalog.tasks)
@@ -699,8 +729,44 @@ function onActionTypeChange(event: Event) {
 
 function onAiSceneChange() {
   const known = labelsOfScene(aiCatalog.tasks, actionForm.scene).map(label => label.name);
-  actionForm.labels = actionForm.labels.filter(name => known.includes(name));
+  // 云端 / 混合引擎切场景时保留模型包之外的自定义标签
+  const keepCustom = manualEngine.value
+    ? actionForm.labels.filter(name => !known.includes(name))
+    : [];
+  actionForm.labels = [...known.filter(name => actionForm.labels.includes(name)), ...keepCustom];
 }
+
+/** 添加自定义标签（多个用逗号 / 换行分隔）：记入本机历史并立即勾选 */
+function addCustomLabel() {
+  const parts = newAiLabel.value
+    .split(/[,，\n]/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  if (!parts.length) return;
+  const next = [...actionForm.labels];
+  for (const part of parts) {
+    const value = rememberCustomLabel(part);
+    if (value && !next.includes(value)) next.push(value);
+  }
+  actionForm.labels = next;
+  newAiLabel.value = "";
+}
+
+/** 删除自定义标签：取消勾选 + 从本机历史移除 */
+function removeCustomLabel(name: string) {
+  forgetCustomLabel(name);
+  actionForm.labels = actionForm.labels.filter(item => item !== name);
+}
+
+// 切回本地 RKNN：模型包认不了自定义标签，只留场景自带类别
+watch(
+  () => actionForm.aiEngine,
+  value => {
+    if (value === "cloud" || value === "hybrid") return;
+    if (!sceneLabelNames.value.size) return;
+    actionForm.labels = actionForm.labels.filter(name => sceneLabelNames.value.has(name));
+  }
+);
 
 function isChecked(event: Event) {
   return !!(event.target as HTMLInputElement | null)?.checked;
@@ -1798,6 +1864,43 @@ onMounted(() => {
               />
               {{ label.zh || label.name }}
             </label>
+          </div>
+        </div>
+        <div v-if="manualEngine" class="field">
+          <label>
+            自定义标签
+            <span class="small muted">（云端 / 混合可识别模型包之外的类别，已记住在本机）</span>
+          </label>
+          <div v-if="customLabelOptions.length" class="check-grid">
+            <label
+              v-for="name in customLabelOptions"
+              :key="`custom-${name}`"
+              class="chk custom-label"
+            >
+              <input
+                type="checkbox"
+                :checked="actionForm.labels.includes(name)"
+                @change="toggleAiLabel(name, isChecked($event))"
+              />
+              <span>{{ name }}</span>
+              <button
+                type="button"
+                class="label-del"
+                aria-label="删除自定义标签"
+                @click.stop.prevent="removeCustomLabel(name)"
+              >
+                <AppIcon name="close" :size="11" />
+              </button>
+            </label>
+          </div>
+          <div class="custom-label-add">
+            <input
+              v-model="newAiLabel"
+              maxlength="64"
+              placeholder="输入标签名（多个用逗号分隔）"
+              @keydown.enter.prevent="addCustomLabel"
+            />
+            <button type="button" class="btn sm" @click="addCustomLabel">添加</button>
           </div>
         </div>
         <div class="field-row">

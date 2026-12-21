@@ -49,6 +49,8 @@ export const AI_CAMERAS = [
 ];
 export const AI_CAMERA_MAX = AI_CAMERAS.length;
 
+export const DEFAULT_CLOUD_MODELS = ["qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"];
+
 export const RECORD_CAMERAS = [
   { value: "dogcam", label: "正前（机器狗前置）" },
   { value: "cam0", label: "左前（背包）" },
