@@ -4,7 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import { showToast } from "@/api/http";
 import { useAuthStore } from "@/stores/auth";
-import { apiBaseUrl, setStoredApiBase } from "@/utils/runtime";
+import { apiBaseUrl, setStoredApiBase, validateApiBase } from "@/utils/runtime";
 
 const auth = useAuthStore();
 const router = useRouter();
@@ -15,15 +15,23 @@ const password = ref("");
 const loading = ref(false);
 const showServer = ref(false);
 const server = ref(apiBaseUrl());
+const serverError = ref("");
 
 async function submit() {
   if (!username.value.trim() || !password.value) {
     showToast("请输入用户名和密码", "warn");
     return;
   }
+  const baseError = setStoredApiBase(server.value);
+  if (baseError) {
+    serverError.value = baseError;
+    showServer.value = true;
+    showToast(baseError, "warn");
+    return;
+  }
+  serverError.value = "";
   loading.value = true;
   try {
-    setStoredApiBase(server.value);
     auth.apiBase = apiBaseUrl();
     await auth.login(username.value.trim(), password.value);
     showToast("登录成功", "success");
@@ -89,9 +97,18 @@ async function submit() {
           服务器地址{{ showServer ? "（收起）" : "（Tauri 打包需填写）" }}
         </button>
         <div v-if="showServer" style="margin-top: 6px">
-          <input v-model="server" placeholder="https://host:3443/api 或 http://127.0.0.1:3100/api" />
+          <input
+            v-model="server"
+            placeholder="https://39.107.55.13:3443/api"
+            inputmode="url"
+            autocapitalize="off"
+            @input="serverError = validateApiBase(server) ?? ''"
+          />
+          <div v-if="serverError" class="small" style="color: var(--danger); margin-top: 4px">
+            {{ serverError }}
+          </div>
           <div class="small muted" style="margin-top: 4px">
-            浏览器 dev 下默认同源 <code>/api</code>（Vite 代理到 127.0.0.1:3100）
+            生产环境仅允许 HTTPS（默认 https://39.107.55.13:3443/api）；本机开发由 Vite 代理 /api
           </div>
         </div>
       </div>

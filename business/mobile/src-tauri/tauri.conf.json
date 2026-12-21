@@ -21,7 +21,8 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; img-src 'self' data: blob: https://39.107.55.13:3443; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost https://39.107.55.13:3443",
+      "devCsp": null
     }
   },
   "bundle": {

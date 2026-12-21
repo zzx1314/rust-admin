@@ -1,5 +1,5 @@
 import axios, { AxiosError } from "axios";
-import { apiBaseUrl } from "@/utils/runtime";
+import { apiBaseUrl, validateApiBase } from "@/utils/runtime";
 import { tokenExpired } from "@/utils/format";
 
 const TOKEN_KEY = "robodog_mobile_token";
@@ -74,7 +74,13 @@ const service = axios.create({
 });
 
 service.interceptors.request.use(config => {
-  config.baseURL = apiBaseUrl();
+  const base = apiBaseUrl();
+  const baseError = validateApiBase(base);
+  if (baseError) {
+    notifyError(baseError);
+    return Promise.reject(new Error(baseError));
+  }
+  config.baseURL = base;
   const token = tokenStorage.get();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;

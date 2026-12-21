@@ -15,6 +15,8 @@ Android / iOS / 桌面壳，同一份代码也可直接作为 H5（企微内置�
 
 ```text
 business/mobile/
+├── .env.production                # 生产 API：https://39.107.55.13:3443/api
+├── .env.development               # 开发代理：/api（Vite → 127.0.0.1:3100）
 ├── index.html
 ├── vite.config.ts                 # dev 5180，/api 代理 127.0.0.1:3100
 ├── src/
@@ -26,7 +28,7 @@ business/mobile/
 │   ├── components/                # MobileShell（导航 + TabBar）/ SheetModal / ToastHost / ConfirmHost / StatusTag / IconSprite
 │   ├── styles/mobile.css          # 设计令牌 + 组件样式（方案 A 主色 #0369a1）
 │   └── views/
-│       ├── LoginView.vue          # 登录（含「服务器地址」配置，Tauri 打包必需）
+│       ├── LoginView.vue          # 登录（含「服务器地址」配置，生产强制 HTTPS）
 │       ├── DashboardView.vue      # 第 1 页：总览驾驶舱（KPI / 园区态势 / 环图 / 告警 / 趋势 / 事件流）
 │       ├── RoutesView.vue         # 第 2 页：巡检任务规划（地图画布 / 工具条 / 属性面板 / 校验发布）
 │       ├── DevicesView.vue        # 第 3 页：设备管理（统计 / 搜索 / 卡片 / 详情与远控 / 批量指令）
@@ -71,19 +73,29 @@ pnpm ios:dev
 pnpm ios:build
 ```
 
-### 服务器地址（重要）
+### 生产环境配置（默认强制 HTTPS）
 
-Tauri webview 的源不是业务平台，相对路径 `/api` 不可用。API 基址按以下优先级解析
-（`src/utils/runtime.ts`）：
+生产构建默认走业务平台公网 HTTPS 入口 `https://39.107.55.13:3443/api`（`.env.production` 已配置，
+见 `deploy/external-hz/config/robodog.server.toml::public_url`；公网 3008 已关闭，只留 3443）。
 
-1. `window.__ROBODOG_RUNTIME__.apiBase`（现场入口注入）
-2. 登录页「服务器地址」保存到 localStorage 的地址
-3. 构建期环境变量 `VITE_API_BASE`
-4. Tauri 内回退 `http://127.0.0.1:3100/api`；浏览器内回退同源 `/api`
+API 基址解析优先级（`src/utils/runtime.ts`）：
 
-生产打包示例：`VITE_API_BASE=https://39.107.55.13:3443/api pnpm build`，或在登录页
-手动填写服务器地址。Android 9+ 默认禁止明文 HTTP，调试内网 HTTP 时在
-`tauri.conf.json` / `AndroidManifest.xml` 里按需开 `usesCleartextTraffic`，正式环境用 HTTPS。
+1. `window.__ROBODOG_RUNTIME__.apiBase`（现场入口注入，必须为 HTTPS）
+2. 登录页「服务器地址」保存到 localStorage 的地址（生产只接受 `https://`，旧的 http 地址会被自动丢弃）
+3. 构建期 `VITE_API_BASE`（`.env.production` / `.env.development`；生产里非 HTTPS 会被忽略并回退生产地址）
+4. 兜底：`pnpm dev` / `pnpm tauri:dev` 用 `/api`（Vite 代理 `127.0.0.1:3100`）；
+   其余（Tauri 打包 / 浏览器生产）用 `https://39.107.55.13:3443/api`
+
+约束：
+
+- 生产环境只允许 `https://`，请求拦截器（`src/api/http.ts`）与登录页都会校验，`http://` 会被拒绝；
+- Tauri 生产 CSP（`src-tauri/tauri.conf.json`）的 `connect-src` / `img-src` 只放行 `https://39.107.55.13:3443`；
+- Android 9+ 默认禁止明文 HTTP，开发如需连内网 http 只在 `pnpm dev`（Vite 代理）下使用。
+- ⚠️ 业务平台 3443 是**自签证书**（`deploy/external-hz/README.md`）：手机 / 模拟器需先安装并信任该 CA，
+  否则 WebView 的 HTTPS 请求会报证书错误；或把服务切到受信任 CA 签发的域名证书。
+
+开发调试：`pnpm dev` 时页面在 `http://localhost:5180`，`/api` 由 Vite 代理到本机业务平台
+`127.0.0.1:3100`（`.env.development`），不需要改生产配置。
 
 ## 与设计规范的对应
 
