@@ -457,8 +457,10 @@ async fn choose_target_map(
     park_maps.first().cloned()
 }
 
-/// 设备「应该载哪张图」：`devices.active_map_id`（上次上报）→ 园区地图基线。
+/// 设备「应该载哪张图」：人工选定（`devices.map_version_id`）→ `devices.active_map_id`
+///（上次上报）→ 园区地图基线。
 ///
+/// 人工选定只在仍属于当前园区时生效（园区改绑 / 地图归档后回退到后面的顺序）。
 /// 返回 `(业务地图 ID, 本体目录名)`：后者由 `map_versions.source_ref` 推出，缺了就用
 /// 业务 ID 合成名（客户端还会用 4013 列表核对，对不上就不会发 `4030`）。
 pub(crate) async fn locate_target_map(
@@ -470,14 +472,28 @@ pub(crate) async fn locate_target_map(
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
+    let selected = device
+        .map_version_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
     let map_id = match device.park_id {
-        Some(park_id) => {
-            let park_maps = crate::maps::park_baseline_maps(db, park_id)
-                .await
-                .unwrap_or_default();
-            choose_target_map(db, park_id, active, &park_maps).await?
-        }
-        None => active?.to_string(),
+        Some(park_id) => match selected {
+            Some(selected_id)
+                if crate::maps::park_has_map(db, park_id, selected_id)
+                    .await
+                    .unwrap_or(false) =>
+            {
+                selected_id.to_string()
+            }
+            _ => {
+                let park_maps = crate::maps::park_baseline_maps(db, park_id)
+                    .await
+                    .unwrap_or_default();
+                choose_target_map(db, park_id, active, &park_maps).await?
+            }
+        },
+        None => selected.or(active)?.to_string(),
     };
     // ① 就是业务地图 ID：拿到真实目录名
     let source_ref: Option<Option<String>> =

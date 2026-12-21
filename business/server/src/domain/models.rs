@@ -182,6 +182,9 @@ pub struct Device {
     pub loc_status: i64,
     /// 机器人当前生效地图（业务侧 mapId）；为空表示未上报或未载图
     pub active_map_id: Option<String>,
+    /// 设备管理里人工选定的地图（园区绑定集合里的某一张）；为空 = 跟随园区默认基线。
+    /// 与 `active_map_id` 区分：后者是设备心跳上报的当前生效图。
+    pub map_version_id: Option<String>,
     /// 控制源：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器）
     pub ctrl_source: i64,
     /// RoamerX 控制权被**其他客户端**持有时的 `client_id`（智航 `1205` / `1523`），
@@ -652,6 +655,9 @@ pub struct DeviceRequest {
     pub last_heartbeat: Option<String>,
     pub firmware: Option<String>,
     pub device_ip: Option<String>,
+    /// 设备选用地图（园区绑定地图之一）。缺省 = 保持原值；显式传 null = 清回跟随园区默认。
+    #[serde(default, deserialize_with = "double_option")]
+    pub map_version_id: Option<Option<String>>,
 }
 
 /// 手动把设备绑定到园区（可同时指定园区下的区域）。

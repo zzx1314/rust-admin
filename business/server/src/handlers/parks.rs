@@ -245,7 +245,7 @@ pub async fn delete_park(
         .execute(&mut *transaction)
         .await?;
     for sql in [
-        "UPDATE devices SET park_id = NULL, zone_id = NULL,
+        "UPDATE devices SET park_id = NULL, zone_id = NULL, map_version_id = NULL,
             status = CASE WHEN status = '离线' THEN '离线' ELSE '待绑定' END
          WHERE park_id = ?1",
         "UPDATE tasks SET park_id = NULL, zone_id = NULL WHERE park_id = ?1",

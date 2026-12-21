@@ -22,7 +22,7 @@ pub(crate) const DEVICE_SELECT: &str = "SELECT d.id, d.device_id, d.model, d.par
     d.teleop_holder, d.teleop_at, COALESCE(d.teleop_force, 0) AS teleop_force,
     COALESCE(d.body_online, 0) AS body_online, d.run_mode,
     COALESCE(d.charging, 0) AS charging, d.robot_mode,
-    COALESCE(d.loc_status, 255) AS loc_status, d.active_map_id,
+    COALESCE(d.loc_status, 255) AS loc_status, d.active_map_id, d.map_version_id,
     COALESCE(d.ctrl_source, 0) AS ctrl_source, d.ctrl_owner,
     COALESCE(d.ctrl_preempt, 0) AS ctrl_preempt, d.motion_status,
     d.estop_software, d.sdk_node_available,
@@ -76,6 +76,43 @@ async fn validate_park_zone(
         }
     }
     Ok(())
+}
+
+/// 校验设备选用地图：必须是该园区可用的地图（园区绑定集合 ∪ 园区基线 ∪ 主归属）。
+///
+/// `None` = 跟随园区默认基线；选择地图前必须先选园区。
+async fn validate_device_map(
+    db: &SqlitePool,
+    park_id: Option<i64>,
+    raw: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    let Some(map_id) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    let Some(park_id) = park_id else {
+        return Err(AppError::BadRequest(
+            "选择设备地图前请先选择园区".to_string(),
+        ));
+    };
+    let status: Option<String> =
+        sqlx::query_scalar("SELECT status FROM map_versions WHERE id = ?1 LIMIT 1")
+            .bind(map_id)
+            .fetch_optional(db)
+            .await?;
+    let Some(status) = status else {
+        return Err(AppError::BadRequest(format!("地图 {map_id} 不存在")));
+    };
+    if status == "已归档" {
+        return Err(AppError::BadRequest(format!(
+            "地图 {map_id} 已归档，不能作为设备地图"
+        )));
+    }
+    if !crate::maps::park_has_map(db, park_id, map_id).await? {
+        return Err(AppError::BadRequest(format!(
+            "地图 {map_id} 不属于园区 {park_id}，请先在园区里绑定这张地图"
+        )));
+    }
+    Ok(Some(map_id.to_string()))
 }
 
 pub async fn list_devices(
@@ -260,12 +297,14 @@ pub async fn create_device(
     let park_id = payload.park_id;
     let zone_id = payload.zone_id;
     validate_park_zone(&state.db, park_id, zone_id).await?;
+    let requested_map = payload.map_version_id.and_then(|value| value);
+    let map_version_id = validate_device_map(&state.db, park_id, requested_map.as_deref()).await?;
     let status = payload.status.unwrap_or_else(|| default_status(park_id));
     let result = sqlx::query(
         "INSERT INTO devices (device_id, model, park_id, zone_id, status, battery,
             temperature, runtime_minutes, odometer, position, current_task_name, last_heartbeat,
-            firmware, device_ip, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            firmware, device_ip, created_at, updated_at, map_version_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
     )
     .bind(payload.device_id.trim())
     .bind(payload.model)
@@ -283,6 +322,7 @@ pub async fn create_device(
     .bind(payload.device_ip)
     .bind(&timestamp)
     .bind(&timestamp)
+    .bind(&map_version_id)
     .execute(&state.db)
     .await?;
     let new_id = result.last_insert_rowid();
@@ -316,6 +356,12 @@ pub async fn update_device(
         None => existing.zone_id,
     };
     validate_park_zone(&state.db, park_id, zone_id).await?;
+    // 设备选用地图：显式传了（含 null）就校验 / 更新；没带且换了园区就清回跟随新园区默认
+    let map_version_id = match payload.map_version_id {
+        Some(value) => validate_device_map(&state.db, park_id, value.as_deref()).await?,
+        None if park_changed => None,
+        None => existing.map_version_id.clone(),
+    };
     // 已绑定园区但仍是待绑定的设备，保存后恢复正常在线待命
     let status = payload.status.unwrap_or_else(|| {
         if park_id.is_some() && existing.status == DEVICE_STATUS_UNBOUND {
@@ -328,8 +374,9 @@ pub async fn update_device(
         "UPDATE devices SET device_id = ?1, model = ?2, park_id = ?3, zone_id = ?4,
             status = ?5, battery = ?6, temperature = ?7, runtime_minutes = ?8,
             odometer = ?9, position = ?10, current_task_name = ?11, last_heartbeat = ?12,
-            firmware = ?13, device_ip = ?14, updated_at = ?15, active_map_id = ?16
-         WHERE id = ?17",
+            firmware = ?13, device_ip = ?14, updated_at = ?15, active_map_id = ?16,
+            map_version_id = ?17
+         WHERE id = ?18",
     )
     .bind(if payload.device_id.trim().is_empty() {
         existing.device_id
@@ -357,6 +404,7 @@ pub async fn update_device(
     } else {
         existing.active_map_id
     })
+    .bind(&map_version_id)
     .bind(id)
     .execute(&state.db)
     .await?;
@@ -378,6 +426,41 @@ pub async fn update_device(
             .await;
     }
     let device = fetch_device(&state, id).await?;
+    // 地图（或园区，覆盖人工选图 / 清空回默认）变了：重新触发载图 + 重定位。
+    // 选中的图会先落库：设备离线也不丢目标，下次注册 / 看门狗会按它载图。
+    let map_changed = park_changed || existing.map_version_id != map_version_id;
+    if map_changed {
+        let mut target = map_version_id.clone();
+        if target.is_none()
+            && let Some(pid) = park_id
+        {
+            target = crate::maps::park_baseline_maps(&state.db, pid)
+                .await
+                .ok()
+                .and_then(|maps| maps.into_iter().next());
+        }
+        if target.is_none() {
+            target = device.active_map_id.clone();
+        }
+        if let Some(target) = target {
+            match push_relocalize(&state, &device, &target, None, Some(&claims.username)).await {
+                Ok(result) => {
+                    if result.get("wsDelivered").and_then(Value::as_bool) == Some(false) {
+                        tracing::warn!(
+                            "设备 {} 地图已改为 {target}，但设备未在线，载图与重定位未送达",
+                            device.device_id
+                        );
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "设备 {} 地图已改为 {target}，触发载图与重定位失败: {error:?}",
+                        device.device_id
+                    );
+                }
+            }
+        }
+    }
     sync_device_to_zentai(&state, &device, &claims).await;
     Ok(ApiResponse::ok(device))
 }
@@ -404,14 +487,26 @@ pub async fn bind_device(
     } else {
         device.status.clone()
     };
+    let same_park = device.park_id == Some(payload.park_id);
     sqlx::query(
-        "UPDATE devices SET park_id = ?1, zone_id = ?2, status = ?3, updated_at = ?4 WHERE id = ?5",
+        "UPDATE devices SET park_id = ?1, zone_id = ?2, status = ?3, updated_at = ?4,
+            map_version_id = ?6, active_map_id = ?7 WHERE id = ?5",
     )
     .bind(payload.park_id)
     .bind(payload.zone_id)
     .bind(&status)
     .bind(&timestamp)
     .bind(id)
+    .bind(if same_park {
+        device.map_version_id.clone()
+    } else {
+        None
+    })
+    .bind(if same_park {
+        device.active_map_id.clone()
+    } else {
+        None
+    })
     .execute(&state.db)
     .await?;
     sqlx::query(
@@ -461,7 +556,8 @@ pub async fn unbind_device(
         DEVICE_STATUS_UNBOUND.to_string()
     };
     sqlx::query(
-        "UPDATE devices SET park_id = NULL, zone_id = NULL, status = ?1, updated_at = ?2
+        "UPDATE devices SET park_id = NULL, zone_id = NULL, status = ?1, updated_at = ?2,
+            map_version_id = NULL, active_map_id = NULL
          WHERE id = ?3",
     )
     .bind(&status)
@@ -713,9 +809,28 @@ async fn restart_body_service(
     })))
 }
 
+/// 向设备下发「重新定位」（= 载图 + 重定位，客户端走 `4030`）。
+async fn push_relocalize(
+    state: &AppState,
+    device: &Device,
+    map_id: &str,
+    pose: Option<Value>,
+    operator: Option<&str>,
+) -> Result<Value, AppError> {
+    let map_dir = crate::maps::mapdir::map_dir(&state.db, map_id).await?;
+    push_command(
+        state,
+        device,
+        "重新定位",
+        Some(json!({ "mapId": map_id, "mapDir": map_dir, "pose": pose })),
+        operator,
+    )
+    .await
+}
+
 /// 重新定位：载图并重定位（`4030 op=1`），用于「机器狗不在图上」的恢复。
 ///
-/// 地图解析顺序：请求 `mapId` → 设备上报的当前地图 → 园区地图基线。
+/// 地图解析顺序：请求 `mapId` → 设备选定 / 上报的当前地图 → 园区地图基线。
 /// 位姿缺省时下零四元数，由 SLAM 读上一份位姿文件做完整重定位。
 pub async fn locate_device(
     State(state): State<AppState>,
@@ -747,16 +862,7 @@ pub async fn locate_device(
         ));
     };
 
-    // 本体目录名必须与业务 ID 区分：目录名由建图会话决定，客户端会用 4013 核对
-    let map_dir = crate::maps::mapdir::map_dir(&state.db, &map_id).await?;
-    let result = push_command(
-        &state,
-        &device,
-        "重新定位",
-        Some(json!({ "mapId": map_id, "mapDir": map_dir, "pose": pose })),
-        Some(&claims.username),
-    )
-    .await?;
+    let result = push_relocalize(&state, &device, &map_id, pose, Some(&claims.username)).await?;
     // 设备离线时显式报错：重定位必须在机器人本身上执行，不能记成「已下发」
     if result.get("wsDelivered").and_then(Value::as_bool) == Some(false) {
         return Err(AppError::BadRequest(format!(

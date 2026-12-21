@@ -80,6 +80,8 @@ export interface Device {
   robotMode: string | null;
   locStatus: number;
   activeMapId: string | null;
+  /** 设备管理里人工选定的园区地图；为空 = 跟随园区默认地图基线 */
+  mapVersionId: string | null;
   ctrlSource: number;
   ctrlOwner: number | null;
   ctrlPreempt: boolean;

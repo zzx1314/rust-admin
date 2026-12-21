@@ -96,6 +96,8 @@ export interface Device {
   locStatus: number;
   /** 机器人当前生效地图（业务侧 mapId）；为空表示未上报或未载图 */
   activeMapId: string | null;
+  /** 设备管理里人工选定的园区地图；为空 = 跟随园区默认地图基线 */
+  mapVersionId: string | null;
   /** 控制源：0 未知 / 1 APP / 2 SDK / 3 其他（含硬件遥控器） */
   ctrlSource: number;
   /** RoamerX 控制权被**其他客户端**持有时的 `client_id`（1205 / 1523）：

@@ -790,6 +790,7 @@ mod tests {
             robot_mode: None,
             loc_status: 255,
             active_map_id: None,
+            map_version_id: None,
             ctrl_source: 0,
             ctrl_owner: None,
             ctrl_preempt: false,

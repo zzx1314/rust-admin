@@ -2,9 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { deviceApi, parkApi, zoneApi } from "@/api/ops";
+import { deviceApi, mapApi, parkApi, zoneApi } from "@/api/ops";
 import { verifyCommandAccepted } from "@/utils/commandFeedback";
-import type { Device, Park, Zone } from "@/api/types";
+import type { Device, MapVersion, Park, Zone } from "@/api/types";
 import PageHeader from "@/components/PageHeader.vue";
 import AppIcon from "@/components/AppIcon.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
@@ -24,6 +24,7 @@ const route = useRoute();
 const devices = ref<Device[]>([]);
 const parks = ref<Park[]>([]);
 const zones = ref<Zone[]>([]);
+const maps = ref<MapVersion[]>([]);
 const stats = ref<{ total: number; online: number; counts: Record<string, number> }>({
   total: 0,
   online: 0,
@@ -51,6 +52,8 @@ const deviceForm = reactive({
   model: "X30-Pro",
   parkId: null as number | null,
   zoneId: null as number | null,
+  /** 设备选用地图（园区绑定集合里的某一张）；null = 跟随园区默认基线 */
+  mapVersionId: null as string | null,
   status: "待绑定",
   battery: 100,
   temperature: 32,
@@ -106,6 +109,36 @@ const zonesOfPark = computed(() =>
   zones.value.filter(zone => zone.parkId === deviceForm.parkId)
 );
 
+/**
+ * 设备可选的地图 = 所属园区**绑定**的地图 + 园区默认基线（与路线编辑同一口径）；
+ * 编辑时保留设备当前选的那张（即使后来不在绑定里），避免下拉变空、保存时把引用清掉。
+ */
+const deviceMapsOfPark = computed(() => {
+  const park = parks.value.find(item => item.id === deviceForm.parkId) ?? null;
+  if (!park) return [];
+  const ids = new Set<string>();
+  if (park.mapVersionId) ids.add(park.mapVersionId);
+  for (const id of park.mapVersionIds ?? []) ids.add(id);
+  if (deviceForm.mapVersionId) ids.add(deviceForm.mapVersionId);
+  return [...ids]
+    .map(id => maps.value.find(map => map.id === id) ?? null)
+    .filter(
+      (map): map is MapVersion =>
+        Boolean(map && (map.status !== "已归档" || map.id === deviceForm.mapVersionId))
+    );
+});
+
+/** 换园区后区域 / 选用地图都可能失效：区域不匹配就清空，选用地图回到跟随新园区默认 */
+function onDeviceFormParkChange() {
+  if (
+    deviceForm.zoneId &&
+    !zones.value.some(zone => zone.id === deviceForm.zoneId && zone.parkId === deviceForm.parkId)
+  ) {
+    deviceForm.zoneId = null;
+  }
+  deviceForm.mapVersionId = null;
+}
+
 const zonesOfBindPark = computed(() =>
   zones.value.filter(zone => zone.parkId === bindForm.parkId)
 );
@@ -117,16 +150,18 @@ function countOf(key: string) {
 }
 
 async function load() {
-  const [deviceList, statsData, parkList, zoneList] = await Promise.all([
+  const [deviceList, statsData, parkList, zoneList, mapList] = await Promise.all([
     deviceApi.list(),
     deviceApi.stats(),
     parkApi.list(),
-    zoneApi.list()
+    zoneApi.list(),
+    mapApi.list()
   ]);
   devices.value = deviceList;
   stats.value = statsData;
   parks.value = parkList;
   zones.value = zoneList;
+  maps.value = mapList;
 }
 
 /**
@@ -218,6 +253,7 @@ function openCreateDevice() {
     // 新设备默认不绑定园区，由人工在设备管理里绑定
     parkId: null,
     zoneId: null,
+    mapVersionId: null,
     status: "待绑定",
     battery: 100,
     temperature: 32,
@@ -234,6 +270,7 @@ function openEditDevice(device: Device) {
     model: device.model ?? "X30-Pro",
     parkId: device.parkId,
     zoneId: device.zoneId,
+    mapVersionId: device.mapVersionId ?? null,
     status: device.status,
     battery: device.battery,
     temperature: device.temperature,
@@ -250,8 +287,13 @@ async function saveDevice() {
   }
   const payload = { ...deviceForm };
   if (editingDevice.value) {
+    const mapChanged =
+      (editingDevice.value.parkId ?? null) !== (deviceForm.parkId ?? null) ||
+      (editingDevice.value.mapVersionId ?? null) !== (deviceForm.mapVersionId ?? null);
     await deviceApi.update(editingDevice.value.id, payload);
-    ElMessage.success("设备信息已更新");
+    ElMessage.success(
+      mapChanged ? "设备信息已更新，已触发载图与重定位" : "设备信息已更新"
+    );
   } else {
     await deviceApi.create(payload);
     ElMessage.success(`设备 ${deviceForm.deviceId} 已添加`);
@@ -645,7 +687,11 @@ onBeforeUnmount(() => {
         </div>
         <div class="field">
           <label>所属园区</label>
-          <select v-model.number="deviceForm.parkId" class="select">
+          <select
+            v-model.number="deviceForm.parkId"
+            class="select"
+            @change="onDeviceFormParkChange"
+          >
             <option :value="null">未绑定（稍后手动绑定）</option>
             <option v-for="park in parks" :key="park.id" :value="park.id">
               {{ park.parkName }}
@@ -662,6 +708,19 @@ onBeforeUnmount(() => {
             <option :value="null">未指定</option>
             <option v-for="zone in zonesOfPark" :key="zone.id" :value="zone.id">
               {{ zone.zoneName }}
+            </option>
+          </select>
+        </div>
+        <div class="field">
+          <label>使用地图</label>
+          <select
+            v-model="deviceForm.mapVersionId"
+            class="select"
+            :disabled="!deviceForm.parkId"
+          >
+            <option :value="null">跟随园区默认地图</option>
+            <option v-for="map in deviceMapsOfPark" :key="map.id" :value="map.id">
+              {{ map.mapName }}<template v-if="map.version"> · {{ map.version }}</template>
             </option>
           </select>
         </div>
