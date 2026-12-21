@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "RoboDog OPS 移动端默认能力：仅开放核心事件与窗口能力，网络访问走 WebView fetch",
+  "windows": ["main"],
+  "permissions": ["core:default", "core:window:allow-set-title"]
+}

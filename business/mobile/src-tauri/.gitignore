@@ -1,0 +1,7 @@
+# Rust / Tauri 构建产物
+/target/
+/gen/
+
+# 移动端工程（由 `tauri android init` / `tauri ios init` 生成，含本机 SDK 路径）
+/gen/android/
+/gen/apple/

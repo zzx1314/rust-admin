@@ -45,6 +45,7 @@ business/
 │   ├── src/maps/                  # 地图推送/回读、增量同步、中台上传（mod + mapupload）
 │   └── src/media/                 # 媒体同步、电话对讲、板端 Agent 隧道
 ├── shell-agent/                   # 中台远程终端代理（独立二进制 + unit，不随本服务发布）
+├── mobile/                        # Tauri 2 移动端前端（Vue 3，按 design/mobile 5 页规格）
 └── web/                           # 独立 Vue 3 控制台
     ├── src/api/                   # 请求封装与类型
     ├── src/components/            # 图表、状态徽标、设备抽屉、园区态势图等

@@ -1,0 +1,1229 @@
+<script setup lang="ts">
+import { computed, onMounted, reactive, ref } from "vue";
+import AppIcon from "@/components/AppIcon.vue";
+import EmptyState from "@/components/EmptyState.vue";
+import MobileShell from "@/components/MobileShell.vue";
+import SheetModal from "@/components/SheetModal.vue";
+import StatusTag from "@/components/StatusTag.vue";
+import { mapApi, parkApi, routeApi, zoneApi } from "@/api/ops";
+import type {
+  MapRaster,
+  MapVersion,
+  Park,
+  Route,
+  RouteData,
+  RoutePoint,
+  RoutePointAction,
+  RouteValidation,
+  Zone
+} from "@/api/types";
+import { showToast } from "@/api/http";
+import { confirmAction } from "@/utils/confirm";
+import {
+  ACTION_LIB,
+  cloneRouteData,
+  computeRouteMetrics,
+  headingOf,
+  makeAction,
+  newRouteData,
+  normalizeLegs,
+  parseRouteData,
+  resolveAutoHeadings
+} from "@/utils/constants";
+import {
+  CANVAS_HEIGHT,
+  CANVAS_WIDTH,
+  canvasToMap,
+  frameOf,
+  mapToCanvas
+} from "@/utils/coords";
+import { FAIL_POLICY_OPTIONS, formatFailPolicy, parseFailPolicy, type FailMode } from "@/utils/failPolicy";
+import { formatDistance, formatDuration } from "@/utils/format";
+
+interface RouteDraft {
+  id: number;
+  routeCode: string;
+  routeName: string;
+  parkId: number | null;
+  zoneId: number | null;
+  status: string;
+  version: string;
+  defaultSpeed: number;
+  routeDescription: string;
+  data: RouteData;
+  usedTaskCount: number;
+  mapVersionId: string | null;
+  updatedAt: string;
+}
+
+const routes = ref<Route[]>([]);
+const parks = ref<Park[]>([]);
+const zones = ref<Zone[]>([]);
+const maps = ref<MapVersion[]>([]);
+const draft = ref<RouteDraft | null>(null);
+const loading = ref(true);
+const error = ref("");
+const saving = ref(false);
+const lastSavedAt = ref("");
+
+const selectedIdx = ref(0);
+const activeTab = ref<"point" | "leg">("point");
+const mode = ref<"select" | "add">("select");
+const snap = ref(true);
+const rasterVisible = ref(true);
+const labelsVisible = ref(true);
+const zoom = ref(1);
+const history = ref<string[]>([]);
+const svgRef = ref<SVGSVGElement | null>(null);
+const propertyRef = ref<HTMLElement | null>(null);
+
+const raster = ref<MapRaster | null>(null);
+const rasterError = ref("");
+const rasterCache = new Map<string, MapRaster>();
+
+const mapFrame = computed(() => {
+  const map = maps.value.find(item => item.id === draft.value?.mapVersionId) ?? null;
+  return frameOf(map);
+});
+
+const rasterRect = computed(() => {
+  const item = raster.value;
+  if (!item || !item.width || !item.height) return null;
+  const scale = Math.min(CANVAS_WIDTH / item.width, CANVAS_HEIGHT / item.height);
+  const width = item.width * scale;
+  const height = item.height * scale;
+  return { x: (CANVAS_WIDTH - width) / 2, y: (CANVAS_HEIGHT - height) / 2, width, height };
+});
+
+const viewBox = computed(() => {
+  const w = CANVAS_WIDTH / zoom.value;
+  const h = CANVAS_HEIGHT / zoom.value;
+  return { x: (CANVAS_WIDTH - w) / 2, y: (CANVAS_HEIGHT - h) / 2, w, h };
+});
+
+const canvasPoints = computed(() => {
+  if (!draft.value) return [];
+  return draft.value.data.points.map(point => ({
+    point,
+    ...mapToCanvas(mapFrame.value, point.x, point.y)
+  }));
+});
+
+const mainPolyline = computed(() => {
+  if (!canvasPoints.value.length) return "";
+  const list = canvasPoints.value.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`);
+  if (draft.value?.data.loop === "闭环" && canvasPoints.value.length > 2) {
+    list.push(list[0]);
+  }
+  return list.join(" ");
+});
+
+const returnPolyline = computed(() => {
+  const data = draft.value?.data;
+  if (!data || data.loop !== "闭环" || data.points.length < 2 || !canvasPoints.value.length) return "";
+  const last = canvasPoints.value[canvasPoints.value.length - 1];
+  const first = canvasPoints.value[0];
+  return `${last.x.toFixed(1)},${last.y.toFixed(1)} ${first.x.toFixed(1)},${first.y.toFixed(1)}`;
+});
+
+const metrics = computed(() => {
+  if (!draft.value) return null;
+  return computeRouteMetrics(draft.value.data, draft.value.defaultSpeed);
+});
+
+const selectedPoint = computed<RoutePoint | null>(() => {
+  if (!draft.value) return null;
+  return draft.value.data.points[selectedIdx.value] ?? null;
+});
+
+const selectedLeg = computed(() => {
+  if (!draft.value) return null;
+  const data = draft.value.data;
+  const idx = selectedIdx.value;
+  if (idx < data.legs.length) {
+    return { leg: data.legs[idx], label: `航段 P${idx + 1} → P${idx + 2}` };
+  }
+  if (data.loop === "闭环" && data.returnLeg) {
+    return { leg: data.returnLeg, label: `返航段 P${data.points.length} → P1` };
+  }
+  return null;
+});
+
+const timelineSteps = computed(() => {
+  if (!draft.value) return [];
+  const data = draft.value.data;
+  const steps: Array<{
+    kind: "point" | "leg";
+    idx: number;
+    title: string;
+    sub: string;
+    actions: RoutePointAction[];
+  }> = [];
+  data.points.forEach((point, index) => {
+    steps.push({
+      kind: "point",
+      idx: index,
+      title: `航点 ${index + 1}`,
+      sub: point.name || `P${index + 1}`,
+      actions: point.actions ?? []
+    });
+    if (index < data.legs.length && index < data.points.length - 1) {
+      steps.push({
+        kind: "leg",
+        idx: index,
+        title: `航段 ${index + 1}`,
+        sub: `${data.legs[index].speed} m/s`,
+        actions: data.legs[index].actions ?? []
+      });
+    }
+  });
+  return steps;
+});
+
+const selectedFail = computed(() => parseFailPolicy(selectedPoint.value?.onFail));
+
+/* ── 载入 / 刷新 ───────────────────────── */
+async function load() {
+  loading.value = true;
+  error.value = "";
+  try {
+    const [routeList, parkList, zoneList, mapList] = await Promise.all([
+      routeApi.list(),
+      parkApi.list(),
+      zoneApi.list(),
+      mapApi.list()
+    ]);
+    routes.value = routeList;
+    parks.value = parkList;
+    zones.value = zoneList;
+    maps.value = mapList;
+    if (!draft.value && routeList.length) {
+      loadDraft(routeList[0]);
+    } else if (draft.value) {
+      const updated = routeList.find(item => item.id === draft.value?.id);
+      if (!updated) {
+        draft.value = null;
+        if (routeList.length) loadDraft(routeList[0]);
+      }
+    }
+  } catch {
+    error.value = "路线列表加载失败，请重试";
+  } finally {
+    loading.value = false;
+  }
+}
+
+function loadDraft(route: Route) {
+  draft.value = {
+    id: route.id,
+    routeCode: route.routeCode,
+    routeName: route.routeName,
+    parkId: route.parkId,
+    zoneId: route.zoneId,
+    status: route.status,
+    version: route.version,
+    defaultSpeed: route.defaultSpeed || 1.2,
+    routeDescription: route.routeDescription ?? "",
+    data: parseRouteData(route.routeData),
+    usedTaskCount: route.usedTaskCount,
+    mapVersionId: route.mapVersionId,
+    updatedAt: route.updatedAt
+  };
+  normalizeLegs(draft.value.data, draft.value.defaultSpeed);
+  selectedIdx.value = 0;
+  activeTab.value = "point";
+  history.value = [];
+  lastSavedAt.value = "";
+  zoom.value = 1;
+  void loadRaster(route.mapVersionId);
+}
+
+async function loadRaster(mapId: string | null) {
+  raster.value = null;
+  rasterError.value = "";
+  if (!mapId) return;
+  const cached = rasterCache.get(mapId);
+  if (cached) {
+    raster.value = cached;
+    return;
+  }
+  const item = maps.value.find(map => map.id === mapId);
+  if (!item || !item.filePath) return;
+  try {
+    const data = await mapApi.raster(mapId);
+    rasterCache.set(mapId, data);
+    raster.value = data;
+  } catch {
+    rasterError.value = "地图底图加载失败，已回退示意图底图";
+    raster.value = null;
+  }
+}
+
+/* ── 编辑历史 / 撤销 ───────────────────── */
+function snapshot() {
+  if (!draft.value) return;
+  history.value.push(JSON.stringify(draft.value.data));
+  if (history.value.length > 20) history.value.shift();
+}
+
+function undo() {
+  if (!draft.value) return;
+  const raw = history.value.pop();
+  if (!raw) {
+    showToast("没有可撤销的操作", "info");
+    return;
+  }
+  draft.value.data = JSON.parse(raw) as RouteData;
+  selectedIdx.value = Math.min(selectedIdx.value, Math.max(0, draft.value.data.points.length - 1));
+  showToast("已撤销上一步操作", "success");
+}
+
+/* ── 画布交互 ─────────────────────────── */
+function onCanvasClick(event: MouseEvent) {
+  if (!draft.value || mode.value !== "add") return;
+  const svg = svgRef.value;
+  if (!svg) return;
+  const rect = svg.getBoundingClientRect();
+  if (!rect.width || !rect.height) return;
+  const vb = viewBox.value;
+  const canvasX = vb.x + ((event.clientX - rect.left) / rect.width) * vb.w;
+  const canvasY = vb.y + ((event.clientY - rect.top) / rect.height) * vb.h;
+  const mapped = canvasToMap(mapFrame.value, canvasX, canvasY);
+  let { x, y } = mapped;
+  if (snap.value) {
+    x = Math.round(x * 2) / 2;
+    y = Math.round(y * 2) / 2;
+  }
+  snapshot();
+  const data = draft.value.data;
+  data.points.push({
+    name: `P${data.points.length + 1}`,
+    x,
+    y,
+    dwell: 10,
+    heading: 0,
+    headingMode: "auto",
+    onFail: "终止任务",
+    actions: []
+  });
+  normalizeLegs(data, draft.value.defaultSpeed);
+  selectedIdx.value = data.points.length - 1;
+  activeTab.value = "point";
+  resolveAutoHeadings(data);
+}
+
+function selectPoint(index: number) {
+  selectedIdx.value = index;
+  activeTab.value = "point";
+}
+
+function selectStep(step: { kind: "point" | "leg"; idx: number }) {
+  selectedIdx.value = step.idx;
+  activeTab.value = step.kind === "leg" ? "leg" : "point";
+}
+
+function deleteSelectedPoint() {
+  if (!draft.value || !selectedPoint.value) return;
+  const data = draft.value.data;
+  snapshot();
+  data.points.splice(selectedIdx.value, 1);
+  normalizeLegs(data, draft.value.defaultSpeed);
+  selectedIdx.value = Math.min(selectedIdx.value, Math.max(0, data.points.length - 1));
+}
+
+/* ── 属性编辑 ─────────────────────────── */
+function updatePointField<K extends keyof RoutePoint>(key: K, value: RoutePoint[K]) {
+  if (!selectedPoint.value) return;
+  selectedPoint.value[key] = value;
+}
+
+function updateHeadingMode(value: "auto" | "manual") {
+  if (!draft.value || !selectedPoint.value) return;
+  selectedPoint.value.headingMode = value;
+  if (value === "auto") resolveAutoHeadings(draft.value.data);
+}
+
+function updateFailMode(value: FailMode) {
+  if (!selectedPoint.value) return;
+  const retries = selectedFail.value.retries || 2;
+  selectedPoint.value.onFail = formatFailPolicy(value, retries);
+}
+
+function updateFailRetries(value: number) {
+  if (!selectedPoint.value) return;
+  const retries = Number.isFinite(value) ? value : 1;
+  selectedPoint.value.onFail = formatFailPolicy("retry", retries);
+}
+
+function addAction(type: string, target: "point" | "leg") {
+  if (!draft.value) return;
+  const list =
+    target === "point"
+      ? selectedPoint.value?.actions
+      : selectedLeg.value?.leg.actions;
+  if (!list) return;
+  snapshot();
+  list.push(makeAction(type));
+  showToast(`已添加动作：${type}`, "success");
+}
+
+function removeAction(target: "point" | "leg", index: number) {
+  const list =
+    target === "point" ? selectedPoint.value?.actions : selectedLeg.value?.leg.actions;
+  if (!list) return;
+  snapshot();
+  list.splice(index, 1);
+}
+
+function applyAutoHeadings() {
+  if (!draft.value) return;
+  snapshot();
+  draft.value.data.points.forEach(point => (point.headingMode = "auto"));
+  resolveAutoHeadings(draft.value.data);
+  showToast("已按几何自动重算全部航点朝向", "success");
+}
+
+/* ── 保存 / 校验 / 发布 / 优化 ─────────── */
+function stampSaved() {
+  const now = new Date();
+  const pad = (value: number) => String(value).padStart(2, "0");
+  lastSavedAt.value = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+}
+
+async function persist(silent = false) {
+  if (!draft.value) return null;
+  normalizeLegs(draft.value.data, draft.value.defaultSpeed);
+  resolveAutoHeadings(draft.value.data);
+  const updated = await routeApi.update(draft.value.id, {
+    routeName: draft.value.routeName,
+    parkId: draft.value.parkId,
+    zoneId: draft.value.zoneId,
+    status: draft.value.status,
+    version: draft.value.version,
+    loopMode: draft.value.data.loop,
+    defaultSpeed: draft.value.defaultSpeed,
+    routeDescription: draft.value.routeDescription,
+    routeData: cloneRouteData(draft.value.data),
+    mapVersionId: draft.value.mapVersionId,
+    expectedUpdatedAt: draft.value.updatedAt
+  });
+  if (draft.value?.id === updated.id) {
+    draft.value.status = updated.status;
+    draft.value.version = updated.version;
+    draft.value.usedTaskCount = updated.usedTaskCount;
+    draft.value.updatedAt = updated.updatedAt;
+  }
+  const index = routes.value.findIndex(item => item.id === updated.id);
+  if (index >= 0) routes.value[index] = updated;
+  stampSaved();
+  if (!silent) showToast("路线已保存", "success");
+  return updated;
+}
+
+async function saveRoute() {
+  if (!draft.value || saving.value) return;
+  saving.value = true;
+  try {
+    await persist(false);
+  } catch {
+    /* 已提示 */
+  } finally {
+    saving.value = false;
+  }
+}
+
+const validation = ref<RouteValidation | null>(null);
+const validateSheet = ref(false);
+
+async function validateRoute() {
+  if (!draft.value || saving.value) return;
+  saving.value = true;
+  try {
+    await persist(true);
+    validation.value = await routeApi.validate(draft.value.id);
+    validateSheet.value = true;
+  } catch {
+    /* 已提示 */
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function publishRoute() {
+  if (!draft.value || saving.value) return;
+  saving.value = true;
+  try {
+    await persist(true);
+    if (draft.value.data.points.length < 2) {
+      showToast("航点不足 2 个，无法发布", "warn");
+      return;
+    }
+    const updated = await routeApi.publish(draft.value.id);
+    if (draft.value?.id === updated.id) {
+      draft.value.status = updated.status;
+      draft.value.version = updated.version;
+      draft.value.updatedAt = updated.updatedAt;
+    }
+    const index = routes.value.findIndex(item => item.id === updated.id);
+    if (index >= 0) routes.value[index] = updated;
+    showToast(`${updated.routeCode} 已发布为 ${updated.version}`, "success");
+  } catch {
+    /* 已提示 */
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function optimizeRoute() {
+  if (!draft.value || saving.value) return;
+  if (draft.value.data.points.length < 3) {
+    showToast("航点不足 3 个，无需优化", "info");
+    return;
+  }
+  saving.value = true;
+  try {
+    await persist(true);
+    const updated = await routeApi.optimize(draft.value.id);
+    draft.value.data = parseRouteData(updated.routeData);
+    draft.value.status = updated.status;
+    draft.value.version = updated.version;
+    draft.value.updatedAt = updated.updatedAt;
+    normalizeLegs(draft.value.data, draft.value.defaultSpeed);
+    selectedIdx.value = 0;
+    const index = routes.value.findIndex(item => item.id === updated.id);
+    if (index >= 0) routes.value[index] = updated;
+    showToast("已按最近邻算法重排航点", "success");
+  } catch {
+    /* 已提示 */
+  } finally {
+    saving.value = false;
+  }
+}
+
+/* ── 模拟执行 ─────────────────────────── */
+const simulateOpen = ref(false);
+const simulateIndex = ref(0);
+let simulateTimer: number | null = null;
+
+function startSimulate() {
+  if (!draft.value || !draft.value.data.points.length) {
+    showToast("暂无航点可模拟执行", "info");
+    return;
+  }
+  simulateOpen.value = true;
+  simulateIndex.value = 0;
+  if (simulateTimer) clearInterval(simulateTimer);
+  simulateTimer = window.setInterval(() => {
+    if (!draft.value) return;
+    if (simulateIndex.value >= draft.value.data.points.length - 1) {
+      if (simulateTimer) clearInterval(simulateTimer);
+      simulateTimer = null;
+      return;
+    }
+    simulateIndex.value += 1;
+  }, 900);
+}
+
+function stopSimulate() {
+  simulateOpen.value = false;
+  if (simulateTimer) {
+    clearInterval(simulateTimer);
+    simulateTimer = null;
+  }
+}
+
+/* ── 路线切换 / 新建 ───────────────────── */
+const switchSheet = ref(false);
+const createSheet = ref(false);
+const createForm = reactive({
+  routeName: "",
+  parkId: null as number | null,
+  zoneId: null as number | null,
+  mapVersionId: "",
+  defaultSpeed: 1.2,
+  routeDescription: ""
+});
+
+function mapsOfPark(parkId: number | null, keepId: string | null = null) {
+  if (!parkId) return [] as MapVersion[];
+  const park = parks.value.find(item => item.id === parkId) ?? null;
+  const baselineId = park?.mapVersionId ?? null;
+  const usable = (id: string | null) => {
+    if (!id) return null;
+    const map = maps.value.find(item => item.id === id);
+    return map && map.status !== "已归档" ? map : null;
+  };
+  const result: MapVersion[] = [];
+  const baseline = usable(baselineId);
+  if (baseline) result.push(baseline);
+  for (const id of park?.mapVersionIds ?? []) {
+    if (id === baselineId || id === keepId) continue;
+    const map = usable(id);
+    if (map) result.push(map);
+  }
+  if (keepId && keepId !== baselineId) {
+    const kept = usable(keepId);
+    if (kept && !result.some(item => item.id === kept.id)) result.push(kept);
+  }
+  return result;
+}
+
+const createMaps = computed(() => mapsOfPark(createForm.parkId));
+const createZones = computed(() => zones.value.filter(zone => zone.parkId === createForm.parkId));
+
+function openCreate() {
+  const preferred = parks.value.find(park => park.mapVersionId && mapsOfPark(park.id).length) ?? parks.value[0] ?? null;
+  const parkId = preferred?.id ?? null;
+  Object.assign(createForm, {
+    routeName: "",
+    parkId,
+    zoneId: zones.value.find(zone => zone.parkId === parkId)?.id ?? null,
+    mapVersionId: mapsOfPark(parkId)[0]?.id ?? "",
+    defaultSpeed: 1.2,
+    routeDescription: ""
+  });
+  createSheet.value = true;
+}
+
+function onCreateParkChange() {
+  createForm.zoneId = zones.value.find(zone => zone.parkId === createForm.parkId)?.id ?? null;
+  createForm.mapVersionId = mapsOfPark(createForm.parkId)[0]?.id ?? "";
+}
+
+async function submitCreate() {
+  if (!createForm.routeName.trim()) {
+    showToast("请填写路线名称", "warn");
+    return;
+  }
+  if (!createForm.mapVersionId) {
+    showToast("请选择地图基线版本；未绑定基线的园区不能编排路线", "warn");
+    return;
+  }
+  saving.value = true;
+  try {
+    const created = await routeApi.create({
+      routeName: createForm.routeName.trim(),
+      parkId: createForm.parkId,
+      zoneId: createForm.zoneId,
+      status: "草稿",
+      loopMode: "闭环",
+      defaultSpeed: createForm.defaultSpeed,
+      routeDescription: createForm.routeDescription || null,
+      routeData: newRouteData(),
+      mapVersionId: createForm.mapVersionId
+    });
+    createSheet.value = false;
+    routes.value = [created, ...routes.value.filter(item => item.id !== created.id)];
+    loadDraft(created);
+    mode.value = "add";
+    showToast(`路线 ${created.routeCode} 已创建，请点击画布添加航点`, "success");
+  } catch {
+    /* 已提示 */
+  } finally {
+    saving.value = false;
+  }
+}
+
+async function deleteRoute() {
+  if (!draft.value) return;
+  const target = draft.value;
+  if (target.usedTaskCount > 0) {
+    showToast(`该路线被 ${target.usedTaskCount} 个巡检计划引用，请先换绑再删除`, "warn");
+    return;
+  }
+  const ok = await confirmAction(`删除路线「${target.routeName}」？删除后不可恢复。`, {
+    title: "删除路线",
+    danger: true
+  });
+  if (!ok) return;
+  try {
+    await routeApi.remove(target.id);
+    showToast("路线已删除", "success");
+    draft.value = null;
+    await load();
+    if (!draft.value && routes.value.length) loadDraft(routes.value[0]);
+  } catch {
+    /* 已提示 */
+  }
+}
+
+onMounted(() => {
+  void load();
+});
+</script>
+
+<template>
+  <MobileShell title="巡检任务规划" tab="" :show-tab="true">
+    <div class="page-head">
+      <h1>巡检任务规划</h1>
+      <p>可视化编排航点、行进航段与每一点/段执行的采集动作</p>
+    </div>
+
+    <div class="action-row">
+      <button class="btn sm" :disabled="!draft || saving" @click="validateRoute">校验路线</button>
+      <button class="btn sm" :disabled="!draft || saving" @click="saveRoute">保存</button>
+      <button class="btn sm primary" :disabled="!draft || saving" @click="publishRoute">发布路线</button>
+      <button class="btn sm" @click="openCreate">新建路线</button>
+    </div>
+
+    <div v-if="error" class="error-box">
+      <span>{{ error }}</span>
+      <button class="btn sm" @click="load()">重试</button>
+    </div>
+
+    <template v-if="loading && !draft">
+      <div class="card">
+        <div class="skeleton" style="width: 50%; height: 16px" />
+        <div class="skeleton" style="margin-top: 10px; width: 80%; height: 12px" />
+      </div>
+      <div class="card">
+        <div class="skeleton" style="width: 30%; height: 14px" />
+        <div class="skeleton" style="margin-top: 10px; height: 180px" />
+      </div>
+    </template>
+
+    <div v-else-if="!draft" class="card">
+      <EmptyState
+        text="暂无路线，请先新建"
+        icon="route"
+        action-text="新建路线"
+        @action="openCreate"
+      />
+    </div>
+
+    <template v-else>
+      <!-- 路线摘要 -->
+      <section class="card">
+        <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px">
+          <div style="min-width: 0">
+            <div class="line-1" style="font-size: 16px; font-weight: 600">
+              {{ draft.routeName }}
+            </div>
+            <div class="small muted" style="margin-top: 2px">
+              {{ draft.routeCode }} · {{ draft.version }}
+              <StatusTag :tone="draft.status === '已发布' ? 'brand' : 'muted'" style="margin-left: 6px">
+                {{ draft.status }}
+              </StatusTag>
+            </div>
+          </div>
+          <button class="btn sm" @click="switchSheet = true">
+            <AppIcon name="shuffle" :size="14" />切换
+          </button>
+        </div>
+        <div v-if="metrics" class="field-row-inline">
+          <span>航点 <b>{{ metrics.pointCount }}</b></span>
+          <span>航段 <b>{{ metrics.legCount }}</b></span>
+          <span>里程 <b>{{ formatDistance(metrics.distanceM) }}</b></span>
+          <span v-if="lastSavedAt" class="muted">已保存 {{ lastSavedAt }}</span>
+        </div>
+      </section>
+
+      <!-- 地图画布 -->
+      <section class="card">
+        <div class="route-toolbar">
+          <button class="tool-btn" :class="{ on: mode === 'select' }" @click="mode = 'select'">
+            <AppIcon name="waypoint" :size="14" />选择
+          </button>
+          <button class="tool-btn" :class="{ on: mode === 'add' }" @click="mode = 'add'">
+            <AppIcon name="plus" :size="14" />加点
+          </button>
+          <button class="tool-btn" :disabled="!history.length" @click="undo">
+            <AppIcon name="undo" :size="14" />撤销
+          </button>
+          <button class="tool-btn" :class="{ on: snap }" @click="snap = !snap">
+            <AppIcon name="magnet" :size="14" />吸附
+          </button>
+          <button
+            class="tool-btn"
+            :class="{ on: rasterVisible && raster }"
+            :disabled="!raster"
+            @click="rasterVisible = !rasterVisible"
+          >
+            <AppIcon name="layers" :size="14" />底图
+          </button>
+          <button class="tool-btn" :class="{ on: labelsVisible }" @click="labelsVisible = !labelsVisible">
+            <AppIcon name="pin" :size="14" />标注
+          </button>
+          <button class="tool-btn" @click="optimizeRoute">
+            <AppIcon name="shuffle" :size="14" />优化
+          </button>
+          <button class="tool-btn" @click="startSimulate">
+            <AppIcon name="play" :size="14" />模拟执行
+          </button>
+          <button
+            class="tool-btn"
+            @click="propertyRef?.scrollIntoView({ behavior: 'smooth', block: 'start' })"
+          >
+            <AppIcon name="settings" :size="14" />属性
+          </button>
+        </div>
+
+        <div class="route-canvas-wrap" style="aspect-ratio: 800 / 460">
+          <svg
+            ref="svgRef"
+            :viewBox="`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`"
+            preserveAspectRatio="xMidYMid meet"
+            @click="onCanvasClick"
+          >
+            <defs>
+              <pattern id="route-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+                <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#dbe8f3" stroke-width="1" />
+              </pattern>
+            </defs>
+            <rect x="0" y="0" width="800" height="460" fill="#eaf4fb" />
+            <rect x="0" y="0" width="800" height="460" fill="url(#route-grid)" />
+            <image
+              v-if="rasterVisible && raster && rasterRect"
+              :href="raster.image"
+              :x="rasterRect.x"
+              :y="rasterRect.y"
+              :width="rasterRect.width"
+              :height="rasterRect.height"
+              preserveAspectRatio="none"
+              opacity="0.9"
+            />
+            <!-- 航段 -->
+            <polyline
+              v-if="mainPolyline"
+              :points="mainPolyline"
+              fill="none"
+              stroke="#0369a1"
+              stroke-width="5"
+              stroke-linejoin="round"
+              stroke-linecap="round"
+              opacity="0.8"
+            />
+            <polyline
+              v-if="returnPolyline"
+              :points="returnPolyline"
+              fill="none"
+              stroke="#06b6d4"
+              stroke-width="4"
+              stroke-dasharray="10 8"
+              stroke-linecap="round"
+            />
+            <!-- 航点 -->
+            <g v-for="(item, index) in canvasPoints" :key="index">
+              <circle
+                v-if="index === selectedIdx"
+                :cx="item.x"
+                :cy="item.y"
+                r="26"
+                fill="none"
+                stroke="#0369a1"
+                stroke-width="3"
+                opacity="0.35"
+              />
+              <circle
+                v-if="simulateOpen && index === simulateIndex"
+                :cx="item.x"
+                :cy="item.y"
+                r="30"
+                fill="#06b6d4"
+                opacity="0.28"
+              />
+              <circle
+                :cx="item.x"
+                :cy="item.y"
+                r="18"
+                :fill="index === selectedIdx ? '#0369a1' : '#ffffff'"
+                :stroke="index === 0 ? '#047857' : index === canvasPoints.length - 1 ? '#b91c1c' : '#0369a1'"
+                stroke-width="4"
+                @click.stop="mode === 'select' ? selectPoint(index) : null"
+              />
+              <text
+                :x="item.x"
+                :y="item.y + 6"
+                text-anchor="middle"
+                font-size="18"
+                font-weight="600"
+                :fill="index === selectedIdx ? '#ffffff' : '#0369a1'"
+                pointer-events="none"
+              >
+                {{ index + 1 }}
+              </text>
+              <text
+                v-if="labelsVisible"
+                :x="item.x"
+                :y="item.y - 28"
+                text-anchor="middle"
+                font-size="18"
+                fill="#0f172a"
+                pointer-events="none"
+              >
+                {{ item.point.name || `P${index + 1}` }}
+              </text>
+            </g>
+          </svg>
+
+          <div class="zoom-controls">
+            <button aria-label="放大" @click="zoom = Math.min(3, zoom + 0.5)">
+              <AppIcon name="plus" :size="16" />
+            </button>
+            <button aria-label="缩小" @click="zoom = Math.max(1, zoom - 0.5)">
+              <AppIcon name="minus" :size="16" />
+            </button>
+          </div>
+          <div
+            style="
+              position: absolute;
+              left: 8px;
+              bottom: 8px;
+              font-size: 11px;
+              color: #475569;
+              background: rgba(255, 255, 255, 0.85);
+              padding: 2px 6px;
+              border-radius: 4px;
+            "
+          >
+            {{ rasterVisible && raster ? "ROS 栅格底图" : "示意图底图" }} · {{ mapFrame.schematic ? "示意坐标" : "地图米制" }}
+          </div>
+        </div>
+
+        <div v-if="rasterError" class="small" style="color: var(--warn); margin-top: 6px">
+          {{ rasterError }}
+        </div>
+
+        <div class="map-legend">
+          <span><i style="background: #047857" />起点</span>
+          <span><i style="background: #b91c1c" />终点</span>
+          <span><i style="background: #0369a1" />途经 / 选中</span>
+          <span><i style="background: #06b6d4" />返航段</span>
+        </div>
+
+        <div class="card-actions" style="flex-wrap: wrap">
+          <button class="btn sm" @click="optimizeRoute">优化顺序</button>
+          <button class="btn sm" @click="applyAutoHeadings">自动朝向</button>
+          <button class="btn sm" @click="startSimulate">模拟执行</button>
+          <button v-if="mode === 'add'" class="btn sm primary" @click="mode = 'select'">完成加点</button>
+        </div>
+        <div v-if="mode === 'add'" class="small" style="color: var(--primary); margin-top: 6px">
+          加点模式：点击画布空白处添加航点{{ snap ? "（吸附 0.5m 网格）" : "" }}
+        </div>
+      </section>
+
+      <!-- 执行时序 -->
+      <section class="card">
+        <div class="card-head">
+          <div class="card-title">
+            <AppIcon name="activity" :size="16" />执行时序
+          </div>
+        </div>
+        <div class="small muted">到达航点 → 执行点动作 → 行进段持续任务 → 下一航点</div>
+        <div v-if="timelineSteps.length" class="step-row" style="margin-top: 8px">
+          <button
+            v-for="step in timelineSteps"
+            :key="`${step.kind}-${step.idx}`"
+            class="step-card"
+            :class="{ on: selectedIdx === step.idx && activeTab === step.kind }"
+            @click="selectStep(step)"
+          >
+            <b>{{ step.title }}</b>
+            <span class="line-1" style="display: block">{{ step.sub }}</span>
+            <span v-if="step.actions.length" class="small">{{ step.actions.length }} 个动作</span>
+          </button>
+        </div>
+        <div v-else class="empty-state" style="padding: 12px 0">添加航点后生成执行时序</div>
+      </section>
+
+      <!-- 属性面板 -->
+      <section ref="propertyRef" class="card">
+        <div class="card-head">
+          <div class="card-title"><AppIcon name="settings" :size="16" />属性面板</div>
+          <button v-if="selectedPoint" class="btn plain sm danger" @click="deleteSelectedPoint">
+            <AppIcon name="trash" :size="14" />删点
+          </button>
+        </div>
+        <div class="segmented" style="width: 100%">
+          <button
+            style="flex: 1"
+            :class="{ on: activeTab === 'point' }"
+            @click="activeTab = 'point'"
+          >
+            航点属性
+          </button>
+          <button
+            style="flex: 1"
+            :class="{ on: activeTab === 'leg' }"
+            @click="activeTab = 'leg'"
+          >
+            航段属性
+          </button>
+        </div>
+
+        <template v-if="activeTab === 'point'">
+          <template v-if="selectedPoint">
+            <div class="small muted" style="margin-top: 10px">
+              当前编辑：航点 {{ selectedIdx + 1 }}（{{ selectedPoint.name || `P${selectedIdx + 1}` }}）
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>航点名称</label>
+                <input v-model="selectedPoint.name" placeholder="P1" />
+              </div>
+              <div class="field">
+                <label>到点停留（秒）</label>
+                <input v-model.number="selectedPoint.dwell" type="number" min="0" step="1" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>X（米）</label>
+                <input v-model.number="selectedPoint.x" type="number" step="0.1" />
+              </div>
+              <div class="field">
+                <label>Y（米）</label>
+                <input v-model.number="selectedPoint.y" type="number" step="0.1" />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>朝向模式</label>
+                <select
+                  :value="selectedPoint.headingMode === 'auto' ? 'auto' : 'manual'"
+                  @change="updateHeadingMode(($event.target as HTMLSelectElement).value as 'auto' | 'manual')"
+                >
+                  <option value="auto">自动朝向下一点</option>
+                  <option value="manual">手动绝对角度</option>
+                </select>
+              </div>
+              <div class="field">
+                <label>偏航角（度）</label>
+                <input
+                  :value="Math.round(headingOf(draft.data, selectedIdx) * 10) / 10"
+                  type="number"
+                  step="1"
+                  :disabled="selectedPoint.headingMode === 'auto'"
+                  @input="selectedPoint.heading = Number(($event.target as HTMLInputElement).value)"
+                />
+              </div>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label>失败策略</label>
+                <select
+                  :value="selectedFail.mode"
+                  @change="updateFailMode(($event.target as HTMLSelectElement).value as FailMode)"
+                >
+                  <option v-for="opt in FAIL_POLICY_OPTIONS" :key="opt.value" :value="opt.value">
+                    {{ opt.label }}
+                  </option>
+                </select>
+              </div>
+              <div v-if="selectedFail.mode === 'retry'" class="field">
+                <label>最多重跑次数</label>
+                <input
+                  :value="selectedFail.retries"
+                  type="number"
+                  min="1"
+                  max="5"
+                  @input="updateFailRetries(Number(($event.target as HTMLInputElement).value))"
+                />
+              </div>
+            </div>
+
+            <div class="field">
+              <label>到点动作（{{ selectedPoint.actions.length }}）</label>
+              <div v-if="selectedPoint.actions.length">
+                <span
+                  v-for="(action, index) in selectedPoint.actions"
+                  :key="index"
+                  class="action-chip"
+                  :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
+                >
+                  <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="12" />
+                  {{ action.type }}
+                  <button style="color: inherit; margin-left: 2px" @click="removeAction('point', index)">
+                    <AppIcon name="close" :size="11" />
+                  </button>
+                </span>
+              </div>
+              <div v-else class="small muted">暂未配置动作</div>
+              <div class="add-action-grid">
+                <button
+                  v-for="(meta, type) in ACTION_LIB"
+                  :key="type"
+                  @click="addAction(String(type), 'point')"
+                >
+                  <AppIcon :name="meta.icon" :size="15" />{{ type }}
+                </button>
+              </div>
+            </div>
+          </template>
+          <div v-else class="empty-state" style="padding: 16px 0">
+            暂无航点，切换到「加点」后在画布上点击添加
+          </div>
+        </template>
+
+        <template v-else>
+          <template v-if="selectedLeg">
+            <div class="small muted" style="margin-top: 10px">{{ selectedLeg.label }}</div>
+            <div class="field">
+              <label>行进速度（m/s）</label>
+              <input v-model.number="selectedLeg.leg.speed" type="number" min="0.2" max="3" step="0.1" />
+            </div>
+            <div class="field">
+              <label>行进段任务（{{ selectedLeg.leg.actions.length }}）</label>
+              <div v-if="selectedLeg.leg.actions.length">
+                <span
+                  v-for="(action, index) in selectedLeg.leg.actions"
+                  :key="index"
+                  class="action-chip"
+                  :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
+                >
+                  <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="12" />
+                  {{ action.type }}
+                  <button style="color: inherit; margin-left: 2px" @click="removeAction('leg', index)">
+                    <AppIcon name="close" :size="11" />
+                  </button>
+                </span>
+              </div>
+              <div v-else class="small muted">暂未配置行进段任务</div>
+              <div class="add-action-grid">
+                <button
+                  v-for="(meta, type) in ACTION_LIB"
+                  :key="type"
+                  @click="addAction(String(type), 'leg')"
+                >
+                  <AppIcon :name="meta.icon" :size="15" />{{ type }}
+                </button>
+              </div>
+            </div>
+          </template>
+          <div v-else class="empty-state" style="padding: 16px 0">
+            {{ selectedIdx >= draft.data.points.length - 1 ? "开放路线最后一点没有下一段" : "暂无航段" }}
+          </div>
+        </template>
+      </section>
+
+      <div style="margin-top: 12px; text-align: center">
+        <button class="btn sm danger" @click="deleteRoute">
+          <AppIcon name="trash" :size="14" />删除路线
+        </button>
+      </div>
+    </template>
+
+    <!-- 路线切换 -->
+    <SheetModal v-if="switchSheet" title="切换路线" @close="switchSheet = false">
+      <div v-if="!routes.length" class="empty-state">暂无路线</div>
+      <button
+        v-for="route in routes"
+        :key="route.id"
+        class="list-row"
+        @click="loadDraft(route); switchSheet = false"
+      >
+        <div class="grow">
+          <div class="line-1" style="font-weight: 600">{{ route.routeName }}</div>
+          <div class="small muted">
+            {{ route.routeCode }} · {{ route.pointCount }} 点 · {{ formatDistance(route.distanceM) }} ·
+            {{ formatDuration(route.durationS) }}
+          </div>
+        </div>
+        <StatusTag :tone="route.status === '已发布' ? 'brand' : 'muted'">{{ route.status }}</StatusTag>
+        <AppIcon name="chevron-right" :size="16" />
+      </button>
+    </SheetModal>
+
+    <!-- 新建路线 -->
+    <SheetModal v-if="createSheet" title="新建路线" @close="createSheet = false">
+      <div class="field">
+        <label>路线名称</label>
+        <input v-model="createForm.routeName" placeholder="如：1 号园区白天巡检" />
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label>园区</label>
+          <select v-model="createForm.parkId" @change="onCreateParkChange">
+            <option :value="null">请选择园区</option>
+            <option v-for="park in parks" :key="park.id" :value="park.id">{{ park.parkName }}</option>
+          </select>
+        </div>
+        <div class="field">
+          <label>区域</label>
+          <select v-model="createForm.zoneId" :disabled="!createForm.parkId">
+            <option :value="null">不指定区域</option>
+            <option v-for="zone in createZones" :key="zone.id" :value="zone.id">{{ zone.zoneName }}</option>
+          </select>
+        </div>
+      </div>
+      <div class="field">
+        <label>地图基线</label>
+        <select v-model="createForm.mapVersionId">
+          <option value="">请选择地图基线</option>
+          <option v-for="map in createMaps" :key="map.id" :value="map.id">
+            {{ map.mapName }} · {{ map.version }}
+          </option>
+        </select>
+        <div v-if="!createMaps.length" class="small muted" style="margin-top: 4px">
+          该园区未绑定可用地图基线，请先在园区管理里绑定
+        </div>
+      </div>
+      <div class="field">
+        <label>默认速度（m/s）</label>
+        <input v-model.number="createForm.defaultSpeed" type="number" min="0.2" max="3" step="0.1" />
+      </div>
+      <div class="field">
+        <label>路线说明</label>
+        <textarea v-model="createForm.routeDescription" rows="2" placeholder="可选" />
+      </div>
+      <template #footer>
+        <button class="btn" @click="createSheet = false">取消</button>
+        <button class="btn primary" :disabled="saving" @click="submitCreate">
+          {{ saving ? "创建中…" : "创建路线" }}
+        </button>
+      </template>
+    </SheetModal>
+
+    <!-- 校验结果 -->
+    <SheetModal v-if="validateSheet && validation" :title="`校验结果 · ${validation.passed}/${validation.total} 通过`" @close="validateSheet = false">
+      <div class="kv"><span class="k">航点 / 里程</span><span class="v">{{ validation.metrics.pointCount }} 点 · {{ formatDistance(validation.metrics.distanceM) }}</span></div>
+      <div class="kv"><span class="k">预计耗时</span><span class="v">{{ formatDuration(validation.metrics.durationS) }}</span></div>
+      <div class="kv"><span class="k">动作数</span><span class="v">{{ validation.metrics.actionCount }}</span></div>
+      <div class="kv"><span class="k">电量预估</span><span class="v">{{ validation.metrics.batteryPct }}%</span></div>
+      <div class="field">
+        <label>校验项</label>
+        <div v-for="(item, index) in validation.items" :key="index" class="list-row">
+          <StatusTag :tone="item.ok ? 'ok' : 'danger'">{{ item.ok ? "通过" : "不通过" }}</StatusTag>
+          <div class="grow">
+            <div style="font-size: 14px; font-weight: 500">{{ item.title }}</div>
+            <div class="small muted">{{ item.description }}</div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn primary" @click="validateSheet = false">关闭</button>
+      </template>
+    </SheetModal>
+
+    <!-- 模拟执行 -->
+    <SheetModal v-if="simulateOpen && draft" title="模拟执行" @close="stopSimulate">
+      <div class="kv"><span class="k">路线</span><span class="v">{{ draft.routeName }}</span></div>
+      <div v-if="metrics" class="kv">
+        <span class="k">预计</span>
+        <span class="v">{{ formatDistance(metrics.distanceM) }} · {{ formatDuration(metrics.durationS) }}</span>
+      </div>
+      <div class="progress" style="margin-top: 10px">
+        <i
+          :style="{
+            width: `${draft.data.points.length ? ((simulateIndex + 1) / draft.data.points.length) * 100 : 0}%`
+          }"
+        />
+      </div>
+      <div v-if="draft.data.points[simulateIndex]" class="card" style="box-shadow: none; border: 1px solid var(--line)">
+        <div class="card-title">航点 {{ simulateIndex + 1 }} · {{ draft.data.points[simulateIndex].name || `P${simulateIndex + 1}` }}</div>
+        <div class="small muted" style="margin-top: 4px">
+          停留 {{ draft.data.points[simulateIndex].dwell }}s · 朝向
+          {{ Math.round(headingOf(draft.data, simulateIndex)) }}° ·
+          {{ draft.data.points[simulateIndex].actions.length }} 个动作
+        </div>
+      </div>
+      <div class="small muted" style="margin-top: 8px">
+        正在模拟第 {{ simulateIndex + 1 }} / {{ draft.data.points.length }} 个航点
+      </div>
+      <template #footer>
+        <button class="btn" @click="startSimulate">重新开始</button>
+        <button class="btn primary" @click="stopSimulate">结束模拟</button>
+      </template>
+    </SheetModal>
+  </MobileShell>
+</template>

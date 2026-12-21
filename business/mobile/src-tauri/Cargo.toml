@@ -1,0 +1,26 @@
+[package]
+name = "robodog-mobile"
+version = "0.1.0"
+description = "RoboDog OPS 移动端外壳（Tauri 2）"
+authors = ["RoboDog OPS"]
+edition = "2021"
+
+[lib]
+# 移动端（Android / iOS）走 cdylib/staticlib 入口，桌面端走 rlib
+name = "robodog_mobile_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

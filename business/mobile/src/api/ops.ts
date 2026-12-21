@@ -1,0 +1,150 @@
+import { del, get, post, put } from "./http";
+import type { RequestOptions } from "./http";
+import type {
+  Alert,
+  DashboardSummary,
+  Device,
+  DeviceCommandResult,
+  LoginResponse,
+  MapRaster,
+  MapVersion,
+  Paged,
+  Park,
+  Route,
+  RouteValidation,
+  Staff,
+  Task,
+  TaskEvent,
+  UserInfo,
+  WorkOrderDetail,
+  WorkOrderStats,
+  Zone
+} from "./types";
+
+export const authApi = {
+  login: (username: string, password: string) =>
+    post<LoginResponse>("/auth/login", { username, password }),
+  me: () => get<UserInfo>("/auth/me"),
+  refresh: () => post<LoginResponse>("/auth/refresh")
+};
+
+export const parkApi = {
+  list: (params?: object) => get<Park[]>("/parks", params),
+  get: (id: number) => get<Park>(`/parks/${id}`),
+  create: (data: object) => post<Park>("/parks", data),
+  update: (id: number, data: object) => put<Park>(`/parks/${id}`, data),
+  remove: (id: number) => del<boolean>(`/parks/${id}`)
+};
+
+export const zoneApi = {
+  list: (params?: object) => get<Zone[]>("/zones", params)
+};
+
+export const mapApi = {
+  list: (params?: object) => get<MapVersion[]>("/map-versions", params),
+  byPark: (parkId: number) => get<MapVersion[]>(`/parks/${parkId}/maps`),
+  raster: (id: string, options?: RequestOptions) =>
+    get<MapRaster>(`/map-versions/${encodeURIComponent(id)}/raster`, undefined, options)
+};
+
+export const deviceApi = {
+  list: (params?: object, options?: RequestOptions) =>
+    get<Device[]>("/devices", params, options),
+  stats: (options?: RequestOptions) =>
+    get<{ total: number; online: number; unbound: number; counts: Record<string, number> }>(
+      "/devices/stats",
+      undefined,
+      options
+    ),
+  get: (id: number) => get<Device>(`/devices/${id}`),
+  create: (data: object) => post<Device>("/devices", data),
+  update: (id: number, data: object) => put<Device>(`/devices/${id}`, data),
+  remove: (id: number) => del<boolean>(`/devices/${id}`),
+  bind: (id: number, parkId: number, zoneId?: number | null) =>
+    post<Device>(`/devices/${id}/bind`, { parkId, zoneId }),
+  unbind: (id: number) => del<Device>(`/devices/${id}/bind`),
+  refresh: () => post<number>("/devices/refresh"),
+  command: (id: number, command: string) =>
+    post<DeviceCommandResult>(`/devices/${id}/command`, { command }),
+  locate: (
+    id: number,
+    payload: { mapId?: string | null; x?: number; y?: number; heading?: number } = {}
+  ) =>
+    post<{ deviceId: string; command: string; dispatchedAt: string; wsDelivered: boolean }>(
+      `/devices/${id}/locate`,
+      payload
+    ),
+  events: (id: number) => get<TaskEvent[]>(`/devices/${id}/events`),
+  action: (id: number, action: string) =>
+    post<{ deviceId: string; action: string; label: string; wsDelivered: boolean }>(
+      `/devices/${id}/action`,
+      { action }
+    )
+};
+
+export const taskApi = {
+  list: (params?: object, options?: RequestOptions) =>
+    get<Task[]>("/tasks", params, options),
+  stats: (options?: RequestOptions) =>
+    get<{ total: number; counts: Record<string, number>; doneRate: number }>(
+      "/tasks/stats",
+      undefined,
+      options
+    ),
+  get: (id: number, options?: RequestOptions) => get<Task>(`/tasks/${id}`, undefined, options),
+  events: (id: number, options?: RequestOptions) =>
+    get<TaskEvent[]>(`/tasks/${id}/events`, undefined, options),
+  create: (data: object) => post<Task>("/tasks", data),
+  update: (id: number, data: object) => put<Task>(`/tasks/${id}`, data),
+  remove: (id: number) => del<boolean>(`/tasks/${id}`),
+  updateStatus: (id: number, taskStatus: string, progress?: number) =>
+    put<Task>(`/tasks/${id}/status`, { taskStatus, progress }),
+  dispatch: (id: number, options?: { resume?: boolean; startIndex?: number }) =>
+    post<Task>(`/tasks/${id}/dispatch`, options ?? {}),
+  publish: (id: number) => post<Task>(`/tasks/${id}/publish`),
+  unpublish: (id: number) => post<Task>(`/tasks/${id}/unpublish`)
+};
+
+export const routeApi = {
+  list: (params?: object) => get<Route[]>("/routes", params),
+  get: (id: number) => get<Route>(`/routes/${id}`),
+  create: (data: object) => post<Route>("/routes", data),
+  update: (id: number, data: object) => put<Route>(`/routes/${id}`, data),
+  remove: (id: number) => del<boolean>(`/routes/${id}`),
+  validate: (id: number) => post<RouteValidation>(`/routes/${id}/validate`),
+  publish: (id: number) => post<Route>(`/routes/${id}/publish`),
+  optimize: (id: number) => post<Route>(`/routes/${id}/optimize`)
+};
+
+export const alertApi = {
+  list: (params?: object) => get<Paged<Alert>>("/alerts", params),
+  stats: (options?: RequestOptions) =>
+    get<{ total: number; counts: Record<string, number>; pending: number }>(
+      "/alerts/stats",
+      undefined,
+      options
+    ),
+  get: (id: number) => get<Alert>(`/alerts/${id}`),
+  update: (id: number, data: object) => put<Alert>(`/alerts/${id}`, data),
+  handle: (id: number) => post<Alert>(`/alerts/${id}/handle`),
+  handleAll: () => post<number>("/alerts/handle-all")
+};
+
+export const staffApi = {
+  list: (params?: object) => get<Staff[]>("/staff", params)
+};
+
+export const workOrderApi = {
+  list: (params?: object) => get<Paged<WorkOrderDetail>>("/workorders", params),
+  stats: (params?: object, options?: RequestOptions) =>
+    get<WorkOrderStats>("/workorders/stats", params, options),
+  get: (id: number) => get<WorkOrderDetail>(`/workorders/${id}`),
+  create: (data: object) => post<WorkOrderDetail>("/workorders", data),
+  updateStatus: (id: number, data: { status: string; note?: string; actor?: string }) =>
+    put<WorkOrderDetail>(`/workorders/${id}/status`, data)
+};
+
+export const dashboardApi = {
+  summary: (options?: RequestOptions) =>
+    get<DashboardSummary>("/dashboard/summary", undefined, options)
+};

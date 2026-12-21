@@ -1,0 +1,351 @@
+/**
+ * 与 `business/web/src/api/types.ts` 同源的移动端子集（字段名 / 语义保持一致）。
+ */
+
+export interface UserInfo {
+  id: number;
+  username: string;
+  displayName: string | null;
+  role: string;
+  zentaiUserId: number | null;
+  zentaiUsername: string | null;
+  isAdmin: boolean;
+}
+
+export interface LoginResponse {
+  token: string;
+  user: UserInfo;
+}
+
+export interface Park {
+  id: number;
+  parkCode: string;
+  parkName: string;
+  parkDescription: string | null;
+  parkAddress: string | null;
+  area: number;
+  ownerName: string | null;
+  parkType: string | null;
+  status: string;
+  color: string;
+  mapVersionId: string | null;
+  mapVersionIds: string[];
+  mapStatus: string;
+  createdAt: string;
+  updatedAt: string;
+  zoneCount: number;
+  deviceCount: number;
+  taskCount: number;
+  doneCount: number;
+}
+
+export interface Zone {
+  id: number;
+  parkId: number;
+  parkName: string | null;
+  zoneName: string;
+  zoneType: string | null;
+  frequency: string | null;
+  status: string;
+  deviceCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Device {
+  id: number;
+  deviceId: string;
+  model: string | null;
+  parkId: number | null;
+  parkName: string | null;
+  zoneId: number | null;
+  zoneName: string | null;
+  status: string;
+  battery: number;
+  signal: number;
+  signalSource: "wifi" | "cellular" | null;
+  temperature: number;
+  runtimeMinutes: number;
+  odometer: number;
+  position: string | null;
+  currentTaskName: string | null;
+  lastHeartbeat: string | null;
+  firmware: string | null;
+  deviceIp: string | null;
+  teleopHolder: string | null;
+  teleopAt: string | null;
+  bodyOnline: boolean;
+  runMode: "robot" | "sim" | null;
+  charging: boolean;
+  robotMode: string | null;
+  locStatus: number;
+  activeMapId: string | null;
+  ctrlSource: number;
+  ctrlOwner: number | null;
+  ctrlPreempt: boolean;
+  teleopForce: boolean;
+  motionStatus: string | null;
+  estopSoftware: boolean | null;
+  sdkNodeAvailable: boolean | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DeviceCommandResult {
+  deviceId: string;
+  command: string;
+  dispatchedAt: string;
+  wsDelivered: boolean;
+  teleopHolder?: string | null;
+  forced?: boolean;
+}
+
+export interface Alert {
+  id: number;
+  alertCode: string;
+  level: string;
+  content: string;
+  deviceId: number | null;
+  deviceCode: string | null;
+  parkId: number | null;
+  parkName: string | null;
+  status: string;
+  occurredAt: string;
+  handledAt: string | null;
+  createdAt: string;
+  staffId: number | null;
+  assignee: string | null;
+  workOrderId: number | null;
+  workOrderCode: string | null;
+  assigneeNote: string | null;
+}
+
+export interface Paged<T> {
+  items: T[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface TaskEvent {
+  id: number;
+  eventType: string;
+  title: string;
+  description: string | null;
+  actor: string | null;
+  deviceCode: string | null;
+  taskCode: string | null;
+  createdAt: string;
+}
+
+export interface Task {
+  id: number;
+  taskCode: string;
+  taskName: string;
+  taskType: string | null;
+  executeMode: string | null;
+  endTask: string | null;
+  level: string | null;
+  deviceId: number | null;
+  deviceCode: string | null;
+  parkId: number | null;
+  parkName: string | null;
+  zoneId: number | null;
+  zoneName: string | null;
+  routeId: number | null;
+  routeCode: string | null;
+  routeName: string | null;
+  planStart: string | null;
+  planEnd: string | null;
+  scheduleDays: string | null;
+  lastDispatchedOn: string | null;
+  publishStatus: string;
+  publishedAt: string | null;
+  taskStatus: string;
+  progress: number;
+  lastWaypointIndex?: number | null;
+  resumeIndex?: number | null;
+  dispatchPolicy: string | null;
+  description: string | null;
+  failStreak: number;
+  failStreakStartedAt: string | null;
+  autoRetryCount: number;
+  autoRetryAt: string | null;
+  skippedWaypoints: number;
+  skippedWaypointIndexes: number[];
+  locateRetries?: number;
+  locateRetryCount?: number;
+  routeSnapshot?: RouteSnapshot | null;
+  routeSnapshotVersion?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoutePointAction {
+  type: string;
+  param?: string;
+  trigger?: string;
+  threshold?: string;
+  retry?: number;
+  scene?: string;
+  labels?: string[];
+  checkType?: "exist" | "count";
+  expectCount?: number | null;
+  alertWhenMissing?: boolean;
+  notifyWhenCountOk?: boolean;
+  speakText?: string;
+  [key: string]: unknown;
+}
+
+export interface RoutePoint {
+  name: string;
+  x: number;
+  y: number;
+  dwell: number;
+  heading: number;
+  headingMode?: "auto" | "manual";
+  onFail?: string;
+  actions: RoutePointAction[];
+}
+
+export interface RouteLeg {
+  speed: number;
+  actions: RoutePointAction[];
+}
+
+export interface RouteData {
+  schemaVersion: number;
+  coordFrame?: "map";
+  loop: string;
+  points: RoutePoint[];
+  legs: RouteLeg[];
+  returnLeg: RouteLeg | null;
+}
+
+export interface RouteSnapshot {
+  routeId?: number | null;
+  routeCode?: string | null;
+  routeName?: string | null;
+  mapVersionId?: string | null;
+  routeData?: unknown;
+  frozenAt?: string;
+}
+
+export interface Route {
+  id: number;
+  routeCode: string;
+  routeName: string;
+  parkId: number | null;
+  parkName: string | null;
+  zoneId: number | null;
+  zoneName: string | null;
+  status: string;
+  version: string;
+  loopMode: string;
+  defaultSpeed: number;
+  routeDescription: string | null;
+  routeData: string | null;
+  pointCount: number;
+  distanceM: number;
+  durationS: number;
+  batteryPct: number;
+  publishedAt: string | null;
+  mapVersionId: string | null;
+  mapStatus: string | null;
+  createdAt: string;
+  updatedAt: string;
+  usedTaskCount: number;
+}
+
+export interface RouteValidationItem {
+  ok: boolean;
+  title: string;
+  description: string;
+}
+
+export interface RouteValidation {
+  routeId: number;
+  routeCode: string;
+  routeName: string;
+  passed: number;
+  total: number;
+  metrics: {
+    pointCount: number;
+    distanceM: number;
+    durationS: number;
+    actionCount: number;
+    batteryPct: number;
+    dwellS: number;
+  };
+  items: RouteValidationItem[];
+}
+
+export interface MapVersion {
+  id: string;
+  parkId: number | null;
+  parkName: string | null;
+  deviceCode: string | null;
+  mapName: string;
+  version: string;
+  frameId: string | null;
+  crs: string | null;
+  origin: string | null;
+  resolution: string | null;
+  floors: string | null;
+  status: string;
+  mapWidth: number | null;
+  mapHeight: number | null;
+  filePath: string | null;
+  ownerUsername: string | null;
+  routeCount: number;
+  taskCount: number;
+}
+
+export interface MapRaster {
+  mapId: string;
+  image: string;
+  resolution: string | null;
+  origin: string | null;
+  width: number;
+  height: number;
+}
+
+export interface DashboardSummary {
+  kpis: {
+    onlineDevices: { value: number; total: number; foot: string };
+    todayTasks: { value: number; completed: number; rate: number; foot: string };
+    parks: { value: number; zones: number; area: number; foot: string };
+    pendingAlerts: { value: number; total: number; foot: string };
+  };
+  deviceStatus: Array<{ name: string; value: number; color: string }>;
+  alerts: Alert[];
+  trend: { days: string[]; plan: number[]; done: number[] };
+  timeline: TaskEvent[];
+  parks: Park[];
+  mapDevices: Device[];
+  totals: { devices: number; zones: number; tasks: number; alerts: number };
+}
+
+export interface Staff {
+  id: number;
+  staffCode: string;
+  name: string;
+  role: string | null;
+  team: string | null;
+  phone: string | null;
+  color: string;
+  status: string;
+}
+
+export interface WorkOrderDetail {
+  id: number;
+  orderCode: string;
+  title: string;
+  status: string;
+  [key: string]: unknown;
+}
+
+export interface WorkOrderStats {
+  total: number;
+  counts: Record<string, number>;
+}
