@@ -13,40 +13,64 @@ export interface ActionMeta {
   tone: "blue" | "orange" | "purple" | "teal" | "gray";
   param: string;
   threshold?: string;
+  /** 能挂在哪儿（同桌面端：点 / 段 / 两边都能配）；缺省当作 both */
+  kind?: "point" | "leg" | "both";
 }
 
 /** 动作库（航点 / 航段共用；与桌面端常量口径一致，取移动端常用的 7 类） */
 export const ACTION_LIB: Record<string, ActionMeta> = {
-  可见光拍照: { label: "可见光拍照", icon: "camera", tone: "blue", param: "到点单帧" },
+  可见光拍照: {
+    label: "可见光拍照",
+    icon: "camera",
+    tone: "blue",
+    param: "背包相机 · 到点单帧",
+    kind: "point"
+  },
   红外测温: {
     label: "红外测温",
     icon: "thermo",
     tone: "orange",
-    param: "全屏最高温",
-    threshold: "最高温 ≥ 65℃ 告警"
+    param: "全屏最高温 · 到点测温",
+    threshold: "最高温 ≥ 65℃ 告警",
+    kind: "point"
   },
   "AI 识别": {
     label: "AI 识别",
     icon: "scan",
     tone: "purple",
     param: "烟火 / 人员 / 仪表读数",
-    threshold: "置信度 > 0.85"
+    threshold: "置信度 > 0.85",
+    kind: "both"
   },
-  二维码扫码: { label: "二维码扫码", icon: "scan", tone: "teal", param: "设备资产标签" },
-  语音播报: { label: "语音播报", icon: "sound", tone: "gray", param: "安全提示语音" },
-  录像采集: { label: "录像采集", icon: "video", tone: "blue", param: "点 15s / 段 300s" },
-  补光: { label: "补光", icon: "charge", tone: "orange", param: "开补光灯 / LED 灯带" }
+  二维码扫码: {
+    label: "二维码扫码",
+    icon: "scan",
+    tone: "teal",
+    param: "设备资产标签",
+    kind: "point"
+  },
+  语音播报: {
+    label: "语音播报",
+    icon: "sound",
+    tone: "gray",
+    param: "安全提示语音",
+    kind: "both"
+  },
+  录像采集: {
+    label: "录像采集",
+    icon: "video",
+    tone: "blue",
+    param: "点 15s / 段 300s",
+    kind: "both"
+  },
+  补光: {
+    label: "补光",
+    icon: "charge",
+    tone: "orange",
+    param: "开补光灯 / LED 灯带",
+    kind: "both"
+  }
 };
-
-export function makeAction(type: string): RoutePointAction {
-  const meta = ACTION_LIB[type];
-  return {
-    type,
-    param: meta?.param ?? "",
-    threshold: meta?.threshold,
-    trigger: "到达即执行"
-  };
-}
 
 export function parseRouteData(raw?: string | null): RouteData {
   if (!raw) return newRouteData();

@@ -219,7 +219,58 @@ export interface RoutePointAction {
   alertWhenMissing?: boolean;
   notifyWhenCountOk?: boolean;
   speakText?: string;
+  speakSeconds?: number;
+  photoCamera?: string;
+  photoFrames?: number;
+  thermalThreshold?: number;
+  thermalRegion?: number | null;
+  recordSeconds?: number;
+  recordSegmentSeconds?: number;
+  recordCameras?: string[];
+  lightFill?: boolean;
+  lightLed?: boolean;
+  aiEngine?: "local" | "cloud" | "hybrid";
+  aiCloudModel?: string;
+  aiCameras?: string[];
+  aiCamera?: string;
+  aiLegAlertInterval?: number;
   [key: string]: unknown;
+}
+
+export interface AiSceneLabel {
+  id?: number;
+  /** 模型类别名（英文，传给后端） */
+  name: string;
+  /** 中文展示名 */
+  zh?: string;
+  color?: string | null;
+  ignored?: boolean;
+}
+
+export interface AiScene {
+  task: string;
+  name?: string;
+  desc?: string;
+  labels?: AiSceneLabel[];
+  conf?: number;
+  [key: string]: unknown;
+}
+
+export interface AiCloudInfo {
+  provider?: string;
+  engine?: string;
+  model?: string;
+  models?: string[];
+  label?: string;
+  available?: boolean;
+  error?: string;
+  hybrid_high_conf?: number;
+}
+
+export interface AiSceneLibrary {
+  scenes: AiScene[];
+  devices?: { deviceCode: string; scenes: string[]; updatedAt?: string }[];
+  cloud?: AiCloudInfo | null;
 }
 
 export interface RoutePoint {

@@ -1298,36 +1298,126 @@ select {
   color: inherit;
 }
 
-.action-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 4px 8px;
-  border-radius: var(--r-s);
-  font-size: 12px;
-  background: var(--brand-soft);
-  color: var(--primary);
-  margin: 0 6px 6px 0;
+/* 已配置动作（可点开修改参数 + 右侧删除） */
+.action-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
 }
 
-.action-chip.orange {
+.action-row {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-m);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.action-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  text-align: left;
+  color: var(--text-2);
+}
+
+.action-ico {
+  flex: none;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-s);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--brand-soft);
+  color: var(--primary);
+}
+
+.action-ico.orange {
   background: var(--warn-bg);
   color: var(--warn);
 }
 
-.action-chip.purple {
+.action-ico.purple {
   background: #f5f3ff;
   color: #6d28d9;
 }
 
-.action-chip.teal {
+.action-ico.teal {
   background: #f0fdfa;
   color: #0f766e;
 }
 
-.action-chip.gray {
+.action-ico.gray {
   background: var(--muted-bg);
   color: var(--text-2);
+}
+
+.action-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  line-height: 1.35;
+}
+
+.action-text b {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.action-text .small {
+  word-break: break-word;
+}
+
+.action-del {
+  flex: none;
+  width: 40px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--danger);
+  border-left: 1px solid var(--line-2);
+}
+
+/* 多选 / 勾选项 */
+.check-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.chk {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  color: var(--text);
+}
+
+.chk input[type="checkbox"] {
+  width: 18px;
+  height: 18px;
+  flex: none;
+  padding: 0;
+  accent-color: var(--primary);
+}
+
+/* 参数摘要（只读，由表单自动生成） */
+.param-preview {
+  padding: 8px 12px;
+  border: 1px dashed var(--line);
+  border-radius: var(--r-m);
+  background: #f7f9fc;
+  font-size: 13px;
+  color: var(--text-2);
+  word-break: break-word;
 }
 
 .add-action-grid {

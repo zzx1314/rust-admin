@@ -5,8 +5,10 @@ import EmptyState from "@/components/EmptyState.vue";
 import MobileShell from "@/components/MobileShell.vue";
 import SheetModal from "@/components/SheetModal.vue";
 import StatusTag from "@/components/StatusTag.vue";
-import { mapApi, parkApi, routeApi, zoneApi } from "@/api/ops";
+import { aiApi, mapApi, parkApi, routeApi, zoneApi } from "@/api/ops";
 import type {
+  AiCloudInfo,
+  AiScene,
   MapRaster,
   MapVersion,
   Park,
@@ -24,12 +26,40 @@ import {
   cloneRouteData,
   computeRouteMetrics,
   headingOf,
-  makeAction,
   newRouteData,
   normalizeLegs,
   parseRouteData,
   resolveAutoHeadings
 } from "@/utils/constants";
+import {
+  AI_CAMERAS,
+  PHOTO_CAMERAS,
+  PHOTO_MAX_FRAMES,
+  RECORD_CAMERAS,
+  RECORD_MAX_CAMERAS,
+  SPEAK_MAX_SECS,
+  SPEAK_PRESETS,
+  THERMAL_LOW_RANGE_MAX,
+  THERMAL_MAX_THRESHOLD,
+  THERMAL_MIN_THRESHOLD,
+  THERMAL_REGION_MAX,
+  actionParamSummary,
+  actionSummary,
+  actionToForm,
+  buildActionFromForm,
+  defaultActionForm,
+  isAiActionType,
+  isLightActionType,
+  isPhotoActionType,
+  isRecordActionType,
+  isSpeakActionType,
+  isThermalActionType,
+  labelsOfScene,
+  taskOfScene,
+  validateActionForm,
+  type ActionForm,
+  type ActionKind
+} from "@/utils/actionParams";
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
@@ -561,16 +591,182 @@ function updateFailRetries(value: number) {
   selectedPoint.value.onFail = formatFailPolicy("retry", retries);
 }
 
-function addAction(type: string, target: "point" | "leg") {
+/* ── 动作参数编辑（添加 / 修改航点动作与航段任务） ── */
+const actionEditorOpen = ref(false);
+const actionKind = ref<ActionKind>("point");
+const actionEditIndex = ref<number | null>(null);
+const actionForm = reactive<ActionForm>(defaultActionForm("可见光拍照", "point"));
+const aiCatalog = reactive({
+  tasks: [] as AiScene[],
+  loading: false,
+  error: "",
+  cloud: null as AiCloudInfo | null
+});
+
+const isAiForm = computed(() => isAiActionType(actionForm.type));
+const isPhotoForm = computed(() => isPhotoActionType(actionForm.type));
+const isThermalForm = computed(() => isThermalActionType(actionForm.type));
+const isSpeakForm = computed(() => isSpeakActionType(actionForm.type));
+const isRecordForm = computed(() => isRecordActionType(actionForm.type));
+const isLightForm = computed(() => isLightActionType(actionForm.type));
+const aiSceneSelected = computed(() => !!taskOfScene(aiCatalog.tasks, actionForm.scene));
+const aiFormLabels = computed(() => labelsOfScene(aiCatalog.tasks, actionForm.scene));
+const aiCloudModels = computed(() => {
+  const cloud = aiCatalog.cloud;
+  if (Array.isArray(cloud?.models) && cloud.models.length) return cloud.models;
+  return cloud?.model ? [cloud.model] : [];
+});
+const actionPreview = computed(() =>
+  actionParamSummary(actionForm, actionKind.value, aiCatalog.tasks)
+);
+function actionTypesFor(kind: ActionKind) {
+  return Object.entries(ACTION_LIB)
+    .filter(([, meta]) => {
+      const metaKind = meta.kind ?? "both";
+      return metaKind === kind || metaKind === "both";
+    })
+    .map(([name]) => name);
+}
+const actionTypeOptions = computed(() => {
+  const types = actionTypesFor(actionKind.value);
+  if (actionForm.type && !types.includes(actionForm.type)) types.push(actionForm.type);
+  return types;
+});
+const pointActionTypes = computed(() => actionTypesFor("point"));
+const legActionTypes = computed(() => actionTypesFor("leg"));
+const actionEditorTitle = computed(() => {
+  const verb = actionEditIndex.value !== null ? "修改" : "添加";
+  return `${verb}${actionKind.value === "point" ? "航点动作" : "行进段任务"}`;
+});
+
+async function ensureAiCatalog(force = false) {
+  if (aiCatalog.loading) return;
+  if (aiCatalog.tasks.length && !force) return;
+  aiCatalog.loading = true;
+  aiCatalog.error = "";
+  try {
+    const data = await aiApi.scenes();
+    aiCatalog.tasks = data.scenes ?? [];
+    aiCatalog.cloud = data.cloud ?? null;
+    if (!aiCatalog.tasks.length) {
+      aiCatalog.error = "平台 AI 模型库还是空的：还没有设备上报过板端模型目录";
+    }
+  } catch (err) {
+    aiCatalog.error = err instanceof Error ? err.message : "读取平台 AI 模型库失败";
+  } finally {
+    aiCatalog.loading = false;
+  }
+}
+
+function openActionEditor(kind: ActionKind, index: number | null = null, type?: string) {
   if (!draft.value) return;
-  const list =
-    target === "point"
-      ? selectedPoint.value?.actions
-      : selectedLeg.value?.leg.actions;
-  if (!list) return;
+  if (kind === "point" && !selectedPoint.value) {
+    showToast("请先点选一个航点", "warn");
+    return;
+  }
+  if (kind === "leg" && !selectedLeg.value) {
+    showToast("请先点选一段航段", "warn");
+    return;
+  }
+  actionKind.value = kind;
+  const target =
+    kind === "point" ? selectedPoint.value?.actions : selectedLeg.value?.leg.actions;
+  const existing = index === null ? null : target?.[index] ?? null;
+  if (existing) {
+    Object.assign(actionForm, actionToForm(existing, kind));
+    actionEditIndex.value = index;
+  } else {
+    const fallback = kind === "leg" ? "录像采集" : "可见光拍照";
+    const nextType = type && ACTION_LIB[type] ? type : fallback;
+    Object.assign(actionForm, defaultActionForm(nextType, kind));
+    actionEditIndex.value = null;
+  }
+  actionEditorOpen.value = true;
+  if (isAiActionType(actionForm.type)) void ensureAiCatalog();
+}
+
+function closeActionEditor() {
+  actionEditorOpen.value = false;
+  actionEditIndex.value = null;
+}
+
+function onActionTypeChange(event: Event) {
+  const type = (event.target as HTMLSelectElement | null)?.value ?? "";
+  if (!type) return;
+  Object.assign(actionForm, defaultActionForm(type, actionKind.value));
+  if (isAiActionType(type)) void ensureAiCatalog();
+}
+
+function onAiSceneChange() {
+  const known = labelsOfScene(aiCatalog.tasks, actionForm.scene).map(label => label.name);
+  actionForm.labels = actionForm.labels.filter(name => known.includes(name));
+}
+
+function isChecked(event: Event) {
+  return !!(event.target as HTMLInputElement | null)?.checked;
+}
+
+function toggleAiLabel(name: string, checked: boolean) {
+  if (checked) {
+    if (!actionForm.labels.includes(name)) actionForm.labels.push(name);
+  } else {
+    actionForm.labels = actionForm.labels.filter(item => item !== name);
+  }
+}
+
+function toggleAiCamera(value: string, checked: boolean) {
+  if (checked) {
+    if (!actionForm.aiCameras.includes(value)) actionForm.aiCameras.push(value);
+  } else {
+    actionForm.aiCameras = actionForm.aiCameras.filter(item => item !== value);
+  }
+}
+
+function toggleRecordCamera(value: string, checked: boolean) {
+  if (checked) {
+    if (actionForm.recordCameras.includes(value)) return;
+    if (actionForm.recordCameras.length >= RECORD_MAX_CAMERAS) {
+      showToast(`最多同时录 ${RECORD_MAX_CAMERAS} 路，先取消一路再选`, "warn");
+      return;
+    }
+    actionForm.recordCameras.push(value);
+  } else {
+    actionForm.recordCameras = actionForm.recordCameras.filter(item => item !== value);
+  }
+}
+
+function pickSpeakPreset(event: Event) {
+  const value = (event.target as HTMLSelectElement | null)?.value ?? "";
+  if (value) actionForm.speakText = value;
+}
+
+function saveActionEditor() {
+  if (!draft.value) return;
+  const target =
+    actionKind.value === "point" ? selectedPoint.value?.actions : selectedLeg.value?.leg.actions;
+  if (!target) return;
+  const error = validateActionForm(actionForm, {
+    kind: actionKind.value,
+    dwell: selectedPoint.value?.dwell ?? 0,
+    existingActions: target,
+    editIndex: actionEditIndex.value,
+    tasks: aiCatalog.tasks,
+    catalogLoaded: aiCatalog.tasks.length > 0 && !aiCatalog.error
+  });
+  if (error) {
+    showToast(error, "warn");
+    return;
+  }
   snapshot();
-  list.push(makeAction(type));
-  showToast(`已添加动作：${type}`, "success");
+  const action = buildActionFromForm(actionForm, actionKind.value, aiCatalog.tasks);
+  const editIndex = actionEditIndex.value;
+  if (editIndex !== null && target[editIndex]) {
+    target[editIndex] = action;
+  } else {
+    target.push(action);
+  }
+  closeActionEditor();
+  showToast(`${editIndex !== null ? "已更新" : "已添加"}动作：${action.type}`, "success");
 }
 
 function removeAction(target: "point" | "leg", index: number) {
@@ -1253,28 +1449,34 @@ onMounted(() => {
 
             <div class="field">
               <label>到点动作（{{ selectedPoint.actions.length }}）</label>
-              <div v-if="selectedPoint.actions.length">
-                <span
-                  v-for="(action, index) in selectedPoint.actions"
-                  :key="index"
-                  class="action-chip"
-                  :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
-                >
-                  <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="12" />
-                  {{ action.type }}
-                  <button style="color: inherit; margin-left: 2px" @click="removeAction('point', index)">
-                    <AppIcon name="close" :size="11" />
+              <div v-if="selectedPoint.actions.length" class="action-list">
+                <div v-for="(action, index) in selectedPoint.actions" :key="index" class="action-row">
+                  <button class="action-main" @click="openActionEditor('point', index)">
+                    <span
+                      class="action-ico"
+                      :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
+                    >
+                      <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="15" />
+                    </span>
+                    <span class="action-text">
+                      <b>{{ action.type }}</b>
+                      <span class="small muted">{{ actionSummary(action, 'point') }}</span>
+                    </span>
+                    <AppIcon name="edit" :size="14" />
                   </button>
-                </span>
+                  <button class="action-del" aria-label="删除动作" @click="removeAction('point', index)">
+                    <AppIcon name="trash" :size="15" />
+                  </button>
+                </div>
               </div>
               <div v-else class="small muted">暂未配置动作</div>
               <div class="add-action-grid">
                 <button
-                  v-for="(meta, type) in ACTION_LIB"
+                  v-for="type in pointActionTypes"
                   :key="type"
-                  @click="addAction(String(type), 'point')"
+                  @click="openActionEditor('point', null, type)"
                 >
-                  <AppIcon :name="meta.icon" :size="15" />{{ type }}
+                  <AppIcon :name="ACTION_LIB[type]?.icon ?? 'check'" :size="15" />{{ type }}
                 </button>
               </div>
             </div>
@@ -1293,28 +1495,34 @@ onMounted(() => {
             </div>
             <div class="field">
               <label>行进段任务（{{ selectedLeg.leg.actions.length }}）</label>
-              <div v-if="selectedLeg.leg.actions.length">
-                <span
-                  v-for="(action, index) in selectedLeg.leg.actions"
-                  :key="index"
-                  class="action-chip"
-                  :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
-                >
-                  <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="12" />
-                  {{ action.type }}
-                  <button style="color: inherit; margin-left: 2px" @click="removeAction('leg', index)">
-                    <AppIcon name="close" :size="11" />
+              <div v-if="selectedLeg.leg.actions.length" class="action-list">
+                <div v-for="(action, index) in selectedLeg.leg.actions" :key="index" class="action-row">
+                  <button class="action-main" @click="openActionEditor('leg', index)">
+                    <span
+                      class="action-ico"
+                      :class="ACTION_LIB[action.type]?.tone ?? 'gray'"
+                    >
+                      <AppIcon :name="ACTION_LIB[action.type]?.icon ?? 'check'" :size="15" />
+                    </span>
+                    <span class="action-text">
+                      <b>{{ action.type }}</b>
+                      <span class="small muted">{{ actionSummary(action, 'leg') }}</span>
+                    </span>
+                    <AppIcon name="edit" :size="14" />
                   </button>
-                </span>
+                  <button class="action-del" aria-label="删除动作" @click="removeAction('leg', index)">
+                    <AppIcon name="trash" :size="15" />
+                  </button>
+                </div>
               </div>
               <div v-else class="small muted">暂未配置行进段任务</div>
               <div class="add-action-grid">
                 <button
-                  v-for="(meta, type) in ACTION_LIB"
+                  v-for="type in legActionTypes"
                   :key="type"
-                  @click="addAction(String(type), 'leg')"
+                  @click="openActionEditor('leg', null, type)"
                 >
-                  <AppIcon :name="meta.icon" :size="15" />{{ type }}
+                  <AppIcon :name="ACTION_LIB[type]?.icon ?? 'check'" :size="15" />{{ type }}
                 </button>
               </div>
             </div>
@@ -1549,6 +1757,285 @@ onMounted(() => {
       <template #footer>
         <button class="btn" @click="startSimulate">重新开始</button>
         <button class="btn primary" @click="stopSimulate">结束模拟</button>
+      </template>
+    </SheetModal>
+
+    <!-- 动作参数（添加 / 修改航点动作、行进段任务） -->
+    <SheetModal v-if="actionEditorOpen" :title="actionEditorTitle" @close="closeActionEditor">
+      <div class="field">
+        <label>动作类型</label>
+        <select :value="actionForm.type" @change="onActionTypeChange">
+          <option v-for="type in actionTypeOptions" :key="type" :value="type">{{ type }}</option>
+        </select>
+      </div>
+
+      <!-- AI 识别 -->
+      <template v-if="isAiForm">
+        <div class="field">
+          <label>识别场景（模型包）</label>
+          <select v-model="actionForm.scene" @change="onAiSceneChange">
+            <option value="">不指定（手填执行参数关键词）</option>
+            <option v-for="task in aiCatalog.tasks" :key="task.task" :value="task.task">
+              {{ task.name || task.task }}
+            </option>
+          </select>
+          <div v-if="aiCatalog.loading" class="small muted" style="margin-top: 4px">
+            正在读取平台 AI 模型库…
+          </div>
+          <div v-else-if="aiCatalog.error" class="small" style="margin-top: 4px; color: var(--warn)">
+            {{ aiCatalog.error }}
+            <button class="btn plain sm" @click="ensureAiCatalog(true)">重试</button>
+          </div>
+        </div>
+        <div v-if="aiFormLabels.length" class="field">
+          <label>识别类别 <span class="small muted">（不勾 = 全部类别）</span></label>
+          <div class="check-grid">
+            <label v-for="label in aiFormLabels" :key="label.name" class="chk">
+              <input
+                type="checkbox"
+                :checked="actionForm.labels.includes(label.name)"
+                @change="toggleAiLabel(label.name, isChecked($event))"
+              />
+              {{ label.zh || label.name }}
+            </label>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>置信度阈值</label>
+            <input
+              v-model.number="actionForm.aiConf"
+              type="number"
+              min="0.05"
+              max="0.95"
+              step="0.05"
+            />
+          </div>
+          <div class="field">
+            <label>推理引擎</label>
+            <select v-model="actionForm.aiEngine">
+              <option value="local">板端 RKNN</option>
+              <option value="cloud">云端大模型</option>
+              <option value="hybrid">本地优先 + 云端确认</option>
+            </select>
+          </div>
+        </div>
+        <div v-if="actionForm.aiEngine !== 'local'" class="field">
+          <label>云端模型</label>
+          <select v-if="aiCloudModels.length" v-model="actionForm.aiCloudModel">
+            <option value="">板端默认模型</option>
+            <option v-for="model in aiCloudModels" :key="model" :value="model">
+              {{ model }}
+            </option>
+          </select>
+          <input v-else v-model="actionForm.aiCloudModel" placeholder="留空 = 板端默认模型" />
+        </div>
+        <div class="field">
+          <label>识别相机 <span class="small muted">（可多选，不选 = 用板端当前那几路）</span></label>
+          <div class="check-grid">
+            <label v-for="camera in AI_CAMERAS" :key="camera.value" class="chk">
+              <input
+                type="checkbox"
+                :checked="actionForm.aiCameras.includes(camera.value)"
+                @change="toggleAiCamera(camera.value, isChecked($event))"
+              />
+              {{ camera.label }}
+            </label>
+          </div>
+        </div>
+        <div v-if="actionKind === 'leg'" class="field">
+          <label>采集间隔（秒）</label>
+          <input
+            v-model.number="actionForm.aiLegAlertInterval"
+            type="number"
+            min="0"
+            max="3600"
+            step="1"
+          />
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label>检测类型</label>
+            <select v-model="actionForm.checkType">
+              <option value="exist">检测是否存在</option>
+              <option value="count">检测数量是否正确</option>
+            </select>
+          </div>
+          <div v-if="actionForm.checkType === 'count'" class="field">
+            <label>检查目标数量 *</label>
+            <input
+              v-model.number="actionForm.expectCount"
+              type="number"
+              min="1"
+              max="999"
+              step="1"
+              placeholder="如 3"
+            />
+          </div>
+        </div>
+        <label v-if="actionForm.checkType === 'count'" class="chk" style="margin-top: 10px">
+          <input v-model="actionForm.notifyWhenCountOk" type="checkbox" />
+          数量一致也通知
+        </label>
+        <label v-else class="chk" style="margin-top: 10px">
+          <input v-model="actionForm.alertWhenMissing" type="checkbox" />
+          未找到目标也告警
+        </label>
+        <div v-if="!aiSceneSelected" class="field">
+          <label>执行参数关键词</label>
+          <input v-model="actionForm.param" placeholder="烟火检测 · 火焰 / 烟雾" />
+        </div>
+      </template>
+
+      <!-- 可见光拍照 -->
+      <template v-else-if="isPhotoForm">
+        <div class="field-row">
+          <div class="field">
+            <label>抓拍相机</label>
+            <select v-model="actionForm.photoCamera">
+              <option v-for="camera in PHOTO_CAMERAS" :key="camera.value" :value="camera.value">
+                {{ camera.label }}
+              </option>
+            </select>
+          </div>
+          <div class="field">
+            <label>抓拍张数（1~{{ PHOTO_MAX_FRAMES }}）</label>
+            <input
+              v-model.number="actionForm.photoFrames"
+              type="number"
+              min="1"
+              :max="PHOTO_MAX_FRAMES"
+              step="1"
+            />
+          </div>
+        </div>
+      </template>
+
+      <!-- 红外测温 -->
+      <template v-else-if="isThermalForm">
+        <div class="field-row">
+          <div class="field">
+            <label>告警阈值（℃）</label>
+            <input
+              v-model.number="actionForm.thermalThreshold"
+              type="number"
+              :min="THERMAL_MIN_THRESHOLD"
+              :max="THERMAL_MAX_THRESHOLD"
+              step="0.5"
+              placeholder="如 65"
+              :title="`读数 ≥ 阈值就告警（${THERMAL_MIN_THRESHOLD}~${THERMAL_MAX_THRESHOLD}℃，超过 ${THERMAL_LOW_RANGE_MAX}℃ 自动切高量程）`"
+            />
+          </div>
+          <div class="field">
+            <label>测温区域</label>
+            <select v-model="actionForm.thermalRegion">
+              <option :value="null">全屏最高温（推荐）</option>
+              <option v-for="index in THERMAL_REGION_MAX + 1" :key="index" :value="index - 1">
+                测温区域 {{ index }}
+              </option>
+            </select>
+          </div>
+        </div>
+      </template>
+
+      <!-- 语音播报 -->
+      <template v-else-if="isSpeakForm">
+        <div class="field">
+          <label>播报内容 *</label>
+          <select @change="pickSpeakPreset">
+            <option value="">选择常用话术…</option>
+            <option v-for="preset in SPEAK_PRESETS" :key="preset" :value="preset">
+              {{ preset }}
+            </option>
+          </select>
+          <input
+            v-model="actionForm.speakText"
+            style="margin-top: 8px"
+            maxlength="40"
+            :placeholder="SPEAK_PRESETS[0]"
+          />
+        </div>
+        <div class="field">
+          <label>循环播报时长（秒，0 = 只说一次）</label>
+          <input
+            v-model.number="actionForm.speakSeconds"
+            type="number"
+            min="0"
+            :max="SPEAK_MAX_SECS"
+            step="10"
+          />
+        </div>
+      </template>
+
+      <!-- 录像采集 -->
+      <template v-else-if="isRecordForm">
+        <div v-if="actionKind === 'point'" class="field">
+          <label>录制时长（秒，3~300，需 ≤ 航点停留时长）</label>
+          <input v-model.number="actionForm.recordSeconds" type="number" min="3" max="300" step="1" />
+        </div>
+        <div v-else class="field">
+          <label>切片长度（秒，30~1800）</label>
+          <input
+            v-model.number="actionForm.recordSegmentSeconds"
+            type="number"
+            min="30"
+            max="1800"
+            step="10"
+          />
+        </div>
+        <div class="field">
+          <label>录像相机 <span class="small muted">（可多选，最多 {{ RECORD_MAX_CAMERAS }} 路）</span></label>
+          <div class="check-grid">
+            <label v-for="camera in RECORD_CAMERAS" :key="camera.value" class="chk">
+              <input
+                type="checkbox"
+                :checked="actionForm.recordCameras.includes(camera.value)"
+                @change="toggleRecordCamera(camera.value, isChecked($event))"
+              />
+              {{ camera.label }}
+            </label>
+          </div>
+        </div>
+      </template>
+
+      <!-- 补光 -->
+      <template v-else-if="isLightForm">
+        <div class="field">
+          <label>
+            {{ actionKind === "leg" ? "整段开灯" : "到点开灯" }}
+            <span class="small muted">（离开航点 / 任务结束时自动关）</span>
+          </label>
+          <div class="check-grid">
+            <label class="chk">
+              <input v-model="actionForm.lightFill" type="checkbox" />
+              补光灯
+            </label>
+            <label class="chk">
+              <input v-model="actionForm.lightLed" type="checkbox" />
+              LED 灯带
+            </label>
+          </div>
+        </div>
+      </template>
+
+      <div
+        v-else
+        class="small muted"
+        style="margin-top: 12px"
+      >
+        该动作无需额外参数。
+      </div>
+
+      <div class="field">
+        <label>执行参数（自动生成）</label>
+        <div class="param-preview">{{ actionPreview || "—" }}</div>
+      </div>
+
+      <template #footer>
+        <button class="btn" @click="closeActionEditor">取消</button>
+        <button class="btn primary" @click="saveActionEditor">
+          {{ actionEditIndex !== null ? "保存修改" : "添加动作" }}
+        </button>
       </template>
     </SheetModal>
   </MobileShell>

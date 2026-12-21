@@ -1,6 +1,7 @@
 import { del, get, post, put } from "./http";
 import type { RequestOptions } from "./http";
 import type {
+  AiSceneLibrary,
   Alert,
   DashboardSummary,
   Device,
@@ -178,4 +179,9 @@ export const workOrderApi = {
 export const dashboardApi = {
   summary: (options?: RequestOptions) =>
     get<DashboardSummary>("/dashboard/summary", undefined, options)
+};
+
+export const aiApi = {
+  /** 平台 AI 模型库（场景 + 类别 + 云端模型清单），配「AI 识别」动作时按需读取 */
+  scenes: () => get<AiSceneLibrary>("/ai/scenes")
 };
