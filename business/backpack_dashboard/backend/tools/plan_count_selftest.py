@@ -248,6 +248,34 @@ def main():
                       for v in meta.values()),
               str(meta))
 
+    # ---- 中文 / 自定义标签：文件名带稳定哈希 + 写完立刻补推 evidence_update ----
+    # 旧 `_safe_label` 把非 ASCII 全换成 `_` 再 strip：`车停在停车位中` 与
+    # `车未停在停车位中` 都退化成 `label`，同一秒互相覆盖、客户端也扫不到。
+    check("中文标签文件名带稳定哈希（与客户端同一口径）",
+          detect._safe_label("车停在停车位中") == "label_7a4946c5"
+          and detect._safe_label("车未停在停车位中") == "label_c018f035"
+          and detect._safe_label("Car") == "Car",
+          "%s / %s" % (detect._safe_label("车停在停车位中"),
+                       detect._safe_label("车未停在停车位中")))
+    manager.set_plan("SELFTEST-CJK", 0, None, "exist")
+    before = len(events)
+    _run_boxes(manager, "dogcam",
+               [boxes_of("车停在停车位中"), boxes_of("车未停在停车位中", 1)],
+               {"车停在停车位中": 1, "车未停在停车位中": 1},
+               ts=1700000100.0)
+    updates = [e for e in events[before:] if e.get("type") == "evidence_update"]
+    cjk_paths = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("evidence_update：写完按类别证据图立刻补推路径（不等下一帧 detect）",
+          bool(updates)
+          and set(updates[-1].get("evidence_by_label") or {})
+          == {"车停在停车位中", "车未停在停车位中"},
+          str(updates))
+    check("evidence_update：两个中文标签各写各的文件、不互相覆盖",
+          len(cjk_paths) == 2
+          and len(set(cjk_paths.values())) == 2
+          and all(os.path.isfile(p) for p in cjk_paths.values()),
+          str(cjk_paths))
+
     # ---- 航段窗口：结论写完以后新命中的类别也要有自己的图 ----
     # 2026-12-03 现场 AL-1715 / AL-1716（导航模式 航段 1→2）：先检出 fire_extinguisher，
     # 板端 3 帧就打完结论（`done=True`）并发 `plan_hit`，几十秒后航段中途又检出

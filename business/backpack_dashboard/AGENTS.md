@@ -450,7 +450,10 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
      现场 AL-1673 / AL-1674）。路径随 `evidence_by_label` 下发（`plan_hit` 与之后每帧
      `detect` 事件都带，见下面的航段窗口那条），客户端
      `ai_patrol` 按类别取图；**文件名前缀口径在两边各一份**（板端 `_safe_label` /
-     客户端 `safe_label`），改一边要同步改另一边；
+     客户端 `safe_label`），改一边要同步改另一边（非 ASCII 自定义标签追加
+     `_<fnv1a8>` 短哈希，避免 `车停在停车位中` / `车未停在停车位中` 都变成 `label`）；
+     写完 `labels/` 后立刻由 `_emit_evidence_update` 推 `evidence_update`
+     （带 `evidence_by_label`），别让云端引擎（一帧 8~15s）的告警先发裸卡片再补一批图；
      ⚠️ **航段窗口里 `plan_hit` 只写一次**（写完 `plan["done"]` 置真），航段却能开
      几十分钟——后面才命中的类别由 `_track_label_evidence` 各写一张（**不受 `done`
      限制**），路径挂到之后每帧 `detect` 事件的 `evidence_by_label` 上

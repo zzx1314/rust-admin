@@ -2037,11 +2037,23 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 `detect` 事件都带），客户端按类别取（`event_label_evidence` /
 `AiPatrol::label_evidence`），这一类没有才退整帧图。老板端没这个字段 → 退回整帧图
 （升级客户端不丢图）。文件名前缀口径在板端 `detect.py::_safe_label` 与客户端
-`safe_label` 各一份，**改一边要同步改另一边**；回归
+`safe_label` 各一份，**改一边要同步改另一边**（含非 ASCII 的自定义标签追加
+`_<fnv1a8>` 短哈希：`车停在停车位中` / `车未停在停车位中` 旧口径都退化成 `label`，
+既扫不到盘、同一秒还会互相覆盖）；回归
 `plan_count_selftest`（按类别证据图那段）、`client
 ai_patrol::agent_flow::each_detect_uses_its_own_label_evidence_frame` /
 `old_board_without_label_evidence_falls_back_to_the_frame` /
 `late_evidence_is_filled_per_label_when_the_window_closes`。
+⚠️ **写完按类别证据图要立刻补一条 `evidence_update`**（2026-12-21 现场 AL-2704~2707
+航点 P8 云端模型：同一帧检出 Car/Person/ElectricBike/车停在停车位中 四类，主 `detect`
+事件发在 `_plan_frame` 写图之前，事件里还没有 `evidence_by_label`；云端一帧 8~15s，
+客户端 8s 兜底先发 4 张无图卡片，下一帧到路径后连发 4 条 `ai_evidence` 补图，群里就是
+「4 张卡片后面连发 4 张图」）。板端 `_plan_write_label` 成功后由
+`_emit_evidence_update` 推一条 `{type:"evidence_update", task, plan_id, point_index,
+evidence_by_label}`；客户端 `consume` 本来就会从任何事件读 `evidence_by_label`
+（`event_label_paths`），挂起的检出当场带图上报，不必等 `plan_hit` / 8s 兜底。回归
+`plan_count_selftest`（`evidence_update` 那段）、`client
+ai_patrol::agent_flow::evidence_update_event_attaches_the_frame_before_the_pending_fallback`。
 ⚠️ **一个航点同时识别多个模型时，整帧存证也按模型分**（2026-12-14 现场 AL-2426 /
 AL-2427，航点 P2：灭火器与垃圾桶两个模型同时跑，「检出 garbage_bin」那条告警配的却是
 灭火器那张图）。整帧图落在**同一个** `pt<n>/` 里，所以：① 板端 `_plan_write` 的文件名

@@ -191,6 +191,26 @@ fn count_matched_only_when_the_waypoint_asks_for_it() {
     assert!(count_matched(&hit, &start).is_none());
 }
 
+/// 类别 → 证据图文件名前缀：中文 / 自定义标签要带稳定短哈希。
+///
+/// 旧口径把非 ASCII 一律换成 `_` 再 strip，`车停在停车位中` / `车未停在停车位中`
+/// 都变成 `label`（既扫不到盘、同一秒还会互相覆盖）。哈希口径与板端
+/// `detect.py::_safe_label` 必须完全一致（回归由 `plan_count_selftest.py` 一起守）。
+#[test]
+fn safe_label_hashes_cjk_labels_so_they_do_not_collide() {
+    assert_eq!(
+        safe_label("车停在停车位中").as_deref(),
+        Some("label_7a4946c5")
+    );
+    assert_eq!(
+        safe_label("车未停在停车位中").as_deref(),
+        Some("label_c018f035")
+    );
+    // ASCII 标签保持原口径（只做 lowercase + 40 字符截断），老文件照旧能扫到
+    assert_eq!(safe_label("Car").as_deref(), Some("car"));
+    assert_eq!(safe_label("trash_bin").as_deref(), Some("trash_bin"));
+}
+
 /// 证据图随告警上报：客户端与板端 Agent 同机，**只有它**能读到板端磁盘上的图，
 /// 企业微信图片消息要的是字节不是路径。读不到 / 不是 JPG-PNG / 超 2MB 一律不传，
 /// 告警本身不受影响（卡片里仍有路径）。

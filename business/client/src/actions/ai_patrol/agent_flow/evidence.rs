@@ -765,6 +765,76 @@ async fn evidence_frame_that_lands_late_is_still_picked_up() {
     );
 }
 
+/// 板端在写完按类别证据图后同 tick 补一条 `evidence_update`（云端引擎一帧 8~15s，
+/// 等不到下一次 `detect` 才带路径）：挂起的检出要**立刻**带上图，不能等 8s 兜底先发
+/// 裸卡片、再靠下一帧补 `ai_evidence`（2026-12-21 AL-2704~2707 现场群里「4 张卡片
+/// 后面连发 4 张图」）。
+#[tokio::test]
+async fn evidence_update_event_attaches_the_frame_before_the_pending_fallback() {
+    let root = temp_jobs_dir("evidence-update");
+    let labels = root.join("TK-1").join("pt0").join("labels");
+    std::fs::create_dir_all(&labels).expect("建存证目录失败");
+    let frame = labels.join("Car_20261221_153944.jpg");
+    let bytes = [0xFF_u8, 0xD8, 0xFF, 0xE0, 0x00, 0x21];
+    std::fs::write(&frame, bytes).expect("写证据图失败");
+    let update = format!(
+        "data: {}\n\n",
+        json!({
+            "type": "evidence_update",
+            "task": "firextinguisher",
+            "plan_id": "TK-1",
+            "point_index": 0,
+            "evidence_by_label": {"extinguisher": frame.to_string_lossy().to_string()},
+        })
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with(
+        calls,
+        DETECT_ONLY.to_string(),
+        Some((Duration::from_millis(300), update)),
+        None,
+    )
+    .await;
+    let ai = Arc::new(AiPatrol::with_jobs_dir(
+        agent,
+        true,
+        Some(root.to_string_lossy().to_string()),
+    ));
+    let (tx, mut rx) = mpsc::channel(16);
+    let started = tokio::time::Instant::now();
+    ai.start(&tx, exist_start_payload_secs(30)).await;
+
+    let detect = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(msg) if msg.msg_type == "ai_detect" => return msg.payload,
+                Some(_) => continue,
+                None => panic!("通道关闭"),
+            }
+        }
+    })
+    .await
+    .expect("等检出上报告警超时");
+    let waited = started.elapsed();
+    ai.stop("测试结束").await;
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert!(
+        waited < Duration::from_secs(5),
+        "拿到 evidence_update 就该上报，不能等 8s 兜底: {waited:?}"
+    );
+    assert_eq!(
+        detect["evidence"].as_str().unwrap_or_default(),
+        frame.to_string_lossy(),
+        "路径要用 evidence_update 里的那一类图: {detect}"
+    );
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(detect["evidenceImage"].as_str().expect("要带图字节"))
+        .expect("证据图应是合法 base64");
+    assert_eq!(decoded, bytes, "发出去的必须是这一类自己的图");
+}
+
 /// 现场事故回归（2026-11-18 18:54，任务 TK-1112-11 航点 1「新航点 2」）：
 /// 板端 `_plan_frame` 要连采 3 帧命中才 `_plan_write` 落盘，现场那次命中帧比第一帧
 /// 检出晚 **4.6s**；客户端以前命中后只等 2.4s 就上报，群里那条「检出 Broken trash can」

@@ -301,13 +301,34 @@ def _count_by_label(boxes):
     return out
 
 
+def _label_hash(raw):
+    """标签的稳定短哈希（FNV-1a 32bit，大小写敏感、基于 UTF-8 字节）。
+
+    与设备客户端 `ai_patrol::label_hash` 同一份实现（改这里要同步改那边）：
+    中文 / 自定义标签 sanitize 后会变成空串或撞名，必须靠它区分。
+    """
+    h = 2166136261
+    for byte in str(raw or "").encode("utf-8"):
+        h ^= byte
+        h = (h * 16777619) & 0xFFFFFFFF
+    return "%08x" % h
+
+
 def _safe_label(label):
     """类别名 → 文件名片段（只留字母 / 数字 / `_` / `-`，其余换成 `_`）。
 
     与设备客户端 `ai_patrol::label_evidence` 扫 `labels/` 目录时的口径一致：
     它按 `<类别>_<时间戳>.jpg` 的前缀认图，改这里要同步改那边。
+
+    纯中文 / 含非 ASCII 的自定义标签（`车停在停车位中`、`车未停在停车位中`）
+    sanitize 后都只剩空串或撞名（旧口径全变成 `label`，同一秒还会互相覆盖），
+    因此原标签含非 ASCII 时追加稳定短哈希：`<base>_<hash8>`，两边都能算出来。
     """
-    text = re.sub(r"[^A-Za-z0-9_\-]", "_", str(label or "")).strip("_")
+    raw = str(label or "").strip()
+    text = re.sub(r"[^A-Za-z0-9_\-]", "_", raw).strip("_")
+    if any(ord(ch) > 127 for ch in raw):
+        base = (text or "label")[:31]
+        text = "%s_%s" % (base, _label_hash(raw))
     return (text or "label")[:40]
 
 
@@ -1693,6 +1714,7 @@ class DetectManager:
                     final = (plan, st)
         if final:
             self._plan_write(final[0], final[1], "命中目标")
+        wrote_label = False
         for label, item in label_items:
             # 整帧图（`plan_hit.counts`）/ `labels/` 里已经写过的那一类不再重复写：
             # 单类别窗口的整帧图就是它自己那张，不必多跑一次 ffmpeg。
@@ -1700,7 +1722,33 @@ class DetectManager:
             if (label in (plan.get("evidence_labels") or ())
                     and not item.get("leg_repeat")):
                 continue
-            self._plan_write_label(plan, label, item)
+            if self._plan_write_label(plan, label, item):
+                wrote_label = True
+        if wrote_label:
+            self._emit_evidence_update(plan)
+
+    def _emit_evidence_update(self, plan):
+        """刚写完按类别证据图，补一条轻量 SSE 事件把路径推给客户端。
+
+        主 `detect` 事件先由 `_emit` 发出（那时 `labels/` 还没写完、`evidence_by_label`
+        是空的），紧接着 `_plan_frame` 才落盘。不补这一条的话客户端拿不到路径：
+        本地引擎还能等 `plan_hit`（3 帧），云端引擎一帧 8~15s，客户端 8s 兜底只能
+        先发裸卡片，下一帧再把图逐张 `ai_evidence` 补进群 —— 群里就成了
+        「卡片一堆、图片一堆」（2026-12-21 AL-2704~2707 现场）。
+
+        带 `task`，多模型并行时各条 SSE 流按它只认自己的事件（同 `detect`）。
+        """
+        with self._lock:
+            paths = dict(plan.get("evidence_paths") or {})
+        if not paths:
+            return
+        self._emit_sse({
+            "type": "evidence_update",
+            "task": plan.get("task"),
+            "plan_id": plan.get("id"),
+            "point_index": plan.get("point_index"),
+            "evidence_by_label": paths,
+        })
 
     def _plan_flush(self, reason="窗口结束"):
         """把采样中的命中收尾；没命中也要收尾（未命中同样写 result.json）。

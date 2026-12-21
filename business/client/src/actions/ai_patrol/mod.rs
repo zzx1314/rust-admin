@@ -1718,13 +1718,28 @@ fn jobs_root_from_evidence(event: &Value) -> Option<String> {
     Some(root).filter(|root| !root.is_empty())
 }
 
+/// 标签的稳定短哈希（FNV-1a 32bit，大小写敏感、基于 UTF-8 字节）。
+///
+/// 与板端 `detect.py::_label_hash` 同一份实现（改这里要同步改那边）：
+/// 纯中文 / 含非 ASCII 的自定义标签 sanitize 后会变成空串或撞名
+/// （`车停在停车位中` / `车未停在停车位中` 旧口径都变成 `label`），必须靠它区分。
+fn label_hash(raw: &str) -> String {
+    let mut hash: u32 = 2_166_136_261;
+    for byte in raw.as_bytes() {
+        hash ^= u32::from(*byte);
+        hash = hash.wrapping_mul(16_777_619);
+    }
+    format!("{hash:08x}")
+}
+
 /// 类别名 → 板端按类别证据图的文件名前缀。
 ///
 /// 与板端 `detect.py::_safe_label` 同一口径（非 `[A-Za-z0-9_-]` 一律换成 `_`、
-/// 去掉首尾 `_`、截 40 字符）：板端写 `labels/<类别>_<时间戳>.jpg`，客户端按前缀认图。
+/// 去掉首尾 `_`、截 40 字符；原标签含非 ASCII 时追加 `_<fnv1a8>` 短哈希）：
+/// 板端写 `labels/<类别>_<时间戳>.jpg`，客户端按前缀认图。
 fn safe_label(label: &str) -> Option<String> {
-    let text: String = label
-        .trim()
+    let raw = label.trim();
+    let text: String = raw
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
@@ -1735,6 +1750,19 @@ fn safe_label(label: &str) -> Option<String> {
         })
         .collect();
     let text = text.trim_matches('_').to_lowercase();
+    if !raw.is_ascii() {
+        let base: String = if text.is_empty() {
+            "label".to_string()
+        } else {
+            text.chars().take(31).collect()
+        };
+        return Some(
+            format!("{base}_{}", label_hash(raw))
+                .chars()
+                .take(40)
+                .collect(),
+        );
+    }
     (!text.is_empty()).then(|| text.chars().take(40).collect())
 }
 
