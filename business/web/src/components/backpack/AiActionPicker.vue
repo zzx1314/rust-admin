@@ -24,6 +24,10 @@ const conf = defineModel<number>("conf", { required: true });
 const engine = defineModel<string>("engine", { required: true });
 /** 云端模型名（`cloud` / `hybrid` 时生效；空 = 板端默认 `DASHSCOPE_MODEL`） */
 const cloudModel = defineModel<string>("cloudModel", { default: "" });
+/** 自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词） */
+const labelNotes = defineModel<Record<string, string>>("labelNotes", {
+  default: () => ({})
+});
 
 const props = defineProps<{
   tasks: BackpackTask[];
@@ -193,6 +197,16 @@ function toggleCustomLabel(name: string) {
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
   labels.value = labels.value.filter(item => item !== name);
+  if (name in labelNotes.value) {
+    const next = { ...labelNotes.value };
+    delete next[name];
+    labelNotes.value = next;
+  }
+}
+
+/** 改一个自定义标签的补充说明（空串保留原样，保存时再过滤） */
+function setLabelNote(name: string, value: string) {
+  labelNotes.value = { ...labelNotes.value, [name]: value };
 }
 
 /** 添加自定义标签（多个用逗号分隔）：存 localStorage + 立即勾选 */
@@ -338,6 +352,13 @@ function clampConf(value: number) {
           <div class="ai-action-head ai-action-custom-head">
             自定义标签
             <span class="muted">（云端 / 混合可识别模型包之外的类别；已记住在本机浏览器）</span>
+            <span
+              class="ai-action-info"
+              title="自定义标签说明会写进云端模型提示词作为判定依据；云端返回的判断原因会随企业微信 / 工单告警展示"
+              aria-label="自定义标签说明"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
           </div>
           <div v-if="customOptions.length" class="ai-action-labels">
             <label
@@ -373,6 +394,23 @@ function clampConf(value: number) {
               @keydown.enter.prevent="addCustomLabel"
             />
             <button type="button" class="ai-action-add-btn" @click="addCustomLabel">添加</button>
+          </div>
+          <div v-if="customOptions.length" class="ai-action-notes">
+            <label
+              v-for="name in customOptions"
+              :key="`note-${name}`"
+              class="ai-action-note-row"
+            >
+              <span class="ai-action-note-name">{{ name }} 说明</span>
+              <input
+                class="select"
+                type="text"
+                maxlength="120"
+                placeholder="补充说明（云端判定依据，选填）"
+                :value="labelNotes[name] ?? ''"
+                @input="setLabelNote(name, ($event.target as HTMLInputElement).value)"
+              />
+            </label>
           </div>
         </template>
       </div>
@@ -607,4 +645,26 @@ function clampConf(value: number) {
   margin-top: 8px;
 }
 
+
+.ai-action-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.ai-action-note-row {
+  display: grid;
+  grid-template-columns: minmax(72px, 28%) 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ai-action-note-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 </style>

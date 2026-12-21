@@ -674,6 +674,7 @@ impl AiPatrol {
             leg_alert_interval_secs: action.leg_alert_interval_secs,
             engine: action.ai_engine.clone(),
             cloud_model: action.ai_cloud_model.clone(),
+            label_notes: action.label_notes.clone(),
             secs,
             dwell,
             action_index,

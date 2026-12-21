@@ -53,6 +53,23 @@
 - **不静默换模型**：显式选了某个模型就原样发；板端不可用时接口回 `cloud_error`
   （失败安全仍返回 0 框，不影响本地模型与巡检）。没选（字段空）才用板端默认。
 
+### 自定义标签说明与告警「判断原因」（云端 / 混合引擎）
+
+- 路线动作（Web / 移动端编辑器）在「自定义标签」下可以为每个云端自定义标签填一句
+  `aiLabelNotes`（`{标签: 补充说明}`）；链路：动作 `aiLabelNotes` →
+  `ai_start.models[*].labelNotes`（+ 顶层 `labelNotes`）→ 板端 `/api/detect/start|config`
+  的 `model(s)[*].labelNotes` → `cloud_ai.build_prompt()`，写进提示词当判定依据。
+  本地 RKNN 引擎忽略该字段（模型包类别固定）。
+- 云端提示词要求每条检出带 `reason`（一句话中文判断原因，≤30 字）；板端把它放进
+  `boxes[*].reason`、每帧 `detect.judge_reason` 与 `plan_hit.judge_reason`（注意
+  `plan_hit.reason` 仍是「窗口结束 / 计划切换」原因，两者别混）。
+- 设备客户端把 `reason` / `judge_reason` 回传成 `ai_detect.reason` / `ai_alert.reason`；
+  平台写进 `alerts.content`：`（判断原因：…）`，因此企业微信卡片正文与自动工单的
+  「告警内容」都自带这句话（`without_evidence_path` 只去掉板端证据路径）。本地模型
+  没有 `reason` 时正文保持原样。
+- 实时视频面板同样可以把自定义标签说明随 `/api/detect/start|config.labelNotes` 下发；
+  该模式没有告警链路。
+
 板端部署方式（任选其一，别把 key 提交到 git）：
 
 ```bash

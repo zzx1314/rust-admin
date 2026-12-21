@@ -213,26 +213,69 @@ def _selected_labels(info, labels):
     return out
 
 
-def build_prompt(info, labels):
-    """把场景类别（英文 name + 中文 zh）写进提示词，要求模型输出严格 JSON。"""
+def _norm_label_notes(notes):
+    """自定义标签说明：{标签名: 补充说明}，trim / 去空 / 限长，查找时忽略大小写。"""
+    out = {}
+    if not isinstance(notes, dict):
+        return out
+    for key, value in notes.items():
+        name = str(key or "").strip()
+        text = value.strip() if isinstance(value, str) else ""
+        if name and text:
+            out[name.lower()] = text[:160]
+    return out
+
+
+def _label_note(notes, item):
+    """给一个类别找补充说明（英文 name / 中文 zh 都认，忽略大小写）。"""
+    if not notes:
+        return ""
+    name = str(item.get("name") or "").strip()
+    zh = str(item.get("zh") or name).strip()
+    for key in (name, zh):
+        if key and key.lower() in notes:
+            return notes[key.lower()]
+    return ""
+
+
+def _one_line_reason(raw):
+    """把模型给的判断原因压成简洁一句话（去换行 / 多余空白 / 长度上限）。"""
+    if not isinstance(raw, str):
+        return ""
+    text = re.sub(r"\s+", " ", raw).strip().strip("「」\"'“”")
+    if len(text) > 120:
+        text = text[:119].rstrip() + "…"
+    return text
+
+
+def build_prompt(info, labels, label_notes=None):
+    """把场景类别（英文 name + 中文 zh + 自定义标签说明）写进提示词，要求严格 JSON。"""
     items = _selected_labels(info, labels)
+    notes = _norm_label_notes(label_notes)
     lines = []
     for item in items:
         name = str(item.get("name") or "").strip()
         zh = str(item.get("zh") or name).strip()
-        lines.append('- "%s"（中文：%s）' % (name, zh))
+        note = _label_note(notes, item)
+        if note:
+            lines.append('- "%s"（中文：%s；类别说明：%s）' % (name, zh, note))
+        else:
+            lines.append('- "%s"（中文：%s）' % (name, zh))
     label_block = "\n".join(lines) if lines else "- （没有可用类别，返回空数组）"
     return (
-        "你是视觉目标检测模型。请只识别下面列出的类别，不要输出列表之外的类别：\n"
+        "你是视觉目标检测模型。请只识别下面列出的类别，不要输出列表之外的类别；"
+        "类别说明是判定该标签的依据：\n"
         f"{label_block}\n\n"
         "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
         '{"detections":[{"label":"类别英文名","confidence":0.9,'
-        '"box":[x1,y1,x2,y2]}]}\n'
+        '"box":[x1,y1,x2,y2],"reason":"判断原因"}]}\n'
         "要求：\n"
         "1. label 必须使用上面给出的英文名；\n"
         "2. box 为归一化坐标，范围 0~1，左上角为原点 [x1,y1,x2,y2]；\n"
         "3. 同一类别有多个实例就输出多条；\n"
-        "4. 没有发现任何目标就输出 {\"detections\":[]}。"
+        "4. 每条检出必须带 reason 字段：用简洁的一句话（中文，不超过 30 字）说明"
+        "判断原因（例如画面中哪个位置 / 什么状态符合类别说明）；\n"
+        "5. 没有发现任何目标就输出 {\"detections\":[]}。"
     )
 
 
@@ -404,7 +447,7 @@ def _fallback_box(index, frame_w, frame_h):
 
 
 def parse_detections(text, info, labels, frame_w, frame_h):
-    """把模型文本解析成 `_emit` 消费的 `{label, score, x1..y2}` 列表。"""
+    """把模型文本解析成 `_emit` 消费的 `{label, score, x1..y2, reason?}` 列表。"""
     data = _parse_json_object(text)
     lookup = _label_lookup(info)
     selected = _selected_labels(info, labels)
@@ -423,6 +466,8 @@ def parse_detections(text, info, labels, frame_w, frame_h):
     if wanted:
         allowed &= wanted
     boxes = []
+    top_reason = _one_line_reason(
+        data.get("reason") or data.get("summary") or data.get("explanation"))
 
     def resolve_label(raw):
         key = str(raw or "").strip()
@@ -442,7 +487,7 @@ def parse_detections(text, info, labels, frame_w, frame_h):
             return None
         return name
 
-    def add(label, conf, coords):
+    def add(label, conf, coords, reason=""):
         name = resolve_label(label)
         if not name:
             return
@@ -456,12 +501,16 @@ def parse_detections(text, info, labels, frame_w, frame_h):
         if scaled is None:
             scaled = _fallback_box(len(boxes), frame_w, frame_h)
         x1, y1, x2, y2 = scaled
-        boxes.append({
+        box = {
             "label": name,
             "score": round(score, 3),
             "x1": round(x1, 1), "y1": round(y1, 1),
             "x2": round(x2, 1), "y2": round(y2, 1),
-        })
+        }
+        note = _one_line_reason(reason) or top_reason
+        if note:
+            box["reason"] = note
+        boxes.append(box)
 
     items = data.get("detections")
     if not isinstance(items, list):
@@ -481,12 +530,14 @@ def parse_detections(text, info, labels, frame_w, frame_h):
             coords = _box_coords(item.get("box") or item.get("bbox")
                                  or item.get("bbox_2d") or item.get("coords")
                                  or item.get("bboxes"))
+            reason = (item.get("reason") or item.get("explanation")
+                      or item.get("why") or item.get("comment") or "")
             count = _num(item.get("count"))
             if count is not None and count > 0 and coords is None:
                 for idx in range(min(50, int(count))):
-                    add(label, score, None)
+                    add(label, score, None, reason)
             else:
-                add(label, score, coords)
+                add(label, score, coords, reason)
 
     # 兼容 {"counts": {"trash_bin": 2}} / {"trash_bin": 2} 这类只给数量的返回
     counts = data.get("counts")
@@ -524,11 +575,14 @@ def _http_error_detail(raw):
     return text[:200]
 
 
-def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+def detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+           label_notes=None):
     """调用云端模型识别一帧，返回与 C++ `--serve` 兼容的响应（**永远 ok=True**）。
 
     `model`：这次用哪个模型（路线动作 `aiCloudModel` / 实时视频面板选的 `model`）；
     空 = 板端默认 `DASHSCOPE_MODEL`。
+    `label_notes`：自定义标签说明 `{标签: 补充说明}`，写进提示词当判定依据；
+    模型返回的 `reason` 随框带回（`boxes[*].reason`），平台告警写「判断原因」。
     """
     started = time.monotonic()
     jpg = jpg if isinstance(jpg, (bytes, bytearray)) else b""
@@ -560,7 +614,7 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None):
         return dict(base, infer_ms=0, cloud_error=msg)
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
-    prompt = build_prompt(info or {}, labels)
+    prompt = build_prompt(info or {}, labels, label_notes)
     payload = {
         "model": chosen,
         "messages": [{

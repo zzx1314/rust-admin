@@ -308,6 +308,7 @@ async fn cloud_model_reaches_the_board_detect_payload() {
         "task": "firextinguisher",
         "engine": "cloud",
         "model": "deepseek-v4.1-flash-1214",
+        "labelNotes": {"extinguisher": "红色灭火器，压力表指针在绿区"},
         "taskCode": "TK-1",
         "pointIndex": 0,
         "planId": "TK-1",
@@ -320,6 +321,7 @@ async fn cloud_model_reaches_the_board_detect_payload() {
             "task": "firextinguisher",
             "engine": "cloud",
             "model": "deepseek-v4.1-flash-1214",
+            "labelNotes": {"extinguisher": "红色灭火器，压力表指针在绿区"},
             "labels": ["extinguisher"],
             "conf": 0.35,
             "actionIndex": 0
@@ -347,6 +349,14 @@ async fn cloud_model_reaches_the_board_detect_payload() {
         assert_eq!(
             body["models"][0]["model"], "deepseek-v4.1-flash-1214",
             "models[*].model: {body}"
+        );
+        assert_eq!(
+            body["models"][0]["labelNotes"]["extinguisher"], "红色灭火器，压力表指针在绿区",
+            "models[*].labelNotes: {body}"
+        );
+        assert_eq!(
+            body["labelNotes"]["extinguisher"], "红色灭火器，压力表指针在绿区",
+            "顶层 labelNotes: {body}"
         );
     }
 }

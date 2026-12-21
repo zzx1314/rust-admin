@@ -375,6 +375,11 @@ export interface RoutePointAction {
    */
   aiCloudModel?: string;
   /**
+   * 「AI 识别」专用（云端 / 混合引擎）：自定义标签说明 `{标签: 补充说明}`。
+   * 写进云端提示词当判定依据；云端返回的「判断原因」会随企业微信 / 工单告警展示。
+   */
+  aiLabelNotes?: Record<string, string>;
+  /**
    * 「AI 识别」专用：勾选的识别类别（Agent 的 label `name`，与实时视频下发一致）。
    * 为空表示该场景的全部类别。
    */

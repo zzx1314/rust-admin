@@ -214,6 +214,34 @@ pub(crate) fn normalize_engine(value: Option<&str>) -> String {
     }
 }
 
+/// 自定义标签说明归一：`{标签: 补充说明}`，trim / 去空 / 限长（最多 50 条）。
+/// 未知 / 非对象一律空表（老路线没有这个字段）。
+pub(crate) fn parse_label_notes(
+    value: Option<&Value>,
+) -> std::collections::BTreeMap<String, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(map) = value.and_then(Value::as_object) else {
+        return out;
+    };
+    for (key, raw) in map {
+        let name = key.trim();
+        let Some(note) = raw.as_str().map(str::trim).filter(|note| !note.is_empty()) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.insert(
+            name.chars().take(64).collect(),
+            note.chars().take(160).collect(),
+        );
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    out
+}
+
 /// 云端模型名归一：空 → `None`（板端默认 `DASHSCOPE_MODEL`）；显式指定就原样保留
 /// （`deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash` …；不可用由板端报错，不静默换模型）。
 pub(crate) fn normalize_cloud_model(value: Option<&str>) -> Option<String> {
@@ -335,8 +363,8 @@ fn plan_hit_cam(event: &Value) -> (String, String) {
 }
 
 /// 板端 `plan_hit` 事件里的数量核对结论：只在 `countAlert` 为真时返回
-/// （期望数量, 实际检出, 证据图路径, 相机, 相机中文名）。
-pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String, String, String)> {
+/// （期望数量, 实际检出, 证据图路径, 相机, 相机中文名, 判断原因）。
+pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String, String, String, String)> {
     if event.get("type").and_then(Value::as_str) != Some("plan_hit") {
         return None;
     }
@@ -354,7 +382,13 @@ pub(crate) fn plan_hit_alert(event: &Value) -> Option<(i64, i64, String, String,
         .unwrap_or_default()
         .to_string();
     let (cam, cam_title) = plan_hit_cam(event);
-    Some((expect, found, evidence, cam, cam_title))
+    let reason = event
+        .get("judge_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    Some((expect, found, evidence, cam, cam_title, reason))
 }
 
 /// 板端 `plan_hit` 事件里的「数量核对一致」：只有**数量任务 + 开了「一致也通知」+
@@ -395,9 +429,12 @@ pub(crate) fn plan_hit_count_ok(
 /// `[name, {properties:{...}}]` 之类都无所谓的宽松查找：把 SSE 里的一帧 `detect` 事件
 /// 翻成「第一个超过阈值的类别」。
 ///
-/// 返回（类别, 置信度, 相机, 相机中文名）：`cam` 是**这一帧**是哪一路推理出来的
+/// 返回（类别, 置信度, 相机, 相机中文名, 判断原因）：`cam` 是**这一帧**是哪一路推理出来的
 /// （多路分时轮询，每帧只有一路），告警正文靠它写「摄像头 左后(cam3)」。
-pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64, String, String)> {
+pub(crate) fn detect_hit(
+    event: &Value,
+    threshold: f64,
+) -> Option<(String, f64, String, String, String)> {
     if event.get("type").and_then(Value::as_str) != Some("detect") {
         return None;
     }
@@ -423,7 +460,20 @@ pub(crate) fn detect_hit(event: &Value, threshold: f64) -> Option<(String, f64, 
             .filter(|value| !value.trim().is_empty())
             .or_else(|| item.get("label").and_then(Value::as_str))
             .unwrap_or("未知目标");
-        Some((label.to_string(), conf, cam.clone(), cam_title.clone()))
+        let reason = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .or_else(|| event.get("judge_reason").and_then(Value::as_str))
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        Some((
+            label.to_string(),
+            conf,
+            cam.clone(),
+            cam_title.clone(),
+            reason,
+        ))
     })
 }
 
@@ -481,6 +531,8 @@ pub(crate) struct HitCandidate {
     pub(crate) conf: f64,
     pub(crate) cam: String,
     pub(crate) cam_title: String,
+    /// 云端模型给的判断原因（本地模型为空）
+    pub(crate) reason: String,
     pub(crate) rect: Option<NormRect>,
 }
 
@@ -510,7 +562,7 @@ impl DirectHitTracker {
 
     pub(crate) fn take(&mut self, event: &Value, threshold: f64) -> Vec<HitCandidate> {
         if !self.leg {
-            let Some((label, conf, cam, cam_title)) = detect_hit(event, threshold) else {
+            let Some((label, conf, cam, cam_title, reason)) = detect_hit(event, threshold) else {
                 return Vec::new();
             };
             if !self.seen.insert(label.clone()) {
@@ -521,6 +573,7 @@ impl DirectHitTracker {
                 conf,
                 cam,
                 cam_title,
+                reason,
                 rect: None,
             }];
         }
@@ -547,10 +600,16 @@ impl DirectHitTracker {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let event_reason = event
+            .get("judge_reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let Some(boxes) = event.get("boxes").and_then(Value::as_array) else {
             return Vec::new();
         };
-        let mut candidates: std::collections::HashMap<String, (f64, Option<NormRect>)> =
+        let mut candidates: std::collections::HashMap<String, (f64, Option<NormRect>, String)> =
             std::collections::HashMap::new();
         for item in boxes {
             let Some(conf) = item.get("conf").and_then(Value::as_f64) else {
@@ -571,26 +630,34 @@ impl DirectHitTracker {
                 continue;
             }
             let rank = ratio.unwrap_or(-1.0);
+            let reason = item
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or(event_reason.as_str())
+                .trim()
+                .to_string();
             let replace = candidates
                 .get(label)
-                .map(|(old_conf, old_rect)| {
+                .map(|(old_conf, old_rect, _)| {
                     let old_rank = old_rect.map(NormRect::area).unwrap_or(-1.0);
                     rank > old_rank || (rank == old_rank && conf > *old_conf)
                 })
                 .unwrap_or(true);
             if replace {
-                candidates.insert(label.to_string(), (conf, rect));
+                candidates.insert(label.to_string(), (conf, rect, reason));
             }
         }
         let mut out = Vec::new();
-        for (label, (conf, rect)) in candidates {
+        for (label, (conf, rect, reason)) in candidates {
             let Some(state) = self.leg_seen.get_mut(&label) else {
-                self.leg_seen.insert(label.clone(), LegLabelState { last_alert_at: now });
+                self.leg_seen
+                    .insert(label.clone(), LegLabelState { last_alert_at: now });
                 out.push(HitCandidate {
                     label,
                     conf,
                     cam: cam.clone(),
                     cam_title: cam_title.clone(),
+                    reason,
                     rect,
                 });
                 continue;
@@ -604,6 +671,7 @@ impl DirectHitTracker {
                     conf,
                     cam: cam.clone(),
                     cam_title: cam_title.clone(),
+                    reason,
                     rect,
                 });
             }

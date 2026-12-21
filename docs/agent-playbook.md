@@ -1468,7 +1468,10 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 调度）。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
 gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP 错只记日志并返回空框，
 绝不影响本地模型与巡检。链路：`aiEngine` → `ai_start.models[*].engine` / 顶层 `engine`
-→ `/api/detect/start|config`。设计与回归见 `business/docs/cloud-ai.md`。
+→ `/api/detect/start|config`。设计、自定义标签说明（`aiLabelNotes` → `labelNotes` → 云端提示词）
+与告警「判断原因」（云端 `reason` → `plan_hit.judge_reason` → `ai_detect/ai_alert.reason`
+→ `alerts.content`，企业微信与工单都读它；**别和 `plan_hit.reason`（窗口结束原因）混**）
+见 `business/docs/cloud-ai.md`。
 
 **航段是「相邻航点直连」，两个点各自干净不等于中间能走**（2026-11-24 广汇二期
 `TK-1124-17`：RT-011 的 P6→P7 是 55 m 直线，其中 39.8 m 横穿平台标的「未知」区，逐点

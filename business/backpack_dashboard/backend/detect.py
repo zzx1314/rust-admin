@@ -368,6 +368,28 @@ def _norm_model_cams(value):
     return out
 
 
+def _norm_label_notes(value):
+    """自定义标签说明：{标签名: 补充说明}（trim / 去空 / 忽略大小写键 / 限长）。"""
+    if not isinstance(value, dict):
+        return {}
+    out = {}
+    for key, raw in value.items():
+        name = str(key or "").strip()
+        text = raw.strip() if isinstance(raw, str) else ""
+        if name and text:
+            out[name[:64]] = text[:160]
+    return out
+
+
+def _first_reason(reasons):
+    """取第一条非空的判断原因（告警正文只写一句话）。"""
+    for value in (reasons or {}).values():
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
 def _evidence_stamp(ts=None):
     """存证文件名里的时间戳：用**抓帧时刻**，不是写盘时刻。
 
@@ -666,6 +688,8 @@ class DetectManager:
             "engine": "local",
             # 云端模型名（`engine=cloud/hybrid` 时生效；None = 板端默认 DASHSCOPE_MODEL）
             "model": None,
+            # 自定义标签说明 {标签: 补充说明}（云端 / 混合引擎写进提示词当判定依据）
+            "label_notes": {},
             # 同时识别的模型包（一个航点 / 航段配了几个「AI 识别」）：
             # [{task, labels, conf, engine, cams}]；空 = 用上面的单模型字段。
             "models": [],
@@ -851,7 +875,8 @@ class DetectManager:
             cloud["calls"] = int(cloud.get("calls") or 0) + 1
             resp = cloud_ai.detect(slot.get("info") or {}, slot.get("labels"),
                                    slot.get("conf"), jpg, task=slot.get("task") or "",
-                                   model=cloud.get("model"))
+                                   model=cloud.get("model"),
+                                   label_notes=slot.get("label_notes"))
             if not isinstance(resp, dict):
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常"}
@@ -912,6 +937,7 @@ class DetectManager:
             "info": spec["info"],
             "labels": spec["labels"],
             "conf": spec["conf"],
+            "label_notes": dict(spec.get("label_notes") or {}),
             "check_type": spec.get("check_type"),
             "expect_count": spec.get("expect_count"),
             "cams": list(spec.get("cams") or []),
@@ -1580,6 +1606,7 @@ class DetectManager:
                 "task": task,
                 "labels": spec.get("labels"),
                 "conf": spec.get("conf"),
+                "label_notes": dict(spec.get("label_notes") or {}),
                 # 这个模型自己的识别相机（空 = 不限路）；只供状态 / 排查看，
                 # 真正的过滤在 `_detect_all`（按 `slot["cams"]`）。
                 "cams": list(spec.get("cams") or []),
@@ -1954,6 +1981,12 @@ class DetectManager:
         # 类别图可能是另一帧（exist 第一次出现就落盘 / `best_by_label` 取该类最多），
         # 只对还在 `evidence_by_label` 里的键下发（写失败被撤掉的不会留幽灵）
         label_meta = {k: v for k, v in meta_all.items() if k in label_evidence}
+        reasons = {}
+        for box in boxes:
+            label = box.get("label")
+            box_reason = str(box.get("reason") or "").strip()
+            if label and box_reason and label not in reasons:
+                reasons[label] = box_reason[:120]
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
@@ -1975,6 +2008,10 @@ class DetectManager:
             "expect_count": expect,
             "count_ok": count_ok,
             "count_alert": count_ok is False,
+            # 判断原因（云端模型给的一句话；本地引擎为空）：告警正文写「判断原因」
+            # 注意别叫 `reason`：上面那个 `reason` 是窗口结束原因（「窗口结束」/「计划切换」）
+            "reasons": reasons,
+            "judge_reason": _first_reason(reasons),
             "boxes": boxes,
             "elapsed_s": round(time.monotonic() - plan["t_start"], 3),
             "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -2161,14 +2198,18 @@ class DetectManager:
             color = meta.get("color") or "#E24B4A"
             if not (isinstance(color, str) and len(color) == 7 and color[0] == "#"):
                 color = "#E24B4A"
-            boxes.append({
+            box = {
                 "label": b.get("label"),
                 "zh": meta.get("zh") or b.get("label"),
                 "color": color,
                 "conf": round(score, 3),
                 "x1": b.get("x1"), "y1": b.get("y1"),
                 "x2": b.get("x2"), "y2": b.get("y2"),
-            })
+            }
+            reason = str(b.get("reason") or "").strip()
+            if reason:
+                box["reason"] = reason[:120]
+            boxes.append(box)
             if len(boxes) >= config.DETECT_MAX_BOXES:
                 break
 
@@ -2178,9 +2219,12 @@ class DetectManager:
         # SVG 回退都直接取 box["text"]，四处显示必然一致。
         # 注意：受 DETECT_MAX_BOXES 截断影响，是「可见框数」而非模型原始检出数。
         counts = {}
+        reasons = {}
         for b in boxes:
             key = b["label"]
             counts[key] = counts.get(key, 0) + 1
+            if b.get("reason") and key not in reasons:
+                reasons[key] = b["reason"]
         for b in boxes:
             n = counts[b["label"]]
             b["count"] = n
@@ -2206,8 +2250,13 @@ class DetectManager:
             "boxes": boxes,
             # {模型原始类别名: 本帧数量}，平台可直接消费，无需自己再数框
             "counts": counts,
+            # 云端模型的判断原因（一句话；本地模型没有）：{类别: 原因}
+            "reasons": reasons,
             "multi_model": len(self.cfg.get("models") or []) > 1,
         }
+        if reasons:
+            # 与 plan_hit 的「窗口结束原因」区分开，判断原因统一叫 judge_reason
+            event["judge_reason"] = _first_reason(reasons)
         if label_paths:
             event["evidence_by_label"] = label_paths
         # 云端引擎信息 + 调用失败原因：`cloud_error` 绝不能只在日志 / status 里
@@ -2265,7 +2314,7 @@ class DetectManager:
               plan_id=None, point_index=None, expect_count=None, check_type=None,
               media_dir=None, save_frames=None, capture_enabled=None, models=None,
               scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-              engine=None, model=None):
+              engine=None, model=None, label_notes=None):
         """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。
 
         `models`（新）：`[{task, labels, conf, check_type, expect_count, engine}]`，一个
@@ -2279,7 +2328,7 @@ class DetectManager:
                                capture_enabled, models, scope=scope,
                                leg_alert_interval=leg_alert_interval,
                                leg_min_box_ratio=leg_min_box_ratio, engine=engine,
-                               model=model)
+                               model=model, label_notes=label_notes)
 
     def _needs_cleanup(self):
         """开识别前先收一遍上一轮的残留（死进程）？
@@ -2304,12 +2353,13 @@ class DetectManager:
                 "task": self.cfg["task"],
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],
+                "label_notes": dict(self.cfg.get("label_notes") or {}),
                 "engine": self.cfg.get("engine", "local"),
                 "model": self.cfg.get("model"),
             }]
 
     def _norm_models(self, models, task, labels, conf, expect_count=None,
-                     check_type=None, engine=None, model=None):
+                     check_type=None, engine=None, model=None, label_notes=None):
         """把请求里的 `models` 归一化并校验（每个模型必须能加载）。
 
         规则：
@@ -2325,6 +2375,7 @@ class DetectManager:
         raw = [m for m in (models or []) if isinstance(m, dict)]
         if not raw:
             raw = [{"task": task, "labels": labels, "conf": conf,
+                    "label_notes": label_notes,
                     "engine": engine, "model": model}]
         out = []
         seen = set()
@@ -2364,11 +2415,26 @@ class DetectManager:
                          or model)
             item_model = (cloud_ai.resolve_model(raw_model)
                           if item_engine != "local" else None)
+            # 自定义标签说明（路线动作 `aiLabelNotes` / 顶层 `labelNotes`）：
+            # 只对 cloud / hybrid 有意义（本地模型包类别固定），空 = 没有说明
+            raw_notes = (item.get("labelNotes") if isinstance(item.get("labelNotes"), dict)
+                         else None)
+            if raw_notes is None:
+                raw_notes = (item.get("label_notes") if isinstance(item.get("label_notes"), dict)
+                             else None)
+            if raw_notes is None:
+                raw_notes = (item.get("aiLabelNotes")
+                             if isinstance(item.get("aiLabelNotes"), dict) else None)
+            if raw_notes is None:
+                raw_notes = label_notes
+            item_notes = (_norm_label_notes(raw_notes)
+                          if item_engine != "local" else {})
             out.append({
                 "task": name,
                 "labels": list(item_labels) if item_labels else None,
                 "conf": float(item_conf if item_conf is not None
                               else (info.get("conf") or config.DETECT_CONF)),
+                "label_notes": item_notes,
                 "check_type": mode,
                 "expect_count": expect,
                 "cams": item_cams,
@@ -2393,6 +2459,7 @@ class DetectManager:
         slot = {"task": spec["task"], "proc": proc, "q": queue.Queue(),
                 "reader": None, "model": {}, "warnings": [], "info": spec["info"],
                 "labels": spec["labels"], "conf": spec["conf"],
+                "label_notes": dict(spec.get("label_notes") or {}),
                 "check_type": spec.get("check_type"),
                 "expect_count": spec.get("expect_count"),
                 # 这个模型自己的识别相机（`models[*].cams`）：空 = 不限路
@@ -2413,7 +2480,7 @@ class DetectManager:
                plan_id=None, point_index=None, expect_count=None, check_type=None,
                media_dir=None, save_frames=None, capture_enabled=None, models=None,
                scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-               engine=None, model=None):
+               engine=None, model=None, label_notes=None):
         with self._lock:
             # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
             # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
@@ -2438,7 +2505,7 @@ class DetectManager:
         specs, err = self._norm_models(models, task, labels, conf,
                                        expect_count=expect_count,
                                        check_type=check_type, engine=engine,
-                                       model=model)
+                                       model=model, label_notes=label_notes)
         if specs is None:
             self._fail(err)
             self.state = "stopped"
@@ -2527,8 +2594,10 @@ class DetectManager:
                 "engine": primary.get("engine") or "local",
                 "model": (primary.get("cloud_model")
                           if (primary.get("engine") or "local") != "local" else None),
+                "label_notes": dict(primary.get("label_notes") or {}),
                 "models": [{"task": s["task"], "labels": s["labels"],
                             "conf": s["conf"],
+                            "label_notes": dict(s.get("label_notes") or {}),
                             "engine": s.get("engine") or "local",
                             "model": (s.get("cloud_model")
                                       if (s.get("engine") or "local") != "local" else None),
@@ -2551,6 +2620,7 @@ class DetectManager:
                        capture_enabled=capture_enabled,
                        models=[{"task": s["task"], "labels": s["labels"],
                                 "conf": s["conf"],
+                                "label_notes": dict(s.get("label_notes") or {}),
                                 "engine": s.get("engine") or "local",
                                 "model": (s.get("cloud_model")
                                           if (s.get("engine") or "local") != "local" else None),
@@ -2796,7 +2866,7 @@ class DetectManager:
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
                   media_dir=None, save_frames=None, capture_enabled=None, models=None,
                   scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                  engine=None, model=None):
+                  engine=None, model=None, label_notes=None):
         """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
         with self._lifecycle:
             return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
@@ -2804,13 +2874,13 @@ class DetectManager:
                                    capture_enabled, models, scope=scope,
                                    leg_alert_interval=leg_alert_interval,
                                    leg_min_box_ratio=leg_min_box_ratio, engine=engine,
-                                   model=model)
+                                   model=model, label_notes=label_notes)
 
     def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                    plan_id=None, point_index=None, expect_count=None, check_type=None,
                    media_dir=None, save_frames=None, capture_enabled=None, models=None,
                    scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                   engine=None, model=None):
+                   engine=None, model=None, label_notes=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
 
         `models`（新）：一个航点配了几个「AI 识别」模型。集合变了就**重启识别**
@@ -2852,6 +2922,8 @@ class DetectManager:
                     "check_type": check_type if check_type is not None else cur.get("check_type"),
                     "expect_count": expect_count if expect_count is not None else cur.get("expect_count"),
                     "cams": list(cur.get("cams") or []),
+                    "label_notes": (label_notes if label_notes is not None
+                                    else cur.get("label_notes")),
                     "engine": next_engine,
                     "model": (next_model if next_engine in ("cloud", "hybrid")
                               else None),
@@ -2867,6 +2939,8 @@ class DetectManager:
                 "check_type": check_type,
                 "expect_count": expect_count,
                 "cams": [],
+                "label_notes": (label_notes if label_notes is not None
+                                else current_specs[0].get("label_notes")),
                 "engine": engine or current_primary_engine,
                 "model": (model if model is not None
                           else current_specs[0].get("model")),
@@ -2875,7 +2949,7 @@ class DetectManager:
             want, err = self._norm_models(effective_models, task, labels, conf,
                                           expect_count=expect_count,
                                           check_type=check_type, engine=engine,
-                                          model=model)
+                                          model=model, label_notes=label_notes)
             if want is None:
                 return {"ok": False, "error": err}
             with self._lock:
@@ -2897,7 +2971,8 @@ class DetectManager:
                                    effective_models, scope=scope,
                                    leg_alert_interval=leg_alert_interval,
                                    leg_min_box_ratio=leg_min_box_ratio,
-                                   engine=engine, model=model)
+                                   engine=engine, model=model,
+                                   label_notes=label_notes)
             # 同一批模型：类别 / 阈值是 Python 侧过滤 + C++ 粗筛，零成本热更新
             by_task = {w["task"]: w for w in want}
             with self._lock:
@@ -2907,6 +2982,7 @@ class DetectManager:
                         continue
                     slot["labels"] = spec["labels"]
                     slot["conf"] = spec["conf"]
+                    slot["label_notes"] = dict(spec.get("label_notes") or {})
             for spec in want:
                 with self._lock:
                     slot = next((s for s in self._procs
@@ -2918,8 +2994,10 @@ class DetectManager:
                 self.cfg["conf"] = want[0]["conf"]
                 self.cfg["engine"] = want[0].get("engine") or "local"
                 self.cfg["model"] = want[0].get("model")
+                self.cfg["label_notes"] = dict(want[0].get("label_notes") or {})
                 self.cfg["models"] = [{"task": w["task"], "labels": w["labels"],
                                        "conf": w["conf"],
+                                       "label_notes": dict(w.get("label_notes") or {}),
                                        "engine": w.get("engine") or "local",
                                        "model": w.get("model"),
                                        "cams": list(w.get("cams") or [])}
@@ -2930,6 +3008,7 @@ class DetectManager:
                            capture_enabled=capture_enabled,
                            models=([{"task": w["task"], "labels": w["labels"],
                                      "conf": w["conf"],
+                                     "label_notes": dict(w.get("label_notes") or {}),
                                      "engine": w.get("engine") or "local",
                                      "model": w.get("model"),
                                      "check_type": w.get("check_type"),
@@ -3003,6 +3082,21 @@ class DetectManager:
                 osd.start(new_cams[0])
             except Exception as e:
                 print("[detect] 切换 AI 路时板端画框重启失败: %s" % e, flush=True)
+        # 自定义标签说明 / 类别热更新（同一批模型）：云端 worker 下一帧就用新说明
+        if label_notes is not None or labels is not None:
+            notes = (_norm_label_notes(label_notes) if label_notes is not None
+                     else None)
+            with self._lock:
+                for slot in self._procs:
+                    if notes is not None:
+                        slot["label_notes"] = dict(notes)
+                    elif labels is not None:
+                        # 没传新说明时按已有标签保留，避免换类别把说明清空
+                        slot["label_notes"] = dict(slot.get("label_notes") or {})
+                if notes is not None:
+                    self.cfg["label_notes"] = dict(notes)
+                    for item in self.cfg.get("models") or []:
+                        item["label_notes"] = dict(notes)
         return {"ok": True, "status": self.status()}
 
     def once(self, cam=None, task=None, conf=None, labels=None):
@@ -3092,6 +3186,7 @@ class DetectManager:
                 "engine": s.get("engine") or "local",
                 "labels": s.get("labels"),
                 "conf": s.get("conf"),
+                "label_notes": dict(s.get("label_notes") or {}),
                 # 每个模型自己的识别相机（路线动作 `aiCameras`）；空 = 不限路
                 "cams": list(s.get("cams") or []),
                 "model": dict(s.get("model") or {}),
@@ -3132,6 +3227,7 @@ class DetectManager:
                 "task": self.cfg["task"],
                 "labels": self.cfg["labels"],
                 "conf": self.cfg["conf"],
+                "label_notes": dict(self.cfg.get("label_notes") or {}),
                 "cams": list(self.cfg["cams"]),
                 # `cams` = **真正在跑**的那几路（可能是操作员在网页上手动选的）；
                 # 下面这个 `default_cam` 只是环境变量里的默认值，**不要拿它当当前路**

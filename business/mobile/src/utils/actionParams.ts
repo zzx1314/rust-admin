@@ -178,6 +178,7 @@ export interface ActionForm {
   scene: string;
   aiEngine: AiEngine;
   aiCloudModel: string;
+  aiLabelNotes: Record<string, string>;
   labels: string[];
   aiConf: number;
   checkType: "exist" | "count";
@@ -240,6 +241,7 @@ export function defaultActionForm(type: string, kind: ActionKind): ActionForm {
     scene: "",
     aiEngine: "local",
     aiCloudModel: "",
+    aiLabelNotes: {},
     labels: [],
     aiConf: 0.35,
     checkType: "exist",
@@ -274,6 +276,7 @@ export function actionToForm(action: RoutePointAction, kind: ActionKind): Action
     aiEngine:
       action.aiEngine === "cloud" ? "cloud" : action.aiEngine === "hybrid" ? "hybrid" : "local",
     aiCloudModel: action.aiCloudModel ?? "",
+    aiLabelNotes: { ...(action.aiLabelNotes ?? {}) },
     labels: [...(action.labels ?? [])],
     aiConf: parseConfidence(action.threshold),
     checkType:
@@ -502,6 +505,12 @@ export function buildActionFromForm(
   if (ai && form.aiEngine !== "local") {
     action.aiEngine = form.aiEngine;
     if (form.aiCloudModel) action.aiCloudModel = form.aiCloudModel;
+    const notes: Record<string, string> = {};
+    for (const name of form.labels) {
+      const note = (form.aiLabelNotes?.[name] ?? "").trim();
+      if (note) notes[name] = note;
+    }
+    if (Object.keys(notes).length) action.aiLabelNotes = notes;
   }
   if (ai && form.labels.length) action.labels = [...form.labels];
   if (ai) action.checkType = form.checkType;

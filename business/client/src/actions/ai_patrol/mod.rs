@@ -169,6 +169,8 @@ pub struct AiPoint {
     /// 动作 `aiCloudModel`：云端引擎用哪个模型（空 = 板端 `DASHSCOPE_MODEL` 默认；
     /// 例如 `deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash`）
     pub cloud_model: Option<String>,
+    /// 动作 `aiLabelNotes`：自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词）
+    pub label_notes: HashMap<String, String>,
     /// 动作 `labels`：勾选的识别类别（Agent 的 label `name`）
     pub labels: Vec<String>,
     /// 动作 `threshold` 原文（「置信度 ≥ 0.35」），由服务端解析
@@ -298,6 +300,11 @@ fn ai_point_from_action(
             .map(str::to_string),
         engine: normalize_engine(action),
         cloud_model: normalize_cloud_model(action),
+        label_notes: parse_label_notes(
+            action
+                .get("aiLabelNotes")
+                .or_else(|| action.get("labelNotes")),
+        ),
         labels: action
             .get("labels")
             .and_then(Value::as_array)
@@ -455,6 +462,32 @@ pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
     None
 }
 
+/// 自定义标签说明：路线动作 `aiLabelNotes`（新字段）/ `labelNotes` 都认。
+/// 空 / 非对象 → 空表；键 trim（≤64）、值 trim（≤160），最多 50 条。
+pub(crate) fn parse_label_notes(value: Option<&Value>) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Some(map) = value.and_then(Value::as_object) else {
+        return out;
+    };
+    for (key, raw) in map {
+        let name = key.trim();
+        let Some(note) = raw.as_str().map(str::trim).filter(|note| !note.is_empty()) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        out.insert(
+            name.chars().take(64).collect(),
+            note.chars().take(160).collect(),
+        );
+        if out.len() >= 50 {
+            break;
+        }
+    }
+    out
+}
+
 /// 一个航点 / 航段上同时识别的一个模型（`ai_start.models[]`）。
 ///
 /// 板端一个模型一个推理进程、同一帧同时识别，所以一个窗口里可以有多个模型；
@@ -469,6 +502,8 @@ pub struct AiModel {
     pub engine: String,
     /// 云端引擎用哪个模型（`models[*].model`；空 = 板端默认 `DASHSCOPE_MODEL`）
     pub cloud_model: Option<String>,
+    /// 自定义标签说明（`models[*].labelNotes`）：云端 / 混合引擎写进提示词当判定依据
+    pub label_notes: HashMap<String, String>,
     /// 这个模型勾选的类别（空 = 该模型全部类别）
     pub labels: Vec<String>,
     pub conf: f64,
@@ -499,6 +534,8 @@ pub struct AiStart {
     pub engine: String,
     /// 云端模型名（顶层 `model`；空 = 板端默认 `DASHSCOPE_MODEL`）
     pub cloud_model: Option<String>,
+    /// 自定义标签说明（顶层 `labelNotes` / `aiLabelNotes`）：云端 / 混合引擎写进提示词
+    pub label_notes: HashMap<String, String>,
     /// 业务任务号 / 航点下标（窗口归属，用于 5009 高频帧去重与迟到事件丢弃）
     pub task_code: String,
     pub point_index: i64,
@@ -572,6 +609,11 @@ impl AiStart {
                 .to_string(),
             engine: normalize_engine(value),
             cloud_model: normalize_cloud_model(value),
+            label_notes: parse_label_notes(
+                value
+                    .get("labelNotes")
+                    .or_else(|| value.get("aiLabelNotes")),
+            ),
             task_code: value
                 .get("taskCode")
                 .and_then(Value::as_str)
@@ -662,6 +704,9 @@ impl AiStart {
                                 task: task.to_string(),
                                 engine: normalize_engine(item),
                                 cloud_model: normalize_cloud_model(item),
+                                label_notes: parse_label_notes(
+                                    item.get("labelNotes").or_else(|| item.get("aiLabelNotes")),
+                                ),
                                 labels: item
                                     .get("labels")
                                     .and_then(Value::as_array)
@@ -725,6 +770,7 @@ impl AiStart {
                 view.task = model.task.clone();
                 view.engine = model.engine.clone();
                 view.cloud_model = model.cloud_model.clone();
+                view.label_notes = model.label_notes.clone();
                 view.labels = model.labels.clone();
                 view.conf = model.conf;
                 view.check_type = model.check_type.clone();
@@ -761,6 +807,8 @@ pub(crate) struct Detected {
     ///
     /// 只用于航段窗口的「近距离才报 + 去重」策略，随 `ai_detect.boxRatio` 带回平台便于排查。
     pub(crate) box_ratio: Option<f64>,
+    /// 云端模型给的判断原因（一句话；本地模型为空），随 `ai_detect.reason` 发给平台
+    pub(crate) reason: String,
 }
 
 impl Detected {
@@ -1366,6 +1414,8 @@ impl AiPatrol {
                 "aiEngine": point.engine,
                 // 云端模型名（空 = 板端默认 DASHSCOPE_MODEL）
                 "aiCloudModel": point.cloud_model,
+                // 自定义标签说明 {标签: 补充说明}（云端 / 混合引擎写进提示词）
+                "aiLabelNotes": point.label_notes,
                 "labels": point.labels,
                 "threshold": point.threshold,
                 // 任务类型 + 检查数量：服务端会以路线数据为准，这里带上便于
@@ -1631,7 +1681,10 @@ fn event_label_paths(event: &Value) -> Vec<(String, String)> {
     items
         .iter()
         .filter_map(|(label, path)| {
-            let path = path.as_str().map(str::trim).filter(|path| !path.is_empty())?;
+            let path = path
+                .as_str()
+                .map(str::trim)
+                .filter(|path| !path.is_empty())?;
             Some((label.clone(), path.to_string()))
         })
         .collect()
@@ -1929,6 +1982,12 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<D
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    let event_reason = event
+        .get("judge_reason")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
     let mut out = Vec::new();
     let Some(boxes) = event.get("boxes").and_then(Value::as_array) else {
         return out;
@@ -1944,12 +2003,19 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<D
             continue;
         }
         seen.insert(label.to_string());
+        let reason = item
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or(event_reason.as_str())
+            .trim()
+            .to_string();
         out.push(Detected {
             label: label.to_string(),
             conf,
             cam: cam.clone(),
             cam_title: cam_title.clone(),
             box_ratio: box_ratio(event, item),
+            reason,
         });
     }
     out
@@ -2054,11 +2120,17 @@ impl HitTracker {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        let event_reason = event
+            .get("reason")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim()
+            .to_string();
         let Some(boxes) = event.get("boxes").and_then(Value::as_array) else {
             return Vec::new();
         };
         // 同一帧同一个类别可能有多个框：取「最大/最近」的那个做判定，只报一条。
-        let mut candidates: HashMap<String, (f64, Option<NormRect>, f64)> = HashMap::new();
+        let mut candidates: HashMap<String, (f64, Option<NormRect>, f64, String)> = HashMap::new();
         for item in boxes {
             let Some(label) = item.get("label").and_then(Value::as_str) else {
                 continue;
@@ -2078,27 +2150,35 @@ impl HitTracker {
                 continue;
             }
             let rank = ratio.unwrap_or(-1.0);
+            let reason = item
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or(event_reason.as_str())
+                .trim()
+                .to_string();
             let replace = candidates
                 .get(label)
-                .map(|(old_conf, _, old_rank)| {
+                .map(|(old_conf, _, old_rank, _)| {
                     rank > *old_rank || (rank == *old_rank && conf > *old_conf)
                 })
                 .unwrap_or(true);
             if replace {
-                candidates.insert(label.to_string(), (conf, rect, rank));
+                candidates.insert(label.to_string(), (conf, rect, rank, reason));
             }
         }
         let mut out = Vec::new();
-        for (label, (conf, rect, rank)) in candidates {
+        for (label, (conf, rect, rank, reason)) in candidates {
             let _ = rank;
             let Some(state) = self.leg.get_mut(&label) else {
-                self.leg.insert(label.clone(), LegLabelState { last_alert_at: now });
+                self.leg
+                    .insert(label.clone(), LegLabelState { last_alert_at: now });
                 out.push(Detected {
                     label,
                     conf,
                     cam: cam.clone(),
                     cam_title: cam_title.clone(),
                     box_ratio: rect.map(NormRect::area),
+                    reason,
                 });
                 continue;
             };
@@ -2112,6 +2192,7 @@ impl HitTracker {
                     cam: cam.clone(),
                     cam_title: cam_title.clone(),
                     box_ratio: rect.map(NormRect::area),
+                    reason,
                 });
             }
         }

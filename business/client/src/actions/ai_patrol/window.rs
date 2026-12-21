@@ -313,6 +313,10 @@ impl AiPatrol {
                 if let Some(model) = &view.cloud_model {
                     item["model"] = json!(model);
                 }
+                // 自定义标签说明（云端 / 混合引擎写进提示词当判定依据）
+                if !view.label_notes.is_empty() {
+                    item["labelNotes"] = json!(view.label_notes);
+                }
                 item
             })
             .collect();
@@ -336,6 +340,10 @@ impl AiPatrol {
         if let Some(model) = &primary.cloud_model {
             // 顶层模型名（老 / 单模型回退用；多模型真正生效的是 models[*].model）
             body["model"] = json!(model);
+        }
+        if !primary.label_notes.is_empty() {
+            // 顶层标签说明（老 / 单模型回退用；多模型真正生效的是 models[*].labelNotes）
+            body["labelNotes"] = json!(primary.label_notes);
         }
         if with_plan {
             body["plan_id"] = json!(start.plan_id);
@@ -1086,6 +1094,8 @@ pub(crate) fn count_alert(event: &Value, start: &AiStart) -> Option<Value> {
         "foundCam": event.get("found_cam").and_then(Value::as_str).unwrap_or_default(),
         "foundCamTitle": event.get("found_cam_title").and_then(Value::as_str).unwrap_or_default(),
         "evidence": event.get("evidence").and_then(Value::as_str).unwrap_or_default(),
+        // 云端模型给的判断原因（一句话；平台写进告警正文）
+        "reason": event.get("judge_reason").and_then(Value::as_str).unwrap_or_default(),
     }))
 }
 

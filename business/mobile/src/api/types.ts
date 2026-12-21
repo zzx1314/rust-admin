@@ -233,6 +233,8 @@ export interface RoutePointAction {
   lightLed?: boolean;
   aiEngine?: "local" | "cloud" | "hybrid";
   aiCloudModel?: string;
+  /** AI 识别（云端 / 混合）：自定义标签说明 {标签: 补充说明} */
+  aiLabelNotes?: Record<string, string>;
   aiCameras?: string[];
   aiCamera?: string;
   aiLegAlertInterval?: number;

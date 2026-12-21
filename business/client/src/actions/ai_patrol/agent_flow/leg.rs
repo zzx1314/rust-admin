@@ -14,6 +14,7 @@ fn leg() -> AiPoint {
         scene: Some("firextinguisher".to_string()),
         engine: "local".to_string(),
         cloud_model: None,
+        label_notes: HashMap::new(),
         labels: vec!["extinguisher".to_string()],
         threshold: "置信度 ≥ 0.35".to_string(),
         expect_count: None,

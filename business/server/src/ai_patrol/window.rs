@@ -133,6 +133,8 @@ pub(crate) struct WindowConfig {
     pub(crate) engine: String,
     /// 云端模型名（`None` = 板端默认 `DASHSCOPE_MODEL`）
     pub(crate) cloud_model: Option<String>,
+    /// 自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词）
+    pub(crate) label_notes: std::collections::BTreeMap<String, String>,
     pub(crate) secs: u64,
     /// 航点停留时长（秒）：窗口开了这么久还没检出，才把「一个都没找到」算成结论
     ///
@@ -267,6 +269,10 @@ pub(crate) async fn run_window(
     if let Some(model) = &config.cloud_model {
         // 云端模型名（路线动作 `aiCloudModel`；空 = 板端默认 `DASHSCOPE_MODEL`）
         body["model"] = json!(model);
+    }
+    if !config.label_notes.is_empty() {
+        // 自定义标签说明（云端 / 混合引擎写进提示词当判定依据）
+        body["labelNotes"] = json!(config.label_notes);
     }
     // 相机只在路线动作里**明确配了**才下发（多选数组）：没配时板端用它自己那几路，
     // 不能拿 `/api/detect/status` 的 `default_cam` 顶上去（那是配置默认值，不是
@@ -429,13 +435,13 @@ pub(crate) async fn consume_events(
                                 }
                             }
                             // 板端已判定的「数量不一致」：每个窗口只落一条告警
-                            if let Some((expect, found, evidence, cam, cam_title)) =
+                            if let Some((expect, found, evidence, cam, cam_title, reason)) =
                                 plan_hit_alert(&event)
                             {
                                 if !alerted.swap(true, Ordering::Relaxed) {
                                     record_count_alert(
-                                        state, config, found, expect, &evidence, None, &cam,
-                                        &cam_title,
+                                        state, config, found, expect, &evidence, &reason,
+                                        None, &cam, &cam_title,
                                     )
                                     .await;
                                 }
@@ -461,6 +467,7 @@ pub(crate) async fn consume_events(
                                     config,
                                     &hit.label,
                                     hit.conf,
+                                    &hit.reason,
                                     hits,
                                     "",
                                     None,
@@ -525,6 +532,25 @@ pub(crate) async fn record_ai_error(
     }
 }
 
+/// 告警正文里的「判断原因」：`（判断原因：…）`；没有就空串。
+///
+/// 只有云端 / 混合引擎的模型会返回（`plan_hit.reason` / `detect` 框上的 `reason`）：
+/// 一句简短的中文说明，写进 `alerts.content` 后企业微信卡片正文与自动工单的
+/// 「告警内容」里都会带上。去掉换行、按字符截断，避免模型输出脏数据把正文撑爆。
+pub(crate) fn reason_note(reason: &str) -> String {
+    let text = reason
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let text: String = text.chars().take(120).collect();
+    if text.is_empty() {
+        String::new()
+    } else {
+        format!("（判断原因：{text}）")
+    }
+}
+
 /// 告警正文里的「是哪一路相机识别的」：` · 摄像头 左后(cam3)`；没有就空串。
 ///
 /// 现场是多路（机器狗前置 `dogcam` + 背包四路 `cam0`~`cam3`，路线动作里还能多选），
@@ -569,6 +595,7 @@ pub(crate) async fn record_hit(
     config: &WindowConfig,
     label: &str,
     conf: f64,
+    reason: &str,
     hits: &Arc<Mutex<Vec<Hit>>>,
     evidence: &str,
     image: Option<NoticeImage>,
@@ -578,11 +605,12 @@ pub(crate) async fn record_hit(
     let at = now();
     let key = ai_dedup_key(config, label);
     let mut content = format!(
-        "AI 识别：任务「{}」{}检出 {}{}",
+        "AI 识别：任务「{}」{}检出 {}{}{}",
         config.task_name,
         place_label(config),
         label,
-        cam_note(cam, cam_title)
+        cam_note(cam, cam_title),
+        reason_note(reason)
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -640,18 +668,20 @@ pub(crate) async fn record_count_alert(
     found: i64,
     expect: i64,
     evidence: &str,
+    reason: &str,
     image: Option<NoticeImage>,
     cam: &str,
     cam_title: &str,
 ) {
     let at = now();
     let mut content = format!(
-        "AI 识别数量核对不一致：任务「{}」{}检查 {} 个，实际检出 {} 个{}",
+        "AI 识别数量核对不一致：任务「{}」{}检查 {} 个，实际检出 {} 个{}{}",
         config.task_name,
         place_label(config),
         expect,
         found,
-        cam_note(cam, cam_title)
+        cam_note(cam, cam_title),
+        reason_note(reason)
     );
     if !evidence.trim().is_empty() {
         content.push_str(&format!("（证据：{}）", evidence.trim()));
@@ -797,7 +827,7 @@ pub(crate) async fn settle_no_hit(
             && !alerted.swap(true, Ordering::Relaxed)
         {
             // 未命中/数量为 0：没有结论帧，也就没有「哪一路拍的」
-            record_count_alert(state, config, 0, expect, "", None, "", "").await;
+            record_count_alert(state, config, 0, expect, "", "", None, "", "").await;
         }
     } else if config.check_type == "exist"
         && config.alert_when_missing

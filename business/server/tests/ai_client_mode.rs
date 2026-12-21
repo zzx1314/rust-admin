@@ -64,8 +64,7 @@ async fn test_state_with_wecom(
     if wecom {
         config.wecom_enabled = true;
         config.wecom_webhook = Some(WECOM_WEBHOOK.to_string());
-        let (notifier, rx) =
-            robodog_ops_server::alert::notify::Notifier::channel(&config, None);
+        let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
         let (state, db) = boot_with_notifier(config, db, notifier).await;
         (state, db, rx)
     } else {
@@ -109,8 +108,7 @@ async fn state_with_live_wecom(point_ai: &str, webhook: String) -> (AppState, Te
     config.backpack_browser_url = Some("http://192.168.41.246:8000".to_string());
     config.wecom_enabled = true;
     config.wecom_webhook = Some(webhook);
-    let (notifier, rx) =
-        robodog_ops_server::alert::notify::Notifier::channel(&config, None);
+    let (notifier, rx) = robodog_ops_server::alert::notify::Notifier::channel(&config, None);
     let (state, db) = boot_with_notifier(config, db, notifier).await;
     robodog_ops_server::alert::notify::spawn(state.notify(), rx.expect("开了企微就该有消费端"));
     (state, db)
@@ -118,7 +116,10 @@ async fn state_with_live_wecom(point_ai: &str, webhook: String) -> (AppState, Te
 
 async fn register_device(port: u16) -> (DeviceWs, String) {
     let device_code = "RD-AI-1";
-    (common::register_device(port, device_code).await, device_code.to_string())
+    (
+        common::register_device(port, device_code).await,
+        device_code.to_string(),
+    )
 }
 
 /// 断言在这段时间里**没有**收到指定类型的消息
@@ -250,12 +251,7 @@ async fn set_route_ai_cameras(state: &AppState, task_code: &str, cameras: &[&str
 }
 
 /// 给第 `index` 个动作单独配识别相机（一个航点两个 AI 动作各看各的路）。
-async fn set_action_ai_cameras(
-    state: &AppState,
-    task_code: &str,
-    index: usize,
-    cameras: &[&str],
-) {
+async fn set_action_ai_cameras(state: &AppState, task_code: &str, index: usize, cameras: &[&str]) {
     let route_data: String = sqlx::query_scalar(
         "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
          WHERE t.task_code = ?1",
@@ -1105,8 +1101,8 @@ async fn matched_count_stays_quiet_without_the_waypoint_switch() {
 /// 只进任务时间线留痕，**不落告警、不建工单、不推企业微信**。
 #[tokio::test]
 async fn count_task_detections_stay_out_of_alerts_and_wecom() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -1872,8 +1868,8 @@ async fn same_ai_problem_across_patrols_reuses_one_work_order() {
 /// 告警正文（DB）里也留一份路径给现场 ssh 复核，**但群卡片正文不带**（图就在后面）。
 #[tokio::test]
 async fn hit_alert_carries_the_relayed_evidence_image() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -1941,8 +1937,8 @@ async fn hit_alert_carries_the_relayed_evidence_image() {
 /// 服务端这时**只补一张 `msgtype=image`**，不重发卡片、不新建告警。
 #[tokio::test]
 async fn late_evidence_is_pushed_as_an_image_only_message() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -2054,8 +2050,8 @@ async fn ai_alert_code(state: &AppState, label: &str) -> String {
 /// 补图挂错告警的话，卡片和图对不上号，排查时比「没图」更坑。
 #[tokio::test]
 async fn late_evidence_lands_on_the_alert_of_its_own_label() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -2096,7 +2092,7 @@ async fn late_evidence_lands_on_the_alert_of_its_own_label() {
     ))
     .await
     .expect("发送 ai_evidence 失败");
-    let fire_image = next_image_notice(rx).await;
+    let fire_image = next_image_notice(&mut rx).await;
     assert_eq!(
         fire_image.dedupe_key,
         format!("alert-image:{fire_code}"),
@@ -2108,7 +2104,7 @@ async fn late_evidence_lands_on_the_alert_of_its_own_label() {
     ))
     .await
     .expect("发送 ai_evidence 失败");
-    let trash_image = next_image_notice(rx).await;
+    let trash_image = next_image_notice(&mut rx).await;
     assert_eq!(
         trash_image.dedupe_key,
         format!("alert-image:{trash_code}"),
@@ -2139,8 +2135,8 @@ async fn late_evidence_lands_on_the_alert_of_its_own_label() {
 /// ——2026-11-18 21:34 办公室巡检 pt1「Trash over flow」卡片发了、图没发。
 #[tokio::test]
 async fn late_evidence_after_window_closed_is_still_pushed() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -2299,8 +2295,8 @@ async fn next_alert_notice(
 /// 时间维度由 `notify::tests::ai_hit_window_lets_the_next_round_through` 钉住。
 #[tokio::test]
 async fn restart_after_cancel_still_pushes_the_next_round() {
-    let (state, _temp, mut rx) = test_state_with_wecom("client", true).await;
-    let rx = rx.as_mut().expect("开了企微就该有入队接收端");
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
     let task_code = seed_ai_route(
         &state,
         Some("firextinguisher"),
@@ -2323,7 +2319,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     ))
     .await
     .expect("发送检出失败");
-    let first_notice = next_alert_notice(rx).await;
+    let first_notice = next_alert_notice(&mut rx).await;
     assert_eq!(
         first_notice.dedupe_key, "ai:RD-AI-1:TK-AI-C:0:extinguisher",
         "AI 告警按结构化键推，不能跟设备故障共用 alert-repeat:<工单>"
@@ -2369,7 +2365,7 @@ async fn restart_after_cancel_still_pushes_the_next_round() {
     .await
     .expect("发送第二次检出失败");
     // 取消那一步会先入队一条「任务异常」通知，这里只等告警消息
-    let second_notice = next_alert_notice(rx).await;
+    let second_notice = next_alert_notice(&mut rx).await;
     assert_eq!(
         second_notice.dedupe_key, "ai:RD-AI-1:TK-AI-C:1:extinguisher",
         "重跑后的 AI 命中按自己的结构化键推（不能沿用上一轮已推过的键）"
@@ -3081,7 +3077,10 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     }
     let keys = alert_keys(&state).await;
     assert_eq!(keys.len(), 2, "{keys:?}");
-    assert!(keys[0].contains(":leg:"), "航段告警键保留 leg: 前缀: {keys:?}");
+    assert!(
+        keys[0].contains(":leg:"),
+        "航段告警键保留 leg: 前缀: {keys:?}"
+    );
     state.ai_patrol.stop("用例结束").await;
 }
 
@@ -3204,4 +3203,170 @@ async fn cloud_model_error_is_reported_in_the_event_stream() {
         "调用失败只进事件流，不落告警 / 不建工单"
     );
     state.ai_patrol.stop("用例结束").await;
+}
+
+/// 云端模型的自定义标签说明与判断原因：
+/// 路线动作 `aiLabelNotes` 必须随 `ai_start.models[*].labelNotes` 下发到板端；
+/// 客户端回传的 `reason` 必须写进告警正文（企业微信卡片正文与自动工单「告警内容」都读它）。
+#[tokio::test]
+async fn cloud_label_notes_and_judge_reason_reach_start_alert_and_work_order() {
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    // 第二个动作：云端模型 + 自定义标签「车停在停车位中」+ 标签说明（同一个航点两个
+    // 模型会进同一个 ai_start.models[]；这里直接改第一个动作的字段即可）
+    let route_data: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(&task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("查路线失败");
+    let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
+    let action = &mut data["points"][0]["actions"][0];
+    action["aiEngine"] = json!("cloud");
+    action["aiCloudModel"] = json!("deepseek-v4.1-flash-1214");
+    action["labels"] = json!(["车停在停车位中"]);
+    action["aiLabelNotes"] = json!({"车停在停车位中": "车辆停在划线车位内，未压线"});
+    sqlx::query(
+        "UPDATE routes SET route_data = ?1
+         WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
+    )
+    .bind(data.to_string())
+    .bind(&task_code)
+    .execute(&state.db)
+    .await
+    .expect("更新路线失败");
+
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    assert_eq!(start["payload"]["engine"], "cloud", "{start}");
+    assert_eq!(
+        start["payload"]["models"][0]["labelNotes"]["车停在停车位中"], "车辆停在划线车位内，未压线",
+        "自定义标签说明要随 ai_start 下发给板端写进提示词: {start}"
+    );
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    let mut hit = detect(&window_id, "车停在停车位中", 0.92);
+    hit["payload"]["reason"] = json!("画面左侧车辆停在划线车位内，未压线");
+    ws.send(Message::Text(hit.to_string()))
+        .await
+        .expect("发送检出失败");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let contents = alert_contents(&state).await;
+    assert_eq!(contents.len(), 1, "应落一条告警: {contents:?}");
+    assert!(
+        contents[0].contains("（判断原因：画面左侧车辆停在划线车位内，未压线）"),
+        "告警正文要带判断原因: {}",
+        contents[0]
+    );
+    let description: String = sqlx::query_scalar(
+        "SELECT description FROM work_orders WHERE source = '告警自动派单' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .expect("查工单失败")
+    .unwrap_or_default();
+    assert!(
+        description.contains("判断原因：画面左侧车辆停在划线车位内，未压线"),
+        "工单告警内容要带判断原因: {description}"
+    );
+    let notice = rx.try_recv().expect("应推一条企业微信卡片");
+    let body = notice.body.unwrap_or_default();
+    assert!(
+        body.contains("判断原因：画面左侧车辆停在划线车位内，未压线"),
+        "企业微信卡片正文要带判断原因: {body}"
+    );
+    assert!(
+        !body.contains("（证据："),
+        "群卡片正文不展示板端证据路径: {body}"
+    );
+}
+
+/// 数量告警也要带云端模型的判断原因（`ai_alert.reason` → 告警 / 工单 / 企微）。
+#[tokio::test]
+async fn cloud_judge_reason_reaches_count_alert() {
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企业微信就该有消费端");
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("count"),
+        Some(3),
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_alert",
+            "ts": "2026-11-16 10:00:05",
+            "payload": {
+                "windowId": window_id,
+                "taskCode": task_code,
+                "planId": task_code,
+                "pointIndex": 0,
+                "expectCount": 3,
+                "foundCount": 1,
+                "foundCam": "dogcam",
+                "foundCamTitle": "机器狗前置",
+                "evidence": "/tmp/x/dogcam_1.jpg",
+                "reason": "画面中只看到 1 个灭火器，其余被货物遮挡",
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_alert 失败");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    let contents = alert_contents(&state).await;
+    assert_eq!(contents.len(), 1, "应落一条数量告警: {contents:?}");
+    assert!(
+        contents[0].contains("（判断原因：画面中只看到 1 个灭火器，其余被货物遮挡）"),
+        "数量告警正文要带判断原因: {}",
+        contents[0]
+    );
+    let description: String = sqlx::query_scalar(
+        "SELECT description FROM work_orders WHERE source = '告警自动派单' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(&state.db)
+    .await
+    .expect("查工单失败")
+    .unwrap_or_default();
+    assert!(
+        description.contains("判断原因：画面中只看到 1 个灭火器，其余被货物遮挡"),
+        "工单要带判断原因: {description}"
+    );
+    let notice = rx.try_recv().expect("应推一条企业微信卡片");
+    let body = notice.body.unwrap_or_default();
+    assert!(
+        body.contains("判断原因：画面中只看到 1 个灭火器，其余被货物遮挡"),
+        "企业微信卡片要带判断原因: {body}"
+    );
 }

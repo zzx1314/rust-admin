@@ -138,6 +138,10 @@ pub(crate) async fn send_detect(
     if let Some(ratio) = detected.box_ratio {
         detect["boxRatio"] = json!(ratio);
     }
+    if !detected.reason.trim().is_empty() {
+        // 云端模型给的判断原因（平台写进企业微信 / 工单告警的「判断原因」）
+        detect["reason"] = json!(detected.reason.trim());
+    }
     if let Some((path, image)) = evidence {
         detect["evidence"] = json!(path);
         detect["evidenceImage"] = json!(image);

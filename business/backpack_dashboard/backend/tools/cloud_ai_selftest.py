@@ -276,10 +276,15 @@ def main():
     evidence.save_frame = lambda frame, boxes, w, h, out: (
         open(out, "wb").write(b"\xff\xd8boxed\xff\xd9") or True)
 
-    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+    notes_seen = []
+
+    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+                          label_notes=None):
+        notes_seen.append(dict(label_notes or {}))
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
-                           "x1": 100, "y1": 100, "x2": 400, "y2": 300}],
+                           "x1": 100, "y1": 100, "x2": 400, "y2": 300,
+                           "reason": "画面中央可见一个垃圾桶"}],
                 "frame": {"w": 1000, "h": 500}, "infer_ms": 12}
 
     cloud_ai.detect = fake_cloud_detect
@@ -296,6 +301,7 @@ def main():
                     models=[{"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
                              "checkType": "count", "expectCount": 1,
                              "engine": "cloud",
+                             "labelNotes": {"trash_bin": "装满垃圾的桶"},
                              "model": "deepseek-v4.1-flash-1214"}])
         check("云端模型 start 成功（不要求本地 detector 二进制）", r.get("ok") is True, str(r))
         st = m.status()
@@ -321,9 +327,19 @@ def main():
                   hit.get("found_count") == 1 and hit.get("count_ok") is True, str(hit))
             check("plan_hit 带云端相机 / 模型 task",
                   hit.get("task") == "trash" and hit.get("found_cam") == "cam0", str(hit))
+            check("自定义标签说明随模型下发到云端调用",
+                  notes_seen and notes_seen[0].get("trash_bin") == "装满垃圾的桶",
+                  str(notes_seen))
+            check("云端判断原因随 plan_hit 下发（judge_reason，不与窗口 reason 冲突）",
+                  hit.get("judge_reason") == "画面中央可见一个垃圾桶"
+                  and hit.get("reasons", {}).get("trash_bin") == "画面中央可见一个垃圾桶",
+                  str(hit.get("judge_reason")))
+            check("plan_hit 的 reason 仍是窗口结束原因",
+                  hit.get("reason") == "命中目标", str(hit.get("reason")))
 
         # 云端调用失败也必须带 cloud_error 上 SSE（客户端转 ai_error 写任务事件流）
-        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+                              label_notes=None):
             return {"ok": True, "task": task, "cloud": True,
                     "cloud_model": model or "deepseek-v4.1-flash-1214",
                     "boxes": [], "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -451,7 +467,8 @@ def main():
     config.DASHSCOPE_HYBRID_HIGH_CONF = 0.75
     cloud_calls = []
 
-    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None, model=None):
+    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None, model=None,
+                           label_notes=None):
         cloud_calls.append(task)
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
@@ -531,7 +548,8 @@ def main():
 
         # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
         cloud_calls.clear()
-        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None):
+        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+                              label_notes=None):
             cloud_calls.append(task)
             return {"ok": True, "task": task, "cloud": True, "boxes": [],
                     "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -567,12 +585,29 @@ def main():
     info = {"task": "fire", "labels": [{"name": "smoke", "zh": "烟雾"}]}
     prompt = cloud_ai.build_prompt(info, ["smoke", "custom_flag"])
     check("自定义标签写进云端提示词", "custom_flag" in prompt, prompt[:160])
+    noted = cloud_ai.build_prompt(
+        info, ["smoke", "custom_flag"],
+        {"custom_flag": "车停在划线车位内且未压线"})
+    check("自定义标签说明写进提示词", "类别说明：车停在划线车位内且未压线" in noted,
+          noted[:240])
+    check("提示词要求输出简洁一句话判断原因", "reason" in noted and "判断原因" in noted,
+          noted[:240])
     boxes = cloud_ai.parse_detections(
-        '{"detections":[{"label":"custom_flag","confidence":0.9,"box":[0.1,0.1,0.5,0.5]},'
+        '{"detections":[{"label":"custom_flag","confidence":0.9,"box":[0.1,0.1,0.5,0.5],'
+        '"reason":"车辆停在划线车位内，未压线"},'
         '{"label":"smoke","confidence":0.8,"box":[0.1,0.1,0.5,0.5]}]}',
         info, ["smoke", "custom_flag"], 1000, 800)
     check("自定义标签结果能解析且按勾选过滤",
           [b["label"] for b in boxes] == ["custom_flag", "smoke"], boxes)
+    check("判断原因随框解析（去空白 / 限长）",
+          boxes[0].get("reason") == "车辆停在划线车位内，未压线"
+          and "reason" not in boxes[1], str(boxes))
+    bad_reason = cloud_ai.parse_detections(
+        '{"detections":[{"label":"smoke","box":[0.1,0.1,0.5,0.5],'
+        '"reason":"  第一行\\n第二行  "}]}',
+        info, ["smoke"], 1000, 800)
+    check("判断原因压成一行", bad_reason[0].get("reason") == "第一行 第二行",
+          str(bad_reason))
 
     print()
     if failures:

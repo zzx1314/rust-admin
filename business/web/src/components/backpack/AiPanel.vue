@@ -22,6 +22,10 @@ const task = defineModel<string>("task", { required: true });
 const engine = defineModel<string>("engine", { required: true });
 /** 云端模型名（cloud / hybrid 时生效；空 = 板端默认 `DASHSCOPE_MODEL`） */
 const cloudModel = defineModel<string>("cloudModel", { default: "" });
+/** 自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词） */
+const labelNotes = defineModel<Record<string, string>>("labelNotes", {
+  default: () => ({})
+});
 const labels = defineModel<string[]>("labels", { required: true });
 const conf = defineModel<number>("conf", { required: true });
 const fps = defineModel<number>("fps", { required: true });
@@ -139,6 +143,17 @@ function toggleCustomLabel(name: string) {
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
   labels.value = labels.value.filter(item => item !== name);
+  if (name in labelNotes.value) {
+    const next = { ...labelNotes.value };
+    delete next[name];
+    labelNotes.value = next;
+  }
+  applyIfRunning();
+}
+
+/** 改一个自定义标签的补充说明（运行中热更新到板端） */
+function setLabelNote(name: string, value: string) {
+  labelNotes.value = { ...labelNotes.value, [name]: value };
   applyIfRunning();
 }
 
@@ -353,6 +368,13 @@ function applyIfRunning() {
           <div class="ai-label-head ai-custom-head">
             自定义标签
             <span class="muted">（云端 / 混合可识别模型包之外的类别；已记住在本机浏览器）</span>
+            <span
+              class="ai-action-info"
+              title="自定义标签说明会写进云端模型提示词作为判定依据；云端返回的判断原因会随企业微信 / 工单告警展示"
+              aria-label="自定义标签说明"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
           </div>
           <div v-if="customOptions.length" class="ai-labels">
             <label
@@ -392,6 +414,24 @@ function applyIfRunning() {
             <button type="button" class="btn" :disabled="aiDisabled" @click="addCustomLabel">
               添加
             </button>
+          </div>
+          <div v-if="customOptions.length" class="ai-custom-notes">
+            <label
+              v-for="name in customOptions"
+              :key="`note-${name}`"
+              class="ai-custom-note-row"
+            >
+              <span class="ai-custom-note-name">{{ name }} 说明</span>
+              <input
+                class="input"
+                type="text"
+                maxlength="120"
+                placeholder="补充说明（云端判定依据，选填）"
+                :value="labelNotes[name] ?? ''"
+                :disabled="aiDisabled"
+                @change="setLabelNote(name, ($event.target as HTMLInputElement).value)"
+              />
+            </label>
           </div>
         </template>
       </div>
@@ -835,5 +875,34 @@ function applyIfRunning() {
 
 .ai-note.bad {
   color: var(--danger);
+}
+
+.ai-custom-notes {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.ai-custom-note-row {
+  display: grid;
+  grid-template-columns: minmax(72px, 28%) 1fr;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.ai-custom-note-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-action-info {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  cursor: help;
 }
 </style>

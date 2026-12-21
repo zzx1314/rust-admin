@@ -759,6 +759,17 @@ function addCustomLabel() {
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
   actionForm.labels = actionForm.labels.filter(item => item !== name);
+  if (name in actionForm.aiLabelNotes) {
+    const next = { ...actionForm.aiLabelNotes };
+    delete next[name];
+    actionForm.aiLabelNotes = next;
+  }
+}
+
+/** 改一个自定义标签的补充说明（云端判定依据） */
+function setAiLabelNote(name: string, event: Event) {
+  const value = (event.target as HTMLInputElement | null)?.value ?? "";
+  actionForm.aiLabelNotes = { ...actionForm.aiLabelNotes, [name]: value };
 }
 
 // 切回本地 RKNN：模型包认不了自定义标签，只留场景自带类别
@@ -1911,6 +1922,18 @@ onMounted(() => {
               @keydown.enter.prevent="addCustomLabel"
             />
             <button type="button" class="btn sm" @click="addCustomLabel">添加</button>
+          </div>
+          <div v-if="customLabelOptions.length" class="custom-label-notes">
+            <label v-for="name in customLabelOptions" :key="`note-${name}`" class="field">
+              <span class="small muted">{{ name }} 说明</span>
+              <input
+                type="text"
+                maxlength="120"
+                placeholder="补充说明（云端判定依据，选填）"
+                :value="actionForm.aiLabelNotes[name] ?? ''"
+                @input="setAiLabelNote(name, $event)"
+              />
+            </label>
           </div>
         </div>
         <div class="field-row">

@@ -413,6 +413,7 @@ fn hits_filter_by_conf_and_dedupe() {
             cam: "cam3".to_string(),
             cam_title: "左后".to_string(),
             box_ratio: None,
+            reason: String::new(),
         }]
     );
     assert_eq!(first[0].cam_label(), "左后(cam3)");
@@ -876,4 +877,83 @@ fn ai_engine_reaches_points_and_start_models() {
         cloud_start.model_views()[0].cloud_model.as_deref(),
         Some("deepseek-v4.1-flash-1214")
     );
+}
+
+/// 云端模型的自定义标签说明 + 判断原因：
+/// 路线动作 `aiLabelNotes` 解析进 AiPoint / AiModel / ai_start.models[*].labelNotes；
+/// 板端 `detect` 框上的 `reason` / `plan_hit.judge_reason` 随 `ai_detect` / `ai_alert` 回传。
+#[test]
+fn cloud_label_notes_and_judge_reason_flow_through_payloads() {
+    let points = parse_ai_points(&json!({
+        "points": [{
+            "name": "P1",
+            "actions": [{
+                "type": "AI 识别", "scene": "fire", "aiEngine": "cloud",
+                "labels": ["车停在停车位中"],
+                "aiLabelNotes": {"车停在停车位中": " 车辆停在划线车位内，未压线 "}
+            }]
+        }]
+    }));
+    assert_eq!(
+        points[0]
+            .label_notes
+            .get("车停在停车位中")
+            .map(String::as_str),
+        Some("车辆停在划线车位内，未压线")
+    );
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1",
+        "task": "fire",
+        "engine": "cloud",
+        "labelNotes": {"车停在停车位中": "车辆停在划线车位内，未压线"},
+        "models": [{
+            "task": "fire", "engine": "cloud", "labels": ["车停在停车位中"],
+            "labelNotes": {"车停在停车位中": "车辆停在划线车位内，未压线"},
+            "conf": 0.35, "actionIndex": 0
+        }]
+    }))
+    .expect("构造 ai_start");
+    assert_eq!(
+        start.model_views()[0]
+            .label_notes
+            .get("车停在停车位中")
+            .map(String::as_str),
+        Some("车辆停在划线车位内，未压线")
+    );
+
+    // 板端 detect 框带 reason：Detected 原样带回（告警正文的「判断原因」）
+    let event = json!({
+        "type": "detect", "cam": "dogcam", "cam_title": "机器狗前置",
+        "boxes": [{
+            "label": "车停在停车位中", "conf": 0.9,
+            "reason": "画面左侧车辆停在划线车位内，未压线"
+        }]
+    });
+    let hits = take_hits(&event, 0.35, &mut HashSet::new());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].reason, "画面左侧车辆停在划线车位内，未压线");
+
+    // 板端 plan_hit 的 judge_reason → ai_alert.reason（注意不能拿窗口结束原因 reason）
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-2", "task": "fire", "taskCode": "TK-1", "pointIndex": 0,
+        "planId": "TK-1", "checkType": "count", "expectCount": 2,
+        "models": [{
+            "task": "fire", "labels": ["trash_bin"], "conf": 0.35,
+            "checkType": "count", "expectCount": 2, "actionIndex": 0
+        }]
+    }))
+    .expect("构造 ai_start");
+    let alert = count_alert(
+        &json!({
+            "type": "plan_hit", "count_alert": true,
+            "expect_count": 2, "found_count": 1,
+            "judge_reason": "画面中只看到 1 个垃圾桶，另一个被遮挡",
+            "reason": "命中目标",
+            "evidence": "/tmp/x.jpg"
+        }),
+        &start,
+    )
+    .expect("数量不一致应转 ai_alert");
+    assert_eq!(alert["reason"], "画面中只看到 1 个垃圾桶，另一个被遮挡");
 }

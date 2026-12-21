@@ -275,6 +275,10 @@ pub struct AiPointPayload {
     /// 空 = 板端默认 `DASHSCOPE_MODEL`）
     #[serde(default, alias = "cloudModel", alias = "model")]
     pub ai_cloud_model: Option<String>,
+    /// 动作 `aiLabelNotes`：自定义标签说明 `{标签: 补充说明}`（老客户端不发时平台按路线
+    /// 数据为准）；云端 / 混合引擎写进提示词当判定依据
+    #[serde(default, alias = "labelNotes")]
+    pub ai_label_notes: Option<std::collections::BTreeMap<String, String>>,
 }
 
 /// 客户端 → 服务端：识别窗口内的检出（客户端已按阈值过滤 + 同类别去重）
@@ -317,6 +321,9 @@ pub struct AiDetectPayload {
     /// 画框面积占整帧比例（航段发现用；老客户端不带）
     #[serde(default)]
     pub box_ratio: Option<f64>,
+    /// 云端模型的判断原因（一句话，随告警正文的「判断原因」下发；本地模型为空）
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// 客户端 → 服务端：云端模型调用失败（额度不足 / key 无效 / 网络 / 超时）
@@ -415,6 +422,9 @@ pub struct AiAlertPayload {
     /// 那一路的中文名（`plan_hit.found_cam_title`，如「左后」）
     #[serde(default)]
     pub found_cam_title: String,
+    /// 云端模型的判断原因（一句话，`plan_hit.reason`）：告警正文写「判断原因」
+    #[serde(default)]
+    pub reason: String,
 }
 
 /// 客户端 → 服务端：AI 检出数量与「检查目标数量」**一致**

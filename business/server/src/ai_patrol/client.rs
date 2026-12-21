@@ -133,6 +133,17 @@ fn resolve_action(
         None if is_start => normalize_cloud_model(payload.ai_cloud_model.as_deref()),
         None => None,
     };
+    // 自定义标签说明（路线动作 `aiLabelNotes` 优先；读不到路线才用客户端
+    // `ai_point.aiLabelNotes` 兜底）：云端 / 混合引擎写进提示词当判定依据。
+    let label_notes = match action {
+        Some(action) if !action.label_notes.is_empty() => action.label_notes.clone(),
+        _ if is_start => payload
+            .ai_label_notes
+            .as_ref()
+            .map(|notes| parse_label_notes(Some(&json!(notes))))
+            .unwrap_or_default(),
+        _ => std::collections::BTreeMap::new(),
+    };
     // 云端 / 混合引擎允许动作里带自定义标签（板端模型包没有也能跑，见 cloud_ai）；
     // 本地 RKNN 的类别由模型包 labels.txt 固定，未知类别照旧丢掉。
     let labels = scene
@@ -168,6 +179,7 @@ fn resolve_action(
         leg_alert_interval_secs,
         engine: engine.clone(),
         cloud_model: cloud_model.clone(),
+        label_notes: label_notes.clone(),
         secs,
         dwell,
         action_index: index,
@@ -183,6 +195,8 @@ fn resolve_action(
             "engine": engine,
             // 云端模型名（空 / null = 板端默认 DASHSCOPE_MODEL）
             "model": cloud_model,
+            // 自定义标签说明（云端 / 混合引擎写进提示词当判定依据）
+            "labelNotes": label_notes,
             "checkType": check_type,
             "expectCount": expect_count,
             "alertWhenMissing": alert_when_missing,
@@ -502,6 +516,8 @@ impl AiPatrol {
             "engine": primary_model["engine"],
             // 主动作的云端模型名（每模型真正生效的是 models[*].model）
             "model": primary_model["model"],
+            // 主动作的自定义标签说明（每模型真正生效的是 models[*].labelNotes）
+            "labelNotes": primary_model["labelNotes"],
             // **同时识别的模型列表**：一个航点配了几个「AI 识别」就几个，
             // 板端每个模型一个推理进程、同一帧同时识别（新客户端认它；
             // 老客户端只读上面的单模型字段 = 只跑第一个动作，行为不变）。
@@ -651,6 +667,7 @@ impl AiPatrol {
             &cfg,
             &payload.label,
             payload.conf,
+            &payload.reason,
             &hits,
             &payload.evidence,
             image,
@@ -711,12 +728,7 @@ impl AiPatrol {
                 .filter(|text| !text.is_empty())
                 .map(str::to_string)
                 .or_else(|| action.cfg.cloud_model.clone());
-            (
-                action.cfg.clone(),
-                action.errors.clone(),
-                engine,
-                model,
-            )
+            (action.cfg.clone(), action.errors.clone(), engine, model)
         };
         let key = format!("{engine}|{}|{error}", model.as_deref().unwrap_or(""));
         if !errors.lock().await.insert(key) {
@@ -870,6 +882,7 @@ impl AiPatrol {
             found,
             expect,
             &payload.evidence,
+            &payload.reason,
             image,
             &payload.found_cam,
             &payload.found_cam_title,

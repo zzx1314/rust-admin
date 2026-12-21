@@ -141,15 +141,22 @@ fn plan_hit_alerts_only_when_count_flagged() {
     // 普通检出帧不告警
     assert!(plan_hit_alert(&json!({"type": "detect", "boxes": []})).is_none());
     // 数量不一致：拿得到期望/实际/证据/**结论帧是哪一路拍的**
-    let (expect, found, evidence, cam, cam_title) = plan_hit_alert(&json!({
+    let (expect, found, evidence, cam, cam_title, reason) = plan_hit_alert(&json!({
         "type": "plan_hit", "count_alert": true, "expect_count": 3,
         "found_count": 1, "evidence": "/x/y.jpg",
-        "found_cam": "cam3", "found_cam_title": "左后"
+        "found_cam": "cam3", "found_cam_title": "左后",
+        "judge_reason": "画面里只看到 1 个垃圾桶"
     }))
     .expect("数量不一致要告警");
     assert_eq!((expect, found), (3, 1));
     assert_eq!(evidence, "/x/y.jpg");
     assert_eq!((cam.as_str(), cam_title.as_str()), ("cam3", "左后"));
+    assert_eq!(reason, "画面里只看到 1 个垃圾桶");
+    assert_eq!(
+        reason_note(&reason),
+        "（判断原因：画面里只看到 1 个垃圾桶）"
+    );
+    assert_eq!(reason_note("  "), "");
     // 相机标注拼进正文：` · 摄像头 左后(cam3)`；没有就空串（不出现空括号）
     assert_eq!(cam_note("cam3", "左后"), " · 摄像头 左后(cam3)");
     assert_eq!(cam_note("cam3", ""), " · 摄像头 cam3");
@@ -183,6 +190,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
+        label_notes: std::collections::BTreeMap::new(),
         secs: 20,
         dwell: 10,
         action_index: 0,
@@ -363,7 +371,8 @@ fn detect_hit_needs_type_and_threshold() {
             "火焰".to_string(),
             0.91,
             "cam3".to_string(),
-            "左后".to_string()
+            "左后".to_string(),
+            String::new()
         ))
     );
     assert_eq!(detect_hit(&event, 0.95), None);
@@ -374,7 +383,13 @@ fn detect_hit_needs_type_and_threshold() {
             &json!({"type": "detect", "boxes": [{"zh": "火焰", "conf": 0.9}]}),
             0.8
         ),
-        Some(("火焰".to_string(), 0.9, String::new(), String::new()))
+        Some((
+            "火焰".to_string(),
+            0.9,
+            String::new(),
+            String::new(),
+            String::new()
+        ))
     );
 }
 
@@ -616,6 +631,7 @@ fn dedup_keys_keep_the_actions_apart() {
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
+        label_notes: std::collections::BTreeMap::new(),
         secs: 13,
         dwell: 5,
         action_index: 0,
@@ -672,6 +688,7 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
+        label_notes: std::collections::BTreeMap::new(),
         secs: 1800,
         dwell: 0,
         action_index: 0,

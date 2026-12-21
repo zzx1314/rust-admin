@@ -62,6 +62,8 @@ const form = reactive({
   engine: "local" as "local" | "cloud" | "hybrid",
   /** 云端模型名（空 = 板端默认 DASHSCOPE_MODEL） */
   cloudModel: "",
+  /** 自定义标签说明 {标签: 补充说明}（云端 / 混合引擎写进提示词） */
+  labelNotes: {} as Record<string, string>,
   labels: [] as string[],
   conf: 0.35,
   fps: 6
@@ -306,6 +308,7 @@ function applyFormFrom(status0: BackpackStatus) {
         ? "hybrid"
         : "local";
   form.cloudModel = running?.cloud_model || "";
+  form.labelNotes = { ...(running?.label_notes ?? {}) };
   form.conf = running?.conf ?? list.find(item => item.task === taskId)?.conf ?? 0.35;
   form.fps = running?.fps ?? 6;
   const labels = running?.labels;
@@ -462,6 +465,10 @@ async function startAi() {
       task: form.task,
       engine: form.engine,
       ...(form.cloudModel ? { model: form.cloudModel } : {}),
+      ...((form.engine === "cloud" || form.engine === "hybrid") &&
+      Object.keys(form.labelNotes).length
+        ? { labelNotes: form.labelNotes }
+        : {}),
       labels: form.labels.length ? form.labels : null,
       conf: form.conf,
       cams: [source.key],
@@ -515,6 +522,7 @@ async function applyConfig() {
     task: form.task,
     engine: form.engine,
     ...(form.cloudModel ? { model: form.cloudModel } : {}),
+    ...(Object.keys(form.labelNotes).length ? { labelNotes: form.labelNotes } : {}),
     labels: form.labels.length ? form.labels : null,
     conf: form.conf,
     fps: form.fps
@@ -860,6 +868,7 @@ defineExpose({ refreshStatus });
           v-model:task="form.task"
           v-model:engine="form.engine"
           v-model:cloud-model="form.cloudModel"
+          v-model:label-notes="form.labelNotes"
           v-model:labels="form.labels"
           v-model:conf="form.conf"
           v-model:fps="form.fps"

@@ -265,6 +265,8 @@ const actionForm = reactive({
   aiEngine: "local" as "local" | "cloud" | "hybrid",
   /** AI 识别：云端模型名（空 = 板端默认 DASHSCOPE_MODEL，默认 qwen3.8-omni-flash） */
   aiCloudModel: "",
+  /** AI 识别（云端 / 混合）：自定义标签说明 {标签: 补充说明} */
+  aiLabelNotes: {} as Record<string, string>,
   labels: [] as string[],
   aiConf: 0.35,
   /**
@@ -2646,6 +2648,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
             ? "hybrid"
             : "local",
       aiCloudModel: existing.aiCloudModel ?? "",
+      aiLabelNotes: { ...(existing.aiLabelNotes ?? {}) },
       labels: [...(existing.labels ?? [])],
       aiConf: parseConfidence(existing.threshold),
       checkType:
@@ -2697,6 +2700,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     scene: "",
     aiEngine: "local",
     aiCloudModel: "",
+    aiLabelNotes: {},
     labels: [],
     aiConf: 0.35,
     checkType: "exist",
@@ -2730,6 +2734,7 @@ function syncActionDefaults() {
   actionForm.scene = "";
   actionForm.aiEngine = "local";
   actionForm.aiCloudModel = "";
+  actionForm.aiLabelNotes = {};
   actionForm.labels = [];
   actionForm.aiConf = 0.35;
   actionForm.checkType = "exist";
@@ -2750,6 +2755,16 @@ function syncActionDefaults() {
   actionForm.thermalThreshold = THERMAL_DEFAULT_THRESHOLD;
   actionForm.thermalRegion = null;
   if (actionForm.type === "AI 识别") void aiCatalog.load();
+}
+
+/** 只保留已勾选标签的非空说明（保存 aiLabelNotes 用）。 */
+function aiLabelNotesToSave() {
+  const out: Record<string, string> = {};
+  for (const name of actionForm.labels) {
+    const note = (actionForm.aiLabelNotes[name] ?? "").trim();
+    if (note) out[name] = note;
+  }
+  return out;
 }
 
 /** 场景 + 类别 → 可读的执行参数（后端仍按 `param` 展示 / 关键词兜底） */
@@ -2940,6 +2955,10 @@ function saveAction() {
     // 云端模型：空 = 板端默认；选过才存（云端 / 混合引擎才有效）
     ...(ai && actionForm.aiEngine !== "local" && actionForm.aiCloudModel
       ? { aiCloudModel: actionForm.aiCloudModel }
+      : {}),
+    // 自定义标签说明：云端 / 混合引擎才存；只留已勾选标签的非空说明
+    ...(ai && actionForm.aiEngine !== "local" && Object.keys(aiLabelNotesToSave()).length
+      ? { aiLabelNotes: aiLabelNotesToSave() }
       : {}),
     ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
     // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
@@ -4443,6 +4462,7 @@ onBeforeUnmount(() => {
             v-model:scene="actionForm.scene"
             v-model:engine="actionForm.aiEngine"
             v-model:cloud-model="actionForm.aiCloudModel"
+            v-model:label-notes="actionForm.aiLabelNotes"
             v-model:labels="actionForm.labels"
             v-model:conf="actionForm.aiConf"
             :tasks="aiCatalog.tasks.value"

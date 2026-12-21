@@ -144,6 +144,8 @@ export interface BackpackDetectStatus {
   /** 当前云端模型名（`engine=cloud/hybrid` 时；空 = 板端默认；`model` 是本地模型元数据） */
   cloud_model?: string;
   cloud?: BackpackCloudInfo | null;
+  /** 当前自定义标签说明 `{标签: 补充说明}` */
+  label_notes?: Record<string, string>;
   osd?: BackpackOsd;
 }
 
@@ -208,6 +210,8 @@ export interface BackpackBox {
   count: number;
   /** 后端统一生成的画框文字：中文名 + 同类数量（如「火焰 3处」） */
   text: string;
+  /** 云端模型给的判断原因（一句话；本地模型没有） */
+  reason?: string;
 }
 
 export interface BackpackDetectEvent {
@@ -220,6 +224,9 @@ export interface BackpackDetectEvent {
   infer_ms: number;
   boxes: BackpackBox[];
   counts: Record<string, number>;
+  /** 云端模型的判断原因（一句话；本地模型没有） */
+  reason?: string;
+  reasons?: Record<string, string>;
 }
 
 export interface BackpackActionPayload {
@@ -238,6 +245,8 @@ export interface BackpackStartBody {
   engine?: "local" | "cloud" | "hybrid";
   /** 可选：云端模型名（空 = 板端默认 `DASHSCOPE_MODEL`，如 `qwen3.8-omni-flash`） */
   model?: string;
+  /** 可选：自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词） */
+  labelNotes?: Record<string, string>;
 }
 
 /* ------------------------- 直连模式（正式环境） ------------------------- */

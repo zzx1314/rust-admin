@@ -51,6 +51,8 @@ pub(crate) struct AiAction {
     /// 动作 `aiCloudModel`：云端引擎用哪个模型（空 = 板端默认 `DASHSCOPE_MODEL`；
     /// 例如 `deepseek-v4.1-flash-1214` / `qwen3.8-omni-flash`）
     pub(crate) ai_cloud_model: Option<String>,
+    /// 动作 `aiLabelNotes`：自定义标签说明 `{标签: 补充说明}`（云端 / 混合引擎写进提示词）
+    pub(crate) label_notes: std::collections::BTreeMap<String, String>,
 }
 
 impl PointRow {
@@ -127,6 +129,11 @@ impl PointRow {
                     .and_then(Value::as_str)
                     .or_else(|| action.get("cloudModel").and_then(Value::as_str))
                     .or_else(|| action.get("model").and_then(Value::as_str)),
+            ),
+            label_notes: parse_label_notes(
+                action
+                    .get("aiLabelNotes")
+                    .or_else(|| action.get("labelNotes")),
             ),
             scene: action
                 .get("scene")
