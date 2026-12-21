@@ -522,6 +522,33 @@ pub async fn bind_device(
     .bind(&timestamp)
     .execute(&state.db)
     .await?;
+    let device = fetch_device(&state, id).await?;
+    // 换了园区（含首次绑定）：旧园区的图不再适用，按新园区默认基线重新载图 + 重定位。
+    // 与「编辑设备改园区」同口径：离线只记日志，不清空已保存的绑定。
+    if !same_park
+        && let Some(target) = crate::maps::park_baseline_maps(&state.db, payload.park_id)
+            .await
+            .ok()
+            .and_then(|maps| maps.into_iter().next())
+    {
+        match push_relocalize(&state, &device, &target, None, Some(&claims.username)).await {
+            Ok(result) => {
+                if result.get("wsDelivered").and_then(Value::as_bool) == Some(false) {
+                    tracing::warn!(
+                        "设备 {} 已切换到园区 {}，但设备未在线，载图与重定位未送达（目标图 {target}）",
+                        device.device_id, payload.park_id
+                    );
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    "设备 {} 已切换到园区 {}，触发载图与重定位失败（目标图 {target}）: {error:?}",
+                    device.device_id,
+                    payload.park_id
+                );
+            }
+        }
+    }
     // 绑定后通知在线设备（建图回传归属），并补发该园区的待执行任务
     gateway::notify_park_binding(
         &state.device_connections,
@@ -533,7 +560,6 @@ pub async fn bind_device(
     .await;
     gateway::dispatch_pending_for_device(&state.db, &state.device_connections, &device.device_id)
         .await;
-    let device = fetch_device(&state, id).await?;
     sync_device_to_zentai(&state, &device, &claims).await;
     Ok(ApiResponse::ok(device))
 }

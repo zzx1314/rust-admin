@@ -398,10 +398,15 @@ async function submitBind() {
     return;
   }
   const parkId = bindForm.parkId;
+  const parkChanged = (bindTarget.value.parkId ?? null) !== parkId;
   await deviceApi.bind(bindTarget.value.id, parkId, bindForm.zoneId);
   bindDialog.value = false;
   await load();
-  ElMessage.success(`设备 ${bindTarget.value.deviceId} 已绑定园区`);
+  ElMessage.success(
+    parkChanged
+      ? `设备 ${bindTarget.value.deviceId} 已绑定园区，已触发载图与重定位`
+      : `设备 ${bindTarget.value.deviceId} 已绑定园区`
+  );
 }
 
 async function unbind(device: Device) {

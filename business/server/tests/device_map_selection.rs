@@ -326,3 +326,49 @@ async fn register_and_capture_ack(port: u16, device_id: &str) -> (DeviceWs, Valu
     .expect("5s 内没有收到 register_ack");
     (ws, ack)
 }
+
+/// 在「绑定园区」弹窗里换园区同样要触发载图 + 重定位（按新园区默认基线）。
+#[tokio::test]
+async fn binding_device_to_another_park_triggers_relocalize() {
+    let (state, _db) = test_state().await;
+    complete_seed_tasks(&state).await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+    let (id, code) = first_park_device(&state).await;
+    mark_device_dispatchable(&state, &code).await;
+    let mut rx = connect_ws(&state, &code).await;
+
+    let response = app
+        .oneshot(
+            Request::post(format!("/api/devices/{id}/bind"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({ "parkId": 2, "zoneId": null }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["data"]["parkId"], 2, "{body}");
+    assert!(body["data"]["mapVersionId"].is_null(), "换园区要清空旧选图: {body}");
+
+    // 先收到 park_binding，再收到「重新定位」
+    let frame = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let frame = rx.recv().await.expect("指令通道异常");
+            if frame.cmd_type == "remote_command" {
+                return frame;
+            }
+        }
+    })
+    .await
+    .expect("5s 内应收到重新定位指令");
+    assert_eq!(frame.payload["command"], "重新定位");
+    assert_eq!(
+        frame.payload["params"]["params"]["mapId"],
+        "MAP-LG-01@v1.4",
+        "应按新园区（园区 2）默认基线载图: {:?}",
+        frame
+    );
+}
