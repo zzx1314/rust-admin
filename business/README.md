@@ -139,17 +139,23 @@ cd src-tauri && cargo check
 浏览器入口的界面与行为不变。API 基址会被反代到中继控制面 WebSocket 和视频拉流。
 
 **生产平台是自签证书**（3443，与 Android 壳同一份 `robodog-ca.pem`）：桌面 WebView
-没有「继续访问」按钮，首次使用前要把平台证书加入系统信任库，否则登录会提示
-「无法连接业务服务」：
+没有「继续访问」按钮，不处理会登录报 `Network Error`。
+
+- **Windows（`x86_64-pc-windows-gnu` 重打后的安装包）**：壳已内置证书钉：WebView2 的
+  `ServerCertificateErrorDetected` 只对「证书内容 == 随包 `certs/robodog-platform-ca.pem`」放行
+  （不忽略其它 TLS 错误），用户无需改 Windows 证书库；旧版安装包或自签证书不一致时
+  仍可手动信任：`certutil -user -addstore Root certs\robodog-platform-ca.pem`。
+  ⚠️ 平台重新生成 `tls/server.crt` 后，除重跑信任脚本外，还要同步更新
+  `certs/robodog-platform-ca.pem` 并重打 Windows 安装包（证书被 `include_str!` 进 exe）。
+- **Linux（WebKitGTK）/ macOS / 自定义自签服务器**：仍需把对应证书加入系统信任库：
 
 ```bash
 cd business/web && bash scripts/trust-platform-ca.sh   # Linux(Debian/Fedora) / macOS
-# Windows（PowerShell，当前用户信任库）：
+# Windows 手动方式（当前用户信任库）：
 #   certutil -user -addstore Root certs\robodog-platform-ca.pem
 ```
 
-平台重新生成 `tls/server.crt` 后要重新执行该脚本并重启桌面端。内部网络若用自定义
-HTTPS 地址，在登录页改「服务器」即可。
+执行后需重启桌面端。内部网络若用自定义 HTTPS 地址，在登录页改「服务器」即可。
 
 **与浏览器一致的行为**：登录态（localStorage / 会话续期 / 401 回登录页）、全屏监控、
 文件上传与下载（导出 CSV / 模板 / 录像落系统下载目录）、字体与 SVG 图标原样使用。
@@ -190,6 +196,8 @@ cd business/web && pnpm install
 实测环境：`x86_64-w64-mingw32-gcc 13`、`makensis 3.10`、Rust 1.97、Tauri CLI 2.13.1。
 首次打包会自动从 GitHub 下载 NSIS 插件 `nsis_tauri_utils-v0.6.1`（需要网络，之后缓存在
 `~/.cache/tauri/NSIS`；离线环境先把该缓存拷好）。全新 release 编译约 1 分钟，增量几秒。
+平台证书 `certs/robodog-platform-ca.pem` 会被 `include_str!` 编进 exe（WebView2 证书钉），
+换证书后必须重打安装包。
 
 注意：
 

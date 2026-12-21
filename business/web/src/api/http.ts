@@ -175,7 +175,8 @@ service.interceptors.response.use(
     }
     const serverMsg =
       body && typeof body === "object" ? (body as { msg?: string }).msg : undefined;
-    const networkError = /failed to fetch|networkerror|load failed/i.test(
+    // WebView2 证书不受信时 axios 只给出 "Network Error"（带空格）
+    const networkError = /failed to fetch|network\s*error|load failed|net::err/i.test(
       error.message || ""
     );
     const message =
