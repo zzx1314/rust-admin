@@ -43,7 +43,8 @@ export const zoneApi = {
 };
 
 export const mapApi = {
-  list: (params?: object) => get<MapVersion[]>("/map-versions", params),
+  list: (params?: object, options?: RequestOptions) =>
+    get<MapVersion[]>("/map-versions", params, options),
   byPark: (parkId: number) => get<MapVersion[]>(`/parks/${parkId}/maps`),
   raster: (id: string, options?: RequestOptions) =>
     get<MapRaster>(`/map-versions/${encodeURIComponent(id)}/raster`, undefined, options)
@@ -58,7 +59,8 @@ export const deviceApi = {
       undefined,
       options
     ),
-  get: (id: number) => get<Device>(`/devices/${id}`),
+  get: (id: number, options?: RequestOptions) =>
+    get<Device>(`/devices/${id}`, undefined, options),
   create: (data: object) => post<Device>("/devices", data),
   update: (id: number, data: object) => put<Device>(`/devices/${id}`, data),
   remove: (id: number) => del<boolean>(`/devices/${id}`),

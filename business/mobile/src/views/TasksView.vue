@@ -6,12 +6,22 @@ import MobileShell from "@/components/MobileShell.vue";
 import SheetModal from "@/components/SheetModal.vue";
 import StatusTag from "@/components/StatusTag.vue";
 import MobileFrontCamera from "@/components/MobileFrontCamera.vue";
-import { deviceApi, routeApi, taskApi } from "@/api/ops";
-import type { Device, Route, RouteData, Task, TaskEvent } from "@/api/types";
+import { deviceApi, mapApi, routeApi, taskApi } from "@/api/ops";
+import type {
+  Device,
+  MapRaster,
+  MapVersion,
+  Route,
+  RouteData,
+  RouteSnapshot,
+  Task,
+  TaskEvent
+} from "@/api/types";
 import { showToast } from "@/api/http";
 import { confirmAction } from "@/utils/confirm";
 import { dateTime, shortTime, taskStatusTone } from "@/utils/format";
 import { parseRouteData, TASK_STATUSES } from "@/utils/constants";
+import { frameOf, mapToCanvas, parseMapPosition, rasterRectOf } from "@/utils/coords";
 
 const tasks = ref<Task[]>([]);
 const stats = ref<{ total: number; counts: Record<string, number>; doneRate: number }>({
@@ -208,18 +218,45 @@ async function unpublishTask(task: Task) {
 const detailTask = ref<Task | null>(null);
 const detailEvents = ref<TaskEvent[]>([]);
 const eventsLoading = ref(false);
+const detailDevice = ref<Device | null>(null);
+const detailRoute = ref<Route | null>(null);
+const maps = ref<MapVersion[]>([]);
+const detailRaster = ref<MapRaster | null>(null);
+const detailRasterLoading = ref(false);
+const detailRasterError = ref("");
+const detailRasterCache = new Map<string, MapRaster>();
+let detailRasterToken = 0;
 let eventsTimer: number | null = null;
+
+async function ensureMaps() {
+  if (maps.value.length) return;
+  try {
+    maps.value = await mapApi.list(undefined, { silent: true });
+  } catch {
+    /* 地图列表失败不影响任务主数据 */
+  }
+}
 
 async function refreshDetail() {
   if (!detailTask.value) return;
+  const id = detailTask.value.id;
   eventsLoading.value = true;
   try {
     const [task, events] = await Promise.all([
-      taskApi.get(detailTask.value.id, { silent: true }),
-      taskApi.events(detailTask.value.id, { silent: true })
+      taskApi.get(id, { silent: true }),
+      taskApi.events(id, { silent: true })
     ]);
+    if (detailTask.value?.id !== id) return;
     detailTask.value = task;
     detailEvents.value = events;
+    if (task.deviceId) {
+      try {
+        const device = await deviceApi.get(task.deviceId, { silent: true });
+        if (detailTask.value?.id === id) detailDevice.value = device;
+      } catch {
+        /* 设备详情失败不影响任务信息 */
+      }
+    }
   } catch {
     /* 静默 */
   } finally {
@@ -227,10 +264,25 @@ async function refreshDetail() {
   }
 }
 
+async function loadDetailMapContext(task: Task) {
+  await ensureMaps();
+  if (!task.routeId) return;
+  try {
+    const route = await routeApi.get(task.routeId);
+    if (detailTask.value?.id === task.id) detailRoute.value = route;
+  } catch {
+    /* 路线读取失败时仍可用任务路线快照 / 园区地图 */
+  }
+}
+
 async function openDetail(task: Task) {
   detailTask.value = task;
   detailEvents.value = [];
+  detailDevice.value = null;
+  detailRoute.value = null;
+  detailRasterError.value = "";
   await refreshDetail();
+  void loadDetailMapContext(task);
   if (eventsTimer) clearInterval(eventsTimer);
   eventsTimer = window.setInterval(() => {
     if (detailTask.value && document.visibilityState === "visible") void refreshDetail();
@@ -239,11 +291,158 @@ async function openDetail(task: Task) {
 
 function closeDetail() {
   detailTask.value = null;
+  detailDevice.value = null;
+  detailRoute.value = null;
   if (eventsTimer) {
     clearInterval(eventsTimer);
     eventsTimer = null;
   }
 }
+
+/* ── 任务地图（栅格底图 + 路线航点 + 设备实时位置） ───────── */
+const detailMap = computed<MapVersion | null>(() => {
+  const task = detailTask.value;
+  if (!task) return null;
+  const snapshot = task.routeSnapshot as RouteSnapshot | null | undefined;
+  const candidates = [
+    snapshot?.mapVersionId ?? null,
+    detailRoute.value?.mapVersionId ?? null,
+    detailDevice.value?.activeMapId ?? null
+  ];
+  for (const id of candidates) {
+    if (!id) continue;
+    const found = maps.value.find(map => map.id === id);
+    if (found) return found;
+  }
+  return maps.value.find(map => map.parkId === task.parkId && map.status !== "已归档") ?? null;
+});
+
+const detailMapFrame = computed(() => frameOf(detailMap.value));
+const detailRasterBox = computed(() => rasterRectOf(detailMapFrame.value, detailRaster.value));
+
+async function loadDetailRaster(map: MapVersion | null) {
+  const token = ++detailRasterToken;
+  detailRasterError.value = "";
+  if (!map || !map.filePath) {
+    detailRaster.value = null;
+    detailRasterLoading.value = false;
+    return;
+  }
+  const cached = detailRasterCache.get(map.id);
+  if (cached) {
+    detailRaster.value = cached;
+    detailRasterLoading.value = false;
+    return;
+  }
+  detailRasterLoading.value = true;
+  try {
+    const data = await mapApi.raster(map.id);
+    detailRasterCache.set(map.id, data);
+    if (token === detailRasterToken) detailRaster.value = data;
+  } catch {
+    if (token === detailRasterToken) {
+      detailRaster.value = null;
+      detailRasterError.value = "地图底图加载失败，已回退示意地图";
+    }
+  } finally {
+    if (token === detailRasterToken) detailRasterLoading.value = false;
+  }
+}
+
+watch(
+  () => detailMap.value?.id ?? null,
+  () => void loadDetailRaster(detailMap.value)
+);
+
+const detailRouteData = computed<RouteData | null>(() => {
+  const snapshot = detailTask.value?.routeSnapshot as RouteSnapshot | null | undefined;
+  let raw: unknown = snapshot?.routeData;
+  if (raw) {
+    if (typeof raw === "string") {
+      const parsed = parseRouteData(raw);
+      if (parsed.points.length) return parsed;
+    } else if (typeof raw === "object") {
+      const obj = raw as Partial<RouteData>;
+      if (Array.isArray(obj.points)) {
+        return {
+          schemaVersion: obj.schemaVersion ?? 3,
+          coordFrame: obj.coordFrame,
+          loop: obj.loop ?? "闭环",
+          points: obj.points,
+          legs: Array.isArray(obj.legs) ? obj.legs : [],
+          returnLeg: obj.returnLeg ?? null
+        };
+      }
+    }
+  }
+  raw = detailRoute.value?.routeData;
+  if (typeof raw === "string") {
+    const parsed = parseRouteData(raw);
+    if (parsed.points.length) return parsed;
+  }
+  return null;
+});
+
+const detailMapGeometry = computed(() => {
+  const data = detailRouteData.value;
+  const frame = detailMapFrame.value;
+  const rawPoints = data?.points ?? [];
+  const devicePos = parseMapPosition(detailDevice.value?.position);
+  const legacyCanvas = Boolean(data && data.coordFrame !== "map");
+  const needNormalize = !legacyCanvas && frame.schematic;
+  const all = [
+    ...rawPoints.map(point => ({ x: point.x, y: point.y })),
+    ...(devicePos ? [devicePos] : [])
+  ];
+  let minX = 0;
+  let maxX = 1;
+  let minY = 0;
+  let maxY = 1;
+  if (needNormalize && all.length) {
+    minX = Math.min(...all.map(item => item.x));
+    maxX = Math.max(...all.map(item => item.x));
+    minY = Math.min(...all.map(item => item.y));
+    maxY = Math.max(...all.map(item => item.y));
+  }
+  const spanX = Math.max(0.001, maxX - minX);
+  const spanY = Math.max(0.001, maxY - minY);
+  function project(point: { x: number; y: number }) {
+    if (legacyCanvas) return { x: point.x, y: point.y };
+    if (!needNormalize) return mapToCanvas(frame, point.x, point.y);
+    if (all.length < 2) return { x: 400, y: 230 };
+    return {
+      x: 60 + ((point.x - minX) / spanX) * 680,
+      y: 400 - ((point.y - minY) / spanY) * 340
+    };
+  }
+  const skipped = new Set(detailTask.value?.skippedWaypointIndexes ?? []);
+  const points = rawPoints.map((point, index) => {
+    const pos = project({ x: point.x, y: point.y });
+    return {
+      index,
+      name: point.name || `P${index + 1}`,
+      cx: pos.x,
+      cy: pos.y,
+      skipped: skipped.has(index)
+    };
+  });
+  let polyline = "";
+  if (points.length) {
+    const list = points.map(point => `${point.cx.toFixed(1)},${point.cy.toFixed(1)}`);
+    if (data?.loop === "闭环" && points.length > 2) list.push(list[0]);
+    polyline = list.join(" ");
+  }
+  let deviceMarker: { cx: number; cy: number; label: string } | null = null;
+  if (devicePos) {
+    const pos = project(devicePos);
+    deviceMarker = {
+      cx: pos.x,
+      cy: pos.y,
+      label: detailDevice.value?.deviceId || detailTask.value?.deviceCode || "设备"
+    };
+  }
+  return { points, polyline, deviceMarker };
+});
 
 /* ── 新建计划 ─────────────────────────── */
 const createSheet = ref(false);
@@ -352,6 +551,7 @@ async function submitCreate() {
 }
 
 onMounted(() => {
+  void ensureMaps();
   void load();
   refreshTimer = window.setInterval(() => {
     if (document.visibilityState === "visible") void load({ silent: true });
@@ -572,6 +772,125 @@ watch(statusFilter, () => {
         </div>
       </div>
 
+      <!-- 任务地图：地图底图 + 路线航点 + 设备位置 -->
+      <div class="task-map">
+        <div class="task-map-head">
+          <span><AppIcon name="pin" :size="15" />任务地图</span>
+          <span class="small muted">
+            {{ detailMap?.mapName || (detailMapGeometry.points.length ? "示意地图" : "暂无地图") }}
+          </span>
+        </div>
+        <div class="map-stage" style="aspect-ratio: 800 / 460">
+          <svg viewBox="0 0 800 460" preserveAspectRatio="xMidYMid meet">
+            <defs>
+              <pattern id="task-map-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+                <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#dbe8f3" stroke-width="1" />
+              </pattern>
+            </defs>
+            <rect x="0" y="0" width="800" height="460" fill="#eaf4fb" />
+            <image
+              v-if="detailRasterBox"
+              :href="detailRasterBox.href"
+              :x="detailRasterBox.x"
+              :y="detailRasterBox.y"
+              :width="detailRasterBox.width"
+              :height="detailRasterBox.height"
+              preserveAspectRatio="none"
+            />
+            <template v-else>
+              <rect x="0" y="0" width="800" height="460" fill="url(#task-map-grid)" />
+              <path
+                d="M60 120 Q200 40 360 110 T690 90"
+                fill="none"
+                stroke="#c6dcec"
+                stroke-width="10"
+                stroke-linecap="round"
+              />
+              <path
+                d="M90 340 Q260 300 420 350 T720 300"
+                fill="none"
+                stroke="#c6dcec"
+                stroke-width="10"
+                stroke-linecap="round"
+              />
+            </template>
+
+            <polyline
+              v-if="detailMapGeometry.polyline"
+              :points="detailMapGeometry.polyline"
+              fill="none"
+              stroke="#0369a1"
+              stroke-width="4"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+
+            <g v-for="point in detailMapGeometry.points" :key="`p-${point.index}`">
+              <circle
+                :cx="point.cx"
+                :cy="point.cy"
+                r="8"
+                :fill="point.skipped ? '#dc2626' : '#0369a1'"
+                stroke="#fff"
+                stroke-width="2"
+              />
+              <text
+                :x="point.cx"
+                :y="point.cy - 13"
+                text-anchor="middle"
+                font-size="14"
+                font-weight="600"
+                fill="#0f172a"
+              >
+                {{ point.index + 1 }}
+              </text>
+            </g>
+
+            <g v-if="detailMapGeometry.deviceMarker">
+              <circle
+                :cx="detailMapGeometry.deviceMarker.cx"
+                :cy="detailMapGeometry.deviceMarker.cy"
+                r="16"
+                fill="#0284c7"
+                opacity="0.2"
+              />
+              <circle
+                :cx="detailMapGeometry.deviceMarker.cx"
+                :cy="detailMapGeometry.deviceMarker.cy"
+                r="8"
+                fill="#0284c7"
+                stroke="#fff"
+                stroke-width="2"
+              />
+              <text
+                :x="detailMapGeometry.deviceMarker.cx"
+                :y="detailMapGeometry.deviceMarker.cy - 18"
+                text-anchor="middle"
+                font-size="14"
+                font-weight="600"
+                fill="#0369a1"
+              >
+                {{ detailMapGeometry.deviceMarker.label }}
+              </text>
+            </g>
+          </svg>
+
+          <div
+            v-if="detailRasterLoading || detailRasterError"
+            class="task-map-status"
+          >
+            {{ detailRasterLoading ? "地图加载中…" : detailRasterError }}
+          </div>
+          <div
+            v-if="!detailMapGeometry.points.length && !detailMapGeometry.deviceMarker"
+            class="task-map-empty"
+          >
+            <AppIcon name="pin" :size="24" />
+            <span>暂无路线或设备位置数据</span>
+          </div>
+        </div>
+      </div>
+
       <div class="kv">
         <span class="k">任务名称</span>
         <span class="v">{{ detailTask.taskName }}</span>
@@ -763,5 +1082,56 @@ watch(statusFilter, () => {
   background: var(--muted-bg);
   color: var(--muted);
   font-size: 12px;
+}
+
+.task-map {
+  margin-bottom: 10px;
+}
+
+.task-map-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.task-map-head > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.task-map-status {
+  position: absolute;
+  left: 8px;
+  top: 8px;
+  max-width: calc(100% - 16px);
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.62);
+  color: #e2e8f0;
+  font-size: 10px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  pointer-events: none;
+}
+
+.task-map-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12px;
+  background: rgba(255, 255, 255, 0.55);
+  pointer-events: none;
 }
 </style>

@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import MobileShell from "@/components/MobileShell.vue";
 import StatusTag from "@/components/StatusTag.vue";
-import { dashboardApi } from "@/api/ops";
-import type { DashboardSummary, Device } from "@/api/types";
+import { dashboardApi, mapApi } from "@/api/ops";
+import type { DashboardSummary, Device, MapRaster, MapVersion } from "@/api/types";
 import { showToast } from "@/api/http";
-import { parseMapPosition } from "@/utils/coords";
+import { frameOf, mapToCanvas, parseMapPosition, rasterRectOf } from "@/utils/coords";
 import { alertLevelTone, shortTime } from "@/utils/format";
 
 const router = useRouter();
@@ -16,6 +16,12 @@ const loading = ref(true);
 const error = ref("");
 const selectedParkId = ref<number | null>(null);
 const mapStage = ref<HTMLElement | null>(null);
+const maps = ref<MapVersion[]>([]);
+const raster = ref<MapRaster | null>(null);
+const rasterLoading = ref(false);
+const rasterError = ref("");
+const rasterCache = new Map<string, MapRaster>();
+let rasterToken = 0;
 let refreshTimer: number | null = null;
 let refreshing = false;
 
@@ -36,8 +42,14 @@ async function load(silent = false) {
     error.value = "";
   }
   try {
-    const data = await dashboardApi.summary(silent ? { silent: true } : undefined);
+    const options = silent ? { silent: true } : undefined;
+    const data = await dashboardApi.summary(options);
     summary.value = data;
+    try {
+      maps.value = await mapApi.list(undefined, options);
+    } catch {
+      // 地图列表只用于态势图底图，失败时保留上一次结果，不影响驾驶舱主数据
+    }
     if (selectedParkId.value == null && data.parks.length > 0) {
       selectedParkId.value = data.parks[0].id;
     }
@@ -103,11 +115,62 @@ const kpis = computed(() => {
 
 const parks = computed(() => summary.value?.parks ?? []);
 
+const selectedPark = computed(() => parks.value.find(park => park.id === selectedParkId.value) ?? null);
+
+const selectedMap = computed(() => {
+  const park = selectedPark.value;
+  if (!park) return null;
+  return (
+    maps.value.find(item => item.id === park.mapVersionId) ??
+    maps.value.find(item => item.parkId === park.id && item.status !== "已归档") ??
+    null
+  );
+});
+
+const mapFrame = computed(() => frameOf(selectedMap.value));
+
+const rasterBox = computed(() => rasterRectOf(mapFrame.value, raster.value));
+
 const visibleDevices = computed<Device[]>(() => {
   const list = summary.value?.mapDevices ?? [];
   if (selectedParkId.value == null) return list;
   return list.filter(device => device.parkId === selectedParkId.value);
 });
+
+async function loadRaster(map: MapVersion | null) {
+  const token = ++rasterToken;
+  rasterError.value = "";
+  if (!map || !map.filePath) {
+    raster.value = null;
+    rasterLoading.value = false;
+    return;
+  }
+  const cached = rasterCache.get(map.id);
+  if (cached) {
+    raster.value = cached;
+    rasterLoading.value = false;
+    return;
+  }
+  rasterLoading.value = true;
+  try {
+    const data = await mapApi.raster(map.id);
+    rasterCache.set(map.id, data);
+    if (token === rasterToken) raster.value = data;
+  } catch {
+    if (token === rasterToken) {
+      raster.value = null;
+      rasterError.value = "地图底图加载失败，已回退示意底图";
+    }
+  } finally {
+    if (token === rasterToken) rasterLoading.value = false;
+  }
+}
+
+watch(
+  () => selectedMap.value?.id ?? null,
+  () => void loadRaster(selectedMap.value),
+  { immediate: true }
+);
 
 const mapPoints = computed(() => {
   const items = visibleDevices.value
@@ -117,6 +180,14 @@ const mapPoints = computed(() => {
     })
     .filter((item): item is { device: Device; x: number; y: number } => item !== null);
   if (!items.length) return [] as Array<{ device: Device; cx: number; cy: number }>;
+  // 绑定真实地图时按地图米制坐标直接投影，位置与原图严格对齐
+  if (!mapFrame.value.schematic) {
+    return items.map(item => {
+      const pos = mapToCanvas(mapFrame.value, item.x, item.y);
+      return { device: item.device, cx: pos.x, cy: pos.y };
+    });
+  }
+  // 没绑地图 / 地图包缺失：按设备坐标范围归一化，至少能看出相对位置
   const xs = items.map(i => i.x);
   const ys = items.map(i => i.y);
   const minX = Math.min(...xs);
@@ -308,21 +379,32 @@ onBeforeUnmount(() => {
               </pattern>
             </defs>
             <rect x="0" y="0" width="800" height="460" fill="#eaf4fb" />
-            <rect x="0" y="0" width="800" height="460" fill="url(#dash-grid)" />
-            <path
-              d="M60 120 Q200 40 360 110 T690 90"
-              fill="none"
-              stroke="#c6dcec"
-              stroke-width="10"
-              stroke-linecap="round"
+            <image
+              v-if="rasterBox"
+              :href="rasterBox.href"
+              :x="rasterBox.x"
+              :y="rasterBox.y"
+              :width="rasterBox.width"
+              :height="rasterBox.height"
+              preserveAspectRatio="none"
             />
-            <path
-              d="M90 340 Q260 300 420 350 T720 300"
-              fill="none"
-              stroke="#c6dcec"
-              stroke-width="10"
-              stroke-linecap="round"
-            />
+            <template v-else>
+              <rect x="0" y="0" width="800" height="460" fill="url(#dash-grid)" />
+              <path
+                d="M60 120 Q200 40 360 110 T690 90"
+                fill="none"
+                stroke="#c6dcec"
+                stroke-width="10"
+                stroke-linecap="round"
+              />
+              <path
+                d="M90 340 Q260 300 420 350 T720 300"
+                fill="none"
+                stroke="#c6dcec"
+                stroke-width="10"
+                stroke-linecap="round"
+              />
+            </template>
             <g v-for="point in mapPoints" :key="point.device.id">
               <circle
                 :cx="point.cx"
@@ -350,7 +432,28 @@ onBeforeUnmount(() => {
               </text>
             </g>
           </svg>
-          <div v-if="!mapPoints.length" class="empty-state" style="position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center">
+          <div
+            v-if="selectedMap"
+            style="
+              position: absolute;
+              left: 8px;
+              top: 8px;
+              max-width: calc(100% - 16px);
+              padding: 3px 8px;
+              border-radius: 999px;
+              background: rgba(15, 23, 42, 0.62);
+              color: #e2e8f0;
+              font-size: 10px;
+              white-space: nowrap;
+              overflow: hidden;
+              text-overflow: ellipsis;
+              pointer-events: none;
+            "
+          >
+            {{ selectedMap.mapName
+            }}{{ rasterLoading ? " · 地图加载中…" : rasterError ? ` · ${rasterError}` : "" }}
+          </div>
+          <div v-if="!mapPoints.length" class="empty-state" style="position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; pointer-events: none">
             <AppIcon name="pin" :size="28" />
             <div style="margin-top: 6px">暂无设备定位坐标</div>
           </div>

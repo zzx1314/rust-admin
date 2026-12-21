@@ -75,6 +75,16 @@ function layoutOf(frame: MapFrame) {
   };
 }
 
+/** 地图（真实栅格）在 800×460 画布里的绘制矩形；示意坐标系没有底图返回 null */
+export function rasterRectOf(
+  frame: MapFrame,
+  raster: { width: number; height: number; image: string } | null
+): { href: string; x: number; y: number; width: number; height: number } | null {
+  if (!raster || !raster.width || !raster.height || frame.schematic) return null;
+  const { drawW, drawH, rectX, rectY } = layoutOf(frame);
+  return { href: raster.image, x: rectX, y: rectY, width: drawW, height: drawH };
+}
+
 export function canvasToMap(frame: MapFrame, canvasX: number, canvasY: number) {
   const { drawW, drawH, rectX, rectY } = layoutOf(frame);
   const fx = (canvasX - rectX) / drawW;
