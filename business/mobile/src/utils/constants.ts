@@ -118,12 +118,28 @@ export function autoHeadingOf(data: RouteData, index: number): number | null {
   const current = points[index];
   if (!current) return null;
   const closed = data.loop === "闭环";
-  const [from, to] =
-    points[index + 1] != null
-      ? [current, points[index + 1]]
-      : closed && points.length > 1
-        ? [current, points[0]]
-        : [points[index - 1], current];
+  // 标记跳过的航点不下发，不参与朝向计算
+  const activeAt = (from: number, step: 1 | -1): number => {
+    for (let i = from; i >= 0 && i < points.length; i += step) {
+      if (!points[i].skip) return i;
+    }
+    return -1;
+  };
+  const next = activeAt(index + 1, 1);
+  const prev = activeAt(index - 1, -1);
+  const first = activeAt(0, 1);
+  let from: RoutePoint | null = null;
+  let to: RoutePoint | null = null;
+  if (next >= 0) {
+    from = current;
+    to = points[next];
+  } else if (closed && first >= 0 && first !== index) {
+    from = current;
+    to = points[first];
+  } else if (prev >= 0) {
+    from = points[prev];
+    to = current;
+  }
   if (!from || !to) return null;
   if (Math.hypot(to.x - from.x, to.y - from.y) < 0.05) return null;
   return bearingDegrees(from, to);

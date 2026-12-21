@@ -125,12 +125,21 @@ pub fn bearing_degrees(from: &Value, to: &Value) -> f64 {
 /// - 两个点重合（< 5 cm）→ `None`，保留原值（算出来的角度没有意义）。
 pub fn auto_heading(points: &[Value], index: usize, closed_loop: bool) -> Option<f64> {
     let current = points.get(index)?;
-    let (from, to) = if let Some(next) = points.get(index + 1) {
-        (current, next)
-    } else if closed_loop && points.len() > 1 {
-        (current, &points[0])
+    // 「跳过（不下发）」的航点不参与朝向计算：下一个 / 上一个都应落到真正会跑的点上，
+    // 否则保存时算出的朝向会指向一个根本不下发的点。
+    let next = ((index + 1)..points.len())
+        .find(|&candidate| !crate::domain::waypoint::is_skipped(&points[candidate]));
+    let prev = (0..index)
+        .rev()
+        .find(|&candidate| !crate::domain::waypoint::is_skipped(&points[candidate]));
+    let first = (0..points.len())
+        .find(|&candidate| !crate::domain::waypoint::is_skipped(&points[candidate]));
+    let (from, to) = if let Some(next) = next {
+        (current, &points[next])
+    } else if closed_loop && let Some(first) = first && first != index {
+        (current, &points[first])
     } else {
-        (index.checked_sub(1).and_then(|prev| points.get(prev))?, current)
+        (&points[prev?], current)
     };
     let dx = number(to, "x") - number(from, "x");
     let dy = number(to, "y") - number(from, "y");
@@ -316,6 +325,20 @@ mod tests {
         // 闭环最后一个点：面向首点（P3 → P1 斜向左下）
         let looped = auto_heading(&points, 2, true);
         assert_eq!(looped, Some(206.6));
+    }
+
+    #[test]
+    fn auto_heading_skips_skipped_points() {
+        let points = vec![
+            json!({"x": 0, "y": 0}),
+            json!({"x": 5, "y": 0, "skip": true}),
+            json!({"x": 10, "y": 10}),
+        ];
+        assert_eq!(
+            auto_heading(&points, 0, false),
+            Some(45.0),
+            "自动朝向要看向下一个真正下发的航点"
+        );
     }
 
     #[test]

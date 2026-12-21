@@ -729,9 +729,11 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
     if explicit.is_none() && loop_mode.as_deref() == Some("闭环") {
         return;
     }
-    let Some(data) = route_data.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
+    let Some(mut data) = route_data.and_then(|raw| serde_json::from_str::<Value>(&raw).ok()) else {
         return;
     };
+    // 终点是**实际下发**路线的最后一个点（标记「跳过」的点不会下发，不能当停车位）
+    crate::domain::waypoint::strip_skipped_points(&mut data);
     let map_id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM map_versions WHERE id = COALESCE(
             (SELECT map_version_id FROM routes WHERE id = ?1),

@@ -151,10 +151,23 @@ pub async fn build_dispatch_payload(
     let (route_data_text, default_speed, _loop_mode) = route_row.unwrap_or((None, None, None));
     let mut route_data: Option<Value> =
         route_data_text.and_then(|s| serde_json::from_str(&s).ok());
-    // 到点朝向 = `auto` 的航点按几何重算一次（朝向下一个航点 / 闭环回首点 /
-    // 开放路线末点保持进站方向）。保存与顺序优化时也会算，这里兜底：
-    // 历史库里可能存着拖动前的旧角度，不能让狗按过期方向转头。
+    // 标记 `skip=true` 的航点不下发：从 `routeData.points` 里剔掉，连同它出发的那段
+    // 航段任务（`legs` 对齐剩余航点）。全部航点都被跳过就没有可跑内容，直接拒绝下发。
     if let Some(data) = route_data.as_mut() {
+        let removed = crate::domain::waypoint::strip_skipped_points(data);
+        let remaining = data
+            .get("points")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if removed > 0 && remaining == 0 {
+            return Err(AppError::BadRequest(format!(
+                "路线 {} 的全部航点都标记为「跳过」，没有可下发的航点",
+                task.route_code.as_deref().unwrap_or("—")
+            )));
+        }
+        // 到点朝向 = `auto` 的航点按几何重算一次（朝向下一个航点 / 闭环回首点 /
+        // 开放路线末点保持进站方向）。必须在剔除跳过点之后算：原来的下一个航点可能
+        // 正好被跳过了。保存与顺序优化时也会算，这里再兜底一次。
         crate::domain::geo::apply_auto_headings(data);
     }
 
@@ -694,9 +707,19 @@ pub async fn ensure_route_dispatchable(
     let Some(raw) = route_data else {
         return Ok(());
     };
-    let Ok(data) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(mut data) = serde_json::from_str::<Value>(&raw) else {
         return Ok(());
     };
+    let removed = crate::domain::waypoint::strip_skipped_points(&mut data);
+    let remaining = data
+        .get("points")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if removed > 0 && remaining == 0 {
+        return Err(AppError::BadRequest(format!(
+            "路线 {route_code} 的全部航点都标记为「跳过」，没有可下发的航点"
+        )));
+    }
     // 与 resolve_map 相同的 COALESCE：路线冻结版本优先，否则园区基线
     let map_id: Option<String> = sqlx::query_scalar(
         "SELECT id FROM map_versions WHERE id = COALESCE(

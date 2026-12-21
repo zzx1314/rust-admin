@@ -281,6 +281,8 @@ export interface RoutePoint {
   heading: number;
   headingMode?: "auto" | "manual";
   onFail?: string;
+  /** 是否跳过这个航点（true = 下发时剔除，不下发） */
+  skip?: boolean;
   actions: RoutePointAction[];
 }
 

@@ -249,7 +249,7 @@ impl AiPatrol {
         // （新平台 + 老客户端也认得出来）。
         let route = match (task.route_id, scope) {
             (Some(route_id), SCOPE_LEG) => {
-                match load_leg(&state.db, route_id, payload.point_index).await {
+                match load_leg(&state.db, &payload.task_code, route_id, payload.point_index).await {
                     Ok(point) => point,
                     Err(error) => {
                         warn!("航段 AI 识别：读路线 {route_id} 航段失败: {error}");
@@ -257,14 +257,16 @@ impl AiPatrol {
                     }
                 }
             }
-            (Some(route_id), _) => match load_point(&state.db, route_id, payload.point_index).await
-            {
-                Ok(point) => point,
-                Err(error) => {
-                    warn!("航点 AI 识别：读路线 {route_id} 航点失败: {error}");
-                    None
+            (Some(route_id), _) => {
+                match load_point(&state.db, &payload.task_code, route_id, payload.point_index).await
+                {
+                    Ok(point) => point,
+                    Err(error) => {
+                        warn!("航点 AI 识别：读路线 {route_id} 航点失败: {error}");
+                        None
+                    }
                 }
-            },
+            }
             _ => None,
         };
         // 要同时识别几个模型：以路线为准，读不到才用客户端上报的 `aiActions`（再不行 1 个）。

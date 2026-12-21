@@ -107,6 +107,11 @@ pub fn parse_flight_plan(payload: &Value, map_root: &str) -> Option<FlightPlan> 
     let waypoints: Vec<Waypoint> = points
         .iter()
         .filter_map(|point| {
+            // 标记 `skip=true` 的航点不下发（平台下发前已剔除；这里再兜一层，
+            // 别的调用方直接把带 skip 的 routeData 送进客户端时同样不写进本体路径）
+            if point.get("skip").and_then(Value::as_bool).unwrap_or(false) {
+                return None;
+            }
             let name = point
                 .get("name")
                 .and_then(Value::as_str)
@@ -304,6 +309,19 @@ mod tests {
         );
         // 闭环仅在航点数 > 2 时补回首点；本例 2 个点保持原样
         assert_eq!(plan.waypoints.len(), 2);
+    }
+
+    #[test]
+    fn skipped_points_are_not_dispatched() {
+        let mut value = payload();
+        value["routeData"]["points"][1]["skip"] = json!(true);
+        let plan = parse_flight_plan(&value, "/m").expect("plan");
+        assert_eq!(plan.waypoints.len(), 1);
+        assert_eq!(plan.waypoints[0].name, "起点");
+
+        // 全部跳过 = 没有可跑航点
+        value["routeData"]["points"][0]["skip"] = json!(true);
+        assert!(parse_flight_plan(&value, "/m").is_none());
     }
 
     #[test]

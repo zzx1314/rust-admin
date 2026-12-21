@@ -210,7 +210,7 @@ const timelineSteps = computed(() => {
       kind: "point",
       idx: index,
       title: `航点 ${index + 1}`,
-      sub: point.name || `P${index + 1}`,
+      sub: `${point.name || `P${index + 1}`}${point.skip ? "（跳过不下发）" : ""}`,
       actions: point.actions ?? []
     });
     if (index < data.legs.length && index < data.points.length - 1) {
@@ -404,6 +404,7 @@ function addPointAt(clientX: number, clientY: number) {
     heading: 0,
     headingMode: "auto",
     onFail: "终止任务",
+    skip: false,
     actions: []
   });
   normalizeLegs(data, draft.value.defaultSpeed);
@@ -544,7 +545,9 @@ function selectPoint(index: number) {
 
 /** 起点 / 途经 / 终点的配色（与桌面端路线编辑器一致） */
 function pointColor(index: number) {
-  const last = (draft.value?.data.points.length ?? 1) - 1;
+  const points = draft.value?.data.points ?? [];
+  if (points[index]?.skip) return "#94a3b8";
+  const last = (points.length || 1) - 1;
   if (index === 0) return "#0d9488";
   if (index === last) return "#0f172a";
   return "#0284c7";
@@ -1466,6 +1469,13 @@ onMounted(() => {
                 <label>Y（米）</label>
                 <input v-model.number="selectedPoint.y" type="number" step="0.1" />
               </div>
+            </div>
+            <div class="field">
+              <label>跳过该航点</label>
+              <label class="small" style="display: inline-flex; align-items: center; gap: 6px">
+                <input v-model="selectedPoint.skip" type="checkbox" />
+                不下发这个航点（下发时剔除它和它的动作）
+              </label>
             </div>
             <div class="field-row">
               <div class="field">

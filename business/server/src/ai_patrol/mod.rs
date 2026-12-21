@@ -509,7 +509,7 @@ impl AiPatrol {
         let Some(route_id) = task.route_id else {
             return;
         };
-        let point = match load_point(&state.db, route_id, point_index).await {
+        let point = match load_point(&state.db, &payload.task_code, route_id, point_index).await {
             Ok(Some(point)) => point,
             Ok(None) => return,
             Err(error) => {
@@ -585,7 +585,7 @@ impl AiPatrol {
         let Some(route_id) = task.route_id else {
             return;
         };
-        let leg = match load_leg(&state.db, route_id, index).await {
+        let leg = match load_leg(&state.db, &payload.task_code, route_id, index).await {
             Ok(Some(leg)) => leg,
             Ok(None) => return,
             Err(error) => {

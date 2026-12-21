@@ -38,6 +38,62 @@ use sqlx::SqlitePool;
 /// 单点重试次数上限：一个点重跑 5 次已经要十几分钟，再多不如人工去看
 pub const MAX_RETRIES: i64 = 5;
 
+/// 航点是否标记为「跳过」：`routeData.points[].skip === true`。
+///
+/// 与「异常策略 `onFail=跳过继续`」不是一回事：
+/// - `onFail=跳过继续` 是**运行期**本体没完成这个点后的兜底处理；
+/// - `skip=true` 是**编排期**就决定这个点不跑——平台组装任务下发载荷前把该点（连同它的
+///   到点动作与「从这个点出发」的航段任务）删掉，本体 / 客户端根本收不到它。
+pub fn is_skipped(point: &Value) -> bool {
+    point.get("skip").and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// 下发前剔除 `skip=true` 的航点，返回剔除数量。
+///
+/// 口径：
+/// - `points` 保持剩余航点原顺序；
+/// - `legs[i]` 是「从 P(i+1) 出发」那一段，源航点被跳过就一起删掉；最后按剩余航点数
+///   截齐（正常 `legs.len() = points.len() - 1`，末尾多余的那一段没有相邻航点可挂）；
+/// - `returnLeg` 原样保留（返航段从新的最后一个航点回起点）。
+///
+/// 没有任何跳过点时不做任何改写（返回 0），老路线字节级不变。
+pub fn strip_skipped_points(data: &mut Value) -> usize {
+    let Some(points) = data.get("points").and_then(Value::as_array) else {
+        return 0;
+    };
+    if !points.iter().any(is_skipped) {
+        return 0;
+    }
+    let mut kept_flags = Vec::with_capacity(points.len());
+    let mut kept_points = Vec::with_capacity(points.len());
+    for point in points {
+        let skip = is_skipped(point);
+        kept_flags.push(!skip);
+        if !skip {
+            kept_points.push(point.clone());
+        }
+    }
+    let removed = points.len() - kept_points.len();
+    let kept_len = kept_points.len();
+    let kept_legs = data.get("legs").and_then(Value::as_array).map(|legs| {
+        let mut kept: Vec<Value> = legs
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| kept_flags.get(*index).copied().unwrap_or(true))
+            .map(|(_, leg)| leg.clone())
+            .collect();
+        kept.truncate(kept_len.saturating_sub(1));
+        kept
+    });
+    if let Some(map) = data.as_object_mut() {
+        map.insert("points".to_string(), Value::Array(kept_points));
+        if let Some(legs) = kept_legs {
+            map.insert("legs".to_string(), Value::Array(legs));
+        }
+    }
+    removed
+}
+
 /// 一个航点的异常策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailAction {
@@ -111,15 +167,55 @@ pub fn normalize_on_fail(data: &mut Value) -> usize {
     changed
 }
 
-/// 路线里的航点数组（`routeData.points`）。解析失败返回 `None`。
-pub async fn route_points(db: &SqlitePool, route_id: i64) -> Option<Vec<Value>> {
+/// 路线里的实际下发数据（已剔除 `skip=true` 的航点）。解析失败返回 `None`。
+pub async fn route_data(db: &SqlitePool, route_id: i64) -> Option<Value> {
     let raw: Option<Option<String>> =
         sqlx::query_scalar("SELECT route_data FROM routes WHERE id = ?1")
             .bind(route_id)
             .fetch_optional(db)
             .await
             .ok()?;
-    let value: Value = serde_json::from_str(raw.flatten()?.as_str()).ok()?;
+    let mut value: Value = serde_json::from_str(raw.flatten()?.as_str()).ok()?;
+    strip_skipped_points(&mut value);
+    Some(value)
+}
+
+/// 任务**真正下发**的路线数据：优先取 `tasks.route_snapshot.routeData`（下发时冻结，
+/// 与客户端收到的完全相同，也已经是剔除跳过点后的路线）；没有快照的老任务退回
+/// `routes.route_data` 并同样剔除跳过点。
+///
+/// 任务进度里的 `waypointIndex` / `failedIndex` / `skipped_waypoint_indexes` /
+/// AI 识别窗口的 `pointIndex` 都是**这份路线**的下标——必须用它解析动作与异常策略，
+/// 否则路线里有跳过点时下标会整体错位。
+pub async fn task_route_data(db: &SqlitePool, task_code: &str) -> Option<Value> {
+    let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
+        "SELECT route_snapshot, route_id FROM tasks WHERE task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_optional(db)
+    .await
+    .ok()?;
+    let (snapshot, route_id) = row?;
+    if let Some(raw) = snapshot
+        && let Ok(value) = serde_json::from_str::<Value>(&raw)
+        && let Some(mut data) = value.get("routeData").cloned()
+    {
+        strip_skipped_points(&mut data);
+        return Some(data);
+    }
+    let route_id = route_id?;
+    route_data(db, route_id).await
+}
+
+/// 任务实际下发的航点数组（`routeData.points`），索引口径与客户端上报一致。
+pub async fn task_route_points(db: &SqlitePool, task_code: &str) -> Option<Vec<Value>> {
+    let data = task_route_data(db, task_code).await?;
+    Some(data.get("points")?.as_array()?.clone())
+}
+
+/// 路线里的航点数组（`routeData.points`，已剔除跳过点）。解析失败返回 `None`。
+pub async fn route_points(db: &SqlitePool, route_id: i64) -> Option<Vec<Value>> {
+    let value = route_data(db, route_id).await?;
     Some(value.get("points")?.as_array()?.clone())
 }
 
@@ -274,6 +370,73 @@ mod tests {
             "终点（第 4 个航点）进不去：本体连续 3 次报规划失败（code=13377）"
         )));
         assert!(!is_untouchable_failure(None));
+    }
+
+    #[test]
+    fn strip_skipped_points_drops_point_and_its_outgoing_leg() {
+        let mut data = json!({
+            "points": [
+                {"name": "P1"},
+                {"name": "P2", "skip": true},
+                {"name": "P3"},
+                {"name": "P4"}
+            ],
+            "legs": [
+                {"name": "L1", "actions": []},
+                {"name": "L2", "actions": []},
+                {"name": "L3", "actions": []}
+            ],
+            "returnLeg": {"name": "return", "actions": []}
+        });
+        assert_eq!(strip_skipped_points(&mut data), 1);
+        let names: Vec<&str> = data["points"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| point["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, vec!["P1", "P3", "P4"]);
+        let legs: Vec<&str> = data["legs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|leg| leg["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(legs, vec!["L1", "L3"], "P2 出发的 L2 被删，前后两段仍对齐");
+        assert_eq!(data["returnLeg"]["name"], json!("return"));
+    }
+
+    #[test]
+    fn strip_skipped_points_handles_first_last_and_none() {
+        let mut no_skip = json!({
+            "points": [{"name": "P1"}, {"name": "P2"}],
+            "legs": [{"name": "L1"}]
+        });
+        let before = no_skip.to_string();
+        assert_eq!(strip_skipped_points(&mut no_skip), 0);
+        assert_eq!(no_skip.to_string(), before, "没跳过点时不做任何改写");
+
+        let mut data = json!({
+            "points": [
+                {"name": "P1", "skip": true},
+                {"name": "P2"},
+                {"name": "P3", "skip": true}
+            ],
+            "legs": [{"name": "L1"}, {"name": "L2"}],
+            "returnLeg": {"name": "return"}
+        });
+        assert_eq!(strip_skipped_points(&mut data), 2);
+        assert_eq!(data["points"].as_array().unwrap().len(), 1);
+        assert_eq!(data["points"][0]["name"], json!("P2"));
+        assert_eq!(
+            data["legs"].as_array().unwrap().len(),
+            0,
+            "只剩一个航点时没有相邻航段"
+        );
+        assert_eq!(data["returnLeg"]["name"], json!("return"));
+
+        // 幂等：再剔一次什么都不改
+        assert_eq!(strip_skipped_points(&mut data), 0);
     }
 
     /// 段内 `5000` 一直回 13897、客户端重试预算用完的失败也不许套航点策略。

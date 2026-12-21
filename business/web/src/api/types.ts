@@ -633,6 +633,14 @@ export interface RoutePoint {
    * 客户端 / 板端不读它。
    */
   onFail?: string;
+  /**
+   * 是否跳过这个航点（`true` = 下发时剔除，不下发给设备 / 客户端）。
+   *
+   * 与 `onFail = 跳过继续` 不同：那是运行期失败后的兜底，这是**编排期**就排除；
+   * 平台 `dispatch::build_dispatch_payload` 会把这个点连同它的动作与出发航段删掉，
+   * 剩余航点下标重新从 0 开始。缺省 / `false` = 正常下发。
+   */
+  skip?: boolean;
   actions: RoutePointAction[];
 }
 

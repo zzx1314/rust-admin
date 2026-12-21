@@ -172,20 +172,26 @@ pub(crate) async fn load_task(
     }))
 }
 
+/// 读任务**实际下发**的路线数据（优先 `route_snapshot.routeData`，已剔除 `skip=true`
+/// 的航点；老任务退回 `routes.route_data` 并同样剔点），保证窗口下标与客户端上报一致。
+async fn load_task_route_data(
+    db: &sqlx::SqlitePool,
+    task_code: &str,
+    route_id: i64,
+) -> Option<Value> {
+    if let Some(data) = crate::domain::waypoint::task_route_data(db, task_code).await {
+        return Some(data);
+    }
+    crate::domain::waypoint::route_data(db, route_id).await
+}
+
 pub(crate) async fn load_point(
     db: &sqlx::SqlitePool,
+    task_code: &str,
     route_id: i64,
     index: i64,
 ) -> Result<Option<PointRow>, sqlx::Error> {
-    let raw: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT route_data FROM routes WHERE id = ?1")
-            .bind(route_id)
-            .fetch_optional(db)
-            .await?;
-    let Some((Some(text),)) = raw else {
-        return Ok(None);
-    };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else {
+    let Some(data) = load_task_route_data(db, task_code, route_id).await else {
         return Ok(None);
     };
     let Some(point) = data
@@ -220,18 +226,11 @@ pub(crate) async fn load_point(
 /// 「看够了没有」由 `watched_enough` 的最低 4 s 兜底（见 `ai_patrol::watched_enough`）。
 pub(crate) async fn load_leg(
     db: &sqlx::SqlitePool,
+    task_code: &str,
     route_id: i64,
     index: i64,
 ) -> Result<Option<PointRow>, sqlx::Error> {
-    let raw: Option<(Option<String>,)> =
-        sqlx::query_as("SELECT route_data FROM routes WHERE id = ?1")
-            .bind(route_id)
-            .fetch_optional(db)
-            .await?;
-    let Some((Some(text),)) = raw else {
-        return Ok(None);
-    };
-    let Ok(data) = serde_json::from_str::<Value>(&text) else {
+    let Some(data) = load_task_route_data(db, task_code, route_id).await else {
         return Ok(None);
     };
     let leg = data

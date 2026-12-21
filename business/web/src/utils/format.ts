@@ -381,12 +381,28 @@ export function autoHeadingOf(data: RouteData, index: number): number | null {
   const current = points[index];
   if (!current) return null;
   const closed = data.loop === "闭环";
-  const [from, to] =
-    points[index + 1] != null
-      ? [current, points[index + 1]]
-      : closed && points.length > 1
-        ? [current, points[0]]
-        : [points[index - 1], current];
+  // 标记跳过的航点不下发，不参与朝向计算
+  const activeAt = (from: number, step: 1 | -1): number => {
+    for (let i = from; i >= 0 && i < points.length; i += step) {
+      if (!points[i].skip) return i;
+    }
+    return -1;
+  };
+  const next = activeAt(index + 1, 1);
+  const prev = activeAt(index - 1, -1);
+  const first = activeAt(0, 1);
+  let from: RoutePoint | null = null;
+  let to: RoutePoint | null = null;
+  if (next >= 0) {
+    from = current;
+    to = points[next];
+  } else if (closed && first >= 0 && first !== index) {
+    from = current;
+    to = points[first];
+  } else if (prev >= 0) {
+    from = points[prev];
+    to = current;
+  }
   if (!from || !to) return null;
   if (Math.hypot(to.x - from.x, to.y - from.y) < 0.05) return null;
   return bearingDegrees(from, to);
@@ -491,6 +507,8 @@ export function newPoint(index: number, x: number, y: number): RoutePoint {
     // 要无人值守跑完，改成「跳过继续」或「重试 N 次」——策略由**平台**执行
     // （按断点重新下发），见 `utils/failPolicy.ts`。
     onFail: "终止任务",
+    // 编排期跳过：默认 false（正常下发）。勾选后任务下发时剔除这个航点。
+    skip: false,
     // 新航点**不带默认动作**（以前这里预置「可见光拍照」、`newLeg` 预置「录像采集」，
     // 结果每点一下地图就多拍一张照、每加一段就多录一段，现场既费带宽又费磁盘）。
     // 要采集由操作员在右侧「添加航点动作 / 添加行进任务」里自己加。

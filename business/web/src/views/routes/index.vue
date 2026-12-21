@@ -1346,7 +1346,9 @@ function labelVisible(index: number) {
 
 /** 起点 / 途经 / 终点的配色（图例同款） */
 function pointColor(index: number) {
-  const last = (draft.value?.data.points.length ?? 1) - 1;
+  const points = draft.value?.data.points ?? [];
+  if (points[index]?.skip) return "#94a3b8";
+  const last = (points.length || 1) - 1;
   if (index === 0) return "#0d9488";
   if (index === last) return "#0f172a";
   return "#0284c7";
@@ -2122,6 +2124,7 @@ function timelineSteps() {
     auto: isAutoHeading(point),
     // 异常策略在时序里也标一下：现场对着一份路线讨论「这个点报错会怎样」时最直接
     fail: failPolicyLabel(point.onFail),
+    skip: Boolean(point.skip),
     legActions: data.legs[index]?.actions.length ?? 0,
     isLast: index === data.points.length - 1
   }));
@@ -3580,6 +3583,7 @@ onBeforeUnmount(() => {
                     :key="`point-${index}`"
                     class="wp-hit"
                     style="cursor: pointer"
+                    :opacity="point.skip ? 0.45 : 1"
                     :transform="`translate(${canvasPoints[index].cx},${canvasPoints[index].cy}) scale(${markerScale})`"
                     @pointerenter="hoverIdx = index"
                     @pointerleave="hoverIdx = null"
@@ -3757,7 +3761,8 @@ onBeforeUnmount(() => {
               <b>{{ step.point.name }}</b>
               <span
                 >{{ step.point.actions.length }} 项点动作 · 停留 {{ step.point.dwell }}s · 机身
-                {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }} · 异常：{{ step.fail }}</span
+                {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }} · 异常：{{ step.fail
+                }}{{ step.skip ? " · 已跳过（不下发）" : "" }}</span
               >
               <span v-if="!step.isLast" style="color: #0284c7">
                 ↓ 段 {{ step.index + 1 }}：{{ step.legActions }} 项行进任务
@@ -3849,6 +3854,22 @@ onBeforeUnmount(() => {
                   <span class="muted" style="font-size: 11px">
                     {{ mapFrame.schematic ? "示意坐标（无真实地图包，不可下发）" : `地图米 · ${mapFrame.resolution} m/px` }}
                   </span>
+                </div>
+                <div class="rt-field">
+                  <label>
+                    跳过该航点
+                    <span
+                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                      title="勾选后，任务下发时这个航点（连同到点动作与它出发的航段任务）会被剔除，前一个航点直接前往下一个航点；编辑器里仍保留它，方便临时停用 / 启用。与「异常策略：跳过继续」不同，那是运行期失败后的兜底。"
+                      aria-label="跳过该航点说明"
+                    >
+                      <AppIcon name="info" :size="13" />
+                    </span>
+                  </label>
+                  <label class="chk" title="勾选后任务下发时不下发这个航点">
+                    <input v-model="selectedPoint.skip" type="checkbox" />
+                    不下发这个航点
+                  </label>
                 </div>
                 <div class="rt-field">
                   <label>

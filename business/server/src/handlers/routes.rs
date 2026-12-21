@@ -304,11 +304,14 @@ pub async fn validate_route(
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
     let route = fetch_route(&state, id).await?;
     super::parks::ensure_owner(&route, &claims)?;
-    let data = route
+    let mut data = route
         .route_data
         .as_deref()
         .map(parse_route_data)
         .unwrap_or_else(|| empty_route_data(&route.loop_mode));
+    // 校验按**实际下发**路线来：标记「跳过」的航点不下发，不该因为它们落在障碍 /
+    // 图外把整条路线判成不可发布。
+    let skipped = crate::domain::waypoint::strip_skipped_points(&mut data);
     let metrics = route_metrics(&data, route.default_speed);
     let points = data
         .get("points")
@@ -396,7 +399,13 @@ pub async fn validate_route(
             points.len() >= 2,
             format!("航点数量 {} 个", points.len()),
             if points.len() >= 2 {
-                "满足最小巡检路径要求".to_string()
+                if skipped > 0 {
+                    format!("满足最小巡检路径要求（另有 {skipped} 个航点标记跳过，不下发）")
+                } else {
+                    "满足最小巡检路径要求".to_string()
+                }
+            } else if skipped > 0 {
+                format!("可下发航点不足 2 个（另有 {skipped} 个标记跳过）")
             } else {
                 "至少需要 2 个航点".to_string()
             },
@@ -487,16 +496,31 @@ pub async fn publish_route(
 ) -> Result<Json<ApiResponse<Route>>, AppError> {
     let route = fetch_route(&state, id).await?;
     super::parks::ensure_owner(&route, &claims)?;
-    if route.point_count < 2 {
-        return Err(AppError::BadRequest("航点不足，无法发布".to_string()));
-    }
     // 发布即意味着可被任务引用；坐标不能下发时宁可让运维当场知道，
     // 也不要发布一条「永远跑不起来」的路线。
-    let data = route
+    let mut data = route
         .route_data
         .as_deref()
         .map(parse_route_data)
         .unwrap_or_else(|| empty_route_data(&route.loop_mode));
+    // 按实际下发路线校验 / 发布：跳过点不下发
+    let skipped = crate::domain::waypoint::strip_skipped_points(&mut data);
+    let active_points = data
+        .get("points")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if active_points == 0 && skipped > 0 {
+        return Err(AppError::BadRequest(
+            "所有航点都标记为「跳过」，没有可下发的航点，无法发布".to_string(),
+        ));
+    }
+    if active_points < 2 {
+        return Err(AppError::BadRequest(if skipped > 0 {
+            format!("可下发航点不足 2 个（另有 {skipped} 个标记跳过），无法发布")
+        } else {
+            "航点不足，无法发布".to_string()
+        }));
+    }
     let frame = crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
     if !crate::domain::coords::is_map_frame(&data) {
         return Err(AppError::BadRequest(

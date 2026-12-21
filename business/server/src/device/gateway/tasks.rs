@@ -283,19 +283,13 @@ pub(crate) fn accept_waypoint_index(
     crate::ai_patrol::is_point_stage(stage) || crate::domain::waypoint::is_return_stage(Some(stage))
 }
 
-/// 任务路线的航点数（`routeData.points`）：没绑路线 / 解析失败返回 `None`
+/// 任务**实际下发**的航点数（`routeData.points`，已剔除 `skip=true` 的航点；
+/// 优先读下发时冻结的 `route_snapshot`，与客户端上报的下标同口径）：
+/// 没绑路线 / 解析失败返回 `None`。
 async fn route_point_count(db: &SqlitePool, task_code: &str) -> Option<usize> {
-    let raw: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT r.route_data FROM tasks t LEFT JOIN routes r ON r.id = t.route_id
-          WHERE t.task_code = ?1",
-    )
-    .bind(task_code)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    let value: serde_json::Value = serde_json::from_str(raw.flatten()?.as_str()).ok()?;
-    Some(value.get("points")?.as_array()?.len())
+    crate::domain::waypoint::task_route_points(db, task_code)
+        .await
+        .map(|points| points.len())
 }
 
 /// 该设备是否有**我们自己下发**的、正在执行的任务。
@@ -978,7 +972,6 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
     #[derive(sqlx::FromRow)]
     struct Row {
         id: i64,
-        route_id: Option<i64>,
         last_waypoint_index: Option<i64>,
         resume_index: Option<i64>,
         waypoint_round_start: i64,
@@ -987,7 +980,7 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
     }
 
     let row = sqlx::query_as::<_, Row>(
-        "SELECT id, route_id, last_waypoint_index, resume_index, waypoint_round_start,
+        "SELECT id, last_waypoint_index, resume_index, waypoint_round_start,
                 waypoint_retry_point, waypoint_retry_count
            FROM tasks WHERE task_code = ?1",
     )
@@ -999,11 +992,10 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
     let Some(row) = row else {
         return;
     };
-    // 没有路线（建图 / 回充 / 临时路径）就没有航点策略可言
-    let Some(route_id) = row.route_id else {
-        return;
-    };
-    let Some(points) = crate::domain::waypoint::route_points(&state.db, route_id).await else {
+    // 没有路线（建图 / 回充 / 临时路径）就没有航点策略可言；航点清单必须取
+    // 任务**实际下发**的那份（跳过点已剔除、与断点下标同口径）。
+    let Some(points) = crate::domain::waypoint::task_route_points(&state.db, task_code).await
+    else {
         return;
     };
     // 失败点：有断点就用断点（不早于本轮起点）；没有断点只在「这一轮还没走到任何航点」
