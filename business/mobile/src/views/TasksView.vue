@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { useRouter } from "vue-router";
 import AppIcon from "@/components/AppIcon.vue";
 import EmptyState from "@/components/EmptyState.vue";
 import MobileShell from "@/components/MobileShell.vue";
@@ -23,6 +24,7 @@ import { dateTime, shortTime, taskStatusTone } from "@/utils/format";
 import { parseRouteData, TASK_STATUSES } from "@/utils/constants";
 import { frameOf, mapToCanvas, parseMapPosition, rasterRectOf } from "@/utils/coords";
 
+const router = useRouter();
 const tasks = ref<Task[]>([]);
 const stats = ref<{ total: number; counts: Record<string, number>; doneRate: number }>({
   total: 0,
@@ -576,6 +578,9 @@ watch(statusFilter, () => {
     </div>
 
     <div class="action-row">
+      <button class="btn sm" @click="router.push('/routes')">
+        <AppIcon name="route" :size="15" />路线规划
+      </button>
       <button class="btn sm primary" @click="openCreate">
         <AppIcon name="plus" :size="15" />新建计划
       </button>
@@ -990,6 +995,13 @@ watch(statusFilter, () => {
             {{ route.routeName }}（{{ route.pointCount }} 点）
           </option>
         </select>
+        <button
+          class="btn plain sm"
+          style="margin-top: 4px"
+          @click="createSheet = false; router.push('/routes')"
+        >
+          <AppIcon name="route" :size="14" />管理 / 新建路线
+        </button>
       </div>
       <div class="field-row">
         <div class="field">

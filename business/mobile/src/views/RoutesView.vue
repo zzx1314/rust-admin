@@ -73,7 +73,12 @@ const snap = ref(true);
 const rasterVisible = ref(true);
 const labelsVisible = ref(true);
 const zoom = ref(1);
+/** 地图视图中心相对画布中心的偏移（画布坐标），用于拖动平移 */
+const pan = reactive({ x: 0, y: 0 });
 const history = ref<string[]>([]);
+const moreSheet = ref(false);
+const toolSheet = ref(false);
+const propertyOpen = ref(true);
 const svgRef = ref<SVGSVGElement | null>(null);
 const propertyRef = ref<HTMLElement | null>(null);
 
@@ -98,7 +103,16 @@ const rasterRect = computed(() => {
 const viewBox = computed(() => {
   const w = CANVAS_WIDTH / zoom.value;
   const h = CANVAS_HEIGHT / zoom.value;
-  return { x: (CANVAS_WIDTH - w) / 2, y: (CANVAS_HEIGHT - h) / 2, w, h };
+  const maxX = (CANVAS_WIDTH - w) / 2;
+  const maxY = (CANVAS_HEIGHT - h) / 2;
+  const offsetX = Math.min(maxX, Math.max(-maxX, pan.x));
+  const offsetY = Math.min(maxY, Math.max(-maxY, pan.y));
+  return {
+    x: CANVAS_WIDTH / 2 + offsetX - w / 2,
+    y: CANVAS_HEIGHT / 2 + offsetY - h / 2,
+    w,
+    h
+  };
 });
 
 const canvasPoints = computed(() => {
@@ -235,6 +249,9 @@ function loadDraft(route: Route) {
   history.value = [];
   lastSavedAt.value = "";
   zoom.value = 1;
+  pan.x = 0;
+  pan.y = 0;
+  propertyOpen.value = true;
   void loadRaster(route.mapVersionId);
 }
 
@@ -278,17 +295,68 @@ function undo() {
   showToast("已撤销上一步操作", "success");
 }
 
-/* ── 画布交互 ─────────────────────────── */
-function onCanvasClick(event: MouseEvent) {
-  if (!draft.value || mode.value !== "add") return;
+/* ── 画布交互（触屏：单指平移 / 双指缩放 / 拖动航点 / 点击加点） ── */
+const pointers = new Map<number, { x: number; y: number }>();
+type Gesture =
+  | { type: "pan"; startPanX: number; startPanY: number; startClientX: number; startClientY: number }
+  | { type: "pinch" }
+  | null;
+let gesture: Gesture = null;
+let pinchStart: {
+  dist: number;
+  zoom: number;
+  mapPoint: { x: number; y: number };
+} | null = null;
+let dragPointIndex: number | null = null;
+let dragPointStart: { clientX: number; clientY: number; moved: boolean } | null = null;
+
+function svgClientToCanvas(clientX: number, clientY: number): { x: number; y: number } | null {
   const svg = svgRef.value;
-  if (!svg) return;
+  if (!svg) return null;
   const rect = svg.getBoundingClientRect();
-  if (!rect.width || !rect.height) return;
+  if (!rect.width || !rect.height) return null;
   const vb = viewBox.value;
-  const canvasX = vb.x + ((event.clientX - rect.left) / rect.width) * vb.w;
-  const canvasY = vb.y + ((event.clientY - rect.top) / rect.height) * vb.h;
-  const mapped = canvasToMap(mapFrame.value, canvasX, canvasY);
+  return {
+    x: vb.x + ((clientX - rect.left) / rect.width) * vb.w,
+    y: vb.y + ((clientY - rect.top) / rect.height) * vb.h
+  };
+}
+
+function clampPan() {
+  const w = CANVAS_WIDTH / zoom.value;
+  const h = CANVAS_HEIGHT / zoom.value;
+  const maxX = (CANVAS_WIDTH - w) / 2;
+  const maxY = (CANVAS_HEIGHT - h) / 2;
+  pan.x = Math.min(maxX, Math.max(-maxX, pan.x));
+  pan.y = Math.min(maxY, Math.max(-maxY, pan.y));
+}
+
+function resetView() {
+  zoom.value = 1;
+  pan.x = 0;
+  pan.y = 0;
+}
+
+function zoomIn() {
+  zoom.value = Math.min(4, Math.round((zoom.value + 0.5) * 10) / 10);
+  clampPan();
+}
+
+function zoomOut() {
+  zoom.value = Math.max(1, Math.round((zoom.value - 0.5) * 10) / 10);
+  if (zoom.value === 1) {
+    pan.x = 0;
+    pan.y = 0;
+  } else {
+    clampPan();
+  }
+}
+
+function addPointAt(clientX: number, clientY: number) {
+  if (!draft.value) return;
+  const canvas = svgClientToCanvas(clientX, clientY);
+  if (!canvas) return;
+  const mapped = canvasToMap(mapFrame.value, canvas.x, canvas.y);
   let { x, y } = mapped;
   if (snap.value) {
     x = Math.round(x * 2) / 2;
@@ -310,6 +378,131 @@ function onCanvasClick(event: MouseEvent) {
   selectedIdx.value = data.points.length - 1;
   activeTab.value = "point";
   resolveAutoHeadings(data);
+}
+
+function onCanvasPointerDown(event: PointerEvent) {
+  if (!draft.value) return;
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  svgRef.value?.setPointerCapture?.(event.pointerId);
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+  if (pointers.size === 1) {
+    gesture = {
+      type: "pan",
+      startPanX: pan.x,
+      startPanY: pan.y,
+      startClientX: event.clientX,
+      startClientY: event.clientY
+    };
+  } else if (pointers.size === 2 && svgRef.value) {
+    const [a, b] = [...pointers.values()];
+    const rect = svgRef.value.getBoundingClientRect();
+    const midMap = svgClientToCanvas((a.x + b.x) / 2, (a.y + b.y) / 2);
+    if (!rect.width || !rect.height || !midMap) return;
+    pinchStart = {
+      dist: Math.hypot(a.x - b.x, a.y - b.y) || 1,
+      zoom: zoom.value,
+      mapPoint: midMap
+    };
+    gesture = { type: "pinch" };
+  }
+}
+
+function onCanvasPointerMove(event: PointerEvent) {
+  if (dragPointIndex !== null && dragPointStart) {
+    if (!draft.value) return;
+    const point = draft.value.data.points[dragPointIndex];
+    if (!point) return;
+    const moved = Math.hypot(event.clientX - dragPointStart.clientX, event.clientY - dragPointStart.clientY) > 3;
+    if (!dragPointStart.moved) {
+      if (!moved) return;
+      // 真正开始拖动时才记录一次撤销快照
+      history.value.push(JSON.stringify(draft.value.data));
+      if (history.value.length > 20) history.value.shift();
+      dragPointStart.moved = true;
+    }
+    const canvas = svgClientToCanvas(event.clientX, event.clientY);
+    if (!canvas) return;
+    const mapped = canvasToMap(mapFrame.value, canvas.x, canvas.y);
+    let { x, y } = mapped;
+    if (snap.value) {
+      x = Math.round(x * 2) / 2;
+      y = Math.round(y * 2) / 2;
+    }
+    point.x = x;
+    point.y = y;
+    resolveAutoHeadings(draft.value.data);
+    return;
+  }
+  if (!pointers.has(event.pointerId)) return;
+  pointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
+
+  if (gesture?.type === "pinch" && pointers.size >= 2 && pinchStart && svgRef.value) {
+    const [a, b] = [...pointers.values()];
+    const dist = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+    zoom.value = Math.min(4, Math.max(1, pinchStart.zoom * (dist / pinchStart.dist)));
+    const rect = svgRef.value.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const vb = viewBox.value;
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const u = (midX - rect.left) / rect.width;
+    const v = (midY - rect.top) / rect.height;
+    pan.x = pinchStart.mapPoint.x - u * vb.w + vb.w / 2 - CANVAS_WIDTH / 2;
+    pan.y = pinchStart.mapPoint.y - v * vb.h + vb.h / 2 - CANVAS_HEIGHT / 2;
+    clampPan();
+    return;
+  }
+
+  if (gesture?.type === "pan" && pointers.size === 1 && svgRef.value && zoom.value > 1) {
+    const rect = svgRef.value.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const dx = event.clientX - gesture.startClientX;
+    const dy = event.clientY - gesture.startClientY;
+    pan.x = gesture.startPanX - dx * (viewBox.value.w / rect.width);
+    pan.y = gesture.startPanY - dy * (viewBox.value.h / rect.height);
+    clampPan();
+  }
+}
+
+function onCanvasPointerUp(event: PointerEvent) {
+  if (dragPointIndex !== null) {
+    dragPointIndex = null;
+    dragPointStart = null;
+    return;
+  }
+  if (!pointers.has(event.pointerId)) return;
+  const wasPanClick =
+    gesture?.type === "pan" &&
+    Math.hypot(event.clientX - gesture.startClientX, event.clientY - gesture.startClientY) <= 6;
+  pointers.delete(event.pointerId);
+  if (pointers.size === 0) {
+    if (wasPanClick && mode.value === "add") {
+      addPointAt(event.clientX, event.clientY);
+    }
+    gesture = null;
+    pinchStart = null;
+  } else if (pointers.size === 1) {
+    const [p] = [...pointers.values()];
+    gesture = {
+      type: "pan",
+      startPanX: pan.x,
+      startPanY: pan.y,
+      startClientX: p.x,
+      startClientY: p.y
+    };
+    pinchStart = null;
+  }
+}
+
+function startPointDrag(index: number, event: PointerEvent) {
+  if (!draft.value || mode.value !== "select") return;
+  event.stopPropagation();
+  event.preventDefault();
+  selectedIdx.value = index;
+  activeTab.value = "point";
+  svgRef.value?.setPointerCapture?.(event.pointerId);
+  dragPointIndex = index;
+  dragPointStart = { clientX: event.clientX, clientY: event.clientY, moved: false };
 }
 
 function selectPoint(index: number) {
@@ -653,17 +846,10 @@ onMounted(() => {
 </script>
 
 <template>
-  <MobileShell title="巡检任务规划" tab="" :show-tab="true">
+  <MobileShell title="巡检任务规划" tab="" :show-tab="true" :back="true">
     <div class="page-head">
       <h1>巡检任务规划</h1>
       <p>可视化编排航点、行进航段与每一点/段执行的采集动作</p>
-    </div>
-
-    <div class="action-row">
-      <button class="btn sm" :disabled="!draft || saving" @click="validateRoute">校验路线</button>
-      <button class="btn sm" :disabled="!draft || saving" @click="saveRoute">保存</button>
-      <button class="btn sm primary" :disabled="!draft || saving" @click="publishRoute">发布路线</button>
-      <button class="btn sm" @click="openCreate">新建路线</button>
     </div>
 
     <div v-if="error" class="error-box">
@@ -730,9 +916,6 @@ onMounted(() => {
           <button class="tool-btn" :disabled="!history.length" @click="undo">
             <AppIcon name="undo" :size="14" />撤销
           </button>
-          <button class="tool-btn" :class="{ on: snap }" @click="snap = !snap">
-            <AppIcon name="magnet" :size="14" />吸附
-          </button>
           <button
             class="tool-btn"
             :class="{ on: rasterVisible && raster }"
@@ -741,21 +924,14 @@ onMounted(() => {
           >
             <AppIcon name="layers" :size="14" />底图
           </button>
-          <button class="tool-btn" :class="{ on: labelsVisible }" @click="labelsVisible = !labelsVisible">
-            <AppIcon name="pin" :size="14" />标注
+          <button class="tool-btn" @click="toolSheet = true">
+            <AppIcon name="more" :size="14" />更多
           </button>
-          <button class="tool-btn" @click="optimizeRoute">
-            <AppIcon name="shuffle" :size="14" />优化
-          </button>
-          <button class="tool-btn" @click="startSimulate">
-            <AppIcon name="play" :size="14" />模拟执行
-          </button>
-          <button
-            class="tool-btn"
-            @click="propertyRef?.scrollIntoView({ behavior: 'smooth', block: 'start' })"
-          >
-            <AppIcon name="settings" :size="14" />属性
-          </button>
+        </div>
+        <div v-if="mode === 'add'" class="route-mode-tip">
+          <AppIcon name="plus" :size="14" />
+          点击地图添加航点{{ snap ? "（吸附 0.5m 网格）" : "" }}
+          <button class="btn plain sm" @click="mode = 'select'">完成</button>
         </div>
 
         <div class="route-canvas-wrap" style="aspect-ratio: 800 / 460">
@@ -763,7 +939,10 @@ onMounted(() => {
             ref="svgRef"
             :viewBox="`${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`"
             preserveAspectRatio="xMidYMid meet"
-            @click="onCanvasClick"
+            @pointerdown="onCanvasPointerDown"
+            @pointermove="onCanvasPointerMove"
+            @pointerup="onCanvasPointerUp"
+            @pointercancel="onCanvasPointerUp"
           >
             <defs>
               <pattern id="route-grid" width="40" height="40" patternUnits="userSpaceOnUse">
@@ -829,7 +1008,7 @@ onMounted(() => {
                 :fill="index === selectedIdx ? '#0369a1' : '#ffffff'"
                 :stroke="index === 0 ? '#047857' : index === canvasPoints.length - 1 ? '#b91c1c' : '#0369a1'"
                 stroke-width="4"
-                @click.stop="mode === 'select' ? selectPoint(index) : null"
+                @pointerdown.stop="startPointDrag(index, $event)"
               />
               <text
                 :x="item.x"
@@ -857,11 +1036,14 @@ onMounted(() => {
           </svg>
 
           <div class="zoom-controls">
-            <button aria-label="放大" @click="zoom = Math.min(3, zoom + 0.5)">
+            <button aria-label="放大" @click="zoomIn">
               <AppIcon name="plus" :size="16" />
             </button>
-            <button aria-label="缩小" @click="zoom = Math.max(1, zoom - 0.5)">
+            <button aria-label="缩小" @click="zoomOut">
               <AppIcon name="minus" :size="16" />
+            </button>
+            <button aria-label="定位全部" @click="resetView">
+              <AppIcon name="maximize" :size="16" />
             </button>
           </div>
           <div
@@ -891,15 +1073,6 @@ onMounted(() => {
           <span><i style="background: #06b6d4" />返航段</span>
         </div>
 
-        <div class="card-actions" style="flex-wrap: wrap">
-          <button class="btn sm" @click="optimizeRoute">优化顺序</button>
-          <button class="btn sm" @click="applyAutoHeadings">自动朝向</button>
-          <button class="btn sm" @click="startSimulate">模拟执行</button>
-          <button v-if="mode === 'add'" class="btn sm primary" @click="mode = 'select'">完成加点</button>
-        </div>
-        <div v-if="mode === 'add'" class="small" style="color: var(--primary); margin-top: 6px">
-          加点模式：点击画布空白处添加航点{{ snap ? "（吸附 0.5m 网格）" : "" }}
-        </div>
       </section>
 
       <!-- 执行时序 -->
@@ -930,10 +1103,16 @@ onMounted(() => {
       <section ref="propertyRef" class="card">
         <div class="card-head">
           <div class="card-title"><AppIcon name="settings" :size="16" />属性面板</div>
-          <button v-if="selectedPoint" class="btn plain sm danger" @click="deleteSelectedPoint">
-            <AppIcon name="trash" :size="14" />删点
-          </button>
+          <div style="display: inline-flex; align-items: center; gap: 4px">
+            <button v-if="selectedPoint" class="btn plain sm danger" @click="deleteSelectedPoint">
+              <AppIcon name="trash" :size="14" />删点
+            </button>
+            <button class="btn plain sm" @click="propertyOpen = !propertyOpen">
+              {{ propertyOpen ? "收起" : "展开" }}
+            </button>
+          </div>
         </div>
+        <template v-if="propertyOpen">
         <div class="segmented" style="width: 100%">
           <button
             style="flex: 1"
@@ -1094,14 +1273,111 @@ onMounted(() => {
             {{ selectedIdx >= draft.data.points.length - 1 ? "开放路线最后一点没有下一段" : "暂无航段" }}
           </div>
         </template>
+        </template>
+        <div v-else class="small muted" style="padding: 8px 0">
+          已收起属性面板，点击右上角「展开」继续编辑。
+        </div>
       </section>
 
-      <div style="margin-top: 12px; text-align: center">
-        <button class="btn sm danger" @click="deleteRoute">
-          <AppIcon name="trash" :size="14" />删除路线
-        </button>
-      </div>
+      <div class="route-bottom-space" />
     </template>
+
+    <!-- 固定底部操作栏 -->
+    <div class="route-action-bar">
+      <template v-if="draft">
+        <button class="btn sm" @click="moreSheet = true">
+          <AppIcon name="more" :size="15" />更多
+        </button>
+        <button class="btn sm" :disabled="saving" @click="validateRoute">校验</button>
+        <button class="btn sm" :disabled="saving" @click="saveRoute">保存</button>
+        <button class="btn sm primary" :disabled="saving" @click="publishRoute">发布</button>
+      </template>
+      <button v-else class="btn sm primary" @click="openCreate">
+        <AppIcon name="plus" :size="15" />新建路线
+      </button>
+    </div>
+
+    <!-- 更多操作 -->
+    <SheetModal v-if="moreSheet" title="更多操作" @close="moreSheet = false">
+      <button class="list-row" @click="moreSheet = false; openCreate()">
+        <AppIcon name="plus" :size="17" />
+        <span class="grow">新建路线</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+      <button
+        class="list-row"
+        :disabled="!draft || saving"
+        @click="moreSheet = false; optimizeRoute()"
+      >
+        <AppIcon name="shuffle" :size="17" />
+        <span class="grow">优化顺序（最近邻）</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+      <button
+        class="list-row"
+        :disabled="!draft"
+        @click="moreSheet = false; applyAutoHeadings()"
+      >
+        <AppIcon name="compass" :size="17" />
+        <span class="grow">自动计算朝向</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+      <button
+        class="list-row"
+        :disabled="!draft"
+        @click="moreSheet = false; startSimulate()"
+      >
+        <AppIcon name="play" :size="17" />
+        <span class="grow">模拟执行</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+      <button
+        class="list-row"
+        :disabled="!draft"
+        @click="moreSheet = false; propertyOpen = true; propertyRef?.scrollIntoView({ behavior: 'smooth', block: 'start' })"
+      >
+        <AppIcon name="settings" :size="17" />
+        <span class="grow">编辑属性</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+      <button
+        v-if="draft"
+        class="list-row"
+        style="color: var(--danger)"
+        @click="moreSheet = false; deleteRoute()"
+      >
+        <AppIcon name="trash" :size="17" />
+        <span class="grow">删除当前路线</span>
+        <AppIcon name="chevron-right" :size="15" />
+      </button>
+    </SheetModal>
+
+    <!-- 地图工具 -->
+    <SheetModal v-if="toolSheet" title="地图工具" @close="toolSheet = false">
+      <button class="list-row" @click="snap = !snap">
+        <AppIcon name="magnet" :size="17" />
+        <span class="grow">吸附 0.5m 网格</span>
+        <StatusTag :tone="snap ? 'ok' : 'muted'">{{ snap ? "已开启" : "已关闭" }}</StatusTag>
+      </button>
+      <button class="list-row" :disabled="!raster" @click="rasterVisible = !rasterVisible">
+        <AppIcon name="layers" :size="17" />
+        <span class="grow">显示栅格底图</span>
+        <StatusTag :tone="rasterVisible && raster ? 'ok' : 'muted'">
+          {{ rasterVisible && raster ? "已开启" : "已关闭" }}
+        </StatusTag>
+      </button>
+      <button class="list-row" @click="labelsVisible = !labelsVisible">
+        <AppIcon name="pin" :size="17" />
+        <span class="grow">显示航点名称</span>
+        <StatusTag :tone="labelsVisible ? 'ok' : 'muted'">
+          {{ labelsVisible ? "已开启" : "已关闭" }}
+        </StatusTag>
+      </button>
+      <button class="list-row" @click="toolSheet = false; resetView()">
+        <AppIcon name="maximize" :size="17" />
+        <span class="grow">定位全部航点</span>
+      </button>
+    </SheetModal>
 
     <!-- 路线切换 -->
     <SheetModal v-if="switchSheet" title="切换路线" @close="switchSheet = false">
@@ -1227,3 +1503,62 @@ onMounted(() => {
     </SheetModal>
   </MobileShell>
 </template>
+
+<style scoped>
+.route-mode-tip {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: -2px 0 8px;
+  padding: 6px 10px;
+  border-radius: var(--r-m);
+  background: var(--brand-soft);
+  color: var(--primary);
+  font-size: 12px;
+}
+
+.route-mode-tip .btn {
+  margin-left: auto;
+  height: 28px;
+  font-size: 12px;
+}
+
+.route-bottom-space {
+  height: 68px;
+}
+
+.route-action-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: calc(var(--tab-h) + var(--safe-bottom));
+  width: 100%;
+  max-width: 520px;
+  z-index: 35;
+  display: grid;
+  grid-template-columns: 0.9fr 1fr 1fr 1.15fr;
+  gap: 6px;
+  padding: 8px 12px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  box-shadow: 0 -4px 14px rgb(15 23 42 / 8%);
+}
+
+.route-action-bar .btn {
+  width: 100%;
+  min-width: 0;
+  height: 38px;
+  padding: 0 6px;
+  font-size: 13px;
+  border-radius: 19px;
+  gap: 4px;
+}
+
+.route-action-bar > .btn:only-child {
+  grid-column: 1 / -1;
+}
+
+.list-row:disabled {
+  opacity: 0.45;
+}
+</style>
