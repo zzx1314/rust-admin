@@ -2,9 +2,10 @@
 import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { parkApi, mapApi, routeApi, zoneApi } from "@/api/ops";
+import { parkApi, mapApi, routeApi, zoneApi, deviceApi } from "@/api/ops";
 import type {
   AiCheckType,
+  Device,
   MapMarker,
   MapRaster,
   MapVersion,
@@ -69,6 +70,8 @@ import {
   headingOf,
   insertPointInLeg,
   isAutoHeading,
+  isLocReady,
+  locStatusMeta,
   newLeg,
   newPoint,
   newRouteData,
@@ -81,8 +84,10 @@ import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   canvasToMap,
+  frameContains,
   frameOf,
   mapToCanvas,
+  parseMapPosition,
   type MapFrame
 } from "@/utils/coords";
 import { useAiCatalog } from "@/composables/useAiCatalog";
@@ -2018,6 +2023,125 @@ function round3(value: number) {
   return Math.round(value * 1000) / 1000;
 }
 
+/* ---------------- 实时打点 ----------------
+ * 现场摆点 / 遥控走位时，直接在编辑器里拿机器狗当前上报的坐标（`devices.position`，
+ * 心跳里的 1401 位姿，格式 `"x, y"`，单位地图米、与航点同一坐标系）追加一个航点，
+ * 不用手抄坐标。几条门禁：
+ * - 路线必须有真实地图基线（示意坐标和历史坐标对不上设备的米制坐标）；
+ * - 设备必须在线、本体链路在线、定位就绪（100）且位置在当前地图范围内；
+ * - 设备已上报当前载图时必须与路线地图一致：载着别的图时位姿不在同一坐标系，
+ *   照着打点会整体偏移（载图未知 = 老客户端，不拦）。
+ * 多个可用设备时优先同区域、再取心跳最新的那台，并在提示里写明用的哪台。 */
+const livePicking = ref(false);
+
+function liveBlockReason(device: Device, mapIds: Set<string>): string | null {
+  if (device.status === "离线") return "设备离线";
+  if (device.status === "故障") return "设备故障";
+  if (!device.bodyOnline && device.runMode !== "sim") return "本体链路离线";
+  if (!isLocReady(device.locStatus)) {
+    return `定位未就绪（${locStatusMeta(device.locStatus).label}）`;
+  }
+  const fix = parseMapPosition(device.position);
+  if (!fix) return "还没有上报位置";
+  if (mapIds.size && device.activeMapId && !mapIds.has(device.activeMapId)) {
+    return `当前载入地图（${device.activeMapId}）与路线地图不一致`;
+  }
+  if (!frameContains(mapFrame.value, fix.x, fix.y)) {
+    return `位置不在当前路线地图范围内（${fix.x.toFixed(2)}, ${fix.y.toFixed(2)}）`;
+  }
+  return null;
+}
+
+async function addLiveWaypoint() {
+  const route = draft.value;
+  if (!route || livePicking.value) return;
+  if (mapFrame.value.schematic || route.data.coordFrame !== "map") {
+    ElMessage.warning("当前路线还没有绑定真实地图基线，无法按设备实时位置打点");
+    return;
+  }
+  const parkId = route.parkId;
+  if (!parkId) {
+    ElMessage.warning("路线未归属园区，找不到对应的机器狗");
+    return;
+  }
+  livePicking.value = true;
+  try {
+    const parkDevices = (
+      await deviceApi.list({ parkId }, { silent: true })
+    ).filter(device => device.parkId === parkId);
+    if (!parkDevices.length) {
+      ElMessage.warning("该园区还没有绑定设备，无法实时打点");
+      return;
+    }
+    const mapIds = new Set(
+      [route.mapVersionId, draftMap.value?.sourceId].filter(
+        (id): id is string => Boolean(id)
+      )
+    );
+    const usable = parkDevices.flatMap(device => {
+      if (liveBlockReason(device, mapIds)) return [];
+      const fix = parseMapPosition(device.position);
+      return fix ? [{ device, fix }] : [];
+    });
+    if (!usable.length) {
+      const blocked = parkDevices.map(device => ({
+        device,
+        reason: liveBlockReason(device, mapIds)
+      }));
+      const pick =
+        blocked.find(entry => entry.device.status !== "离线" && entry.reason) ?? blocked[0];
+      ElMessage.warning(
+        pick?.reason
+          ? `无法实时打点：设备 ${pick.device.deviceId} ${pick.reason}`
+          : "无法实时打点：园区设备都没有上报位置"
+      );
+      return;
+    }
+    // 明确载着路线地图的设备优先；载图未知（老客户端）的次之
+    const explicitMap = usable.filter(
+      ({ device }) => device.activeMapId && mapIds.has(device.activeMapId)
+    );
+    const pool = explicitMap.length ? explicitMap : usable;
+    const stampOf = (value?: string | null) => {
+      if (!value) return 0;
+      const parsed = Date.parse(value.replace(" ", "T"));
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+    pool.sort((a, b) => {
+      const zoneDiff =
+        Number(b.device.zoneId === route.zoneId) - Number(a.device.zoneId === route.zoneId);
+      if (zoneDiff) return zoneDiff;
+      return (
+        stampOf(b.device.lastHeartbeat ?? b.device.updatedAt) -
+        stampOf(a.device.lastHeartbeat ?? a.device.updatedAt)
+      );
+    });
+    const { device, fix } = pool[0];
+    // 等接口期间可能已经切了路线 / 离开页面：只写回发起时那条草稿
+    if (draft.value !== route) return;
+    const x = round3(fix.x);
+    const y = round3(fix.y);
+    snapshot();
+    const pointIndex = route.data.points.length + 1;
+    route.data.points.push(newPoint(pointIndex, x, y));
+    if (route.data.points.length > 1) {
+      route.data.legs.push(newLeg(route.defaultSpeed));
+    }
+    selType.value = "point";
+    activeTab.value = "point";
+    selIdx.value = route.data.points.length - 1;
+    insertPreview.value = null;
+    ElMessage.success(
+      `已按设备 ${device.deviceId} 实时位置 (${fix.x.toFixed(2)}, ${fix.y.toFixed(2)}) 添加航点 P${pointIndex}`
+    );
+  } catch (error) {
+    console.warn("实时打点失败", error);
+    ElMessage.error("获取设备实时位置失败，请稍后重试");
+  } finally {
+    livePicking.value = false;
+  }
+}
+
 /** 选中航点的朝向口径（缺省 = 手动，历史路线行为不变） */
 function headingModeOf(point: RoutePoint | null): "auto" | "manual" {
   return point && isAutoHeading(point) ? "auto" : "manual";
@@ -3324,6 +3448,15 @@ onBeforeUnmount(() => {
                 <AppIcon name="waypoint" />
               </button>
               <button
+                class="rt-tool rt-ico"
+                :disabled="livePicking"
+                data-tip="实时打点：按设备当前上报的实时位置追加一个航点"
+                aria-label="实时打点"
+                @click="addLiveWaypoint"
+              >
+                <AppIcon name="locate" />
+              </button>
+              <button
                 class="rt-tool rt-ico danger"
                 data-tip="删除选中航点"
                 aria-label="删除航点"
@@ -3857,7 +3990,7 @@ onBeforeUnmount(() => {
                 </div>
                 <div class="rt-field">
                   <label>
-                    跳过该航点
+                    跳过航点
                     <span
                       style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
                       title="勾选后，任务下发时这个航点（连同到点动作与它出发的航段任务）会被剔除，前一个航点直接前往下一个航点；编辑器里仍保留它，方便临时停用 / 启用。与「异常策略：跳过继续」不同，那是运行期失败后的兜底。"

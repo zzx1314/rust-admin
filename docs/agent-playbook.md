@@ -482,6 +482,13 @@ wrap 就会掉到第二行右端变成一座孤岛（现场反馈「小屏幕右
 `click` 会被重定向到 `<svg>`（Chrome 独有行为），航段上的 `@click.stop` 永远收不到 ——
 现场表现就是「航点能选中、航段怎么点都选不中」；平移继续用中键 / Shift+左键 / 空白处拖动。
 
+**实时打点（`business/web/src/views/routes/index.vue::addLiveWaypoint`）**：工具栏 `i-locate` 图标按钮，
+点击时拉一次本园区设备列表，用设备心跳里的 `devices.position`（`"x, y"`，地图米，与航点同坐标系，
+解析用 `utils/coords.ts::parseMapPosition`）在路线末尾追加一个航点（默认停留 60 s、无动作，和手点画布追加一致）。
+门禁：示意坐标 / 历史坐标路线不打；设备须在线、本体链路在线、定位 100、位置在当前地图范围内；
+设备已上报 `activeMapId` 时必须等于路线 `mapVersionId`（或 `sourceId`）——载着别的图时位姿不在同一坐标系，
+照点会整体偏；多个可用设备时先挑明确载着本图的，再按「同区域 → 心跳最新」。失败提示带具体原因和可选设备编号。
+
 **航点拍照（航点动作「可见光拍照」）**：字段 `photoCamera`（`dogcam` 机器狗前置 /
 `cam0`~`cam3` 背包四路 / `dog-ipcam` 红外，默认 `dogcam`）+ `photoFrames`（1~5，默认 1，
 多帧按 2fps 拉开）。到点由**设备客户端**调板端 `POST /api/photo`（`client/src/actions/photo.rs`
