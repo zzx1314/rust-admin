@@ -161,6 +161,58 @@
   font-size: 13.5px;
 }
 
+/* 桌面端（Tauri）登录页：服务器地址配置（浏览器入口不渲染） */
+.desktop-server {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line-2);
+  font-size: 12px;
+  color: var(--muted);
+}
+.desktop-server-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.desktop-server-toggle {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text-2);
+  font-size: 12px;
+  text-align: left;
+}
+.desktop-server-toggle:hover {
+  color: var(--brand);
+}
+.desktop-server-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.desktop-server-info {
+  display: inline-flex;
+  flex: none;
+  color: var(--muted);
+  cursor: help;
+}
+.desktop-server-edit {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+.desktop-server-edit .input {
+  height: 34px;
+  font-size: 12px;
+  flex: 1;
+  min-width: 0;
+}
+
 /* ---------- 顶栏用户菜单 ---------- */
 .user-pop {
   position: absolute;

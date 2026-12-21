@@ -1,6 +1,6 @@
 import axios from "axios";
 import { ElMessage } from "element-plus";
-import { apiBaseUrl } from "@/utils/runtime";
+import { apiBaseUrl, isTauri } from "@/utils/runtime";
 
 const TOKEN_KEY = "robodog_token";
 
@@ -131,6 +131,8 @@ const service = axios.create({
 });
 
 service.interceptors.request.use(config => {
+  // 桌面端可在登录页改服务器地址：每次请求按当前配置取基址（改完立即生效）
+  config.baseURL = apiBaseUrl();
   const token = tokenStorage.get();
   if (token) {
     config.headers.Authorization = `Bearer ${token}`;
@@ -173,10 +175,16 @@ service.interceptors.response.use(
     }
     const serverMsg =
       body && typeof body === "object" ? (body as { msg?: string }).msg : undefined;
+    const networkError = /failed to fetch|networkerror|load failed/i.test(
+      error.message || ""
+    );
     const message =
       serverMsg ||
       (error.response?.status >= 500
         ? "业务服务不可用：请确认后端已启动并能访问（默认 127.0.0.1:3100）"
+        : "") ||
+      (isTauri() && networkError
+        ? "无法连接业务服务：请确认服务器地址正确，且平台自签证书已加入系统信任（见 business/README.md「桌面端」）"
         : "") ||
       error.message ||
       "网络异常，请稍后重试";
@@ -197,7 +205,11 @@ export function download(url: string, filename: string) {
       const link = document.createElement("a");
       link.href = URL.createObjectURL(blob);
       link.download = filename;
+      link.style.display = "none";
+      // 挂到文档再点：WebKitGTK（Tauri 桌面端）对游离节点的合成点击不一定触发下载
+      document.body.appendChild(link);
       link.click();
+      link.remove();
       URL.revokeObjectURL(link.href);
     });
 }

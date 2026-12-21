@@ -46,12 +46,15 @@ business/
 │   └── src/media/                 # 媒体同步、电话对讲、板端 Agent 隧道
 ├── shell-agent/                   # 中台远程终端代理（独立二进制 + unit，不随本服务发布）
 ├── mobile/                        # Tauri 2 移动端前端（Vue 3，按 design/mobile 5 页规格）
-└── web/                           # 独立 Vue 3 控制台
+└── web/                           # 独立 Vue 3 控制台（浏览器 + Tauri 2 桌面端同一份前端）
     ├── src/api/                   # 请求封装与类型
     ├── src/components/            # 图表、状态徽标、设备抽屉、园区态势图等
     ├── src/layout/                # 原型风格的侧边栏 + 顶栏
     ├── src/views/                 # 9 个业务页面
-    └── src/styles/                # 原型设计令牌与页面样式
+    ├── src/styles/                # 原型设计令牌与页面样式
+    ├── src-tauri/                 # Tauri 2 桌面端外壳（窗口 / 下载 / 麦克风权限）
+    ├── certs/                     # 平台自签证书（桌面端信任脚本 / 与 Android 同一份）
+    └── scripts/                   # trust-platform-ca.sh（把平台证书加入系统信任库）
 ```
 
 `shell-agent/` 是装在现场机器上的**中台远程终端**代理：出站连中台
@@ -111,7 +114,54 @@ cd ../server && cargo run
 
 后端检测到 `business/web/dist` 后会直接托管前端，访问 <http://127.0.0.1:3100>。
 
-### 4. 启动设备客户端（现场主用 `.236`，SN `0202222672400046`；`.246` 为备用）
+### 4. 桌面端（Tauri 2，与浏览器控制台同一份前端）
+
+`business/web/src-tauri` 是最小化的 Tauri 2 原生壳，界面与操作直接复用 `business/web`
+（同一份 Vue 代码 / 路由 / Element Plus 交互），不维护第二套页面：
+
+```bash
+cd business/web && pnpm install
+
+# 开发联调：起 Vite(:5273，/api 代理到 127.0.0.1:3100) + Tauri 窗口
+pnpm tauri:dev
+
+# 打当前平台的安装包（Linux deb/rpm/AppImage、Windows msi/nsis、macOS dmg）
+pnpm tauri:build        # 产物在 src-tauri/target/release/bundle/
+
+# 只检查 Rust 壳
+cd src-tauri && cargo check
+```
+
+**服务器地址**：桌面壳页面 origin 是 `tauri://localhost`（Windows 为 `http://tauri.localhost`），
+同源 `/api` 落不到业务后端，所以 `src/utils/runtime.ts` 在 Tauri 下默认用生产
+`https://39.107.55.13:3443/api`；`pnpm tauri:dev` 仍走 Vite 代理 `/api`。
+登录页底部（仅桌面端渲染）可展开「服务器」修改地址（只接受 `https://`，存 localStorage），
+浏览器入口的界面与行为不变。API 基址会被反代到中继控制面 WebSocket 和视频拉流。
+
+**生产平台是自签证书**（3443，与 Android 壳同一份 `robodog-ca.pem`）：桌面 WebView
+没有「继续访问」按钮，首次使用前要把平台证书加入系统信任库，否则登录会提示
+「无法连接业务服务」：
+
+```bash
+cd business/web && bash scripts/trust-platform-ca.sh   # Linux(Debian/Fedora) / macOS
+# Windows（PowerShell，当前用户信任库）：
+#   certutil -user -addstore Root certs\robodog-platform-ca.pem
+```
+
+平台重新生成 `tls/server.crt` 后要重新执行该脚本并重启桌面端。内部网络若用自定义
+HTTPS 地址，在登录页改「服务器」即可。
+
+**与浏览器一致的行为**：登录态（localStorage / 会话续期 / 401 回登录页）、全屏监控、
+文件上传与下载（导出 CSV / 模板 / 录像落系统下载目录）、字体与 SVG 图标原样使用。
+本地数据库在系统 WebView 数据目录，按应用标识 `cn.huazhi.robodog.desktop` 隔离。
+
+**桌面端专属细节**：
+- 窗口初始 1440×900，最小 1080×720，页面标题自动同步窗口标题；
+- 下载通过 Tauri `on_download` 落到系统「下载」目录（同名自动编号）；
+- 原生壳放行本应用麦克风权限（计划管理 → 网页对讲，Linux / Windows / macOS 同一回调）；其他权限仍按平台默认；
+- `on_download` / 麦克风权限都在 `src-tauri/src/lib.rs`，前端页面不感知桌面端存在（除登录页服务器入口）。
+
+### 5. 启动设备客户端（现场主用 `.236`，SN `0202222672400046`；`.246` 为备用）
 
 内置默认值就是正式环境值：业务服务 `ws://39.107.55.13:3008`（外网）、本体 `192.168.234.234:10010`；
 设备编号不用配，客户端启动时自动读本体 SN 分区 `/dev/mmcblk0p5`。

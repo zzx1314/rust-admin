@@ -4,6 +4,8 @@ import { fileURLToPath, URL } from "node:url";
 
 export default defineConfig({
   plugins: [vue()],
+  // Tauri dev 自己管理终端输出，别让 Vite 清屏把壳日志刷掉
+  clearScreen: false,
   define: {
     // 构建时间写进产物：界面右下角的账号菜单里显示，排查「是不是旧缓存」时直接用
     __APP_BUILD__: JSON.stringify(
@@ -18,6 +20,8 @@ export default defineConfig({
   server: {
     host: "0.0.0.0",
     port: 5273,
+    // Tauri devUrl 固定 http://localhost:5273；端口被占时直接报错而不是悄悄换端口
+    strictPort: true,
     proxy: {
       "/api": {
         target: "http://127.0.0.1:3100",

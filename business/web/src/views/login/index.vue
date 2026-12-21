@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage } from "element-plus";
 import { SESSION_EXPIRED_KEY } from "@/api/http";
 import { useAuthStore } from "@/stores/auth";
+import { apiBaseUrl, isTauri, setStoredApiBase } from "@/utils/runtime";
 import AppIcon from "@/components/AppIcon.vue";
 
 const auth = useAuthStore();
@@ -13,6 +14,31 @@ const route = useRoute();
 const username = ref("");
 const password = ref("");
 const loading = ref(false);
+
+// 桌面端（Tauri）默认连生产业务平台，需要时可在登录页改服务器地址；浏览器入口不渲染
+const isDesktop = isTauri();
+const serverOpen = ref(false);
+const serverLabel = ref(apiBaseUrl());
+const serverDraft = ref(apiBaseUrl());
+
+function toggleServer() {
+  serverOpen.value = !serverOpen.value;
+  if (serverOpen.value) serverDraft.value = apiBaseUrl();
+}
+
+function applyServer() {
+  const error = setStoredApiBase(serverDraft.value);
+  if (error) {
+    ElMessage.error(error);
+    return;
+  }
+  serverLabel.value = apiBaseUrl();
+  serverDraft.value = serverLabel.value;
+  serverOpen.value = false;
+  // 换服务器后旧登录态不再作数
+  auth.logout();
+  ElMessage.success(`服务器地址已保存：${serverLabel.value}`);
+}
 
 // 令牌过期被拦回来时（`http.ts` 硬跳转），在这里补一句原因；只提示一次
 onMounted(() => {
@@ -96,6 +122,30 @@ async function submit() {
           <AppIcon name="shield" />
           {{ loading ? "正在登录…" : "进入控制台" }}
         </button>
+
+        <div v-if="isDesktop" class="desktop-server">
+          <div class="desktop-server-row">
+            <button type="button" class="desktop-server-toggle" @click="toggleServer">
+              <AppIcon name="settings" :size="13" />
+              <span class="desktop-server-label">服务器：{{ serverLabel }}</span>
+            </button>
+            <span
+              class="desktop-server-info"
+              title="桌面端默认连接生产业务平台；需要连接内网或其他部署时点左侧修改，仅接受 https:// 地址"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </div>
+          <div v-if="serverOpen" class="desktop-server-edit">
+            <input
+              v-model="serverDraft"
+              class="input"
+              placeholder="https://39.107.55.13:3443/api"
+              @keydown.enter="applyServer"
+            />
+            <button type="button" class="btn sm primary" @click="applyServer">应用</button>
+          </div>
+        </div>
       </div>
     </section>
   </div>

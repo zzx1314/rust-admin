@@ -1,0 +1,34 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "RoboDog OPS",
+  "version": "0.1.0",
+  "identifier": "cn.huazhi.robodog.desktop",
+  "build": {
+    "beforeDevCommand": "pnpm dev",
+    "devUrl": "http://localhost:5273",
+    "beforeBuildCommand": "pnpm build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self' blob:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob: http: https:; media-src 'self' blob: mediastream: http: https:; worker-src 'self' blob:; connect-src 'self' ipc: http://ipc.localhost http: https: ws: wss:",
+      "devCsp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "Business",
+    "shortDescription": "RoboDog OPS 业务平台桌面端",
+    "longDescription": "机器狗巡检业务平台桌面控制台：总览驾驶舱 / 园区管理 / 巡检任务 / 设备管理 / 计划管理 / 排班管理 / 工单管理 / 实时视频 / 告警中心 / 系统设置（与浏览器控制台同一份前端）",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}
