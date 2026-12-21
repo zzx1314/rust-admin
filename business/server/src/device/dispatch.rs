@@ -151,6 +151,17 @@ pub async fn build_dispatch_payload(
     let (route_data_text, default_speed, _loop_mode) = route_row.unwrap_or((None, None, None));
     let mut route_data: Option<Value> =
         route_data_text.and_then(|s| serde_json::from_str(&s).ok());
+    // 验收任务：只保留触发告警的航点 / 航段的作业，其余航点 / 航段清空动作
+    // （导航仍按原路线走，但不再执行 AI / 拍照 / 测温 / 播报 / 录像等任务）。
+    if let Some(data) = route_data.as_mut()
+        && task.verify_source_task_id.is_some()
+    {
+        crate::domain::waypoint::retain_alerted_actions(
+            data,
+            &task.verify_points,
+            &task.verify_legs,
+        );
+    }
     // 标记 `skip=true` 的航点不下发：从 `routeData.points` 里剔掉，连同它出发的那段
     // 航段任务（`legs` 对齐剩余航点）。全部航点都被跳过就没有可跑内容，直接拒绝下发。
     if let Some(data) = route_data.as_mut() {
@@ -806,6 +817,9 @@ mod tests {
             robot_updated_at: None,
             route_snapshot: None,
             route_snapshot_version: 0,
+            verify_source_task_id: None,
+            verify_points: Vec::new(),
+            verify_legs: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
             created_by: None,

@@ -1,7 +1,9 @@
 use crate::app::AppState;
+use crate::core::auth::Claims;
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::domain::models::{Alert, AlertQuery, AlertRequest, Paged};
+use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use serde_json::{Value, json};
@@ -185,6 +187,7 @@ pub async fn update_alert(
 pub async fn handle_alert(
     State(state): State<AppState>,
     Path(id): Path<i64>,
+    Extension(claims): Extension<Claims>,
 ) -> Result<Json<ApiResponse<Alert>>, AppError> {
     let alert = fetch_alert(&state, id).await?;
     let timestamp = now();
@@ -192,6 +195,10 @@ pub async fn handle_alert(
         .bind(&timestamp)
         .bind(id)
         .execute(&state.db)
+        .await?;
+    // 业务人员点「已处理」后不是直接关工单：关联工单推进到「待验收」，
+    // 由计划页「验收」/ 计划执行前检查确认所有告警都已处理才标「已完成」。
+    crate::handlers::workorders::promote_order_after_alert_handled(&state.db, id, &claims.username)
         .await?;
     sqlx::query(
         "INSERT INTO task_events (event_type, title, description, device_id, task_id, created_at)
@@ -208,6 +215,7 @@ pub async fn handle_alert(
 
 pub async fn handle_all_alerts(
     State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
 ) -> Result<Json<ApiResponse<i64>>, AppError> {
     let timestamp = now();
     let result = sqlx::query(
@@ -216,6 +224,8 @@ pub async fn handle_all_alerts(
     .bind(&timestamp)
     .execute(&state.db)
     .await?;
+    // 批量标记后同步把「关联告警都处理完」的在办工单推进「待验收」
+    crate::handlers::workorders::promote_ready_orders(&state.db, &claims.username).await?;
     Ok(ApiResponse::ok(result.rows_affected() as i64))
 }
 

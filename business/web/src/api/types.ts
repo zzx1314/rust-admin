@@ -343,6 +343,12 @@ export interface Task {
    * （否则弹窗开着期间又下发了一轮，页面还是旧坐标、狗已经按新坐标在跑）。
    */
   routeSnapshotVersion?: number;
+  /** 验收任务对应的原巡检计划（普通任务为空） */
+  verifySourceTaskId?: number | null;
+  /** 验收任务只执行的航点下标（0 基，routeData.points） */
+  verifyPoints?: number[];
+  /** 验收任务只执行的航段下标（0 基；最后一个点下标 = 返航段） */
+  verifyLegs?: number[];
   createdAt: string;
   updatedAt: string;
 }
@@ -925,6 +931,52 @@ export interface TaskEvent {
   deviceCode: string | null;
   taskCode: string | null;
   createdAt: string;
+}
+
+/** 计划页的关联告警汇总（`GET /tasks/alert-summary`） */
+export interface TaskAlertSummary {
+  taskId: number;
+  alertCount: number;
+  pendingAlertCount: number;
+  /** 关联工单正停在「待验收」的告警数 */
+  pendingVerifyCount: number;
+}
+
+/** 计划详情里的关联告警（带来源工单） */
+export interface TaskAlert {
+  id: number;
+  alertCode: string;
+  level: string;
+  content: string;
+  status: string;
+  occurredAt: string;
+  handledAt: string | null;
+  workOrderId: number | null;
+  workOrderCode: string | null;
+  workOrderStatus: string | null;
+  assignee: string | null;
+}
+
+/** 计划「验收」结果 */
+export interface TaskVerifyResult {
+  taskId: number;
+  totalAlerts: number;
+  handledAlerts: number;
+  pendingAlerts: number;
+  totalOrders: number;
+  completedOrders: number;
+  pendingOrders: number;
+  /** 本次验收自动标记为「已完成」的工单数 */
+  verifiedOrders: number;
+  /** 本次验收触发的新任务（只执行告警航点/航段）；没有待验收告警时为空 */
+  verifyTaskId: number | null;
+  verifyTaskCode: string | null;
+  /** 验收任务是否已经成功下发 */
+  verifyDispatched: boolean;
+  /** 验收任务已创建但暂未下发的原因 */
+  verifyDispatchError: string | null;
+  verifyPoints: number[];
+  verifyLegs: number[];
 }
 
 export interface DashboardSummary {

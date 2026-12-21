@@ -24,6 +24,9 @@ import type {
   RouteValidation,
   Setting,
   Task,
+  TaskAlert,
+  TaskAlertSummary,
+  TaskVerifyResult,
   Shift,
   ShiftCopyResult,
   ShiftSlot,
@@ -234,6 +237,17 @@ export const taskApi = {
     get<Task>(`/tasks/${id}`, undefined, options),
   events: (id: number, options?: RequestOptions) =>
     get<TaskEvent[]>(`/tasks/${id}/events`, undefined, options),
+  /** 计划页告警汇总（按计划聚合，一次拉全） */
+  alertSummary: (options?: RequestOptions) =>
+    get<TaskAlertSummary[]>("/tasks/alert-summary", undefined, options),
+  /** 计划关联的告警（带来源工单） */
+  alerts: (id: number, options?: RequestOptions) =>
+    get<TaskAlert[]>(`/tasks/${id}/alerts`, undefined, options),
+  /**
+   * 计划「验收」：检查关联告警工单是否都已处理，已处理完的自动标记「已完成」。
+   */
+  verifyAlerts: (id: number) =>
+    post<TaskVerifyResult>(`/tasks/${id}/verify`),
   create: (data: object) => post<Task>("/tasks", data),
   update: (id: number, data: object) => put<Task>(`/tasks/${id}`, data),
   remove: (id: number) => del<boolean>(`/tasks/${id}`),
@@ -400,7 +414,7 @@ export const shiftSlotApi = {
   remove: (id: number) => del<boolean>(`/shift-slots/${id}`)
 };
 
-/** 工单（执行层）：派发 → 接单 → 处理 → 验收 → 关闭 */
+/** 工单（执行层）：派发 → 接单 → 处理 → 待验收 → 关闭 */
 export const workOrderApi = {
   /**
    * 工单列表：**服务端分页**（`page` / `pageSize`，`pageSize` 上限 200）。

@@ -24,6 +24,9 @@ const WORK_ORDER_SELECT: &str = "SELECT w.id, w.order_code, w.title, w.order_typ
 
 /// 工单状态机：待接单 → 处理中 → 待验收 → 已完成。
 /// 看板拖拽允许回退（例如验收不通过退回处理中），回退时进度跟着状态走。
+///
+/// 「待验收」是业务人员点「已处理」之后的验收阶段：计划页「验收」/ 计划执行前
+/// 会检查关联告警是否都已处理，全部处理完才自动把工单标记为「已完成」。
 const STATUS_FLOW: [&str; 4] = ["待接单", "处理中", "待验收", "已完成"];
 
 fn default_progress(status: &str) -> i64 {
@@ -338,12 +341,18 @@ pub(crate) async fn create_order_core(
     };
     insert_log(db, id, actor, "created", &content).await?;
 
-    // 告警转工单：原告警从「未处理」推进到「处理中」，两边状态不再互相打架
+    // 告警转工单：原告警从「未处理」推进到「处理中」，并把工单回填到 alerts，
+    // 两边状态不再互相打架、工单详情也能反查到这张告警
     if let Some(alert_id) = payload.alert_id.filter(|_| promote_alert) {
-        sqlx::query("UPDATE alerts SET status = '处理中' WHERE id = ?1 AND status = '未处理'")
-            .bind(alert_id)
-            .execute(db)
-            .await?;
+        sqlx::query(
+            "UPDATE alerts SET status = CASE WHEN status = '未处理' THEN '处理中' ELSE status END,
+                work_order_id = COALESCE(work_order_id, ?2)
+             WHERE id = ?1",
+        )
+        .bind(alert_id)
+        .bind(id)
+        .execute(db)
+        .await?;
     }
 
     fetch_order(db, id).await
@@ -452,8 +461,9 @@ pub async fn update_work_order_status(
     let progress = payload
         .progress
         .unwrap_or_else(|| default_progress(&status));
+    let timestamp = now();
     let closed_at = if status == "已完成" {
-        Some(now())
+        Some(timestamp.clone())
     } else {
         None
     };
@@ -464,10 +474,16 @@ pub async fn update_work_order_status(
     .bind(&status)
     .bind(progress)
     .bind(&closed_at)
-    .bind(now())
+    .bind(&timestamp)
     .bind(id)
     .execute(&state.db)
     .await?;
+
+    // 进入验收阶段（业务人员点「已处理」）/ 直接关闭：关联告警同步落「已处理」，
+    // 避免工单已验收但告警中心还挂着未处理。
+    if status == "待验收" || status == "已完成" {
+        mark_order_alerts_handled(&state.db, id, &timestamp).await?;
+    }
 
     let actor = payload
         .actor
@@ -541,6 +557,210 @@ pub async fn delete_work_order(
         .await?;
     tx.commit().await?;
     Ok(ApiResponse::ok(result.rows_affected() > 0))
+}
+
+// ------------------------------------------------------------------ 验收闭环
+
+/// 把工单关联的全部告警标记为「已处理」（`handled_at` 已存在则保留原时间）。
+async fn mark_order_alerts_handled(
+    db: &SqlitePool,
+    order_id: i64,
+    timestamp: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE alerts SET status = '已处理', handled_at = COALESCE(handled_at, ?1)
+         WHERE status <> '已处理'
+           AND (work_order_id = ?2
+                OR id = (SELECT alert_id FROM work_orders WHERE id = ?2))",
+    )
+    .bind(timestamp)
+    .bind(order_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// 这张工单下挂着的全部告警 id / 状态：`alerts.work_order_id` 反向挂的 +
+/// `work_orders.alert_id` 直接指向的那一条（人工转工单只写了后者）。
+async fn order_alert_rows(db: &SqlitePool, order_id: i64) -> Result<Vec<(i64, String)>, AppError> {
+    let rows = sqlx::query_as::<_, (i64, String)>(
+        "SELECT DISTINCT id, status FROM alerts
+          WHERE work_order_id = ?1
+             OR id = (SELECT alert_id FROM work_orders WHERE id = ?1)",
+    )
+    .bind(order_id)
+    .fetch_all(db)
+    .await?;
+    Ok(rows)
+}
+
+/// 告警全部处理完后，把其关联工单从「待接单 / 处理中」推进到「待验收」。
+///
+/// 一条告警可能靠 `alerts.work_order_id` 挂单，也可能靠 `work_orders.alert_id`
+/// 反指（人工转工单）；两处都认。
+pub(crate) async fn promote_order_after_alert_handled(
+    db: &SqlitePool,
+    alert_id: i64,
+    actor: &str,
+) -> Result<bool, AppError> {
+    let order_id: Option<i64> = sqlx::query_scalar(
+        "SELECT COALESCE(
+             a.work_order_id,
+             (SELECT w.id FROM work_orders w WHERE w.alert_id = a.id
+               ORDER BY w.id DESC LIMIT 1)
+         )
+         FROM alerts a WHERE a.id = ?1",
+    )
+    .bind(alert_id)
+    .fetch_optional(db)
+    .await?
+    .flatten();
+    let Some(order_id) = order_id else {
+        return Ok(false);
+    };
+    promote_order_if_alerts_handled(db, order_id, actor).await
+}
+
+/// 该工单关联告警全部已处理时进入「待验收」；还有未处理告警则保持原状态。
+pub(crate) async fn promote_order_if_alerts_handled(
+    db: &SqlitePool,
+    order_id: i64,
+    actor: &str,
+) -> Result<bool, AppError> {
+    let status: Option<String> = sqlx::query_scalar("SELECT status FROM work_orders WHERE id = ?1")
+        .bind(order_id)
+        .fetch_optional(db)
+        .await?;
+    let Some(status) = status else {
+        return Ok(false);
+    };
+    if status != "待接单" && status != "处理中" {
+        return Ok(false);
+    }
+    let rows = order_alert_rows(db, order_id).await?;
+    if rows.is_empty() || rows.iter().any(|(_, state)| state != "已处理") {
+        return Ok(false);
+    }
+    let timestamp = now();
+    let updated = sqlx::query(
+        "UPDATE work_orders SET status = '待验收', progress = 90, updated_at = ?1
+         WHERE id = ?2 AND status IN ('待接单', '处理中')",
+    )
+    .bind(&timestamp)
+    .bind(order_id)
+    .execute(db)
+    .await?;
+    if updated.rows_affected() == 0 {
+        return Ok(false);
+    }
+    insert_log(db, order_id, actor, "submit", "告警已处理，提交验收").await?;
+    Ok(true)
+}
+
+/// 批量处理告警（`handle-all`）后，把所有满足「关联告警都已处理」的在办工单推进待验收。
+pub(crate) async fn promote_ready_orders(db: &SqlitePool, actor: &str) -> Result<u64, AppError> {
+    let order_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT x.order_id
+           FROM (
+               SELECT work_order_id AS order_id FROM alerts WHERE work_order_id IS NOT NULL
+               UNION
+               SELECT w.id AS order_id FROM alerts a
+                 JOIN work_orders w ON w.alert_id = a.id
+           ) x
+           JOIN work_orders w ON w.id = x.order_id
+          WHERE w.status IN ('待接单', '处理中')",
+    )
+    .fetch_all(db)
+    .await?;
+    let mut promoted = 0_u64;
+    for order_id in order_ids {
+        if promote_order_if_alerts_handled(db, order_id, actor).await? {
+            promoted += 1;
+        }
+    }
+    Ok(promoted)
+}
+
+/// 计划页「验收」/ 执行前自动验收：扫描计划关联的全部告警工单。
+///
+/// 工单关联的告警**全部已处理** → 自动标记「已完成」并写轨迹；
+/// 仍有未处理告警 → 留在待验收 / 处理中并计入 `pending_orders`。
+/// 只处理该计划关联告警指向的工单，不动别的计划。
+pub(crate) async fn verify_task_orders(
+    db: &SqlitePool,
+    task_id: i64,
+    actor: &str,
+) -> Result<crate::domain::models::TaskVerifyResult, AppError> {
+    use crate::domain::models::TaskVerifyResult;
+
+    let alerts: Vec<(i64, String, Option<i64>)> = sqlx::query_as(
+        "SELECT a.id, a.status,
+                COALESCE(
+                    a.work_order_id,
+                    (SELECT w.id FROM work_orders w WHERE w.alert_id = a.id
+                      ORDER BY w.id DESC LIMIT 1)
+                )
+           FROM alerts a
+          WHERE a.task_id = ?1",
+    )
+    .bind(task_id)
+    .fetch_all(db)
+    .await?;
+
+    let total_alerts = alerts.len() as i64;
+    let handled_alerts = alerts
+        .iter()
+        .filter(|(_, status, _)| status == "已处理")
+        .count() as i64;
+    let mut order_ids: Vec<i64> = alerts.iter().filter_map(|(_, _, id)| *id).collect();
+    order_ids.sort_unstable();
+    order_ids.dedup();
+
+    let mut result = TaskVerifyResult {
+        task_id,
+        total_alerts,
+        handled_alerts,
+        pending_alerts: total_alerts - handled_alerts,
+        total_orders: order_ids.len() as i64,
+        ..Default::default()
+    };
+
+    for order_id in order_ids {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM work_orders WHERE id = ?1")
+                .bind(order_id)
+                .fetch_optional(db)
+                .await?;
+        let Some(status) = status else {
+            continue;
+        };
+        if status == "已完成" {
+            result.completed_orders += 1;
+            continue;
+        }
+        let rows = order_alert_rows(db, order_id).await?;
+        let all_handled = !rows.is_empty() && rows.iter().all(|(_, state)| state == "已处理");
+        if !all_handled {
+            result.pending_orders += 1;
+            continue;
+        }
+        let timestamp = now();
+        let updated = sqlx::query(
+            "UPDATE work_orders SET status = '已完成', progress = 100, closed_at = ?1,
+                updated_at = ?1
+             WHERE id = ?2 AND status <> '已完成'",
+        )
+        .bind(&timestamp)
+        .bind(order_id)
+        .execute(db)
+        .await?;
+        if updated.rows_affected() > 0 {
+            insert_log(db, order_id, actor, "close", "验收通过，工单关闭").await?;
+            result.completed_orders += 1;
+            result.verified_orders += 1;
+        }
+    }
+    Ok(result)
 }
 
 // ------------------------------------------------------------------ 内部

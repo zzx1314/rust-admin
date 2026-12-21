@@ -245,8 +245,11 @@ pub async fn sweep_stale_devices(state: &AppState) -> Result<u64, AppError> {
         let content = format!("设备 {code} 心跳超时（>{timeout}s 无上报），已标记离线");
         let _ = sqlx::query(
             "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
-                occurred_at, created_at, dedup_key)
-             VALUES (?1, '警告', ?2, ?3, ?4, '未处理', ?5, ?5, ?6)",
+                occurred_at, created_at, dedup_key, task_id)
+             VALUES (?1, '警告', ?2, ?3, ?4, '未处理', ?5, ?5, ?6,
+                (SELECT t.id FROM tasks t WHERE t.device_id = ?3
+                   AND t.task_status IN ('执行中', '已暂停')
+                 ORDER BY (t.task_status = '执行中') DESC, t.updated_at DESC LIMIT 1))",
         )
         .bind(&alert_code)
         .bind(&content)
@@ -385,11 +388,15 @@ pub(crate) async fn check_low_battery(
     );
     let _ = sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
-            occurred_at, created_at, dedup_key)
+            occurred_at, created_at, dedup_key, task_id)
          VALUES (?1, '警告', ?2,
             (SELECT id FROM devices WHERE device_id = ?3),
             (SELECT park_id FROM devices WHERE device_id = ?3),
-            '未处理', ?4, ?4, ?5)",
+            '未处理', ?4, ?4, ?5,
+            (SELECT t.id FROM tasks t
+              WHERE t.device_id = (SELECT id FROM devices WHERE device_id = ?3)
+                AND t.task_status IN ('执行中', '已暂停')
+              ORDER BY (t.task_status = '执行中') DESC, t.updated_at DESC LIMIT 1))",
     )
     .bind(&alert_code)
     .bind(&content)
@@ -1417,11 +1424,15 @@ async fn insert_control_alert(
     };
     let _ = sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
-            occurred_at, created_at, dedup_key)
+            occurred_at, created_at, dedup_key, task_id)
          VALUES (?1, '警告', ?2,
             (SELECT id FROM devices WHERE device_id = ?3),
             (SELECT park_id FROM devices WHERE device_id = ?3),
-            '未处理', ?4, ?4, ?5)",
+            '未处理', ?4, ?4, ?5,
+            (SELECT t.id FROM tasks t
+              WHERE t.device_id = (SELECT id FROM devices WHERE device_id = ?3)
+                AND t.task_status IN ('执行中', '已暂停')
+              ORDER BY (t.task_status = '执行中') DESC, t.updated_at DESC LIMIT 1))",
     )
     .bind(&alert_code)
     .bind(content)

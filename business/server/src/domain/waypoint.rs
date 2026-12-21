@@ -94,6 +94,68 @@ pub fn strip_skipped_points(data: &mut Value) -> usize {
     removed
 }
 
+/// 计划「验收」任务下发的路线裁剪：只保留触发告警的航点 / 航段作业。
+///
+/// 机器人仍按原路线走到这些点（导航 / 几何不变），但：
+/// - 未被选中的航点：清空到点动作并把停留时间设为 0（不执行 AI / 测温 / 拍照 / 播报…）；
+/// - 未被选中的航段：清空 `legs[i].actions`（不执行段任务）；
+/// - 返航段：只有选中最后一个航点下标（`points.len() - 1`）时才保留 `returnLeg.actions`。
+///
+/// `point_indexes` / `leg_indexes` 都是 0 基，口径与 `routeData` 下标一致。
+pub fn retain_alerted_actions(data: &mut Value, point_indexes: &[i64], leg_indexes: &[i64]) -> usize {
+    let mut cleared = 0;
+    let Some(points) = data.get_mut("points").and_then(Value::as_array_mut) else {
+        return 0;
+    };
+    let last_point_index = points.len().saturating_sub(1) as i64;
+    for (index, point) in points.iter_mut().enumerate() {
+        if point_indexes.contains(&(index as i64)) {
+            continue;
+        }
+        if let Some(map) = point.as_object_mut() {
+            if !map
+                .get("actions")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            {
+                cleared += 1;
+            }
+            map.insert("actions".to_string(), Value::Array(Vec::new()));
+            map.insert("dwell".to_string(), Value::from(0));
+        }
+    }
+    if let Some(legs) = data.get_mut("legs").and_then(Value::as_array_mut) {
+        for (index, leg) in legs.iter_mut().enumerate() {
+            if leg_indexes.contains(&(index as i64)) {
+                continue;
+            }
+            if let Some(map) = leg.as_object_mut() {
+                if !map
+                    .get("actions")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+                {
+                    cleared += 1;
+                }
+                map.insert("actions".to_string(), Value::Array(Vec::new()));
+            }
+        }
+    }
+    if let Some(return_leg) = data.get_mut("returnLeg").and_then(Value::as_object_mut) {
+        if !leg_indexes.contains(&last_point_index) {
+            if !return_leg
+                .get("actions")
+                .and_then(Value::as_array)
+                .is_none_or(Vec::is_empty)
+            {
+                cleared += 1;
+            }
+            return_leg.insert("actions".to_string(), Value::Array(Vec::new()));
+        }
+    }
+    cleared
+}
+
 /// 一个航点的异常策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FailAction {
@@ -461,4 +523,37 @@ mod tests {
             "巡检任务失败: 5001 响应失败: capability busy"
         )));
     }
+
+    #[test]
+    fn retain_alerted_actions_keeps_only_selected_points_and_legs() {
+        let mut data = serde_json::json!({
+            "points": [
+                {"name": "P1", "dwell": 5, "actions": [{"type": "AI 识别"}]},
+                {"name": "P2", "dwell": 8, "actions": [{"type": "可见光拍照"}]},
+                {"name": "P3", "dwell": 12, "actions": [{"type": "红外测温"}]}
+            ],
+            "legs": [
+                {"name": "L1", "actions": [{"type": "全程录像"}]},
+                {"name": "L2", "actions": [{"type": "连续测温"}]}
+            ],
+            "returnLeg": {"name": "return", "actions": [{"type": "静默通行"}]}
+        });
+        // 只保留 P2 的到点作业 + L2（从 P2 出发）段任务 + 返航段
+        let cleared = retain_alerted_actions(&mut data, &[1], &[1, 2]);
+        assert_eq!(cleared, 3, "P1、P3 与 L1 的动作被清空");
+        assert!(data["points"][0]["actions"].as_array().unwrap().is_empty());
+        assert_eq!(data["points"][0]["dwell"], 0);
+        assert_eq!(data["points"][1]["actions"][0]["type"], "可见光拍照");
+        assert_eq!(data["points"][1]["dwell"], 8);
+        assert!(data["points"][2]["actions"].as_array().unwrap().is_empty());
+        assert_eq!(data["points"][2]["dwell"], 0);
+        assert!(data["legs"][0]["actions"].as_array().unwrap().is_empty());
+        assert_eq!(data["legs"][1]["actions"][0]["type"], "连续测温");
+        assert_eq!(data["returnLeg"]["actions"][0]["type"], "静默通行");
+
+        // 不选返航段则清空 returnLeg 动作
+        retain_alerted_actions(&mut data, &[1], &[1]);
+        assert!(data["returnLeg"]["actions"].as_array().unwrap().is_empty());
+    }
+
 }

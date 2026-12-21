@@ -20,6 +20,8 @@ import type {
   Route,
   RouteSnapshot,
   Task,
+  TaskAlert,
+  TaskAlertSummary,
   TaskEvent,
   TaskPhoto,
   TaskRecording,
@@ -50,6 +52,12 @@ import { phoneCallSupport, usePhoneCall } from "@/composables/usePhoneCall";
 const router = useRouter();
 const auth = useAuthStore();
 const tasks = ref<Task[]>([]);
+/** 计划 ↔ 告警汇总（`/tasks/alert-summary`）：卡片 / 列表 / 详情都显示关联告警数 */
+const alertSummaries = ref<Record<number, TaskAlertSummary>>({});
+/** 当前打开的详情里关联的告警（按 `alerts.task_id`） */
+const detailAlerts = ref<TaskAlert[]>([]);
+/** 正在验收的计划 id（防止重复点击） */
+const verifyingTaskId = ref<number | null>(null);
 const devices = ref<Device[]>([]);
 const parks = ref<Park[]>([]);
 const zones = ref<Zone[]>([]);
@@ -273,21 +281,126 @@ function tasksOf(status: string) {
   return filteredTasks.value.filter(task => task.taskStatus === status);
 }
 
+function alertSummaryOf(task?: Task | null): TaskAlertSummary | null {
+  if (!task) return null;
+  return alertSummaries.value[task.id] ?? null;
+}
+
+function alertCountOf(task?: Task | null): number {
+  return alertSummaryOf(task)?.alertCount ?? 0;
+}
+
+function pendingAlertCountOf(task?: Task | null): number {
+  return alertSummaryOf(task)?.pendingAlertCount ?? 0;
+}
+
+function pendingVerifyCountOf(task?: Task | null): number {
+  return alertSummaryOf(task)?.pendingVerifyCount ?? 0;
+}
+
+function alertSummaryTitle(task: Task): string {
+  const summary = alertSummaryOf(task);
+  if (!summary) return "该计划暂未关联告警";
+  const parts = [`关联告警 ${summary.alertCount} 条`];
+  if (summary.pendingAlertCount > 0) parts.push(`未处理 ${summary.pendingAlertCount} 条`);
+  if (summary.pendingVerifyCount > 0) parts.push(`待验收 ${summary.pendingVerifyCount} 条`);
+  return parts.join(" · ");
+}
+
+/**
+ * 验收计划关联的告警工单：关联告警都已处理完的工单自动标记「已完成」，
+ * 没处理完的留在原状态并给出提示。同时刷新计划汇总 / 详情。
+ */
+function scopeLabel(points?: number[], legs?: number[]) {
+  const parts: string[] = [];
+  if (points?.length) {
+    parts.push(`航点 ${points.map(index => `P${index + 1}`).join("、")}`);
+  }
+  if (legs?.length) {
+    parts.push(`航段 ${legs.map(index => `P${index + 1} 出发`).join("、")}`);
+  }
+  return parts.join(" / ");
+}
+
+async function verifyTaskAlerts(task: Task) {
+  if (verifyingTaskId.value !== null) return;
+  verifyingTaskId.value = task.id;
+  try {
+    const result = await taskApi.verifyAlerts(task.id);
+    const orderSummary =
+      result.verifiedOrders > 0
+        ? `本次自动完成工单 ${result.verifiedOrders} 张`
+        : "没有需要自动完成的工单";
+    if (result.verifyTaskId) {
+      const scope = scopeLabel(result.verifyPoints, result.verifyLegs);
+      const taskPart = `已生成验收任务 ${result.verifyTaskCode}${scope ? `，仅执行${scope}` : ""}`;
+      if (result.verifyDispatched) {
+        ElMessage.success(
+          `${orderSummary}；${taskPart}并已下发${result.pendingOrders > 0 ? `（仍有 ${result.pendingOrders} 张工单未完成）` : ""}`
+        );
+      } else {
+        ElMessage.warning(
+          `${orderSummary}；${taskPart}，但暂未下发：${result.verifyDispatchError ?? "设备未就绪或正在执行其他任务"}`
+        );
+      }
+    } else if (!result.totalAlerts && !result.totalOrders) {
+      ElMessage.info("该计划暂无关联告警");
+    } else if (result.verifiedOrders > 0) {
+      const tail =
+        result.pendingOrders > 0 ? `，仍有 ${result.pendingOrders} 张工单未完成` : "";
+      ElMessage.success(
+        `验收完成：关联告警 ${result.totalAlerts} 条（已处理 ${result.handledAlerts}），本次自动完成工单 ${result.verifiedOrders} 张${tail}；没有待验收告警，未生成验收任务`
+      );
+    } else if (result.pendingOrders > 0) {
+      ElMessage.warning(
+        `仍有 ${result.pendingOrders} 张工单关联的告警未处理完（已处理 ${result.handledAlerts}/${result.totalAlerts}）`
+      );
+    } else {
+      ElMessage.success("验收完成：关联告警已全部处理，工单均已结束，未生成验收任务");
+    }
+    await load();
+    if (detailVisible.value && detailTask.value?.id === task.id) {
+      await refreshDetail(task.id, true);
+    }
+    window.dispatchEvent(new CustomEvent("robodog:workorders-changed"));
+  } finally {
+    verifyingTaskId.value = null;
+  }
+}
+
+function openWorkOrderFromTask(alert: TaskAlert) {
+  if (!alert.workOrderId) return;
+  detailVisible.value = false;
+  router.push({ path: "/workorders", query: { focus: String(alert.workOrderId) } });
+}
+
 async function load() {
   loading.value = true;
   try {
-    const [taskList, statsData, deviceList, parkList, zoneList, routeList, mapList] =
-      await Promise.all([
-        taskApi.list(),
-        taskApi.stats(),
-        deviceApi.list(),
-        parkApi.list(),
-        zoneApi.list(),
-        routeApi.list(),
-        mapApi.list()
-      ]);
+    const [
+      taskList,
+      statsData,
+      alertSummaryList,
+      deviceList,
+      parkList,
+      zoneList,
+      routeList,
+      mapList
+    ] = await Promise.all([
+      taskApi.list(),
+      taskApi.stats(),
+      taskApi.alertSummary(),
+      deviceApi.list(),
+      parkApi.list(),
+      zoneApi.list(),
+      routeApi.list(),
+      mapApi.list()
+    ]);
     tasks.value = taskList;
     stats.value = statsData;
+    alertSummaries.value = Object.fromEntries(
+      (alertSummaryList ?? []).map(item => [item.taskId, item])
+    );
     devices.value = deviceList;
     parks.value = parkList;
     zones.value = zoneList;
@@ -925,11 +1038,12 @@ async function saveTask() {
 // 一屏），但它是静态快照（执行状态 / 进度在地图的 chip 里也有），序列 / 录像 / 照片
 // 是翻旧账时才看的 —— 都默认收起。条数写在标题里（「任务照片（12）」），收起也不会把
 // 「有没有东西」藏起来。
-const FOLD_KEYS = ["live", "info", "call", "sequence", "recordings", "photos"] as const;
+const FOLD_KEYS = ["live", "info", "alerts", "call", "sequence", "recordings", "photos"] as const;
 type FoldKey = (typeof FOLD_KEYS)[number];
 const foldOpen = reactive<Record<FoldKey, boolean>>({
   live: true,
   info: false,
+  alerts: true,
   call: true,
   sequence: false,
   recordings: false,
@@ -958,6 +1072,7 @@ async function openDetail(task: Task) {
   // 路线快照不在列表里（见 `loadRouteSnapshot`）：打开时取一次单条任务
   void loadRouteSnapshot("detail", task.id);
   detailEvents.value = [];
+  detailAlerts.value = [];
   detailPhotos.value = [];
   stopRecordingPullPoll();
   void stopWebPhone("切换任务");
@@ -971,10 +1086,14 @@ async function openDetail(task: Task) {
 /** 拉取详情（任务行 + 事件流 + 录像 + 照片）；任务已被删除时关掉弹窗 */
 async function refreshDetail(taskId: number, silent = false) {
   const options = silent ? { silent: true } : undefined;
-  const [events, recordings, photos] = await Promise.all([
+  const [events, alerts, recordings, photos] = await Promise.all([
     taskApi.events(taskId, options).catch(() => {
       // 事件流取不到不影响详情主体（例如旧任务没有事件记录）
       detailEvents.value = [];
+    }),
+    taskApi.alerts(taskId, options).catch(() => {
+      // 告警列表取不到不影响详情主体（旧任务 / 服务端还没升级）
+      detailAlerts.value = [];
     }),
     recordingApi.list(taskId, options).catch(() => {
       // 旧任务没有录像 / 服务端还没升级：当作没有，不打扰操作员
@@ -988,6 +1107,7 @@ async function refreshDetail(taskId: number, silent = false) {
   // 成功分支必须显式回填：`.catch` 里只处理失败，结果值不会自己落到 ref 上
   // （加录像/照片时把它写成了 `const [, recordings, photos]`，任务事件整段空了）
   if (Array.isArray(events)) detailEvents.value = events;
+  if (Array.isArray(alerts)) detailAlerts.value = alerts;
   if (Array.isArray(recordings)) detailRecordings.value = recordings;
   if (Array.isArray(photos)) {
     const before = detailPhotos.value.map(photo => photo.id).join(",");
@@ -1639,13 +1759,17 @@ async function refreshLive() {
     // 5s 一轮的后台轮询：失败静默（页面自己有 `liveError` 留痕），
     // 否则断网时 3 个并发请求每轮弹 3 条、一分钟刷几十个 toast
     const silent = { silent: true };
-    const [taskList, statsData, deviceList] = await Promise.all([
+    const [taskList, statsData, alertSummaryList, deviceList] = await Promise.all([
       taskApi.list(undefined, silent),
       taskApi.stats(silent),
+      taskApi.alertSummary(silent),
       deviceApi.list(undefined, silent)
     ]);
     tasks.value = taskList;
     stats.value = statsData;
+    alertSummaries.value = Object.fromEntries(
+      (alertSummaryList ?? []).map(item => [item.taskId, item])
+    );
     devices.value = deviceList;
     liveError.value = "";
     stampNow();
@@ -1873,6 +1997,13 @@ onBeforeUnmount(() => {
         >
           <div class="tc-top">
             <span class="tag" :class="tagTone(task.taskType)">{{ task.taskType }}</span>
+            <span
+              v-if="task.verifySourceTaskId"
+              class="tag purple"
+              :title="`由原计划生成的验收任务，仅执行告警范围：${scopeLabel(task.verifyPoints, task.verifyLegs) || '告警航点/航段'}`"
+            >
+              验收任务
+            </span>
             <span v-if="isDraft(task)" class="tag" title="草稿：只保存，不按计划时间自动下发">
               草稿
             </span>
@@ -1914,6 +2045,19 @@ onBeforeUnmount(() => {
               :title="`本轮按航点异常策略「跳过继续」跳过了 ${task.skippedWaypoints} 个航点：这些点的作业（AI 识别 / 播报 / 测温 / 拍照 / 录像）没有执行——「已完成」不等于全都做了，详情「执行记录」里有是哪几个点`"
             >
               <AppIcon name="warn" />跳过 {{ task.skippedWaypoints }} 个航点
+            </span>
+            <span
+              v-if="alertCountOf(task) > 0"
+              class="tag alert-badge"
+              :title="alertSummaryTitle(task)"
+            >
+              <AppIcon name="bell" />告警 {{ alertCountOf(task) }}
+              <template v-if="pendingAlertCountOf(task) > 0">
+                · 待处理 {{ pendingAlertCountOf(task) }}
+              </template>
+              <template v-if="pendingVerifyCountOf(task) > 0">
+                · 待验收 {{ pendingVerifyCountOf(task) }}
+              </template>
             </span>
             <span
               v-if="task.failStreak >= 3"
@@ -2005,6 +2149,15 @@ onBeforeUnmount(() => {
               >
                 <AppIcon name="close" />
               </button>
+              <button
+                v-if="alertCountOf(task) > 0"
+                class="btn sm ghost icon"
+                :title="`验收关联告警工单（${alertCountOf(task)} 条告警）`"
+                :disabled="verifyingTaskId === task.id"
+                @click="verifyTaskAlerts(task)"
+              >
+                <AppIcon name="check-circle" />
+              </button>
               <button class="btn sm ghost icon" title="详情" @click="openDetail(task)">
                 <AppIcon name="eye" />
               </button>
@@ -2050,6 +2203,7 @@ onBeforeUnmount(() => {
               <th>状态</th>
               <th>发布</th>
               <th>进度</th>
+              <th>告警</th>
               <th>操作</th>
             </tr>
           </thead>
@@ -2057,7 +2211,16 @@ onBeforeUnmount(() => {
             <tr v-for="task in filteredTasks" :key="task.id">
               <td class="mono cell-main">{{ task.taskCode }}</td>
               <td>
-                <div class="cell-main">{{ task.taskName }}</div>
+                <div class="cell-main">
+                  {{ task.taskName }}
+                  <span
+                    v-if="task.verifySourceTaskId"
+                    class="tag purple"
+                    :title="`仅执行告警范围：${scopeLabel(task.verifyPoints, task.verifyLegs) || '告警航点/航段'}`"
+                  >
+                    验收任务
+                  </span>
+                </div>
                 <div class="cell-sub">{{ task.executeMode }}</div>
               </td>
               <td><span class="tag" :class="tagTone(task.taskType)">{{ task.taskType }}</span></td>
@@ -2095,6 +2258,20 @@ onBeforeUnmount(() => {
                   :value="task.progress"
                   :tone="task.taskStatus === '异常' ? 'danger' : ''"
                 />
+              </td>
+              <td>
+                <template v-if="alertCountOf(task) > 0">
+                  <span class="tag alert-badge" :title="alertSummaryTitle(task)">
+                    {{ alertCountOf(task) }}
+                  </span>
+                  <div v-if="pendingVerifyCountOf(task) > 0" class="cell-sub" style="color: #7c3aed">
+                    待验收 {{ pendingVerifyCountOf(task) }}
+                  </div>
+                  <div v-else-if="pendingAlertCountOf(task) > 0" class="cell-sub" style="color: #b45309">
+                    未处理 {{ pendingAlertCountOf(task) }}
+                  </div>
+                </template>
+                <span v-else class="muted">—</span>
               </td>
               <td>
                 <div class="actions">
@@ -2139,6 +2316,15 @@ onBeforeUnmount(() => {
                   >
                     <AppIcon name="close" />
                   </button>
+                  <button
+                    v-if="alertCountOf(task) > 0"
+                    class="btn sm ghost icon"
+                    :title="`验收关联告警工单（${alertCountOf(task)} 条告警）`"
+                    :disabled="verifyingTaskId === task.id"
+                    @click="verifyTaskAlerts(task)"
+                  >
+                    <AppIcon name="check-circle" />
+                  </button>
                   <button class="btn sm ghost icon" title="详情" @click="openDetail(task)">
                     <AppIcon name="eye" />
                   </button>
@@ -2153,7 +2339,7 @@ onBeforeUnmount(() => {
               </td>
             </tr>
             <tr v-if="!filteredTasks.length">
-              <td colspan="11"><div class="empty-box">没有符合条件的任务</div></td>
+              <td colspan="12"><div class="empty-box">没有符合条件的任务</div></td>
             </tr>
           </tbody>
         </table>
@@ -2593,6 +2779,25 @@ onBeforeUnmount(() => {
           </b>
         </div>
         <div class="kv"><span>完成进度</span><b>{{ detailTask.progress }}%</b></div>
+        <div v-if="alertCountOf(detailTask) > 0" class="kv kv-wide">
+          <span>关联告警</span>
+          <b>
+            {{ alertCountOf(detailTask) }} 条
+            <span class="muted" style="font-weight: 400; margin-left: 6px">
+              未处理 {{ pendingAlertCountOf(detailTask) }} 条 · 待验收工单
+              {{ pendingVerifyCountOf(detailTask) }} 条
+            </span>
+          </b>
+        </div>
+        <div v-if="detailTask.verifySourceTaskId" class="kv kv-wide">
+          <span>验收范围</span>
+          <b>
+            {{ scopeLabel(detailTask.verifyPoints, detailTask.verifyLegs) || "告警航点/航段" }}
+            <span class="muted" style="font-weight: 400; margin-left: 6px">
+              由原计划 #{{ detailTask.verifySourceTaskId }} 生成，其余航点/航段不执行任务
+            </span>
+          </b>
+        </div>
         <!--
           自动重试 / 连续失败：现场最容易被误读的一项 ——
           「计划处于异常，怎么又变成执行中了」十有八九是平台在自动重派，不是有人在点。
@@ -2626,6 +2831,55 @@ onBeforeUnmount(() => {
           <i :style="{ width: `${detailTask.progress}%` }" />
         </div>
 
+        </FoldSection>
+
+        <FoldSection
+          v-model:open="foldOpen.alerts"
+          :title="`关联告警（${detailAlerts.length}）`"
+          icon="bell"
+        >
+          <template #actions>
+            <button
+              class="btn sm"
+              :disabled="verifyingTaskId === detailTask.id"
+              title="检查该计划关联的全部告警工单是否已处理完；已处理完的自动标记「已完成」"
+              @click="verifyTaskAlerts(detailTask)"
+            >
+              <AppIcon name="check-circle" />{{
+                verifyingTaskId === detailTask.id ? "验收中…" : "验收"
+              }}
+            </button>
+          </template>
+          <div v-if="detailAlerts.length" class="alert-list">
+            <div v-for="alert in detailAlerts" :key="alert.id" class="alert-row">
+              <div style="min-width: 0">
+                <div class="alert-content">{{ alert.content }}</div>
+                <div class="alert-meta muted">
+                  <span class="mono">{{ alert.alertCode }}</span>
+                  · {{ alert.level }} · 告警 {{ alert.status }}
+                  <template v-if="alert.workOrderCode">
+                    · 工单 <span class="mono">{{ alert.workOrderCode }}</span>
+                    <template v-if="alert.workOrderStatus">
+                      （<StatusBadge :status="alert.workOrderStatus" />）
+                    </template>
+                  </template>
+                  <template v-if="alert.assignee"> · 责任人 {{ alert.assignee }}</template>
+                  · {{ alert.occurredAt.slice(0, 16) }}
+                </div>
+              </div>
+              <button
+                v-if="alert.workOrderId"
+                class="btn sm ghost"
+                title="打开来源工单详情"
+                @click="openWorkOrderFromTask(alert)"
+              >
+                <AppIcon name="ticket" />工单
+              </button>
+            </div>
+          </div>
+          <div v-else class="empty-box" style="padding: 16px 0">
+            {{ alertCountOf(detailTask) > 0 ? "加载关联告警…" : "该计划暂无关联告警" }}
+          </div>
         </FoldSection>
 
         <FoldSection v-model:open="foldOpen.call" title="远程呼叫（喊话）" icon="sound">
@@ -2893,6 +3147,15 @@ onBeforeUnmount(() => {
           执行 / 暂停这些恰恰是最常用的）。
         -->
         <div class="detail-actions">
+          <button
+            v-if="alertCountOf(detailTask) > 0"
+            class="btn sm"
+            :disabled="verifyingTaskId === detailTask.id"
+            title="检查关联告警工单是否已处理完；已处理完的自动完成"
+            @click="verifyTaskAlerts(detailTask)"
+          >
+            <AppIcon name="check-circle" />验收告警（{{ alertCountOf(detailTask) }}）
+          </button>
           <button
             v-if="detailTask.taskStatus === '待执行'"
             class="btn sm"
@@ -3183,6 +3446,39 @@ onBeforeUnmount(() => {
   background: rgb(255 255 255 / 97%);
   border-top: 1px solid var(--line, #e2e8f0);
   box-shadow: 0 -4px 12px rgb(15 23 42 / 5%);
+}
+
+/* 计划关联告警：一行一条，右侧「工单」直达来源工单详情 */
+.alert-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.alert-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 10px;
+  border: 1px solid var(--line, #e2e8f0);
+  border-radius: 8px;
+  background: #f8fafc;
+}
+.alert-content {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-1, #0f172a);
+  line-height: 1.5;
+  word-break: break-word;
+}
+.alert-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  font-size: 11px;
+  line-height: 1.5;
 }
 
 /* 自动开灯：卡片式布局，勾选框一行、夜间时段单独一块，

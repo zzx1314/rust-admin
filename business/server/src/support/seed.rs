@@ -1353,7 +1353,7 @@ async fn seed_staff_schedules(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .await?;
     }
 
-    // 工单：告警转单 / 手动创建 / 验收完成各留一条，覆盖四种状态
+    // 工单：告警转单 / 手动创建 / 核实完成各留一条，覆盖四种状态
     let workorders = [
         (
             "WO-0001",

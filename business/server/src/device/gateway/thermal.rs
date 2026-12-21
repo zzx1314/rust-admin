@@ -118,17 +118,19 @@ pub(crate) async fn handle_thermal_report(
     );
     if let Err(error) = sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
-            occurred_at, created_at, dedup_key)
+            occurred_at, created_at, dedup_key, task_id)
          VALUES (?1, '严重', ?2,
             (SELECT id FROM devices WHERE device_id = ?3),
             (SELECT park_id FROM devices WHERE device_id = ?3),
-            '未处理', ?4, ?4, ?5)",
+            '未处理', ?4, ?4, ?5,
+            (SELECT id FROM tasks WHERE task_code = ?6))",
     )
     .bind(&alert_code)
     .bind(&content)
     .bind(device_id)
     .bind(&timestamp)
     .bind(&dedup_key)
+    .bind(&task_code)
     .execute(&state.db)
     .await
     {

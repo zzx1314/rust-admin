@@ -22,7 +22,7 @@ const router = useRouter();
 /** 工单生命周期：与后端 `STATUS_FLOW` 一一对应 */
 const WO_COLUMNS = [
   { key: "待接单", color: "#0284c7", action: "接单" },
-  { key: "处理中", color: "#d97706", action: "提交处理" },
+  { key: "处理中", color: "#d97706", action: "已处理" },
   { key: "待验收", color: "#7c3aed", action: "验收通过" },
   { key: "已完成", color: "#10b981", action: "" }
 ];
@@ -316,7 +316,7 @@ function nextStatus(order: WorkOrder) {
   return index >= 0 && index < WO_STATUSES.length - 1 ? WO_STATUSES[index + 1] : null;
 }
 
-/** 详情页主按钮：按状态机推进一步（接单 / 提交 / 验收） */
+/** 详情页主按钮：按状态机推进一步（接单 / 已处理 / 验收） */
 async function advance() {
   if (!detail.value) return;
   const target = nextStatus(detail.value);
@@ -726,7 +726,7 @@ onMounted(async () => {
         </div>
         <div class="field" style="grid-column: 1 / -1">
           <div class="link-hint">
-            工单创建后进入「待接单」，由责任人接单 → 处理 → 提交验收 → 验收通过后关闭。
+            工单创建后进入「待接单」，由责任人接单 → 处理 → 已处理（待验收）→ 验收通过后关闭。
             来源为告警的工单会保留原始告警编号。
           </div>
         </div>

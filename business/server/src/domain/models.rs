@@ -337,6 +337,12 @@ pub struct Task {
     /// 前端拿它与已加载的快照版本比对，变了才重取 `/tasks/{id}`。
     /// `0` = 从没冻结过快照（老任务 / 临时路径）。
     pub route_snapshot_version: i64,
+    /// 验收任务对应的原巡检计划（迁移 055）；普通任务为 `None`
+    pub verify_source_task_id: Option<i64>,
+    /// 验收任务只执行的航点下标（0 基，`routeData.points`）
+    pub verify_points: Vec<i64>,
+    /// 验收任务只执行的航段下标（0 基，起点航点下标；最后一个点 = returnLeg）
+    pub verify_legs: Vec<i64>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<i64>,
@@ -431,6 +437,9 @@ pub struct TaskRow {
     pub robot_task_id: Option<String>,
     pub robot_stage: Option<String>,
     pub robot_updated_at: Option<String>,
+    pub verify_source_task_id: Option<i64>,
+    pub verify_points: Option<String>,
+    pub verify_legs: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<i64>,
@@ -492,6 +501,9 @@ impl From<TaskRow> for Task {
             // `routeSnapshotVersion`（迁移 050），前端据此决定要不要重取单条任务。
             route_snapshot: None,
             route_snapshot_version: row.route_snapshot_version,
+            verify_source_task_id: row.verify_source_task_id,
+            verify_points: parse_index_list(row.verify_points.as_deref()),
+            verify_legs: parse_index_list(row.verify_legs.as_deref()),
             created_at: row.created_at,
             updated_at: row.updated_at,
             created_by: row.created_by,
@@ -1335,6 +1347,63 @@ pub struct WorkOrderQuery {
     pub page: Option<i64>,
     /// 每页条数。缺省 20，上限 200（见 `handlers::workorders::MAX_PAGE_SIZE`）
     pub page_size: Option<i64>,
+}
+
+/// 计划页的告警汇总：按 `alerts.task_id` 聚合（`GET /api/tasks/alert-summary`）。
+#[derive(Debug, FromRow, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAlertSummary {
+    pub task_id: i64,
+    pub alert_count: i64,
+    /// 还没标成「已处理」的告警数
+    pub pending_alert_count: i64,
+    /// 关联工单正停在「待验收」的告警数
+    pub pending_verify_count: i64,
+}
+
+/// 计划详情里关联的告警（带来源工单编号 / 状态，点进去能跳到工单详情）。
+#[derive(Debug, FromRow, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskAlert {
+    pub id: i64,
+    pub alert_code: String,
+    pub level: String,
+    pub content: String,
+    pub status: String,
+    pub occurred_at: String,
+    pub handled_at: Option<String>,
+    pub work_order_id: Option<i64>,
+    pub work_order_code: Option<String>,
+    pub work_order_status: Option<String>,
+    pub assignee: Option<String>,
+}
+
+/// 计划「验收」结果：扫描该计划关联告警 / 工单后的状态汇总。
+#[derive(Debug, Serialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskVerifyResult {
+    pub task_id: i64,
+    pub total_alerts: i64,
+    pub handled_alerts: i64,
+    pub pending_alerts: i64,
+    pub total_orders: i64,
+    /// 验收后已完成的工单数（含本次自动完成）
+    pub completed_orders: i64,
+    /// 仍未完成的工单数（关联告警还有未处理的）
+    pub pending_orders: i64,
+    /// 本次验收自动标记为「已完成」的工单数
+    pub verified_orders: i64,
+    /// 本次验收生成的新任务（只执行触发告警的航点 / 航段）；没有待验收告警时为 None
+    pub verify_task_id: Option<i64>,
+    pub verify_task_code: Option<String>,
+    /// 验收任务是否已成功下发到设备（设备离线 / 被占用时为 false，任务留在待执行）
+    pub verify_dispatched: bool,
+    /// 验收任务已创建但下发失败时的原因
+    pub verify_dispatch_error: Option<String>,
+    /// 验收任务只执行的航点下标
+    pub verify_points: Vec<i64>,
+    /// 验收任务只执行的航段下标（最后一个点下标 = 返航段）
+    pub verify_legs: Vec<i64>,
 }
 
 #[cfg(test)]

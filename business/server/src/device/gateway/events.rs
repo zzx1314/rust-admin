@@ -90,12 +90,16 @@ pub(crate) async fn handle_device_event(
                     .map(|code| format!("fault:{{device}}:{code}"))
                     .unwrap_or_default();
                 sqlx::query(
-                    "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status, occurred_at, created_at, dedup_key)
+                    "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status, occurred_at, created_at, dedup_key, task_id)
                      VALUES (?1, ?2, ?3,
                          (SELECT id FROM devices WHERE device_id = ?4),
                          (SELECT park_id FROM devices WHERE device_id = ?4),
                          '未处理', ?5, ?5,
-                         NULLIF(REPLACE(?6, '{device}', COALESCE(CAST((SELECT id FROM devices WHERE device_id = ?4) AS TEXT), '')), ''))",
+                         NULLIF(REPLACE(?6, '{device}', COALESCE(CAST((SELECT id FROM devices WHERE device_id = ?4) AS TEXT), '')), ''),
+                         (SELECT t.id FROM tasks t
+                           WHERE t.device_id = (SELECT id FROM devices WHERE device_id = ?4)
+                             AND t.task_status IN ('执行中', '已暂停')
+                           ORDER BY (t.task_status = '执行中') DESC, t.updated_at DESC LIMIT 1))",
                 )
                 .bind(&alert_code)
                 .bind(event_alert_level(payload))

@@ -11,6 +11,7 @@ export const STATUS_TONES: Record<string, string> = {
   已暂停: "warn",
   充电中: "warn",
   处理中: "warn",
+  待验收: "warn",
   部分维护: "warn",
   警告: "warn",
   维护中: "warn",

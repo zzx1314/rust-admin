@@ -4,7 +4,9 @@ use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::device::gateway;
 use crate::domain::gateway_types::TaskControlPayload;
-use crate::domain::models::{Task, TaskQuery, TaskRequest, TaskStatusRequest};
+use crate::domain::models::{
+    Task, TaskAlert, TaskAlertSummary, TaskQuery, TaskRequest, TaskStatusRequest, TaskVerifyResult,
+};
 use axum::Extension;
 use axum::Json;
 use axum::extract::{Path, Query, State};
@@ -26,6 +28,7 @@ pub const TASK_SELECT: &str = "SELECT t.id, t.task_code, t.task_name, t.task_typ
     t.task_status, t.progress, t.last_waypoint_index, t.resume_index,
     t.dispatch_policy, t.description, t.robot_task_id,
     t.robot_stage, t.robot_updated_at, t.route_snapshot_version,
+    t.verify_source_task_id, t.verify_points, t.verify_legs,
     t.created_at, t.updated_at, t.created_by
     FROM tasks t
     LEFT JOIN devices d ON d.id = t.device_id
@@ -205,6 +208,380 @@ pub async fn list_tasks(
         .map(Task::from)
         .collect();
     Ok(ApiResponse::ok(tasks))
+}
+
+/// 计划页的告警汇总：每条计划关联多少条告警、其中多少未处理 / 关联工单待验收。
+///
+/// 告警通过 `alerts.task_id` 挂到计划上（迁移 054）。可见范围与 `list_tasks` 一致：
+/// 非管理员只看自己创建的计划。
+pub async fn task_alert_summary(
+    State(state): State<AppState>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<ApiResponse<Vec<TaskAlertSummary>>>, AppError> {
+    let mut sql = String::from(
+        "SELECT a.task_id AS task_id,
+                COUNT(*) AS alert_count,
+                SUM(CASE WHEN a.status <> '已处理' THEN 1 ELSE 0 END) AS pending_alert_count,
+                COUNT(DISTINCT CASE WHEN COALESCE(
+                        (SELECT w.status FROM work_orders w
+                          WHERE w.id = a.work_order_id
+                             OR (a.work_order_id IS NULL AND w.alert_id = a.id)
+                          ORDER BY w.id DESC
+                          LIMIT 1), '') = '待验收'
+                    THEN COALESCE(
+                        a.work_order_id,
+                        (SELECT w2.id FROM work_orders w2 WHERE w2.alert_id = a.id
+                          ORDER BY w2.id DESC LIMIT 1),
+                        a.id)
+                    END) AS pending_verify_count
+           FROM alerts a
+           JOIN tasks t ON t.id = a.task_id
+          WHERE a.task_id IS NOT NULL",
+    );
+    if !claims.is_admin {
+        sql.push_str(" AND t.created_by = ?1");
+    }
+    sql.push_str(" GROUP BY a.task_id");
+    let mut query = sqlx::query_as::<_, TaskAlertSummary>(&sql);
+    if !claims.is_admin {
+        query = query.bind(claims.sub);
+    }
+    let rows = query.fetch_all(&state.db).await?;
+    Ok(ApiResponse::ok(rows))
+}
+
+/// 计划详情里的关联告警列表（带来源工单编号 / 状态，前端可点进工单详情）。
+pub async fn list_task_alerts(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<ApiResponse<Vec<TaskAlert>>>, AppError> {
+    let task = fetch_task(&state, id).await?;
+    super::parks::ensure_owner(&task, &claims)?;
+    let alerts = sqlx::query_as::<_, TaskAlert>(
+        "SELECT a.id, a.alert_code, a.level, a.content, a.status, a.occurred_at,
+                a.handled_at,
+                w.id AS work_order_id, w.order_code AS work_order_code,
+                w.status AS work_order_status,
+                COALESCE(w.assignee, a.assignee) AS assignee
+           FROM alerts a
+           LEFT JOIN work_orders w ON w.id = COALESCE(
+               a.work_order_id,
+               (SELECT w2.id FROM work_orders w2 WHERE w2.alert_id = a.id
+                 ORDER BY w2.id DESC LIMIT 1)
+           )
+          WHERE a.task_id = ?1
+          ORDER BY a.occurred_at DESC, a.id DESC",
+    )
+    .bind(id)
+    .fetch_all(&state.db)
+    .await?;
+    Ok(ApiResponse::ok(alerts))
+}
+
+/// 从告警结构化去重键解析它触发的航点 / 航段下标。
+///
+/// 返回 `(point_index, leg_index)`：
+/// - AI 航点告警 `ai:<device>:<task>:<point>:<label>` → 选中该航点；
+/// - AI 航段告警 `ai:<device>:<task>:<point>:leg:...` → 选中该航段（起点下标；
+///   最后一个点下标表示返航段）；
+/// - 红外测温 `thermal:<device>:<task>:<point>` → 选中该航点；
+/// - 故障 / 掉线 / 低电 / 抢占等设备级告警没有航点语义 → `None`。
+fn parse_alert_scope(dedup_key: &str) -> Option<(Option<i64>, Option<i64>)> {
+    let key = dedup_key.trim();
+    if let Some(rest) = key.strip_prefix("ai:") {
+        let mut parts = rest.splitn(4, ':');
+        let _device = parts.next()?;
+        let _task = parts.next()?;
+        let point: i64 = parts.next()?.trim().parse().ok()?;
+        let what = parts.next().unwrap_or_default();
+        if point < 0 {
+            return None;
+        }
+        return if what.starts_with("leg:") {
+            Some((None, Some(point)))
+        } else {
+            Some((Some(point), None))
+        };
+    }
+    if let Some(rest) = key.strip_prefix("thermal:") {
+        let mut parts = rest.splitn(3, ':');
+        let _device = parts.next()?;
+        let _task = parts.next()?;
+        let point: i64 = parts.next()?.trim().parse().ok()?;
+        if point < 0 {
+            return None;
+        }
+        return Some((Some(point), None));
+    }
+    None
+}
+
+/// 该计划当前待验收（关联工单未完成）告警对应要复检的航点 / 航段。
+///
+/// 返回 `(points, legs, pending_count)`：`pending_count` 是尚未完成工单的告警数
+/// （包含设备级告警），`points` / `legs` 是能定位到具体航点 / 航段的下标集合。
+async fn pending_alert_scopes(
+    state: &AppState,
+    task: &Task,
+) -> Result<(Vec<i64>, Vec<i64>, usize), AppError> {
+    let rows: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT a.dedup_key, a.status, w.status
+           FROM alerts a
+           LEFT JOIN work_orders w ON w.id = COALESCE(
+               a.work_order_id,
+               (SELECT w2.id FROM work_orders w2 WHERE w2.alert_id = a.id
+                 ORDER BY w2.id DESC LIMIT 1)
+           )
+          WHERE a.task_id = ?1",
+    )
+    .bind(task.id)
+    .fetch_all(&state.db)
+    .await?;
+
+    let route = crate::domain::waypoint::task_route_data(&state.db, &task.task_code).await;
+    let point_count = route
+        .as_ref()
+        .and_then(|data| data.get("points"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len) as i64;
+    let has_return_leg = route
+        .as_ref()
+        .and_then(|data| data.get("returnLeg"))
+        .is_some_and(|value| !value.is_null());
+
+    let mut points = std::collections::BTreeSet::new();
+    let mut legs = std::collections::BTreeSet::new();
+    let mut pending_count = 0_usize;
+    for (dedup_key, alert_status, order_status) in rows {
+        let resolved = match order_status.as_deref() {
+            Some("已完成") => true,
+            Some(_) => false,
+            // 没关联工单的手动/历史告警：本身已处理就算结束
+            None => alert_status == "已处理",
+        };
+        if resolved {
+            continue;
+        }
+        pending_count += 1;
+        let Some(key) = dedup_key.as_deref() else {
+            continue;
+        };
+        let Some((point, leg)) = parse_alert_scope(key) else {
+            continue;
+        };
+        if let Some(point) = point
+            && point < point_count
+        {
+            points.insert(point);
+        }
+        if let Some(leg) = leg
+            && leg >= 0
+            && leg < point_count
+            && (leg < point_count - 1 || (leg == point_count - 1 && has_return_leg))
+        {
+            legs.insert(leg);
+        }
+    }
+    Ok((points.into_iter().collect(), legs.into_iter().collect(), pending_count))
+}
+
+/// 生成验收任务：克隆原计划的基本配置，记录只执行的航点 / 航段（迁移 055）。
+async fn create_acceptance_task(
+    state: &AppState,
+    source: &Task,
+    points: &[i64],
+    legs: &[i64],
+    created_by: Option<i64>,
+    actor: Option<&str>,
+) -> Result<Task, AppError> {
+    let Some(route_id) = source.route_id else {
+        return Err(AppError::BadRequest(format!(
+            "计划 {} 没有绑定路线，无法生成验收任务",
+            source.task_code
+        )));
+    };
+
+    let next_id = crate::core::ids::next_id(&state.db, "tasks", "tasks").await?;
+    let task_code = format!("TK-{}-{next_id:02}", chrono::Local::now().format("%m%d"));
+    let task_name = format!("验收：{}", source.task_name);
+    let mut scope_parts = Vec::new();
+    if !points.is_empty() {
+        let labels: Vec<String> = points.iter().map(|index| format!("P{}", index + 1)).collect();
+        scope_parts.push(format!("航点 {}", labels.join("、")));
+    }
+    if !legs.is_empty() {
+        let labels: Vec<String> = legs
+            .iter()
+            .map(|index| format!("P{} 出发", index + 1))
+            .collect();
+        scope_parts.push(format!("航段 {}", labels.join("、")));
+    }
+    let description = format!(
+        "由计划 {}（{}）生成的验收任务，仅执行触发告警的航点/航段：{}",
+        source.task_code,
+        source.task_name,
+        scope_parts.join("；")
+    );
+    let points_text = (!points.is_empty()).then(|| {
+        points
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let legs_text = (!legs.is_empty()).then(|| {
+        legs.iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    });
+    let timestamp = now();
+    let result = sqlx::query(
+        "INSERT INTO tasks (task_code, task_name, task_type, execute_mode, end_task,
+            light_night_only, light_fill, light_led, light_night_start, light_night_end,
+            locate_retries, locate_timeout_secs, level, device_id, park_id, zone_id,
+            route_id, plan_start, plan_end, schedule_days, publish_status, published_at,
+            task_status, progress, dispatch_policy, description, verify_source_task_id,
+            verify_points, verify_legs, created_at, updated_at, created_by)
+         VALUES (?1, ?2, ?3, '立即执行', ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+            ?14, ?15, ?16, ?17, ?18, NULL, '已发布', ?19, '待执行', 0, ?20, ?21,
+            ?22, ?23, ?24, ?19, ?19, ?25)",
+    )
+    .bind(&task_code)
+    .bind(&task_name)
+    .bind(source.task_type.clone())
+    .bind(source.end_task.clone())
+    .bind(source.light_night_only)
+    .bind(source.light_fill)
+    .bind(source.light_led)
+    .bind(source.light_night_start.clone())
+    .bind(source.light_night_end.clone())
+    .bind(source.locate_retries)
+    .bind(source.locate_timeout_secs)
+    .bind(source.level.clone())
+    .bind(source.device_id)
+    .bind(source.park_id)
+    .bind(source.zone_id)
+    .bind(Some(route_id))
+    .bind(source.plan_start.clone())
+    .bind(source.plan_end.clone())
+    .bind(&timestamp)
+    .bind(source.dispatch_policy.clone())
+    .bind(&description)
+    .bind(source.id)
+    .bind(points_text.as_deref())
+    .bind(legs_text.as_deref())
+    .bind(created_by)
+    .execute(&state.db)
+    .await?;
+    let id = result.last_insert_rowid();
+    record_event(
+        state,
+        "created",
+        format!("创建验收任务：{task_code}"),
+        description,
+        source.device_id,
+        Some(id),
+        actor,
+    )
+    .await?;
+    fetch_task(state, id).await
+}
+
+/// `POST /tasks/{id}/verify` —— 计划页「验收」。
+///
+/// 1. 检查该计划关联的告警工单：关联告警都已处理的自动标「已完成」；
+/// 2. 对仍有待验收告警的计划，**生成一条新的验收任务并立即下发**：只执行触发
+///    告警的航点 / 航段（下发给客户端的路线会清掉其他航点 / 航段的动作）。
+pub async fn verify_task_alerts(
+    State(state): State<AppState>,
+    Path(id): Path<i64>,
+    Extension(claims): Extension<Claims>,
+) -> Result<Json<ApiResponse<TaskVerifyResult>>, AppError> {
+    let task = fetch_task(&state, id).await?;
+    super::parks::ensure_owner(&task, &claims)?;
+    let (verify_points, verify_legs, pending_count) =
+        pending_alert_scopes(&state, &task).await?;
+    if pending_count > 0 && verify_points.is_empty() && verify_legs.is_empty() {
+        return Err(AppError::BadRequest(
+            "关联告警未定位到具体航点或航段（仅设备级告警），无法生成验收任务".to_string(),
+        ));
+    }
+
+    let mut result = super::workorders::verify_task_orders(&state.db, id, &claims.username).await?;
+    result.verify_points = verify_points.clone();
+    result.verify_legs = verify_legs.clone();
+
+    if pending_count > 0 {
+        let acceptance = create_acceptance_task(
+            &state,
+            &task,
+            &verify_points,
+            &verify_legs,
+            Some(claims.sub),
+            Some(&claims.username),
+        )
+        .await?;
+        result.verify_task_id = Some(acceptance.id);
+        result.verify_task_code = Some(acceptance.task_code.clone());
+        match dispatch_task_or_error(&state, &acceptance, Some("告警验收"), Some(&claims.username))
+            .await
+        {
+            Ok(()) => result.verify_dispatched = true,
+            Err(error) => {
+                let reason = error.to_string();
+                result.verify_dispatch_error = Some(reason.clone());
+                let _ = record_event(
+                    &state,
+                    "dispatch",
+                    format!("验收任务 {} 暂未下发", acceptance.task_code),
+                    reason,
+                    acceptance.device_id,
+                    Some(acceptance.id),
+                    Some(&claims.username),
+                )
+                .await;
+            }
+        }
+    }
+
+    let mut summary = format!(
+        "关联告警 {} 条（已处理 {} / 待处理 {}）；本次自动完成工单 {} 张，仍有 {} 张未完成",
+        result.total_alerts,
+        result.handled_alerts,
+        result.pending_alerts,
+        result.verified_orders,
+        result.pending_orders
+    );
+    if let Some(code) = result.verify_task_code.as_deref() {
+        summary.push_str(&format!(
+            "；已生成验收任务 {code}（航点 {:?} / 航段 {:?}）{}",
+            result.verify_points,
+            result.verify_legs,
+            if result.verify_dispatched {
+                "并已下发"
+            } else {
+                "但暂未下发"
+            }
+        ));
+    } else {
+        summary.push_str("；没有待验收告警，未生成验收任务");
+    }
+    record_event(
+        &state,
+        "verify",
+        format!(
+            "验收告警工单（{} 条告警 / {} 张工单）",
+            result.total_alerts, result.total_orders
+        ),
+        summary,
+        task.device_id,
+        Some(id),
+        Some(&claims.username),
+    )
+    .await?;
+    Ok(ApiResponse::ok(result))
 }
 
 pub async fn task_stats(
@@ -788,6 +1165,33 @@ async fn warn_parking_clearance(state: &AppState, task: &Task) {
     .ok();
 }
 
+/// 执行前自动验收该计划关联的告警工单（失败不影响下发，只记日志）。
+async fn auto_verify_before_run(state: &AppState, task: &Task) {
+    // 验收任务关联原计划：点「执行」时检查的是原计划的待验收告警工单
+    let verify_task_id = task.verify_source_task_id.unwrap_or(task.id);
+    if let Ok(result) =
+        super::workorders::verify_task_orders(&state.db, verify_task_id, "系统").await
+        && (result.verified_orders > 0 || result.pending_orders > 0)
+    {
+        let _ = record_event(
+            state,
+            "verify",
+            format!(
+                "执行前验收告警工单：自动完成 {} 张，仍有 {} 张未完成",
+                result.verified_orders, result.pending_orders
+            ),
+            format!(
+                "关联告警 {} 条（已处理 {}/{}）",
+                result.total_alerts, result.handled_alerts, result.total_alerts
+            ),
+            task.device_id,
+            Some(task.id),
+            Some("系统"),
+        )
+        .await;
+    }
+}
+
 /// 下发任务；设备不在线时返回可读错误，绝不把状态单独改成「执行中」。
 ///
 /// `note` 只影响事件流文案（例如「从 P4 继续」），不参与下发；`actor` 写进事件
@@ -804,6 +1208,9 @@ pub(crate) async fn dispatch_task_or_error(
             task.task_code
         )));
     }
+    // 点「执行」时先检查待验收的告警工单：关联告警都已处理完的自动标记为「已完成」，
+    // 没处理完的不拦下发，只在事件流里留一条验收结论。
+    auto_verify_before_run(state, task).await;
     let Some(device_pk) = task.device_id else {
         return Err(AppError::BadRequest(format!(
             "任务 {} 尚未分配设备，无法下发",
@@ -1363,6 +1770,10 @@ pub async fn update_task_status(
 
     // 「执行中」= 现在就跑：本体从未受理过这条任务时必须走真正的 task_dispatch。
     // 只改状态 + 发 resume 会让客户端在没有执行上下文时假报「执行中」，任务永久卡住。
+    // 已受理过的恢复执行不经过 dispatch，这里也做一次执行前自动验收。
+    if payload.task_status == crate::core::status::RUNNING && resumable(&existing) {
+        auto_verify_before_run(&state, &existing).await;
+    }
     if payload.task_status == crate::core::status::RUNNING && !resumable(&existing) {
         // 这条路径是「开始 / 恢复执行」，不是「从断点继续」：断点清掉，从起点重跑。
         // 要续跑走 `POST /tasks/{id}/dispatch` 带 `{ "resume": true }`。

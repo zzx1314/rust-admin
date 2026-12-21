@@ -214,6 +214,7 @@ pub fn build_router(state: AppState) -> Router {
         // 实时视频：背包前置（`/backpack/video/ws`）是唯一通路，设备客户端回传已删除
         .route("/tasks", get(tasks::list_tasks).post(tasks::create_task))
         .route("/tasks/stats", get(tasks::task_stats))
+        .route("/tasks/alert-summary", get(tasks::task_alert_summary))
         .route(
             "/tasks/{id}",
             get(tasks::get_task)
@@ -229,6 +230,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tasks/{id}/publish", post(tasks::publish_task))
         .route("/tasks/{id}/unpublish", post(tasks::unpublish_task))
         .route("/tasks/{id}/events", get(tasks::list_task_events))
+        // 计划关联的告警（工单来源）+ 「验收」：检查关联告警工单是否都已处理
+        .route("/tasks/{id}/alerts", get(tasks::list_task_alerts))
+        .route("/tasks/{id}/verify", post(tasks::verify_task_alerts))
         // 任务详情页的「呼叫」（人工喊话）：下发 `呼叫` / `停止呼叫` 给设备客户端
         .route("/tasks/{id}/call", post(tasks::call_task))
         .route("/tasks/{id}/call/stop", post(tasks::stop_call_task))

@@ -289,8 +289,9 @@ pub(crate) async fn insert_alert(
     let alert_code = format!("AL-{next_id:03}");
     sqlx::query(
         "INSERT INTO alerts (alert_code, level, content, device_id, park_id, status,
-            occurred_at, handled_at, created_at, dedup_key)
-         VALUES (?1, '警告', ?2, ?3, ?4, '未处理', ?5, NULL, ?5, ?6)",
+            occurred_at, handled_at, created_at, dedup_key, task_id)
+         VALUES (?1, '警告', ?2, ?3, ?4, '未处理', ?5, NULL, ?5, ?6,
+            (SELECT id FROM tasks WHERE task_code = ?7))",
     )
     .bind(&alert_code)
     .bind(content)
@@ -298,6 +299,7 @@ pub(crate) async fn insert_alert(
     .bind(config.park_id)
     .bind(&timestamp)
     .bind(dedup_key)
+    .bind(&config.task_code)
     .execute(db)
     .await?;
     Ok(alert_code)
