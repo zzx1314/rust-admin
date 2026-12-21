@@ -161,6 +161,48 @@ HTTPS 地址，在登录页改「服务器」即可。
 - 原生壳放行本应用麦克风权限（计划管理 → 网页对讲，Linux / Windows / macOS 同一回调）；其他权限仍按平台默认；
 - `on_download` / 麦克风权限都在 `src-tauri/src/lib.rs`，前端页面不感知桌面端存在（除登录页服务器入口）。
 
+#### 打 Windows 安装包（Linux 交叉编译，2026-12-21 实测）
+
+在 Linux 宿主机上用 `x86_64-pc-windows-gnu` + NSIS 直接推出 Windows 安装器：
+
+```bash
+cd business/web
+bash scripts/build-windows.sh
+# 等价于：
+# pnpm tauri build --target x86_64-pc-windows-gnu --bundles nsis --no-sign
+```
+
+产物（未签名 NSIS 安装器）：
+
+```text
+business/web/src-tauri/target/x86_64-pc-windows-gnu/release/bundle/nsis/RoboDog OPS_0.1.0_x64-setup.exe
+business/web/src-tauri/target/x86_64-pc-windows-gnu/release/robodog-desktop.exe   # 裸程序
+```
+
+前置环境（一次性，Ubuntu/Debian 为例）：
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install gcc-mingw-w64-x86-64 nsis
+cd business/web && pnpm install
+```
+
+实测环境：`x86_64-w64-mingw32-gcc 13`、`makensis 3.10`、Rust 1.97、Tauri CLI 2.13.1。
+首次打包会自动从 GitHub 下载 NSIS 插件 `nsis_tauri_utils-v0.6.1`（需要网络，之后缓存在
+`~/.cache/tauri/NSIS`；离线环境先把该缓存拷好）。全新 release 编译约 1 分钟，增量几秒。
+
+注意：
+
+- **`--no-sign` 必须带**：Linux 上无法给 Windows 安装器签名；产物未签名，Windows 首次运行会弹
+  SmartScreen，选「更多信息 → 仍要运行」。正式对外分发请在 Windows 机器上签名。
+- Linux 交叉编译只出 **NSIS（`-setup.exe`）**；MSI/WiX 与签名在 Windows 机器上打：
+  直接 `cd business/web && pnpm tauri:build`（`targets: all` 会同时出 nsis / msi）。
+- 默认 WebView2 安装模式是 `downloadBootstrapper`：目标机没有 WebView2 Runtime 时会联网安装
+  （Win11 自带，Win10 通常随 Edge 已装）。内网离线机器需要改成离线 WebView2 安装包。
+- Tauri 的跨平台编译属实验特性；本次已验证能生成并识别为 PE32 NSIS 安装器（约 2.2 MB），
+  正式兼容性建议在 Windows 实机再装一次验收。
+- 前端或壳有改动后重跑脚本即可：`beforeBuildCommand` 会自动执行 `pnpm build`（含 `vue-tsc`）。
+
 ### 5. 启动设备客户端（现场主用 `.236`，SN `0202222672400046`；`.246` 为备用）
 
 内置默认值就是正式环境值：业务服务 `ws://39.107.55.13:3008`（外网）、本体 `192.168.234.234:10010`；
