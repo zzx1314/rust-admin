@@ -66,13 +66,108 @@ cd src-tauri && cargo check
 # Android
 pnpm android:init
 pnpm android:dev          # 真机 / 模拟器调试
-pnpm android:build        # 产出 apk / aab
+pnpm android:build        # 产出 apk / aab（内部联调）
 
 # iOS（仅 macOS）
 pnpm ios:init
 pnpm ios:dev
 pnpm ios:build
 ```
+
+### Android 打包与安装（正式流程）
+
+> 手机端打的是 Tauri 2 Android APK，与业务平台服务端 / 前端发布无关（不需要重启业务服务）。
+> 下面按「环境准备 → 构建 → 对齐签名 → 安装」列出可复现步骤。
+
+#### 0. 前置环境
+
+- Node 18+ / pnpm 9+，先 `pnpm install`
+- **JDK 21**：Gradle / Kotlin 插件当前不兼容 JDK 25（会报
+  `A problem occurred configuring project ':buildSrc'. > 25.0.1`）。命令里显式把 `JAVA_HOME`
+  指到 JDK 21（本机为 `/home/zhangzexin/.jdks/ms-21.0.7`，换机器按实际路径改）
+- Android SDK（`ANDROID_HOME`）：platform 36、build-tools 36.1.0（`zipalign` / `apksigner`）、
+  NDK 27.2.12479018（Gradle 可自动选/装）
+- Rust 目标：`rustup target add aarch64-linux-android`（要兼容 32 位再装 `armv7-linux-androideabi`）
+- 手机开启 USB 调试并连上电脑，`adb devices` 能看到设备
+
+首次初始化（新 clone / 换机器，`src-tauri/gen/android` 不入库）：
+
+```bash
+cd business/mobile
+pnpm install
+pnpm android:init                              # 生成 src-tauri/gen/android
+bash scripts/patch-android-tls.sh              # 注入平台自签 CA + 软键盘 adjustResize
+pnpm tauri icon design/app-icon/manifest.json  # 生成应用图标到 gen/android res
+```
+
+⚠️ `pnpm android:init` 重建 `gen/android` 后，`patch-android-tls.sh` 和 `tauri icon` 必须重跑。
+
+#### 1. 构建 release APK（arm64，推荐）
+
+```bash
+cd business/mobile
+bash scripts/patch-android-tls.sh    # 确保 TLS / 软键盘补丁在位（幂等）
+JAVA_HOME=/home/zhangzexin/.jdks/ms-21.0.7 \
+  PATH="/home/zhangzexin/.jdks/ms-21.0.7/bin:$PATH" \
+  pnpm tauri android build --apk --target aarch64
+```
+
+- `--target aarch64` 只打 `arm64-v8a`：APK 约 6~7 MB，覆盖近几年绝大多数安卓手机；去掉
+  `--target` 会打全部 ABI，体积明显变大。
+- `beforeBuildCommand` 会自动跑 `pnpm build`（含 `vue-tsc` 类型检查 + Vite 构建），前端改完不用再手动 build。
+- 产物是**未签名** APK：
+  `src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk`
+
+#### 2. 对齐 + 签名
+
+```bash
+cd business/mobile
+BT="$ANDROID_HOME/build-tools/36.1.0"
+UNSIGNED=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-unsigned.apk
+SIGNED=src-tauri/gen/android/app/build/outputs/apk/universal/release/app-universal-release-signed.apk
+
+"$BT/zipalign" -p -f 4 "$UNSIGNED" /tmp/robodog-mobile-aligned.apk
+"$BT/apksigner" sign \
+  --ks ~/.android/debug.keystore --ks-pass pass:android --key-pass pass:android \
+  --ks-key-alias androiddebugkey --out "$SIGNED" /tmp/robodog-mobile-aligned.apk
+rm -f /tmp/robodog-mobile-aligned.apk
+```
+
+> 内部测试 / 现场分发目前用本机 `debug.keystore` 签名。**同一台手机上覆盖升级必须用同一份
+> keystore 签名**（否则要卸载重装，本地登录与配置会丢）；正式对外发布请改用独立的 release
+> keystore 并妥善保管，不要把 debug 签名包上应用商店。
+
+#### 3. 安装到手机
+
+```bash
+adb devices                    # 确认设备在线
+adb install -r "$SIGNED"       # 覆盖安装（签名一致时保留本地数据）
+adb shell monkey -p cn.huazhi.robodog.mobile -c android.intent.category.LAUNCHER 1
+```
+
+**发给其他安卓手机**：直接发送 `app-universal-release-signed.apk`，手机上允许「未知来源应用」
+安装即可。当前包信息：
+
+- 包名 `cn.huazhi.robodog.mobile`，`versionCode 1000` / `versionName 0.1.0`
+- **仅 `arm64-v8a`**；minSdk 24（Android 7.0+）
+- 生产地址内置 `https://39.107.55.13:3443`（只允许 HTTPS + 随包携带平台自签 CA），手机需能访问平台网络
+
+#### 4. 应用图标
+
+- 源文件在 `design/app-icon/`：`app-icon-bg.svg` / `app-icon-fg.svg` 为矢量源，
+  `app-icon.png` 为合成图，`manifest.json` 指定 Android 自适应图标的前景 / 背景。
+- 更新图标后重新生成：
+
+  ```bash
+  pnpm tauri icon design/app-icon/manifest.json
+  ```
+
+  会自动更新 `src-tauri/icons/`（桌面 / iOS）以及 `src-tauri/gen/android/app/src/main/res`
+  （Android 各 `mipmap-*` 与 `mipmap-anydpi-v26/ic_launcher.xml`）。
+- ⚠️ `src-tauri/gen/android` 不入库，且已有 `gen/android` 时 `tauri icon` 只写 gen；换机器 / 新 clone
+  前请把 gen 里的 `mipmap-*/ic_launcher*.png` 和 `mipmap-anydpi-v26/ic_launcher.xml` 同步回
+  `src-tauri/icons/android/`（并删除旧的 `values/ic_launcher_background.xml`），新环境 `android:init`
+  才会带上正确图标。
 
 ### 生产环境配置（默认强制 HTTPS）
 

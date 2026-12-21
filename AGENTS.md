@@ -45,9 +45,11 @@ cd backend && cargo run
 cd frontend && pnpm dev
 ```
 
-### 业务平台 / 客户端 / 板端
+### 业务平台 / 客户端 / 板端 / 移动端
 见 `business/README.md`（服务端 `business/server`、客户端 `business/client`、控制台 `business/web`）、
-`business/backpack_dashboard/AGENTS.md`（板端 Python Agent）。回归测试常用：
+`business/backpack_dashboard/AGENTS.md`（板端 Python Agent）。移动端（`business/mobile`）Android 打包 /
+签名 / 安装流程见 `business/mobile/README.md`「Android 打包与安装（正式流程）」（注意用 JDK 21，
+否则 Gradle 会在 `:buildSrc` 报 `25.0.1`）。回归测试常用：
 `python3 business/backpack_dashboard/backend/tools/{detect_lifecycle,plan_count,record,speak,photo,lights,phone}_selftest.py`、
 `cd business/client && cargo test`、`cd business/server && cargo test`。
 
