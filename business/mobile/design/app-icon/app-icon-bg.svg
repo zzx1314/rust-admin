@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#0284c7"/>
+      <stop offset="0.58" stop-color="#0396d2"/>
+      <stop offset="1" stop-color="#06b6d4"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.26" cy="0.18" r="0.72">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.20"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="sheen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.10"/>
+      <stop offset="0.55" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <circle cx="266" cy="184" r="640" fill="url(#glow)"/>
+  <path d="M0 760 C 220 650, 480 900, 780 760 S 1180 620, 1180 620 L 1180 1024 L 0 1024 Z" fill="url(#sheen)"/>
+  <!-- 巡检路线：虚线路径 + 航点 -->
+  <g fill="none" stroke="#ffffff" stroke-linecap="round" opacity="0.26">
+    <path d="M132 700 C 226 596, 330 624, 394 724 S 452 890, 264 904" stroke-width="18" stroke-dasharray="4 34"/>
+  </g>
+  <g fill="#ffffff" opacity="0.5">
+    <circle cx="132" cy="700" r="22"/>
+    <circle cx="264" cy="904" r="18"/>
+  </g>
+  <!-- 识别扫描弧 -->
+  <g fill="none" stroke="#ffffff" stroke-linecap="round" opacity="0.24">
+    <path d="M688 238 A 236 236 0 0 1 802 330" stroke-width="22"/>
+    <path d="M668 162 A 336 336 0 0 1 858 296" stroke-width="18"/>
+  </g>
+</svg>

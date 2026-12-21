@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="head" x1="0" y1="0" x2="0.9" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dff3ff"/>
+    </linearGradient>
+  </defs>
+  <!-- 柔和投影 -->
+  <g opacity="0.18" transform="translate(0 26)">
+    <path d="M512 322 V 388" fill="none" stroke="#075985" stroke-width="38" stroke-linecap="round"/>
+    <circle cx="512" cy="298" r="40" fill="#075985"/>
+    <path d="M286 540 V 680" fill="none" stroke="#075985" stroke-width="42" stroke-linecap="round"/>
+    <path d="M738 540 V 680" fill="none" stroke="#075985" stroke-width="42" stroke-linecap="round"/>
+    <rect x="304" y="408" width="416" height="410" rx="108" fill="#075985"/>
+  </g>
+  <!-- 天线 -->
+  <path d="M512 322 V 388" fill="none" stroke="#ffffff" stroke-width="38" stroke-linecap="round"/>
+  <circle cx="512" cy="298" r="40" fill="#ffffff"/>
+  <circle cx="512" cy="298" r="15" fill="#0596d3"/>
+  <!-- 两侧机器狗耳/足 -->
+  <path d="M286 540 V 680" fill="none" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
+  <path d="M738 540 V 680" fill="none" stroke="#ffffff" stroke-width="42" stroke-linecap="round"/>
+  <!-- 头部 -->
+  <rect x="304" y="408" width="416" height="410" rx="108" fill="url(#head)"/>
+  <!-- 面罩 -->
+  <rect x="366" y="492" width="292" height="190" rx="66" fill="#0592cf"/>
+  <!-- 眼睛 -->
+  <rect x="432" y="536" width="48" height="90" rx="24" fill="#ffffff"/>
+  <rect x="544" y="536" width="48" height="90" rx="24" fill="#ffffff"/>
+  <!-- 微笑 -->
+  <path d="M452 752 Q512 798 572 752" fill="none" stroke="#0592cf" stroke-width="34" stroke-linecap="round"/>
+</svg>
