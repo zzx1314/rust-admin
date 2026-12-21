@@ -137,3 +137,33 @@ export function apiBaseUrl(): string {
   }
   return PRODUCTION_API_BASE;
 }
+
+/** WebSocket 源（与 `apiBaseUrl()` 同主机，http → ws、https → wss） */
+export function wsOrigin(): string {
+  const base = apiBaseUrl();
+  if (base.startsWith("/")) {
+    const scheme = typeof location !== "undefined" && location.protocol === "https:" ? "wss" : "ws";
+    return `${scheme}://${location.host}`;
+  }
+  try {
+    const url = new URL(base);
+    return `${url.protocol === "https:" ? "wss" : "ws"}://${url.host}`;
+  } catch {
+    const scheme = typeof location !== "undefined" && location.protocol === "https:" ? "wss" : "ws";
+    return `${scheme}://${location.host}`;
+  }
+}
+
+/** 页面自身是否在内网/本机打开（决定能否直连背包这类内网地址） */
+export function isPrivateOrigin(): boolean {
+  const host = location.hostname;
+  return (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    /^10\./.test(host) ||
+    /^192\.168\./.test(host) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(host) ||
+    /\.local$/i.test(host)
+  );
+}

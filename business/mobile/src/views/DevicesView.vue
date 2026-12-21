@@ -5,6 +5,8 @@ import EmptyState from "@/components/EmptyState.vue";
 import MobileShell from "@/components/MobileShell.vue";
 import SheetModal from "@/components/SheetModal.vue";
 import StatusTag from "@/components/StatusTag.vue";
+import MobileFrontCamera from "@/components/MobileFrontCamera.vue";
+import DeviceTeleop from "@/components/DeviceTeleop.vue";
 import { deviceApi, parkApi, zoneApi } from "@/api/ops";
 import type { Device, Park, TaskEvent, Zone } from "@/api/types";
 import { showToast } from "@/api/http";
@@ -90,6 +92,9 @@ async function load(options: { silent?: boolean } = {}) {
     if (activeDevice.value) {
       activeDevice.value = list.find(item => item.id === activeDevice.value?.id) ?? activeDevice.value;
     }
+    if (teleopDevice.value) {
+      teleopDevice.value = list.find(item => item.id === teleopDevice.value?.id) ?? teleopDevice.value;
+    }
     error.value = "";
   } catch {
     if (!options.silent) error.value = "设备列表加载失败，请重试";
@@ -156,6 +161,22 @@ async function locateDevice(device: Device) {
   } catch {
     /* 已提示 */
   }
+}
+
+/* ── 手动遥控（全屏触屏遥控） ───────────── */
+const teleopOpen = ref(false);
+const teleopDevice = ref<Device | null>(null);
+
+function openTeleop(device: Device) {
+  activeDevice.value = null;
+  teleopDevice.value = device;
+  teleopOpen.value = true;
+}
+
+function closeTeleop() {
+  teleopOpen.value = false;
+  teleopDevice.value = null;
+  void load({ silent: true });
 }
 
 /* ── 表单类弹层 ───────────────────────── */
@@ -447,25 +468,41 @@ onBeforeUnmount(() => {
           </span>
         </div>
 
-        <div class="card-actions">
-          <button class="btn primary" @click="openDetail(device)">
-            <AppIcon name="eye" :size="15" />详情
-          </button>
-          <button class="btn" @click="locateDevice(device)">
-            <AppIcon name="pin" :size="15" />重新定位
-          </button>
-          <button class="btn" @click="openBind(device)">
-            <AppIcon name="park" :size="15" />绑定园区
-          </button>
-          <button class="btn" @click="openEdit(device)">
-            <AppIcon name="edit" :size="15" />编辑
-          </button>
+        <div class="device-actions">
+          <div class="device-actions-main">
+            <button class="btn sm primary" @click="openDetail(device)">
+              <AppIcon name="eye" :size="15" />详情
+            </button>
+            <button class="btn sm" @click="openTeleop(device)">
+              <AppIcon name="board" :size="15" />手动遥控
+            </button>
+          </div>
+          <div class="device-actions-sub">
+            <button class="btn sm" @click="locateDevice(device)">
+              <AppIcon name="pin" :size="13" />重新定位
+            </button>
+            <button class="btn sm" @click="openBind(device)">
+              <AppIcon name="park" :size="13" />绑定园区
+            </button>
+            <button class="btn sm" @click="openEdit(device)">
+              <AppIcon name="edit" :size="13" />编辑
+            </button>
+          </div>
         </div>
       </article>
     </template>
 
     <!-- 设备详情 -->
     <SheetModal v-if="activeDevice" :title="`设备详情 · ${activeDevice.deviceId}`" @close="activeDevice = null">
+      <MobileFrontCamera :device="activeDevice.deviceId" :title="`${activeDevice.deviceId} · 前置摄像头`" />
+      <div class="detail-actions">
+        <button class="btn primary" @click="openTeleop(activeDevice)">
+          <AppIcon name="board" :size="16" />手动遥控
+        </button>
+        <button class="btn" :disabled="activeDevice.status === '离线'" @click="locateDevice(activeDevice)">
+          <AppIcon name="pin" :size="16" />重新定位
+        </button>
+      </div>
       <div class="kv">
         <span class="k">运行状态</span>
         <span class="v"><StatusTag :tone="deviceStatusTone(activeDevice.status)">{{ activeDevice.status }}</StatusTag></span>
@@ -608,5 +645,78 @@ onBeforeUnmount(() => {
         </button>
       </template>
     </SheetModal>
+
+    <!-- 手动遥控全屏页 -->
+    <DeviceTeleop
+      :device="teleopDevice"
+      :open="teleopOpen"
+      @close="closeTeleop"
+      @changed="load({ silent: true })"
+    />
   </MobileShell>
 </template>
+
+<style scoped>
+.device-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.device-actions-main {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.device-actions-sub {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.device-actions .btn {
+  width: 100%;
+  min-width: 0;
+  margin: 0;
+  padding: 0 6px;
+}
+
+.device-actions-main .btn {
+  height: 40px;
+  font-size: 13px;
+  border-radius: 20px;
+  gap: 5px;
+}
+
+.device-actions-sub .btn {
+  height: 36px;
+  font-size: 12px;
+  border-radius: 18px;
+  gap: 3px;
+  color: var(--text-2);
+  border-color: var(--line);
+}
+
+.device-actions-sub .btn:active {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--brand-soft);
+}
+
+.detail-actions {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.detail-actions .btn {
+  width: 100%;
+  height: 40px;
+  font-size: 13px;
+  border-radius: 20px;
+  padding: 0 8px;
+}
+</style>

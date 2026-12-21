@@ -26,12 +26,13 @@ business/mobile/
 │   ├── api/                       # http 封装（动态 API 基址）与业务接口（同 web 口径）
 │   ├── utils/                     # runtime（API 地址）/ coords（地图坐标换算）/ 格式化 / 常量 / 确认弹窗
 │   ├── components/                # MobileShell（导航 + TabBar）/ SheetModal / ToastHost / ConfirmHost / StatusTag / IconSprite
+│   │                              # + MobileFrontCamera / MobileVideoPlayer（WHEP）/ DeviceTeleop / TeleopJoystick（手动遥控）
 │   ├── styles/mobile.css          # 设计令牌 + 组件样式（方案 A 主色 #0369a1）
 │   └── views/
 │       ├── LoginView.vue          # 登录（含「服务器地址」配置，生产强制 HTTPS）
 │       ├── DashboardView.vue      # 第 1 页：总览驾驶舱（KPI / 园区态势 / 环图 / 告警 / 趋势 / 事件流）
 │       ├── RoutesView.vue         # 第 2 页：巡检任务规划（地图画布 / 工具条 / 属性面板 / 校验发布）
-│       ├── DevicesView.vue        # 第 3 页：设备管理（统计 / 搜索 / 卡片 / 详情与远控 / 批量指令）
+│       ├── DevicesView.vue        # 第 3 页：设备管理（统计 / 搜索 / 卡片 / 详情含实时视频 / 手动遥控 / 批量指令）
 │       ├── AlertsView.vue         # 第 4 页：告警中心（统计 / 级别筛选 / 卡片处置 / 派发工单）
 │       └── TasksView.vue          # 第 5 页：计划管理（统计 / 列表优先 + 看板 / 新建计划 / 监控）
 └── src-tauri/                     # Tauri 2 壳（Cargo.toml / tauri.conf.json / capabilities / 图标）
@@ -121,3 +122,6 @@ API 基址解析优先级（`src/utils/runtime.ts`）：
 - 路线编辑器坐标一律走 `utils/coords.ts` 的画布 ↔ 地图米换算（与服务端 `domain/coords.rs`
   同一公式），保存带 `expectedUpdatedAt` 乐观锁；校验 / 发布前先自动保存。
 - 告警「全部处理」、设备急停 / 批量指令、任务暂停 / 撤回等破坏性操作均有二次确认。
+- 设备详情与手动遥控共用背包前置摄像头（`dogcam`）：平台中继走
+  `/api/backpack/whep/dogcam/whep`（WHEP）+ `/api/backpack/video/ws` 在场心跳；
+  遥控必须先「接管」，摇杆按住连续下发、松手立即发全 0，急停固定在遥控页底部。

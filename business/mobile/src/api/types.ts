@@ -100,6 +100,31 @@ export interface DeviceCommandResult {
   forced?: boolean;
 }
 
+/** 遥控摇杆三轴，取值 -1 ~ 1 */
+export interface TeleopAxes {
+  forward: number;
+  strafe: number;
+  turn: number;
+  speed?: number;
+}
+
+export interface TeleopTakeResult {
+  deviceId: string;
+  holder: string;
+  expiresInSec: number;
+  wsDelivered: boolean;
+  forced: boolean;
+  ctrlSource: number;
+  stoppedFirst: boolean;
+  bodyControl: {
+    ok: boolean;
+    message: string;
+    owner?: number | null;
+    status?: number | null;
+  } | null;
+  bodyControlError: string | null;
+}
+
 export interface Alert {
   id: number;
   alertCode: string;

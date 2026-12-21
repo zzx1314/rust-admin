@@ -15,6 +15,8 @@ import type {
   Staff,
   Task,
   TaskEvent,
+  TeleopAxes,
+  TeleopTakeResult,
   UserInfo,
   WorkOrderDetail,
   WorkOrderStats,
@@ -76,9 +78,32 @@ export const deviceApi = {
     ),
   events: (id: number) => get<TaskEvent[]>(`/devices/${id}/events`),
   action: (id: number, action: string) =>
-    post<{ deviceId: string; action: string; label: string; wsDelivered: boolean }>(
-      `/devices/${id}/action`,
-      { action }
+    post<{
+      deviceId: string;
+      action: string;
+      label: string;
+      wsDelivered: boolean;
+      verify?: { field: string; expect: boolean; timeoutSec: number };
+    }>(`/devices/${id}/action`, { action }),
+  /** 必须接管后才能下发摇杆与动作；`force` 用于遥控器断电但本体仍报 ctrl_source=3 */
+  takeOver: (id: number, force = false) =>
+    post<TeleopTakeResult>(`/devices/${id}/teleop/take`, { force }),
+  release: (id: number) =>
+    post<{ deviceId: string; released: boolean; wsDelivered: boolean }>(
+      `/devices/${id}/teleop/release`
+    ),
+  /** 保活，刷新接管超时 */
+  ping: (id: number, options?: RequestOptions) =>
+    post<{ deviceId: string; expiresInSec: number }>(
+      `/devices/${id}/teleop/ping`,
+      undefined,
+      options
+    ),
+  teleop: (id: number, axes: TeleopAxes, options?: RequestOptions) =>
+    post<{ deviceId: string; stopped: boolean; wsDelivered: boolean }>(
+      `/devices/${id}/teleop`,
+      axes as unknown as object,
+      options
     )
 };
 

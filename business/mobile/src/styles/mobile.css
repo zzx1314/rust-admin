@@ -717,7 +717,8 @@ select {
 .dialog-mask {
   position: fixed;
   inset: 0;
-  z-index: 70;
+  /* 必须高于底部 Sheet（80）与手动遥控全屏页（100），否则确认框被压在下面 */
+  z-index: 110;
   background: rgba(0, 0, 0, 0.5);
   display: flex;
   align-items: center;

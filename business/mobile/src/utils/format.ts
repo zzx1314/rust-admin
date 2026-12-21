@@ -63,6 +63,77 @@ export function batteryTone(battery: number): "ok" | "warn" | "danger" {
   return "ok";
 }
 
+/** 定位状态（智航 5009 `loc_state.status`）→ 展示文案与色标 */
+export function locStatusMeta(status?: number | null): { label: string; tone: string } {
+  switch (status ?? 255) {
+    case 100:
+      return { label: "定位正常", tone: "ok" };
+    case 1:
+      return { label: "就绪", tone: "info" };
+    case 0:
+      return { label: "未载图", tone: "muted" };
+    case 120:
+      return { label: "载图中", tone: "warn" };
+    case 121:
+      return { label: "重定位中", tone: "warn" };
+    case 122:
+      return { label: "定位丢失", tone: "danger" };
+    case 203:
+      return { label: "定位异常", tone: "danger" };
+    case 210:
+      return { label: "定位失败", tone: "danger" };
+    default:
+      return { label: "未上报", tone: "muted" };
+  }
+}
+
+/** 控制源（智航 1315 `ctrl_source`）→ 展示文案与色标（3 ≠ 一定是遥控器） */
+export function ctrlSourceMeta(source?: number | null): { label: string; tone: string } {
+  switch (source ?? 0) {
+    case 1:
+      return { label: "APP 控制", tone: "info" };
+    case 2:
+      return { label: "SDK 控制", tone: "ok" };
+    case 3:
+      return { label: "其他控制源", tone: "danger" };
+    default:
+      return { label: "未知", tone: "muted" };
+  }
+}
+
+const MOTION_LABELS: Record<string, string> = {
+  unknown: "未知",
+  stand_up: "站立中",
+  balance_stand: "平衡站立",
+  walk: "行走",
+  crawl: "匍匐",
+  crawl_walk: "匍匐行走",
+  lie_down: "卧倒",
+  locked: "锁定",
+  climb: "爬高台",
+  stair: "登阶",
+  slim: "侧身",
+  gait: "步态",
+  dsb: "DSB",
+  pos_control: "位控姿态",
+  sk_walk: "同膝行走"
+};
+
+export function motionStatusLabel(status?: string | null): string {
+  if (!status) return "未上报";
+  return MOTION_LABELS[status] ?? status;
+}
+
+/** 卧倒 / 锁定状态下摇杆无效，需要先站立或解除锁定 */
+export function canGait(status?: string | null): boolean {
+  return status !== "lie_down" && status !== "locked";
+}
+
+/** 定位是否健康（可以接任务） */
+export function isLocReady(status?: number | null): boolean {
+  return status === 100;
+}
+
 /** 设备状态 → 浅底深字语义色 */
 export function deviceStatusTone(status: string): "ok" | "warn" | "danger" | "info" | "muted" {
   switch (status) {
