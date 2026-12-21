@@ -39,7 +39,11 @@ export const parkApi = {
 };
 
 export const zoneApi = {
-  list: (params?: object) => get<Zone[]>("/zones", params)
+  list: (params?: object) => get<Zone[]>("/zones", params),
+  get: (id: number) => get<Zone>(`/zones/${id}`),
+  create: (data: object) => post<Zone>("/zones", data),
+  update: (id: number, data: object) => put<Zone>(`/zones/${id}`, data),
+  remove: (id: number) => del<boolean>(`/zones/${id}`)
 };
 
 export const mapApi = {

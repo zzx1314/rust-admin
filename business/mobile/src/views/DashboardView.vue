@@ -303,6 +303,9 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="action-row">
+      <button class="btn sm" @click="router.push('/parks')">
+        <AppIcon name="park" :size="16" />园区管理
+      </button>
       <button class="btn sm" :disabled="!summary" @click="exportReport">
         <AppIcon name="download" :size="16" />导出日报
       </button>

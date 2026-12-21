@@ -149,6 +149,11 @@ defineExpose({ props });
             <span class="grow">巡检任务规划（路线编辑）</span>
             <AppIcon name="chevron-right" :size="16" />
           </button>
+          <button class="list-row" @click="router.push('/parks')">
+            <AppIcon name="park" :size="18" />
+            <span class="grow">园区管理</span>
+            <AppIcon name="chevron-right" :size="16" />
+          </button>
         </div>
         <div class="sheet-foot">
           <button class="btn danger" @click="logout">

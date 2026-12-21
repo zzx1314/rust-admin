@@ -1,6 +1,9 @@
 import type { RouteData, RoutePoint, RoutePointAction } from "@/api/types";
 
 export const DEVICE_STATUSES = ["在线待命", "执行任务", "充电中", "待绑定", "离线", "故障"];
+export const PARK_TYPES = ["生产制造", "仓储物流", "研发办公", "综合园区"];
+export const ZONE_TYPES = ["生产区", "仓储区", "周界", "办公区", "公共区", "地下", "作业区"];
+export const PARK_STATUSES = ["运行中", "部分维护", "停用"];
 export const TASK_STATUSES = ["待执行", "执行中", "已暂停", "已完成", "异常"];
 export const PUBLISH_STATUSES = ["草稿", "已发布"] as const;
 

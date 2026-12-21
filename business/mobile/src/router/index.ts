@@ -50,6 +50,12 @@ const router = createRouter({
       meta: { title: "巡检任务规划" }
     },
     {
+      path: "/parks",
+      name: "parks",
+      component: () => import("@/views/ParksView.vue"),
+      meta: { title: "园区管理" }
+    },
+    {
       path: "/:pathMatch(.*)*",
       redirect: "/dashboard"
     }
