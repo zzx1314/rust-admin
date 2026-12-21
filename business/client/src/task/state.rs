@@ -95,6 +95,9 @@ pub(crate) struct RobotState {
     last_pose: Option<Pose>,
     /// 上面那帧位姿收到的时刻：判「拍完之后本体有没有再动过」
     pose_at: Option<Instant>,
+    /// 重定位刚回到就绪后的稳定窗截止时刻：窗内的 `1401` 不记成起步位姿
+    /// （见 [`POSE_READY_SETTLE`]）
+    pose_ready_settle_until: Option<Instant>,
     /// 今日运行分钟（实际累计，非帧计数；跨本地自然日自动清零）
     pub(crate) runtime_minutes: i64,
     /// 上一次 1315 `mile_data` 原始读数（米）：判「本体在动」/ 导航段进度用，**不要**直接当里程上报
@@ -275,6 +278,16 @@ pub(crate) const BODY_STATUS_FRESH: Duration = Duration::from_secs(30);
 /// 5009 快照的新鲜窗口：超过它就当「没有可信的定位 / 空闲快照」，重新等一帧
 pub(crate) const STATUS_FRESH: Duration = Duration::from_secs(3);
 
+/// 定位刚回到「就绪（100）」后，这么短时间内的 `1401` 先不当起步位姿。
+///
+/// 本体在载图 / 重定位收敛的瞬间会先把状态翻成 `100 / ACTIVE`，但 `map -> base_link`
+/// 的位姿复位晚一两帧才生效：2026-12-21 `TK-1208-34` 现场 localization 日志里
+/// `ACTIVE 100` 的第一帧 `[base2map]` 还是 `(-0.215, -0.007)`（地图原点附近），
+/// 下一帧才是真位姿 `(47.93, 121.80)`；客户端恰好在两帧之间拿到一帧旧位姿
+/// `(-5.19, 2.61, -134°)`，任务结束「返回起点」就往建图起点开。
+/// 这里用一个短稳定窗把复位前后的 `1401` 全部挡掉，等真位姿出来再记账。
+const POSE_READY_SETTLE: Duration = Duration::from_millis(1000);
+
 /// 1315 `mile_data` 单帧涨这么多才算「本体真的在动」
 ///
 /// 1315 是 1Hz，0.05 m 能滤掉里程抖动 / 重发，又足够在小步挪动时抓到（0.05 m/s = 0.18 km/h）。
@@ -328,6 +341,7 @@ impl RobotState {
             position: config.position.clone(),
             last_pose: None,
             pose_at: None,
+            pose_ready_settle_until: None,
             runtime_minutes: 0,
             odometer: 0.0,
             mile_last: None,
@@ -1222,6 +1236,10 @@ impl RobotState {
     /// 当成了起步位姿，任务跑完「返回起点」直接往地图原点开（狗真正起步的位置在
     /// P1 附近）。心跳用的 `position` 照旧更新——那只是展示。
     pub(crate) fn apply_pose(&mut self, data: &Value) {
+        self.apply_pose_at(data, Instant::now());
+    }
+
+    fn apply_pose_at(&mut self, data: &Value, now: Instant) {
         let Some(pose) = data.get("pose") else {
             return;
         };
@@ -1244,11 +1262,20 @@ impl RobotState {
             self.forget_pose();
             return;
         }
+        if self
+            .pose_ready_settle_until
+            .is_some_and(|until| now < until)
+        {
+            // 重定位刚报 100，本体还没把 map->base_link 复位完：这帧是旧上下文 /
+            // 地图原点附近的占位位姿，不能记（见 `POSE_READY_SETTLE`）
+            return;
+        }
+        self.pose_ready_settle_until = None;
         // 三个分量都齐才算一帧可用位姿：四元数全零（`Pose::unspecified` 那种写法）
         // 在协议里表示「还没有位姿」，拿它当目标点只会把狗开去地图原点。
         if let (Some(x), Some(y), Some(yaw)) = (x, y, yaw) {
             self.last_pose = Some(Pose::new(x, y, yaw));
-            self.pose_at = Some(Instant::now());
+            self.pose_at = Some(now);
         }
     }
 
@@ -1256,9 +1283,26 @@ impl RobotState {
     ///
     /// **离开「就绪」就作废手上那帧位姿**：那时候本体正在载图 / 重定位，之前的
     /// 坐标不再属于现在这份定位上下文（见 [`Self::apply_pose`]）。
+    ///
+    /// **回到「就绪」也要先等一个稳定窗**（[`POSE_READY_SETTLE`]）：从已知非就绪
+    /// 状态（载图中 / 重定位中 / 定位失败…）回到 `100` 时，本体可能还会推一两帧复位
+    /// 前的旧位姿；不挡掉就会把它当成起步点，任务结束「返回起点」跑回建图起点。
     pub(crate) fn set_loc_status(&mut self, status: i64) {
-        if status != self.loc_status && !crate::zhpro::mapping::loc_status_ready(status) {
-            self.forget_pose();
+        self.set_loc_status_at(status, Instant::now());
+    }
+
+    fn set_loc_status_at(&mut self, status: i64, now: Instant) {
+        if status != self.loc_status {
+            let was_ready = crate::zhpro::mapping::loc_status_ready(self.loc_status);
+            let now_ready = crate::zhpro::mapping::loc_status_ready(status);
+            if !now_ready {
+                self.forget_pose();
+                self.pose_ready_settle_until = None;
+            } else if !was_ready && self.loc_status != 255 {
+                // 上一次是已知的非就绪状态（不是刚启动时的「未知」）：按重定位收敛处理
+                self.forget_pose();
+                self.pose_ready_settle_until = Some(now + POSE_READY_SETTLE);
+            }
         }
         self.loc_status = status;
     }
@@ -2172,11 +2216,63 @@ mod pose_snapshot_tests {
             "收敛那一刻不该凭空多一帧"
         );
 
-        // 收敛后到达的真位姿才可用
-        state.apply_pose(&pose_frame(9.8, -139.2));
+        // 收敛后的稳定窗内仍不记，窗后的真位姿才可用
+        state.apply_pose(&pose_frame(1.0, 2.0));
+        assert!(
+            state.standstill_pose().is_none(),
+            "刚收敛的稳定窗里还不能记"
+        );
+        state.apply_pose_at(
+            &pose_frame(9.8, -139.2),
+            Instant::now() + POSE_READY_SETTLE + Duration::from_millis(100),
+        );
         let (pose, _) = state.standstill_pose().expect("收敛后的真位姿应当可用");
         assert!((pose.position.x - 9.8).abs() < 1e-9);
         assert!((pose.position.y + 139.2).abs() < 1e-9);
+    }
+
+    /// 重定位刚报 100 的那一帧「旧上下文位姿」不能当起步位姿（2026-12-21 `TK-1208-34`）。
+    ///
+    /// 现场：localization `RELOCALIZING -> ACTIVE(100)` 的第一帧 `[base2map]` 还是
+    /// 地图原点附近 `(-0.215, -0.007)`，下一帧才复位到真位姿 `(47.93, 121.80)`；
+    /// 客户端在两帧之间拿到一帧旧位姿 `(-5.19, 2.61)`，任务跑完「返回起点」回了建图起点。
+    /// 稳定窗（[`POSE_READY_SETTLE`]）内的 1401 一律不记，窗后的真位姿才可用。
+    #[test]
+    fn a_pose_right_after_localization_becomes_ready_is_not_a_departure_point() {
+        let base = Instant::now();
+        let mut state = robot();
+        state.set_loc_status_at(121, base);
+        // 定位刚报 100（重定位收敛）
+        state.set_loc_status_at(100, base + Duration::from_millis(100));
+        // 复位前推的旧位姿（地图原点 / 建图起点附近）：稳定窗内必须丢掉
+        state.apply_pose_at(&pose_frame(-5.19, 2.61), base + Duration::from_millis(300));
+        assert!(
+            state.standstill_pose().is_none(),
+            "重定位刚就绪的旧位姿不能当起步位姿"
+        );
+        // 窗后到达的真位姿才记账（本体此刻实际停在 P2 附近）
+        state.apply_pose_at(
+            &pose_frame(47.93, 121.80),
+            base + Duration::from_millis(1200),
+        );
+        let (pose, _) = state.standstill_pose().expect("稳定窗后的真位姿应当可用");
+        assert!((pose.position.x - 47.93).abs() < 1e-9);
+        assert!((pose.position.y - 121.80).abs() < 1e-9);
+    }
+
+    /// 同图定位一直就绪（反复收到 100 心跳）不会重置稳定窗，已记下的位姿照旧可用
+    #[test]
+    fn repeated_ready_heartbeats_do_not_reset_the_pose_settle_window() {
+        let base = Instant::now();
+        let mut state = robot();
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        state.apply_pose(&pose_frame(3.0, 4.0));
+        assert!(state.standstill_pose().is_some());
+        state.set_loc_status_at(100, base + Duration::from_secs(5));
+        assert!(
+            state.standstill_pose().is_some(),
+            "状态没变不应该把可信位姿作废",
+        );
     }
 
     /// 地图原点永远不是起步点（巡检 `end_task=1` 踩过「位姿成原点、返航跑回原点」）

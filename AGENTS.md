@@ -154,7 +154,9 @@ Any config key can be overridden with `APP_<SECTION>__<KEY>`.
   60s 没动 → `1204` + `1302 cmd=62` + `5004`→`5006`；150s → 重启 `dog_task`（一条任务一次，`restart_enabled` 可关，
   重启后 `ensure_localized`）；段预算含进入腿与起步位姿，超时但近 20s 动过可延长 ≤2 次；
   `1302 cmd=62` 只在真要 `4030` 前发；`13897` 首重试只补 `1204`；暂停期间不判任何看门狗且平台不自动重派。
-- **定位（客户端）**：`ensure_localized` 快路径用 3s 内快照；`locate_flight` 全局唯一（含不同图），
+- **定位（客户端）**：`ensure_localized` 快路径用 3s 内快照；定位从非就绪回到 `100` 后
+  `POSE_READY_SETTLE`(1s) 窗内的 `1401` 不当起步位姿（本体位姿复位晚一两帧，否则返航回建图起点）；
+  `locate_flight` 全局唯一（含不同图），
   `120/121` 期间绝不发新 `4030`；`LocateSettle`（先见非 100 再见 100，或连续满 5s）；
   `active_map` 留痕条件 = `boot_id` 未变 + `loc=100` + 目录仍在 4013（按 `target` 本体目录名）；
   人工遥控留痕（`manual_drive_at`，只认空闲时动、不靠 `ctrl_source=1` 判断）→ 只切模式不重载；

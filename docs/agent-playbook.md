@@ -1624,11 +1624,19 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
 本体推的 `1401` 是 odom 系 / 上一张图的旧值，所以
 `RobotState::apply_pose` **只在 `loc_status == 100` 时记账**，`set_loc_status` 一离开就绪
 就把缓存位姿作废；`standstill_pose` 另外拒绝地图原点（`|x|,|y| < 0.05 m`）；
-`RouteRunner::departure_pose` 拿不到可信位姿时最多等 `DEPARTURE_POSE_WAIT`(1.5s) 再退回
+`RouteRunner::departure_pose` 拿不到可信位姿时最多等 `DEPARTURE_POSE_WAIT`(2.5s) 再退回
 路线 P1（日志写清是哪一种）。回归
 `state::pose_snapshot_tests::a_pose_pushed_during_relocalization_is_not_a_departure_point` /
 `the_map_origin_is_never_a_departure_point`、
 `zhpro::route::tests::navigation_return_trip_targets_the_departure_pose`。
+⚠️ **定位刚回到 `100` 的 1 s 稳定窗内收到的 `1401` 也不算起步位姿**（2026-12-21 `TK-1208-34`：
+重定位收敛后 `localization` 第一帧 ACTIVE/100 的 `[base2map]` 仍是地图原点附近
+`(-0.215, -0.007)`，下一帧才复位到真位姿 `(47.93, 121.80)`；客户端拿到了中间那帧旧位姿
+`(-5.19, 2.61, -134°)` 当起步点，任务结束「返回起点」直接往**建图起点**开，现场人工取消）。
+`RobotState::set_loc_status` 从已知非就绪状态回到 100 时起 `POSE_READY_SETTLE`(1 s) 窗口，
+窗内 `apply_pose` 丢弃 1401（不改 `position` 展示之外的位姿缓存）；重复的 100 心跳不重置窗口。
+回归 `state::pose_snapshot_tests::a_pose_right_after_localization_becomes_ready_is_not_a_departure_point` /
+`repeated_ready_heartbeats_do_not_reset_the_pose_settle_window`。
 ⛔ **`1302 cmd=62`（切导航模式）只在真要载图重定位时发，且必须在 4030 之前**：切模式会重置已收敛的
 定位上下文。2026-12 现场「下发后 5s 内定位准确一次 → 1~2s 后位姿飘走 → 再过半分钟才重新收敛、
 狗才动」就是 `run_patrol` 在守卫之后又补了一发 cmd=62 造成的（那半分钟全是白花的全量重定位）。
