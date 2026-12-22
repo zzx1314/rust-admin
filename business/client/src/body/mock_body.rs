@@ -177,6 +177,13 @@ pub struct MockOptions {
     /// 不重载地图」，这条用来回归「真被重置了仍然要回去载图」（不能退回
     /// 「本体受理了任务却不动底盘」）。
     pub mode_switch_resets_loc: bool,
+    /// 切模式后**延迟**多久才把定位状态改掉（`None` = 立即）。
+    ///
+    /// 2026-12-22 现场固件实测：`1302 cmd=62` 发出去 3.85s 后 `loc` 才从 100 变 121，
+    /// 超过原来的 3s 沉降窗口。用来回归「延迟重置也要被 `LOCATE_MODE_SETTLE` 抓到」。
+    pub mode_switch_reset_delay: Option<Duration>,
+    /// 切模式重置后的定位状态（默认 `0`；现场固件报的是 `121` 重定位中）。
+    pub mode_switch_reset_status: i64,
     /// 本体**还没载图 / 没定位**时收到的 `1302 cmd=62` 会被固件丢掉（`mode` 保持
     /// `remote`）；`4030` 收敛到 `100` 之后才真正生效。
     ///
@@ -630,6 +637,32 @@ pub async fn start_mode_switch_resets_loc(
     .await
 }
 
+/// 起假本体：**切导航模式后延迟**才把定位重置成 `status`（复刻 2026-12-22 现场固件
+/// 3.85s 后才报 121 的时序）。
+#[allow(dead_code)] // 只在回归用例里用（普通构建没有调用方）
+pub async fn start_mode_switch_resets_loc_after(
+    port: u16,
+    step: Duration,
+    map_dirs: Vec<String>,
+    route_exist: bool,
+    delay: Duration,
+    status: i64,
+) -> Result<(String, EventLog), String> {
+    start_with_options(
+        port,
+        step,
+        map_dirs,
+        route_exist,
+        MockOptions {
+            mode_switch_resets_loc: true,
+            mode_switch_reset_delay: Some(delay),
+            mode_switch_reset_status: status,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
 /// 起假本体：**载图前切导航模式不生效**（`1302 cmd=62` 被丢掉，`mode` 保持 `remote`），
 /// `4030` 收敛之后才认。
 ///
@@ -854,6 +887,11 @@ struct MockState {
     hijacked: bool,
     /// 切导航模式后是否把定位状态清掉（见 [`MockOptions::mode_switch_resets_loc`]）。
     mode_switch_resets_loc: bool,
+    /// 切模式重置定位的延迟与目标状态（见 [`MockOptions::mode_switch_reset_delay`]）。
+    mode_switch_reset_delay: Option<Duration>,
+    mode_switch_reset_status: i64,
+    /// 已排期的延迟重置：`(触发时刻, 目标状态)`
+    pending_mode_reset: Option<(tokio::time::Instant, i64)>,
     /// 载图 / 定位收敛前收到的 `1302 cmd=62` 是否被丢弃
     /// （见 [`MockOptions::mode_switch_requires_localization`]）。
     mode_switch_requires_localization: bool,
@@ -902,6 +940,9 @@ impl MockState {
             lose_control_after_pause: options.lose_control_after_pause,
             hijacked: false,
             mode_switch_resets_loc: options.mode_switch_resets_loc,
+            mode_switch_reset_delay: options.mode_switch_reset_delay,
+            mode_switch_reset_status: options.mode_switch_reset_status,
+            pending_mode_reset: None,
             mode_switch_requires_localization: options.mode_switch_requires_localization,
             navigation_mode_switch_ignored: options.navigation_mode_switch_ignored,
             navigation_slips_while_stalled: options.navigation_slips_while_stalled,
@@ -989,6 +1030,14 @@ impl MockState {
 
     fn snapshot(&mut self) -> Value {
         self.snapshot_seq += 1;
+        // 延迟的切模式重置到点了：在下一帧 5009 里把定位状态改掉（复刻真机延迟上报）
+        if let Some((at, status)) = self.pending_mode_reset
+            && tokio::time::Instant::now() >= at
+        {
+            self.pending_mode_reset = None;
+            self.loc_status = status;
+            self.loc_pending = 0;
+        }
         // 4030 之后按真机的节奏推进：120（载图中）→ 121（重定位中）→ 100。
         // 少了这一段，客户端会拿载图前那一帧旧 `100` 当收敛（现场 2026-12-04 11:37:09）。
         if self.loc_pending > 0 {
@@ -1379,8 +1428,15 @@ async fn run_control<S>(
                         if guard.mode_switch_resets_loc {
                             // 固定固件行为：切模式把已收敛的定位上下文清掉
                             // （见 `MockOptions::mode_switch_resets_loc`）
-                            guard.loc_status = 0;
-                            guard.loc_pending = 0;
+                            if let Some(delay) = guard.mode_switch_reset_delay {
+                                guard.pending_mode_reset = Some((
+                                    tokio::time::Instant::now() + delay,
+                                    guard.mode_switch_reset_status,
+                                ));
+                            } else {
+                                guard.loc_status = guard.mode_switch_reset_status;
+                                guard.loc_pending = 0;
+                            }
                         }
                     }
                 }

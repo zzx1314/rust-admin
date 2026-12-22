@@ -1700,12 +1700,17 @@ rotation, kind:"area"}]`（**像素坐标**，`width/height` 是像素边长，`
   2026-12-04 现场那张 5.9 GB 的图被「人工留痕 → 强制重定位」载了三遍（17:27 / 17:38 /
   17:44），第三次直接把 16 GB 的 `.234` 打进 OOM（`robot_localization` 被杀 →
   `robot-launch` 整栈重启 → 本体链路断、任务报「定位未就绪」，连带一条 `13504 内部节点异常`）。
-  切完模式用 `mapping::loc_status_after_mode_switch`（`LOCATE_MODE_SETTLE`=3s 窗口）看一小段
+  切完模式用 `mapping::loc_status_after_mode_switch`（`LOCATE_MODE_SETTLE`=5s 窗口）看一小段
   `5009`：
   - 还是 `100` → `clear_manual_drive` 销账，**不载图**；
-  - 变成别的状态（有些固件切模式真会把定位上下文清掉）/ 窗口内一帧都没等到 / 切模式本身失败
-    → 把 `loc_status` 改写成 `0` 再走下面的全量载图重定位（否则退回 2026-12-03 的
+  - 变成 `120/121`（本体自己开始载图/重定位，2026-12-22 现场固件 `Hermes_M_v0.3.2` 实测
+    `1302 cmd=62` 后 3.85s 才从 `100` 变 `121`，3s 窗口会漏）→ 保留实际状态交给
+    `body_loading` 门禁，**不再补发 `4030`**（多载一份 6.5~8.8 GB），本次派单放弃、等它出结论；
+  - 变成其他未就绪状态 / 窗口内一帧都没等到 / 切模式本身失败
+    → 按定位未就绪走下面的全量载图重定位（否则退回 2026-12-03 的
     「受理了任务却不动底盘」）。
+  回归：`locate_guard_tests::a_late_mode_switch_reset_is_still_caught` /
+  `a_mode_switch_reset_to_loading_is_not_given_another_4030`。
   ⚠️ 别把「降级」写成「不切模式」：遥控模式下 `loc` 照样 100，但 nav2 的 `cmd_vel` 被运控丢弃，
   少那一发 `1302 cmd=62` 就是白等 60s 看门狗（`TK-1202-26`）。
 - ⛔ **别用 `ctrl_source=1` / `robot_mode=remote` 判「被遥控过」**：待命时也是这两个值
