@@ -15,6 +15,7 @@ import type {
   RouteData,
   RouteLeg,
   RoutePoint,
+  RoutePointAction,
   RouteValidation,
   Zone
 } from "@/api/types";
@@ -24,14 +25,13 @@ import StatusBadge from "@/components/StatusBadge.vue";
 import RouteBaseMap from "@/components/RouteBaseMap.vue";
 import MapChip from "@/components/MapChip.vue";
 import AiActionPicker from "@/components/backpack/AiActionPicker.vue";
+import AiActionFields from "@/components/backpack/AiActionFields.vue";
 
 const MapBaselineDialog = defineAsyncComponent(
   () => import("@/components/MapBaselineDialog.vue")
 );
 import {
   ACTION_LIB,
-  AI_CAMERA_MAX,
-  AI_CAMERAS,
   aiCamerasLabel,
   PHOTO_CAMERAS,
   PHOTO_MAX_FRAMES,
@@ -92,6 +92,18 @@ import {
   type MapFrame
 } from "@/utils/coords";
 import { useAiCatalog } from "@/composables/useAiCatalog";
+import {
+  actionAiCameras,
+  aiActionFormFromExisting,
+  buildAiActionFields,
+  composeAiParamValues,
+  createAiActionFormState,
+  isAiActionKind,
+  mergeAiAction,
+  parseConfidence,
+  type AiActionFormState,
+  type AiPatchGroups
+} from "@/utils/aiAction";
 
 interface RouteDraft {
   id: number;
@@ -512,12 +524,6 @@ function thermalParamLabel(threshold?: number | null, region?: number | null) {
 /** 背包 AI 模型目录（场景 + 类别）：仅在配「AI 识别」动作时按需加载 */
 const aiCatalog = useAiCatalog();
 const isAiAction = computed(() => actionForm.type === "AI 识别");
-/** 已保存动作的类型是不是「AI 识别」（与后端 `ai_patrol::is_ai_action` 同规则） */
-function isAiActionKind(type?: string) {
-  const text = type ?? "";
-  return text.toUpperCase().includes("AI") || text.includes("识别");
-}
-
 /** 这个 AI 动作引用的模型包（`scene`）在板端目录里找不到了？→ 返回那个名字 */
 function staleSceneOf(action: { type?: string; scene?: string } | null | undefined) {
   if (!action || !isAiActionKind(action.type)) return "";
@@ -710,50 +716,12 @@ function actionCheckTypeLabel(action: {
   }`;
 }
 
-/** 从动作里读多选相机：新字段 `aiCameras` 优先，老数据 `aiCamera` 单路兜底 */
-function actionAiCameras(action: {
-  aiCameras?: string[] | null;
-  aiCamera?: string | null;
-}): string[] {
-  const list = Array.isArray(action.aiCameras) ? action.aiCameras : [];
-  const valid = list
-    .map(value => String(value ?? "").trim())
-    .filter(value => AI_CAMERAS.some(item => item.value === value))
-    .slice(0, AI_CAMERA_MAX);
-  if (valid.length) return valid;
-  return AI_CAMERAS.some(item => item.value === action.aiCamera)
-    ? [action.aiCamera as string]
-    : [];
-}
-
 /** 动作卡片上的识别相机文案：没配返回空串（不占一行）
  *
  * 空数组 = 不指定：板端用它当前那几路（`DETECT_CAMS` / 操作员在实时视频里手动切的）。
  */
 function actionAiCameraLabel(action: { aiCameras?: string[] | null; aiCamera?: string | null }) {
   return aiCamerasLabel(actionAiCameras(action));
-}
-
-/** 多选识别相机：勾上 / 取消勾选，超过上限就挡回去（与业务平台 / 板端同一上限） */
-function toggleAiCamera(value: string, checked: boolean) {
-  const picked = actionForm.aiCameras;
-  if (checked) {
-    if (picked.includes(value)) return;
-    if (picked.length >= AI_CAMERA_MAX) {
-      ElMessage.warning(`最多同时识别 ${AI_CAMERA_MAX} 路，先取消一路再选`);
-      return;
-    }
-    picked.push(value);
-  } else {
-    const index = picked.indexOf(value);
-    if (index >= 0) picked.splice(index, 1);
-  }
-}
-
-/** 模板里的复选框事件 → `toggleAiCamera`（不在模板里写 TS 断言） */
-function onAiCameraChange(value: string, event: Event) {
-  const target = event.target as HTMLInputElement | null;
-  toggleAiCamera(value, !!target?.checked);
 }
 
 /** 动作卡片上的灯光文案：没配灯返回空串（不占一行）
@@ -1176,6 +1144,9 @@ function selectRoute(route: Route, notify = true) {
     void persist(true).catch(error => console.warn("切换路线前的补存失败", error));
   }
   stopSimulation();
+  if (batchMode.value) exitBatchMode();
+  batchDialog.value = false;
+  skipDialog.value = false;
   currentId.value = route.id;
   // 换草稿是「加载」不是「用户编辑」，不能触发自动保存
   withoutAutoSave(() => {
@@ -2009,7 +1980,12 @@ function selectLeg(index: number) {
 /** 双指手势刚结束时浏览器可能补一条 click：吞掉它，不误选航点 / 航段 */
 function onPointClick(event: MouseEvent, index: number) {
   if (tapSuppressed()) return;
-  selectPoint(nearestPointIndex(event) ?? index, true);
+  const target = nearestPointIndex(event) ?? index;
+  if (batchMode.value) {
+    toggleBatchPoint(target, event);
+    return;
+  }
+  selectPoint(target, true);
 }
 
 function onLegClick(index: number) {
@@ -2350,6 +2326,661 @@ function timelineSteps() {
     legActions: data.legs[index]?.actions.length ?? 0,
     isLast: index === data.points.length - 1
   }));
+}
+
+/* ---------------- 批量设置 AI 识别 ----------------
+ * 入口在执行时序：多选航点（支持 Shift 连选 / 全选 / 清空），弹窗里用同一份 AI 配置表单
+ * 批量新增 / 修改 / 替换 / 删除。只改 `draft.data`（一次 snapshot + 一次 autoSave），
+ * 不改后端下发协议；航段每段只能有 1 个 AI 识别动作的约束在计划里按航段单算。
+ */
+const batchMode = ref(false);
+const batchSelected = ref<number[]>([]);
+const batchAnchor = ref<number | null>(null);
+const batchDialog = ref(false);
+const batchKind = ref<"point" | "leg">("point");
+const batchOp = ref<"addMissing" | "append" | "update" | "replaceAll" | "delete">("update");
+const batchMatchMode = ref<"all" | "scene">("all");
+const batchMatchScene = ref("");
+const batchIncludeReturn = ref(false);
+const batchAiForm = reactive(createAiActionFormState());
+const batchPatchGroups = reactive<AiPatchGroups>({
+  scene: true,
+  labels: true,
+  conf: true,
+  cameras: true,
+  task: true,
+  notify: true,
+  legInterval: true
+});
+const batchPrefill = ref<{ kind: "point" | "leg"; action: RoutePointAction } | null>(null);
+const skipDialog = ref(false);
+const batchSkipMode = ref<"skip" | "unskip">("skip");
+
+const BATCH_PATCH_GROUP_OPTIONS: {
+  key: keyof AiPatchGroups;
+  label: string;
+  hint: string;
+}[] = [
+  {
+    key: "scene",
+    label: "模型场景（含引擎 / 云模型）",
+    hint: "模型包与推理引擎、云端模型名；同时会按新场景重算执行参数"
+  },
+  {
+    key: "labels",
+    label: "识别类别与标签说明",
+    hint: "勾选的类别（labels）与云端自定义标签说明；保留未勾选的原值"
+  },
+  {
+    key: "conf",
+    label: "置信度阈值",
+    hint: "对应的告警阈值文案（置信度 ≥ 0.xx）"
+  },
+  {
+    key: "cameras",
+    label: "识别相机",
+    hint: "aiCameras（最多 5 路）；不勾选相机 = 沿用各点原来的相机配置"
+  },
+  {
+    key: "task",
+    label: "检测类型与告警条件",
+    hint: "检测是否存在 / 数量是否正确、检查数量、告警条件（含老字段别名）"
+  },
+  {
+    key: "notify",
+    label: "未触发告警也通知",
+    hint: "notifyWhenOk（只推企业微信，不落告警、不建工单）"
+  },
+  {
+    key: "legInterval",
+    label: "航段采集间隔",
+    hint: "仅航段动作：同一类别近距离目标的采集 / 上报间隔（秒）"
+  }
+];
+
+const batchPatchGroupOptions = computed(() =>
+  BATCH_PATCH_GROUP_OPTIONS.filter(
+    item => item.key !== "legInterval" || batchKind.value === "leg"
+  )
+);
+
+const batchSelectedSet = computed(() => new Set(batchSelected.value));
+function isBatchSelected(index: number) {
+  return batchSelectedSet.value.has(index);
+}
+
+function enterBatchMode() {
+  const points = draft.value?.data.points ?? [];
+  if (!points.length) {
+    ElMessage.info("还没有航点，先添加航点再批量设置");
+    return;
+  }
+  batchMode.value = true;
+  const start =
+    selType.value === "point" && selIdx.value < points.length ? selIdx.value : 0;
+  batchSelected.value = [start];
+  batchAnchor.value = start;
+}
+
+function exitBatchMode() {
+  batchMode.value = false;
+  batchSelected.value = [];
+  batchAnchor.value = null;
+}
+
+function toggleBatchPoint(index: number, event?: MouseEvent) {
+  const points = draft.value?.data.points ?? [];
+  if (index < 0 || index >= points.length) return;
+  if (event?.shiftKey && batchAnchor.value !== null) {
+    const from = Math.min(batchAnchor.value, index);
+    const to = Math.max(batchAnchor.value, index);
+    const set = new Set(batchSelected.value);
+    for (let i = from; i <= to; i += 1) set.add(i);
+    batchSelected.value = [...set].sort((a, b) => a - b);
+    return;
+  }
+  const set = new Set(batchSelected.value);
+  if (set.has(index)) set.delete(index);
+  else set.add(index);
+  batchSelected.value = [...set].sort((a, b) => a - b);
+  batchAnchor.value = index;
+}
+
+function setBatchPointSelected(index: number, checked: boolean) {
+  const points = draft.value?.data.points ?? [];
+  if (index < 0 || index >= points.length) return;
+  const set = new Set(batchSelected.value);
+  if (checked) set.add(index);
+  else set.delete(index);
+  batchSelected.value = [...set].sort((a, b) => a - b);
+  batchAnchor.value = index;
+}
+
+function selectAllBatch() {
+  batchSelected.value = (draft.value?.data.points ?? []).map((_, index) => index);
+}
+
+function clearBatchSelection() {
+  batchSelected.value = [];
+  batchAnchor.value = null;
+}
+
+function onTimelineStepClick(index: number, event: MouseEvent) {
+  if (batchMode.value) toggleBatchPoint(index, event);
+  else selectPoint(index);
+}
+
+interface BatchTarget {
+  kind: "point" | "leg";
+  index: number;
+  label: string;
+  actions: RoutePointAction[];
+}
+
+interface BatchTargetPlan {
+  addAction: boolean;
+  updateIndexes: number[];
+  removeIndexes: number[];
+  skip: boolean;
+  conflict: boolean;
+  legBlocked: boolean;
+  duplicate: boolean;
+}
+
+function emptyBatchTargetPlan(): BatchTargetPlan {
+  return {
+    addAction: false,
+    updateIndexes: [],
+    removeIndexes: [],
+    skip: false,
+    conflict: false,
+    legBlocked: false,
+    duplicate: false
+  };
+}
+
+function batchTargets(): BatchTarget[] {
+  const data = draft.value?.data;
+  if (!data) return [];
+  const selected = [...batchSelected.value].sort((a, b) => a - b);
+  if (batchKind.value === "point") {
+    const out: BatchTarget[] = [];
+    selected.forEach(index => {
+      const point = data.points[index];
+      if (!point) return;
+      out.push({
+        kind: "point",
+        index,
+        label: `P${index + 1}「${point.name || "未命名"}」`,
+        actions: point.actions
+      });
+    });
+    return out;
+  }
+  const out: BatchTarget[] = [];
+  selected.forEach(index => {
+    const leg = data.legs[index];
+    if (!leg) return;
+    const from = data.points[index]?.name || `P${index + 1}`;
+    const to = data.points[index + 1]?.name || `P${index + 2}`;
+    out.push({
+      kind: "leg",
+      index,
+      label: `S${index + 1}（${from}→${to}）`,
+      actions: leg.actions
+    });
+  });
+  if (batchIncludeReturn.value && data.returnLeg) {
+    const last = Math.max(0, data.points.length - 1);
+    out.push({
+      kind: "leg",
+      index: data.legs.length,
+      label: `返航段（P${last + 1}→P1）`,
+      actions: data.returnLeg.actions
+    });
+  }
+  return out;
+}
+
+/** 当前选中目标里已有的 AI 模型场景（用于「修改 / 删除」按场景匹配） */
+const batchExistingScenes = computed(() => {
+  const scenes = new Set<string>();
+  batchTargets().forEach(target => {
+    target.actions.forEach(action => {
+      if (!isAiActionKind(action.type)) return;
+      const scene = (action.scene ?? "").trim();
+      if (scene) scenes.add(scene);
+    });
+  });
+  return [...scenes].sort();
+});
+
+function batchSceneLabel(scene: string) {
+  const task = aiCatalog.taskOf(scene);
+  return task ? `${scene}（${task.name}）` : scene;
+}
+
+/** 单个目标（一个航点 / 一段航段）的批量计划：预览与实际应用共用同一份判定 */
+function planBatchForActions(
+  actions: RoutePointAction[],
+  targetKind: "point" | "leg"
+): BatchTargetPlan {
+  const plan = emptyBatchTargetPlan();
+  const aiIndexes: number[] = [];
+  actions.forEach((action, index) => {
+    if (isAiActionKind(action.type)) aiIndexes.push(index);
+  });
+  const matched =
+    batchMatchMode.value === "scene"
+      ? aiIndexes.filter(index => (actions[index].scene ?? "").trim() === batchMatchScene.value)
+      : aiIndexes;
+  const newScene = batchAiForm.scene.trim();
+  switch (batchOp.value) {
+    case "addMissing":
+      if (aiIndexes.length === 0) plan.addAction = true;
+      else plan.skip = true;
+      return plan;
+    case "append":
+      if (newScene && aiIndexes.some(index => (actions[index].scene ?? "").trim() === newScene)) {
+        plan.skip = true;
+        plan.duplicate = true;
+        return plan;
+      }
+      if (targetKind === "leg" && aiIndexes.length > 0) {
+        plan.skip = true;
+        plan.legBlocked = true;
+        return plan;
+      }
+      plan.addAction = true;
+      return plan;
+    case "update":
+      if (!matched.length) {
+        plan.skip = true;
+        return plan;
+      }
+      // 同一个航点配了多个模型时，按「全部 AI 动作」同时改模型场景会改成重复模型
+      if (
+        batchPatchGroups.scene &&
+        batchMatchMode.value === "all" &&
+        matched.length > 1
+      ) {
+        plan.skip = true;
+        plan.conflict = true;
+        return plan;
+      }
+      plan.updateIndexes = matched;
+      return plan;
+    case "replaceAll":
+      plan.addAction = true;
+      plan.removeIndexes = aiIndexes;
+      return plan;
+    case "delete":
+      if (!matched.length) {
+        plan.skip = true;
+        return plan;
+      }
+      plan.removeIndexes = matched;
+      return plan;
+  }
+}
+
+const batchPlan = computed(() => {
+  const targets = batchTargets();
+  let affected = 0;
+  let add = 0;
+  let update = 0;
+  let remove = 0;
+  let skip = 0;
+  let conflicts = 0;
+  let legBlocked = 0;
+  let duplicateSkip = 0;
+  targets.forEach(target => {
+    const plan = planBatchForActions(target.actions, target.kind);
+    if (plan.addAction) add += 1;
+    if (plan.updateIndexes.length) update += plan.updateIndexes.length;
+    if (plan.removeIndexes.length) remove += plan.removeIndexes.length;
+    if (plan.skip) skip += 1;
+    if (plan.conflict) conflicts += 1;
+    if (plan.legBlocked) legBlocked += 1;
+    if (plan.duplicate) duplicateSkip += 1;
+    if (plan.addAction || plan.updateIndexes.length || plan.removeIndexes.length) {
+      affected += 1;
+    }
+  });
+  return {
+    targets: targets.length,
+    affected,
+    add,
+    update,
+    remove,
+    skip,
+    conflicts,
+    legBlocked,
+    duplicateSkip
+  };
+});
+
+const batchPlanText = computed(() => {
+  const plan = batchPlan.value;
+  const unit = batchKind.value === "point" ? "个航点" : "个航段";
+  if (!plan.targets) {
+    return batchKind.value === "leg"
+      ? "当前选择里没有可作用的航段（航段跟着起点航点：选中的航点后面要有下一段）"
+      : "当前没有可作用的目标";
+  }
+  if (batchOp.value === "delete") {
+    return `将删除 ${plan.remove} 个 AI 识别动作（影响 ${plan.affected} ${unit}${
+      plan.skip ? `，跳过 ${plan.skip} 个` : ""
+    }）`;
+  }
+  if (!plan.affected) {
+    return `没有可应用的目标（会跳过 ${plan.skip} 个：无匹配项 / 已有 AI 动作）`;
+  }
+  return `将影响 ${plan.affected} ${unit}：新增 ${plan.add} 个、修改 ${plan.update} 个、删除 ${plan.remove} 个${
+    plan.skip ? `，跳过 ${plan.skip} 个` : ""
+  }`;
+});
+
+const batchPlanWarnings = computed(() => {
+  const plan = batchPlan.value;
+  const out: string[] = [];
+  if (plan.conflicts) {
+    out.push(
+      `${plan.conflicts} 个目标含多个 AI 识别动作：按「全部 AI 动作」且勾选「模型场景」会把多个模型改成同一个，已跳过；请改为按「指定模型场景」匹配，或取消勾选「模型场景」只改其它字段`
+    );
+  }
+  if (plan.legBlocked) {
+    out.push(
+      `${plan.legBlocked} 个航段已有 AI 识别动作，追加模式已跳过（航段每段只能配 1 个 AI 识别动作，可改用「修改 / 替换」）`
+    );
+  }
+  if (plan.duplicateSkip) {
+    out.push(`${plan.duplicateSkip} 个目标已有同场景 AI 识别动作，追加时已跳过（避免同点重复模型）`);
+  }
+  return out;
+});
+
+const batchCatalogUnavailable = computed(
+  () => !aiCatalog.loading.value && (!aiCatalog.tasks.value.length || !!aiCatalog.error.value)
+);
+const batchNeedsCatalog = computed(
+  () => batchOp.value !== "delete" && (batchOp.value !== "update" || batchPatchGroups.scene)
+);
+
+const batchValidationError = computed<string | null>(() => {
+  const op = batchOp.value;
+  if (op === "update" || op === "delete") {
+    if (batchMatchMode.value === "scene" && !batchMatchScene.value) {
+      return "请选择要匹配的原模型场景";
+    }
+  }
+  if (op === "delete") return null;
+  const needsCatalog = op === "update" ? batchPatchGroups.scene : true;
+  if (needsCatalog) {
+    if (aiCatalog.loading.value && !aiCatalog.tasks.value.length) {
+      return "正在读取平台 AI 模型库，请稍候…";
+    }
+    if (batchCatalogUnavailable.value) {
+      return "平台 AI 模型库不可用，无法批量添加 / 更换模型场景；请先让设备上报目录，或在「修改」模式下取消勾选「模型场景」只改其它字段";
+    }
+    const scene = batchAiForm.scene.trim();
+    if (!scene) return "请选择要设置的识别场景（模型包）";
+    if (!aiCatalog.taskOf(scene)) {
+      return `模型包「${scene}」不在平台 AI 模型库（可能已被删除或改名），请重新选择识别场景`;
+    }
+  }
+  if (op === "update" && !Object.values(batchPatchGroups).some(Boolean)) {
+    return "请至少勾选一个要修改的字段";
+  }
+  if (
+    (op !== "update" || batchPatchGroups.task) &&
+    batchAiForm.checkType === "count" &&
+    !(Number(batchAiForm.expectCount) > 0)
+  ) {
+    return "「检测数量是否正确」必须填写检查目标数量（1~999）";
+  }
+  return null;
+});
+
+const batchParamPreview = computed(
+  () =>
+    composeAiParamValuesFor(
+      batchAiForm.scene,
+      batchAiForm.labels,
+      batchAiForm.aiEngine
+    ) ?? ""
+);
+
+function resetBatchPatchGroups() {
+  Object.assign(batchPatchGroups, {
+    scene: true,
+    labels: true,
+    conf: true,
+    cameras: true,
+    task: true,
+    notify: true,
+    legInterval: true
+  });
+}
+
+function openBatchDialog(prefill?: RoutePointAction | null) {
+  if (!draft.value) return;
+  if (!batchSelected.value.length) {
+    ElMessage.warning("请先在执行时序勾选目标航点");
+    return;
+  }
+  const pending = batchPrefill.value;
+  batchPrefill.value = null;
+  const picked = prefill ?? pending?.action ?? null;
+  batchKind.value = pending?.kind ?? "point";
+  Object.assign(batchAiForm, aiActionFormFromExisting(picked));
+  resetBatchPatchGroups();
+  batchIncludeReturn.value = false;
+  batchMatchMode.value = "all";
+  batchMatchScene.value = "";
+  const hasAi = batchTargets().some(target =>
+    target.actions.some(action => isAiActionKind(action.type))
+  );
+  batchOp.value = hasAi ? "update" : "addMissing";
+  batchDialog.value = true;
+  void aiCatalog.load();
+}
+
+function openBatchFromAction(kind: "point" | "leg", action: RoutePointAction) {
+  if (!draft.value) return;
+  if (!batchMode.value) enterBatchMode();
+  batchPrefill.value = {
+    kind,
+    action: JSON.parse(JSON.stringify(action)) as RoutePointAction
+  };
+  ElMessage.info(
+    "已带入这套 AI 识别配置：继续在执行时序勾选目标航点，再点「批量设置 AI」应用"
+  );
+}
+
+const batchSkipPlan = computed(() => {
+  const points = (draft.value?.data.points ?? []).filter((_, index) =>
+    batchSelectedSet.value.has(index)
+  );
+  const willChange = points.filter(point =>
+    batchSkipMode.value === "skip" ? !point.skip : Boolean(point.skip)
+  );
+  return {
+    total: points.length,
+    willChange: willChange.length,
+    already: points.length - willChange.length
+  };
+});
+
+const batchSkipText = computed(() => {
+  const plan = batchSkipPlan.value;
+  if (!plan.total) return "请先在执行时序勾选航点";
+  if (!plan.willChange) return `已选 ${plan.total} 个航点都已是目标状态，无需改动`;
+  const action = batchSkipMode.value === "skip" ? "设为跳过（不下发）" : "取消跳过（恢复下发）";
+  return `将把 ${plan.willChange} 个航点${action}，${plan.already} 个保持不动`;
+});
+
+function openSkipDialog() {
+  if (!draft.value) return;
+  const points = draft.value.data.points.filter((_, index) =>
+    batchSelectedSet.value.has(index)
+  );
+  if (!points.length) {
+    ElMessage.warning("请先在执行时序勾选目标航点");
+    return;
+  }
+  // 默认值：全已跳过时给「取消跳过」，否则给「设为跳过」
+  batchSkipMode.value = points.every(point => point.skip) ? "unskip" : "skip";
+  skipDialog.value = true;
+}
+
+function applyBatchSkip() {
+  const points = (draft.value?.data.points ?? []).filter((_, index) =>
+    batchSelectedSet.value.has(index)
+  );
+  const willChange = points.filter(point =>
+    batchSkipMode.value === "skip" ? !point.skip : Boolean(point.skip)
+  );
+  if (!willChange.length) {
+    skipDialog.value = false;
+    return;
+  }
+  snapshot();
+  withoutAutoSave(() => {
+    willChange.forEach(point => {
+      point.skip = batchSkipMode.value === "skip";
+    });
+  });
+  autoSave("批量设置跳过航点");
+  ElMessage.success(
+    `已${batchSkipMode.value === "skip" ? "标记跳过" : "取消跳过"} ${willChange.length} 个航点`
+  );
+  skipDialog.value = false;
+}
+
+watch(batchExistingScenes, list => {
+  if (
+    batchMatchMode.value === "scene" &&
+    (!batchMatchScene.value || !list.includes(batchMatchScene.value))
+  ) {
+    batchMatchScene.value = list[0] ?? "";
+  }
+});
+watch(batchMatchMode, mode => {
+  if (mode === "scene" && !batchExistingScenes.value.includes(batchMatchScene.value)) {
+    batchMatchScene.value = batchExistingScenes.value[0] ?? "";
+  }
+});
+watch(batchKind, () => {
+  if (batchMatchMode.value === "scene") {
+    batchMatchScene.value = batchExistingScenes.value[0] ?? "";
+  }
+});
+watch(
+  () => draft.value?.id,
+  () => {
+    if (batchMode.value) exitBatchMode();
+  }
+);
+watch(
+  () => draft.value?.data.points.length,
+  len => {
+    if (!batchMode.value) return;
+    if (!len) {
+      exitBatchMode();
+      return;
+    }
+    batchSelected.value = batchSelected.value.filter(index => index < len);
+    if (!batchSelected.value.length) batchAnchor.value = null;
+  }
+);
+watch(batchDialog, open => {
+  if (open) void aiCatalog.load();
+});
+
+async function applyBatch() {
+  const data = draft.value?.data;
+  if (!data) return;
+  if (batchValidationError.value) {
+    ElMessage.error(batchValidationError.value);
+    return;
+  }
+  const targets = batchTargets();
+  const plans = targets.map(target => ({
+    target,
+    plan: planBatchForActions(target.actions, target.kind)
+  }));
+  const affected = plans.filter(
+    item =>
+      item.plan.addAction ||
+      item.plan.updateIndexes.length > 0 ||
+      item.plan.removeIndexes.length > 0
+  );
+  if (!affected.length) {
+    ElMessage.info("没有匹配到需要改动的目标（检查操作方式 / 匹配条件）");
+    return;
+  }
+  const op = batchOp.value;
+  if (op === "replaceAll" || op === "delete") {
+    try {
+      await ElMessageBox.confirm(
+        `${batchPlanText.value}。${op === "delete" ? "删除后不可恢复（可撤销）。" : "会先删除目标上原有 AI 动作，再写入这套配置。"}确认继续？`,
+        op === "delete" ? "批量删除 AI 识别" : "批量替换 AI 识别",
+        { type: "warning", confirmButtonText: "确认应用", cancelButtonText: "取消" }
+      );
+    } catch {
+      return;
+    }
+  }
+  const formSnapshot = JSON.parse(JSON.stringify(batchAiForm)) as AiActionFormState;
+  const groupsSnapshot = { ...batchPatchGroups };
+  const paramPreview =
+    composeAiParamValuesFor(
+      formSnapshot.scene,
+      formSnapshot.labels,
+      formSnapshot.aiEngine
+    ) ?? "";
+  const newAction: RoutePointAction | null =
+    op === "delete"
+      ? null
+      : {
+          type: "AI 识别",
+          param: paramPreview,
+          ...(batchKind.value === "point"
+            ? { trigger: "到达即执行", retry: 1 }
+            : {}),
+          ...buildAiActionFields(formSnapshot, batchKind.value)
+        };
+  snapshot();
+  withoutAutoSave(() => {
+    affected.forEach(({ target, plan }) => {
+      const actions = target.actions;
+      if (op === "update") {
+        plan.updateIndexes.forEach(index => {
+          const existing = actions[index];
+          if (!existing) return;
+          actions[index] = mergeAiAction(
+            existing,
+            formSnapshot,
+            target.kind,
+            groupsSnapshot,
+            (scene, labels, engine) =>
+              composeAiParamValuesFor(scene, labels, engine) ?? ""
+          );
+        });
+        return;
+      }
+      [...plan.removeIndexes]
+        .sort((a, b) => b - a)
+        .forEach(index => actions.splice(index, 1));
+      if (plan.addAction && newAction) {
+        actions.push(JSON.parse(JSON.stringify(newAction)) as RoutePointAction);
+      }
+    });
+  });
+  autoSave("批量设置 AI 识别");
+  ElMessage.success(`批量设置已完成：${batchPlanText.value}`);
+  batchDialog.value = false;
 }
 
 async function persist(silent = true) {
@@ -2718,13 +3349,6 @@ async function saveBaseInfo() {
   }
 }
 
-/** 从阈值文案里还原置信度（`置信度 ≥ 0.35` → 0.35），改 AI 动作时回填滑杆 */
-function parseConfidence(threshold?: string | null) {
-  const match = /(\d*\.?\d+)/.exec(String(threshold ?? ""));
-  const value = match ? Number(match[1]) : NaN;
-  return Number.isFinite(value) && value > 0 && value <= 1 ? value : 0.35;
-}
-
 /** 打开动作对话框：`index` 有值 = 修改已配置的那条，就地覆盖；否则新建 */
 function openActionDialog(kind: "point" | "leg", index: number | null = null) {
   if (kind === "point" && !selectedPoint.value) {
@@ -2749,35 +3373,8 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       param: existing.param ?? "",
       threshold: existing.threshold ?? "—",
       retry: existing.retry ?? 1,
-      scene: existing.scene ?? "",
-      aiEngine:
-        existing.aiEngine === "cloud"
-          ? "cloud"
-          : existing.aiEngine === "hybrid"
-            ? "hybrid"
-            : "local",
-      aiCloudModel: existing.aiCloudModel ?? "",
-      aiLabelNotes: { ...(existing.aiLabelNotes ?? {}) },
-      labels: [...(existing.labels ?? [])],
-      aiConf: parseConfidence(existing.threshold),
-      checkType:
-        existing.checkType ??
-        (existing.expectCount != null && Number(existing.expectCount) > 0 ? "count" : "exist"),
-      expectCount: existing.expectCount ?? null,
-      alertOn:
-        existing.alertOn === "missing" ||
-        (!existing.alertOn && existing.alertWhenMissing === true)
-          ? "missing"
-          : "present",
-      notifyWhenOk:
-        (existing.notifyWhenOk ?? existing.notifyWhenCountOk ?? false) === true,
-      // 识别相机：新字段 `aiCameras`（多选）优先，老数据只有 `aiCamera` 单路。
-      // 留空 = 板端当前那几路（历史路线行为不变）
-      aiCameras: actionAiCameras(existing),
-      aiLegAlertInterval: Math.max(
-        0,
-        Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 10)))
-      ),
+      // AI 识别字段：与批量弹窗共用同一份归一化（含老字段别名 / 识别相机兜底）
+      ...aiActionFormFromExisting(existing),
       lightFill: existing.lightFill === true,
       lightLed: existing.lightLed === true,
       recordSeconds: Number(existing.recordSeconds) || 15,
@@ -2811,18 +3408,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     param: meta.param,
     threshold: meta.threshold ?? "—",
     retry: 1,
-    scene: "",
-    aiEngine: "local",
-    aiCloudModel: "",
-    aiLabelNotes: {},
-    labels: [],
-    aiConf: 0.35,
-    checkType: "exist",
-    expectCount: null,
-    alertOn: "present",
-    notifyWhenOk: false,
-    aiCameras: [],
-    aiLegAlertInterval: 10,
+    ...aiActionFormFromExisting(null),
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -2845,18 +3431,7 @@ function syncActionDefaults() {
   const meta = actionMeta(actionForm.type);
   actionForm.param = meta.param;
   actionForm.threshold = meta.threshold ?? "—";
-  actionForm.scene = "";
-  actionForm.aiEngine = "local";
-  actionForm.aiCloudModel = "";
-  actionForm.aiLabelNotes = {};
-  actionForm.labels = [];
-  actionForm.aiConf = 0.35;
-  actionForm.checkType = "exist";
-  actionForm.expectCount = null;
-  actionForm.alertOn = "present";
-  actionForm.notifyWhenOk = false;
-  actionForm.aiCameras = [];
-  actionForm.aiLegAlertInterval = 10;
+  Object.assign(actionForm, aiActionFormFromExisting(null));
   actionForm.lightFill = false;
   actionForm.lightLed = false;
   actionForm.recordSeconds = 15;
@@ -2871,32 +3446,23 @@ function syncActionDefaults() {
   if (actionForm.type === "AI 识别") void aiCatalog.load();
 }
 
-/** 只保留已勾选标签的非空说明（保存 aiLabelNotes 用）。 */
-function aiLabelNotesToSave() {
-  const out: Record<string, string> = {};
-  for (const name of actionForm.labels) {
-    const note = (actionForm.aiLabelNotes[name] ?? "").trim();
-    if (note) out[name] = note;
-  }
-  return out;
+/** 场景 + 类别 + 引擎 → 可读的执行参数（后端仍按 `param` 展示 / 关键词兜底） */
+function composeAiParamValuesFor(
+  scene: string,
+  labels: string[],
+  engine: string
+): string | null {
+  const task = aiCatalog.taskOf(scene);
+  if (!task) return null;
+  return composeAiParamValues(scene, labels, engine, task.name, (sceneId, name) => {
+    const label = aiCatalog.labelsOf(sceneId).find(item => item.name === name);
+    return label?.zh ?? null;
+  });
 }
 
-/** 场景 + 类别 → 可读的执行参数（后端仍按 `param` 展示 / 关键词兜底） */
 function composeAiParam() {
-  const task = aiCatalog.taskOf(actionForm.scene);
-  if (!task) return actionForm.param;
-  const knownLabels = aiCatalog.labelsOf(actionForm.scene);
-  // 勾选的类别：已知的显示中文名；云端 / 混合的自定义标签（目录里没有）原样显示
-  const picked = actionForm.labels
-    .map(name => knownLabels.find(label => label.name === name)?.zh ?? name)
-    .filter(Boolean);
-  const engineLabel =
-    actionForm.aiEngine === "cloud"
-      ? " · 云端大模型"
-      : actionForm.aiEngine === "hybrid"
-        ? " · 本地优先+云端确认"
-        : "";
-  return `${task.name}${engineLabel} · ${picked.length ? picked.join(" / ") : "全部类别"}`;
+  return composeAiParamValuesFor(actionForm.scene, actionForm.labels, actionForm.aiEngine) ??
+    actionForm.param;
 }
 
 // 选了模型包 / 改了类别或阈值：执行参数自动跟着变（目录不可用时保留手填的关键词）
@@ -3040,8 +3606,10 @@ function saveAction() {
   if (thermal) {
     actionForm.threshold = thermalThresholdText(actionForm.thermalThreshold);
   }
-  // AI 识别：场景 / 类别来自实时视频模型目录，阈值走滑杆（后端按 `threshold` 解析置信度）
+  // AI 识别：场景 / 类别来自实时视频模型目录，阈值走滑杆（后端按 `threshold` 解析置信度）。
+  // 结构化字段与「批量设置 AI 识别」共用 `buildAiActionFields`，口径只维护一份。
   const ai = isAiAction.value;
+  const aiFields = ai ? buildAiActionFields(actionForm, actionKind.value) : null;
   const action = {
     type: actionForm.type,
     // 执行参数只是给人看的摘要：与对话框里只读展示的是同一份文案
@@ -3057,53 +3625,9 @@ function saveAction() {
     // 阈值：AI 识别两边都要（航段窗口在起步开窗时把置信度一起下发），
     // 其它动作只有航点动作才存（与历史数据一致）
     ...(ai || actionKind.value === "point"
-      ? {
-          threshold: ai
-            ? `置信度 ≥ ${(Number(actionForm.aiConf) || 0.35).toFixed(2)}`
-            : actionForm.threshold
-        }
+      ? { threshold: ai ? aiFields!.threshold : actionForm.threshold }
       : {}),
-    ...(ai && actionForm.scene ? { scene: actionForm.scene } : {}),
-    // 推理引擎：默认 local 不写字段（历史数据行为不变）；云端 / 混合才存 `aiEngine`
-    ...(ai && actionForm.aiEngine !== "local" ? { aiEngine: actionForm.aiEngine } : {}),
-    // 云端模型：空 = 板端默认；选过才存（云端 / 混合引擎才有效）
-    ...(ai && actionForm.aiEngine !== "local" && actionForm.aiCloudModel
-      ? { aiCloudModel: actionForm.aiCloudModel }
-      : {}),
-    // 自定义标签说明：云端 / 混合引擎才存；只留已勾选标签的非空说明
-    ...(ai && actionForm.aiEngine !== "local" && Object.keys(aiLabelNotesToSave()).length
-      ? { aiLabelNotes: aiLabelNotesToSave() }
-      : {}),
-    ...(ai && actionForm.labels.length ? { labels: [...actionForm.labels] } : {}),
-    // 任务类型：存在性任务不写检查数量（后端也按 checkType 判，双保险）
-    ...(ai ? { checkType: actionForm.checkType } : {}),
-    // 航段 AI 策略：近距离固定看画面下方 1/3 + 采集间隔（秒）
-    ...(ai && actionKind.value === "leg"
-      ? {
-          aiLegAlertInterval: Math.max(
-            0,
-            Math.min(3600, Math.round(Number(actionForm.aiLegAlertInterval) || 0))
-          )
-        }
-      : {}),
-    ...(countTask ? { expectCount } : {}),
-    // 存在性任务的告警条件（二选一）：检出告警 / 未检出告警
-    ...(ai && !countTask ? { alertOn: actionForm.alertOn } : {}),
-    // 未触发告警时也通知（只推企业微信，不落告警、不建工单）：两种任务通用
-    ...(ai && actionForm.notifyWhenOk ? { notifyWhenOk: true } : {}),
-    // 兼容老平台 / 老客户端：旧字段别名（新服务端优先读 alertOn / notifyWhenOk）
-    ...(ai && !countTask && actionForm.alertOn === "missing"
-      ? { alertWhenMissing: true }
-      : {}),
-    ...(countTask && actionForm.notifyWhenOk ? { notifyWhenCountOk: true } : {}),
-    // 识别相机：多选。空 = 不写字段（平台不下发 cams，板端保持当前那几路）；
-    // 同时写老字段 `aiCamera`（首路）给老客户端 / 老平台兜底。
-    ...(ai && actionForm.aiCameras.length
-      ? {
-          aiCameras: [...actionForm.aiCameras].slice(0, AI_CAMERA_MAX),
-          aiCamera: actionForm.aiCameras[0]
-        }
-      : {}),
+    ...(ai ? aiFields! : {}),
     // 灯光：航点动作 = 到点开 / 离开航点关；航段动作 = 起步开（离开起点航点）/ 走完这一段关
     // （客户端的灯怎么收口见 `client/src/actions/lights.rs` 的 `leave_point` / `keep_alive`）
     ...(actionForm.lightFill ? { lightFill: true } : {}),
@@ -3872,22 +4396,30 @@ onBeforeUnmount(() => {
                         y1="0"
                         x2="20"
                         y2="0"
-                        :stroke="selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
+                        :stroke="!batchMode && selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
                         stroke-width="2"
                         stroke-linecap="round"
                       />
                       <path
                         d="M20 0 l-5 -3 v6 z"
-                        :fill="selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
+                        :fill="!batchMode && selType === 'point' && selIdx === index ? '#f59e0b' : '#0ea5e9'"
                       />
                     </g>
                     <circle
-                      v-if="selType === 'point' && selIdx === index"
+                      v-if="!batchMode && selType === 'point' && selIdx === index"
                       r="16"
                       fill="none"
                       stroke="#f59e0b"
                       stroke-width="1.8"
                       stroke-dasharray="3.5 2.5"
+                    />
+                    <circle
+                      v-if="batchMode && isBatchSelected(index)"
+                      r="16"
+                      fill="none"
+                      stroke="#0d9488"
+                      stroke-width="2"
+                      stroke-dasharray="3 2.5"
                     />
                     <circle r="10" fill="#fff" :stroke="pointColor(index)" stroke-width="2" />
                     <circle r="5" :fill="pointColor(index)" />
@@ -3911,7 +4443,15 @@ onBeforeUnmount(() => {
                         height="18"
                         rx="5"
                         fill="#fff"
-                        :stroke="selType === 'point' && selIdx === index ? '#f59e0b' : '#e2e8f0'"
+                        :stroke="
+                          batchMode
+                            ? isBatchSelected(index)
+                              ? '#0d9488'
+                              : '#e2e8f0'
+                            : selType === 'point' && selIdx === index
+                              ? '#f59e0b'
+                              : '#e2e8f0'
+                        "
                       />
                       <text
                         y="3.5"
@@ -4006,14 +4546,63 @@ onBeforeUnmount(() => {
         <div class="rp" style="margin-top: 14px">
           <div class="rp-head">
             <b><AppIcon name="activity" />执行时序</b>
-            <span class="card-sub">到达航点 → 执行点动作 → 行进段持续任务 → 下一航点</span>
-            <button
-              class="rt-card-toggle"
-              :title="timelineOpen ? '收起执行时序' : '展开执行时序'"
-              @click="toggleTimeline"
-            >
-              <AppIcon :name="timelineOpen ? 'chevron-down' : 'chevron-right'" />
-            </button>
+            <span v-if="!batchMode" class="card-sub">
+              到达航点 → 执行点动作 → 行进段持续任务 → 下一航点
+            </span>
+            <div class="rp-head-actions rt-batch-actions">
+              <template v-if="batchMode">
+                <span class="rt-batch-count">已选 {{ batchSelected.length }}</span>
+                <button
+                  class="rt-mini-btn"
+                  title="全选所有航点"
+                  @click="selectAllBatch"
+                >
+                  全选
+                </button>
+                <button
+                  class="rt-mini-btn"
+                  title="清空当前选择"
+                  @click="clearBatchSelection"
+                >
+                  清空
+                </button>
+                <button
+                  class="rt-mini-btn"
+                  :disabled="!batchSelected.length"
+                  title="批量设置跳过航点：标记不下发 / 取消跳过（编辑器里仍保留点位）"
+                  @click="openSkipDialog"
+                >
+                  跳过
+                </button>
+                <button
+                  class="rt-mini-btn primary"
+                  :disabled="!batchSelected.length"
+                  title="按已选航点批量设置 AI 识别（可补缺 / 修改 / 替换 / 删除）"
+                  @click="openBatchDialog()"
+                >
+                  <AppIcon name="scan" />批量设置 AI
+                </button>
+                <button class="rt-mini-btn" title="退出批量选择" @click="exitBatchMode">
+                  退出
+                </button>
+              </template>
+              <button
+                v-else
+                class="rt-card-toggle"
+                title="批量设置 AI 识别：进入多选，在执行时序里勾选目标航点"
+                aria-label="批量设置 AI 识别"
+                @click="enterBatchMode"
+              >
+                <AppIcon name="list" />
+              </button>
+              <button
+                class="rt-card-toggle"
+                :title="timelineOpen ? '收起执行时序' : '展开执行时序'"
+                @click="toggleTimeline"
+              >
+                <AppIcon :name="timelineOpen ? 'chevron-down' : 'chevron-right'" />
+              </button>
+            </div>
           </div>
           <div v-show="timelineOpen" class="rt-timeline">
             <div
@@ -4022,13 +4611,26 @@ onBeforeUnmount(() => {
               class="rt-step"
               :class="{
                 active:
-                  (simActive && simIndex === step.index) ||
-                  (!simActive && selType === 'point' && selIdx === step.index)
+                  !batchMode &&
+                  ((simActive && simIndex === step.index) ||
+                    (!simActive && selType === 'point' && selIdx === step.index)),
+                'batch-on': batchMode && isBatchSelected(step.index)
               }"
               style="cursor: pointer"
-              @click="selectPoint(step.index)"
+              @click="onTimelineStepClick(step.index, $event)"
             >
-              <div class="dot">{{ step.index + 1 }}</div>
+              <div class="rt-step-top">
+                <input
+                  v-if="batchMode"
+                  class="rt-step-chk"
+                  type="checkbox"
+                  :checked="isBatchSelected(step.index)"
+                  :aria-label="`选择航点 P${step.index + 1}`"
+                  @click.stop
+                  @change="setBatchPointSelected(step.index, ($event.target as HTMLInputElement).checked)"
+                />
+                <div class="dot">{{ step.index + 1 }}</div>
+              </div>
               <b>{{ step.point.name }}</b>
               <span
                 >{{ step.point.actions.length }} 项点动作 · 停留 {{ step.point.dwell }}s · 机身
@@ -4260,6 +4862,14 @@ onBeforeUnmount(() => {
                     </span>
                     <b>{{ action.type }}</b>
                     <button
+                      v-if="isAiActionOf(action)"
+                      class="btn sm ghost icon"
+                      title="批量应用：把这套 AI 配置带入批量设置（在执行时序多选目标航点后应用）"
+                      @click="openBatchFromAction('point', action)"
+                    >
+                      <AppIcon name="layers" />
+                    </button>
+                    <button
                       class="btn sm ghost icon"
                       title="修改"
                       @click="openActionDialog('point', index)"
@@ -4352,6 +4962,14 @@ onBeforeUnmount(() => {
                       <AppIcon :name="actionMeta(action.type).icon" />
                     </span>
                     <b>{{ action.type }}</b>
+                    <button
+                      v-if="isAiActionOf(action)"
+                      class="btn sm ghost icon"
+                      title="批量应用：把这套 AI 配置带入批量设置（在执行时序多选目标航点后应用）"
+                      @click="openBatchFromAction('leg', action)"
+                    >
+                      <AppIcon name="layers" />
+                    </button>
                     <button
                       class="btn sm ghost icon"
                       title="修改"
@@ -4554,6 +5172,200 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
+    <el-dialog v-model="skipDialog" title="批量设置跳过航点" width="480px">
+      <div class="batch-head">
+        <span>已选 {{ batchSelected.length }} 个航点</span>
+      </div>
+      <div class="form-grid">
+        <div class="field" style="grid-column: 1 / -1">
+          <label>
+            操作方式
+            <span
+              class="rt-info"
+              title="跳过 = 标记为不下发：平台下发任务时剔除这个航点（连同到点动作与出发航段），编辑器里仍保留，方便临时停用 / 启用；取消跳过 = 恢复正常下发。与异常策略「跳过继续」不同，那是运行期失败后的兜底。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+          <div style="display: flex; gap: 18px; flex-wrap: wrap">
+            <label class="chk" title="下发时剔除这些航点，编辑器里保留">
+              <input v-model="batchSkipMode" type="radio" value="skip" />
+              标记为跳过（不下发）
+            </label>
+            <label class="chk" title="恢复这些航点的正常下发">
+              <input v-model="batchSkipMode" type="radio" value="unskip" />
+              取消跳过（恢复下发）
+            </label>
+          </div>
+        </div>
+        <div class="field" style="grid-column: 1 / -1; margin-bottom: 0">
+          <div
+            class="rt-hint"
+            :class="{ bad: batchSkipPlan.total > 0 && !batchSkipPlan.willChange }"
+            style="margin-top: 0; width: 100%"
+          >
+            <b>预览：</b>{{ batchSkipText }}
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="skipDialog = false"><AppIcon name="close" />取消</button>
+        <button class="btn primary" :disabled="!batchSkipPlan.willChange" @click="applyBatchSkip">
+          <AppIcon name="check" />{{ batchSkipMode === "skip" ? "批量跳过" : "取消跳过" }}
+        </button>
+      </template>
+    </el-dialog>
+
+    <el-dialog v-model="batchDialog" title="批量设置 AI 识别" width="680px">
+      <div class="batch-head">
+        <span>已选 {{ batchSelected.length }} 个航点</span>
+        <label>
+          作用对象
+          <select v-model="batchKind" class="select" style="width: 190px">
+            <option value="point">航点动作（到点执行）</option>
+            <option value="leg">航段任务（起步到下一个航点）</option>
+          </select>
+        </label>
+        <label
+          v-if="batchKind === 'leg' && draft?.data.loop === '闭环' && draft.data.returnLeg"
+          class="chk"
+          title="闭环路线的返航段也会按同样规则处理"
+        >
+          <input v-model="batchIncludeReturn" type="checkbox" />含闭环返航段
+        </label>
+      </div>
+      <div class="form-grid">
+        <div class="field" style="grid-column: 1 / -1">
+          <label>
+            操作方式
+            <span
+              class="rt-info"
+              title="「修改」只改已有 AI 动作（可只改勾选字段）；「补缺」只给没有 AI 动作的目标添加；「追加」保留其它模型、同场景已存在则跳过（航点可多模型，航段每段只能 1 个）；「替换」先删掉目标上全部 AI 动作再加这一套；「删除」按匹配范围移除。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+          <select v-model="batchOp" class="select">
+            <option value="update">修改已有 AI 识别（按匹配条件逐条改）</option>
+            <option value="addMissing">仅补缺（没有 AI 识别的目标才添加）</option>
+            <option value="append">追加识别模型（同场景已存在则跳过）</option>
+            <option value="replaceAll">替换目标上的全部 AI 识别</option>
+            <option value="delete">删除匹配的 AI 识别动作</option>
+          </select>
+        </div>
+        <template v-if="batchOp === 'update' || batchOp === 'delete'">
+          <div class="field">
+            <label>匹配范围</label>
+            <select v-model="batchMatchMode" class="select">
+              <option value="all">全部 AI 动作</option>
+              <option value="scene">指定原模型场景</option>
+            </select>
+          </div>
+          <div v-if="batchMatchMode === 'scene'" class="field">
+            <label>原模型场景</label>
+            <select v-model="batchMatchScene" class="select">
+              <option v-if="!batchExistingScenes.length" value="">
+                （所选目标没有配置模型）
+              </option>
+              <option v-for="scene in batchExistingScenes" :key="scene" :value="scene">
+                {{ batchSceneLabel(scene) }}
+              </option>
+            </select>
+          </div>
+        </template>
+        <div v-if="batchOp === 'update'" class="field" style="grid-column: 1 / -1">
+          <label>
+            要修改的字段
+            <span
+              class="rt-info"
+              title="只写入勾选的分组；未勾选的字段保留各目标原值。例如只改识别相机时，保持原来的模型 / 类别 / 数量策略。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+          <div class="batch-groups">
+            <label
+              v-for="group in batchPatchGroupOptions"
+              :key="group.key"
+              class="chk"
+              :title="group.hint"
+            >
+              <input v-model="batchPatchGroups[group.key]" type="checkbox" />
+              {{ group.label }}
+            </label>
+          </div>
+        </div>
+        <template v-if="batchOp !== 'delete'">
+          <div
+            v-if="batchNeedsCatalog && batchCatalogUnavailable"
+            class="rt-hint bad"
+            style="grid-column: 1 / -1; margin-top: 0"
+          >
+            <b><AppIcon name="warn" />平台 AI 模型库暂时不可用</b>
+            <div style="margin-top: 4px">
+              当前无法批量添加 / 更换模型场景；可改用「修改」并取消勾选「模型场景」只改相机、任务策略等，或先让设备上线并上报目录后在模型选择器里点「重新读取」。
+            </div>
+          </div>
+          <div class="field" style="grid-column: 1 / -1">
+            <label>
+              识别模型
+              <span
+                class="rt-info"
+                title="模型目录来自平台 AI 模型库（各设备上报的板端目录汇总）；执行时按实际下发到的那只狗解析，缺模型包会跳过并写任务时间线，不会换成别的模型跑。"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
+            <AiActionPicker
+              v-model:scene="batchAiForm.scene"
+              v-model:engine="batchAiForm.aiEngine"
+              v-model:cloud-model="batchAiForm.aiCloudModel"
+              v-model:label-notes="batchAiForm.aiLabelNotes"
+              v-model:labels="batchAiForm.labels"
+              v-model:conf="batchAiForm.aiConf"
+              :tasks="aiCatalog.tasks.value"
+              :loading="aiCatalog.loading.value"
+              :error="aiCatalog.error.value"
+              :live="aiCatalog.live.value"
+              :cloud="aiCatalog.cloud.value"
+              :device-count="aiCatalog.devices.value.length"
+              @retry="aiCatalog.load(true)"
+            />
+          </div>
+          <AiActionFields :form="batchAiForm" :kind="batchKind" />
+          <div class="field" style="grid-column: 1 / -1">
+            <label>执行参数</label>
+            <div class="param-readonly batch-param">{{ batchParamPreview || "—" }}</div>
+          </div>
+        </template>
+        <div class="field" style="grid-column: 1 / -1; margin-bottom: 0">
+          <div
+            class="rt-hint"
+            :class="{ bad: !!batchValidationError || !batchPlan.affected }"
+            style="margin-top: 0; width: 100%"
+          >
+            <b>预览：</b>{{ batchPlanText }}
+            <div v-if="batchValidationError" style="margin-top: 4px">
+              {{ batchValidationError }}
+            </div>
+            <div v-for="warning in batchPlanWarnings" :key="warning" style="margin-top: 4px">
+              {{ warning }}
+            </div>
+          </div>
+        </div>
+      </div>
+      <template #footer>
+        <button class="btn" @click="batchDialog = false"><AppIcon name="close" />取消</button>
+        <button
+          class="btn primary"
+          :disabled="!!batchValidationError || !batchPlan.affected"
+          @click="applyBatch"
+        >
+          <AppIcon name="check" />{{ batchOp === "delete" ? "批量删除" : "应用到已选目标" }}
+        </button>
+      </template>
+    </el-dialog>
+
     <el-dialog
       v-model="actionDialog"
       :title="
@@ -4599,122 +5411,7 @@ onBeforeUnmount(() => {
           这里只放「两类任务」与阈值摘要。时机不同：
           航点 = 到点开窗、离开航点关；航段 = 起步开窗、到达下一个航点关。
         -->
-        <template v-if="isAiAction">
-          <div class="field">
-            <label>告警阈值</label>
-            <input
-              class="input mono"
-              :value="`置信度 ≥ ${(Number(actionForm.aiConf) || 0.35).toFixed(2)}`"
-              readonly
-              title="由上方「置信度阈值」滑杆决定"
-            />
-          </div>
-          <div class="field" style="grid-column: 1 / -1">
-            <label>
-              识别相机
-              <span class="muted">（可多选，最多 {{ AI_CAMERA_MAX }} 路）</span>
-              <span
-                style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
-                title="选几路板端就同时识别几路（NPU 单模型分时轮询，每路帧率 ≈ 3 fps / 路数）。机器狗前置被遮挡 / 朝墙时把背包相机也勾上；不勾 = 用板端当前那几路（不会覆盖操作员在实时视频里手动切的）。"
-                aria-label="识别相机说明"
-              >
-                <AppIcon name="info" :size="13" />
-              </span>
-            </label>
-            <div style="display: flex; gap: 16px; flex-wrap: wrap">
-              <label v-for="camera in AI_CAMERAS" :key="camera.value" class="chk">
-                <input
-                  type="checkbox"
-                  :checked="actionForm.aiCameras.includes(camera.value)"
-                  @change="onAiCameraChange(camera.value, $event)"
-                />
-                {{ camera.label }}
-              </label>
-            </div>
-          </div>
-          <template v-if="actionKind === 'leg'">
-            <div class="field">
-              <label>采集间隔 <span class="muted">（秒，默认 10）</span></label>
-              <input
-                v-model.number="actionForm.aiLegAlertInterval"
-                class="input mono"
-                type="number"
-                min="0"
-                max="3600"
-                step="1"
-                title="同一类别的近距离目标按这个间隔采集 / 上报（0 = 不按时间抑制）"
-              />
-            </div>
-            <div class="field">
-              <label>
-                近距离判定
-                <span class="rt-info" title="画框底边进入画面下方 1/3 才算近距离目标">
-                  <AppIcon name="info" :size="13" />
-                </span>
-              </label>
-            </div>
-          </template>
-          <div class="field">
-            <label>检测类型</label>
-            <select
-              v-model="actionForm.checkType"
-              class="select"
-              :title="`决定${actionKind === 'leg' ? '整段识别期间' : '到点停留期间'}是只判「能否找到目标」，还是要核对数量`"
-            >
-              <option value="exist">检测是否存在</option>
-              <option value="count">检测数量是否正确</option>
-            </select>
-          </div>
-          <!-- 检查目标数量：只有数量任务需要，且必填 -->
-          <div v-if="actionForm.checkType === 'count'" class="field">
-            <label>检查目标数量 <em>*</em></label>
-            <input
-              v-model.number="actionForm.expectCount"
-              class="input mono"
-              type="number"
-              min="1"
-              max="999"
-              placeholder="如 3"
-              title="板端把 AI 检出的目标数与它比对，不一致（含一个都没找到）上报数量告警"
-            />
-          </div>
-          <!-- 存在性任务：告警条件二选一 -->
-          <div v-else class="field">
-            <label>
-              告警条件
-              <span
-                class="rt-info"
-                title="检出目标时告警：适合不该出现的目标（明火、消防通道占用）；未检出目标时告警：适合必须存在的目标（灭火器、气体钢瓶），命中只落任务时间线、不告警"
-              >
-                <AppIcon name="info" :size="13" />
-              </span>
-            </label>
-            <label
-              class="chk"
-              title="检出目标即告警（告警中心 + 企业微信 + 自动建单）；适合「不该出现」的目标"
-            >
-              <input v-model="actionForm.alertOn" type="radio" value="present" />
-              检出目标时告警
-            </label>
-            <label
-              class="chk"
-              title="看满停留时长仍零检出才告警；适合「必须有」的目标，命中只记任务时间线、不告警"
-            >
-              <input v-model="actionForm.alertOn" type="radio" value="missing" />
-              未检出目标时告警
-            </label>
-          </div>
-          <!-- 未触发告警也通知：两种任务通用，只推企微回执，不落告警、不建工单 -->
-          <div class="field" style="grid-column: 1 / -1">
-            <label
-              class="chk"
-              title="本轮未达到告警条件时，也发一条企业微信群回执（不落告警、不建工单）；数量任务即「数量一致也通知」"
-            >
-              <input v-model="actionForm.notifyWhenOk" type="checkbox" />
-              {{ actionForm.checkType === "count" ? "数量一致也通知" : "未触发告警也通知" }}
-            </label>
-          </div>
-        </template>
+        <AiActionFields v-if="isAiAction" :form="actionForm" :kind="actionKind" />
         <div v-if="!isSpeakAction" class="field" style="grid-column: 1 / -1">
           <!--
             执行参数 = 配置结果的摘要，只读（与写进动作 `param` 的同一份文案）。

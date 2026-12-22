@@ -825,3 +825,23 @@ button{cursor:pointer}
 .wo-log-form .input{flex:1}
 .link-hint{font-size:11px;color:var(--muted);background:#f4f8fc;border:1px dashed var(--line);border-radius:8px;padding:9px 12px;line-height:1.6}
 .link-hint b{color:var(--text)}
+
+/* 执行时序：批量选择 AI 识别（入口在标题栏，多选态不新增常驻横条） */
+.rt-batch-actions{flex:none;flex-wrap:nowrap;gap:5px}
+.rt-batch-count{font-size:10.5px;color:var(--muted);white-space:nowrap}
+.rt-mini-btn{height:24px;padding:0 8px;border:1px solid var(--line);background:#fff;border-radius:7px;font-size:10.5px;font-weight:600;color:var(--text-2);display:inline-flex;align-items:center;gap:4px;white-space:nowrap;cursor:pointer}
+.rt-mini-btn:hover:not(:disabled){background:#f1f7fc;color:var(--brand)}
+.rt-mini-btn.primary{border-color:#b9d4e8;background:#eff8ff;color:var(--brand)}
+.rt-mini-btn:disabled{opacity:.45;cursor:not-allowed}
+.rt-mini-btn .ic{width:12px;height:12px}
+.rt-step-top{display:flex;align-items:center;gap:6px}
+.rt-step-chk{width:13px;height:13px;margin:0;accent-color:#0d9488;flex:none;cursor:pointer}
+.rt-step.batch-on .dot{background:#0d9488;color:#fff;border-color:#0d9488}
+.rt-step.batch-on b{color:#0f766e}
+/* 批量设置 AI 识别弹窗 */
+.batch-head{display:flex;align-items:center;gap:14px;flex-wrap:wrap;margin-bottom:12px;font-size:11.5px;color:var(--text-2)}
+.batch-head label{display:inline-flex;align-items:center;gap:6px;font-size:11.5px;color:var(--text-2);font-weight:600}
+.batch-head .select{height:31px;font-size:12px;padding:0 8px}
+.batch-groups{display:flex;gap:8px 16px;flex-wrap:wrap;padding:2px 0}
+.batch-groups .chk{width:auto;flex:none;font-size:11.5px;white-space:nowrap}
+.batch-param{display:flex;align-items:center;min-height:34px;padding:6px 12px;font-size:12.5px;color:var(--text-2);background:#f7f9fc;border:1px dashed var(--line);border-radius:var(--r-sm)}
