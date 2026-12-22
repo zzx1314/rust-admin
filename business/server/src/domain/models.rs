@@ -1339,6 +1339,8 @@ pub struct WorkOrderQuery {
     pub priority: Option<String>,
     pub staff_id: Option<i64>,
     pub park_id: Option<i64>,
+    /// 按巡检计划（`tasks.id`）筛选：只返回该计划关联告警（`alerts.task_id`）派生的工单
+    pub task_id: Option<i64>,
     pub q: Option<String>,
     /// 只看「派给我的」（当前账号绑定的责任人），见 `staff.user_id`
     #[serde(default)]

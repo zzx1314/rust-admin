@@ -1989,7 +1989,10 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 ③ 「导出」是把当前筛选下的**全部**工单分页拉完再打 CSV（上限
 `EXPORT_MAX_PAGES`×200），不是只导当前这一页；`?focus=<id>` 深链接（企业微信 / 告警中心）
 改成按 id 取详情，因为目标单可能不在当前页 / 当前列里。
-回归：`api_smoke::work_orders_are_listed_page_by_page`。
+④ 按计划筛选 `GET /api/workorders?taskId=<计划id>`：经告警 `alerts.task_id` 反查，
+工单 ↔ 告警双向引用（`alerts.work_order_id` / `work_orders.alert_id`）都认；列表 / 计数 /
+`/workorders/stats` 共用 `push_scope_filters`，导出也带同一个筛选。
+回归：`api_smoke::work_orders_are_listed_page_by_page`、`workorder_scope::filter_orders_by_plan`。
 
 **告警白名单（`settings.alert_ignore_fault_codes`，默认 `12608,13440`）是落库前的一道门**：
 命中白名单的**本体故障码**（`code=12608` RS/lidar 时间不同步、`code=13440` 导航指令非法）

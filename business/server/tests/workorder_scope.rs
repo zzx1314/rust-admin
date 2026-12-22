@@ -44,6 +44,116 @@ async fn insert_order(state: &AppState, code: &str, title: &str, created_by: Opt
         .expect("读工单 id 失败")
 }
 
+/// 按巡检计划（`taskId`）筛选工单：
+/// 工单 ↔ 告警是双向引用（`alerts.work_order_id` / `work_orders.alert_id`），两边都要认；
+/// 列表与 `/workorders/stats` 必须用同一套过滤，顶部数字才能和列表条数对得上。
+#[tokio::test]
+async fn filter_orders_by_plan() {
+    let (state, _temp) = test_state().await;
+    let task_ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM tasks ORDER BY id LIMIT 2")
+        .fetch_all(&state.db)
+        .await
+        .expect("读种子计划失败");
+    assert!(task_ids.len() >= 2, "种子应至少有两条计划");
+
+    let order_a = insert_order(&state, "WO-PLAN-A", "【计划A】告警派生工单", None).await;
+    let order_b = insert_order(&state, "WO-PLAN-B", "【计划B】告警派生工单", None).await;
+    insert_order(&state, "WO-PLAN-N", "【无告警】手工工单", None).await;
+
+    // A：走 alerts.work_order_id；B：只写 work_orders.alert_id（人工转单的老写法）
+    sqlx::query(
+        "INSERT INTO alerts (alert_code, level, content, status, occurred_at, created_at,
+            work_order_id, task_id, dedup_key)
+         VALUES ('AL-PLAN-A', '警告', '计划A告警', '未处理', '2026-11-18 09:00:00',
+            '2026-11-18 09:00:00', ?1, ?2, 'ai:DEV-PLAN-A:TK-A:0:fire')",
+    )
+    .bind(order_a)
+    .bind(task_ids[0])
+    .execute(&state.db)
+    .await
+    .expect("插入计划A告警失败");
+    sqlx::query(
+        "INSERT INTO alerts (alert_code, level, content, status, occurred_at, created_at,
+            task_id, dedup_key)
+         VALUES ('AL-PLAN-B', '警告', '计划B告警', '未处理', '2026-11-18 09:05:00',
+            '2026-11-18 09:05:00', ?1, 'ai:DEV-PLAN-B:TK-B:0:fire')",
+    )
+    .bind(task_ids[1])
+    .execute(&state.db)
+    .await
+    .expect("插入计划B告警失败");
+    let alert_b: i64 = sqlx::query_scalar("SELECT id FROM alerts WHERE alert_code = 'AL-PLAN-B'")
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE work_orders SET alert_id = ?1 WHERE id = ?2")
+        .bind(alert_b)
+        .bind(order_b)
+        .execute(&state.db)
+        .await
+        .expect("回填 alert_id 失败");
+
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    let list_by_task = |task_id: i64| {
+        let app = app.clone();
+        let token = token.clone();
+        async move {
+            let request = Request::get(format!("/api/workorders?taskId={task_id}"))
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = app.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = serde_json::from_slice(
+                &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            body["data"].clone()
+        }
+    };
+
+    let page_a = list_by_task(task_ids[0]).await;
+    let titles_a: Vec<&str> = page_a["items"]
+        .as_array()
+        .expect("items 应为数组")
+        .iter()
+        .filter_map(|item| item["title"].as_str())
+        .collect();
+    assert_eq!(titles_a, vec!["【计划A】告警派生工单"], "只回计划A的工单: {page_a}");
+    assert_eq!(page_a["total"], 1, "total 也应按计划过滤: {page_a}");
+
+    let page_b = list_by_task(task_ids[1]).await;
+    let titles_b: Vec<&str> = page_b["items"]
+        .as_array()
+        .expect("items 应为数组")
+        .iter()
+        .filter_map(|item| item["title"].as_str())
+        .collect();
+    assert_eq!(titles_b, vec!["【计划B】告警派生工单"], "只回计划B的工单: {page_b}");
+
+    // 看板统计同口径：切到计划A后 total / counts 都只算这一张单
+    let request = Request::get(format!(
+        "/api/workorders/stats?taskId={}",
+        task_ids[0]
+    ))
+    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+    .body(Body::empty())
+    .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stats: Value = serde_json::from_slice(
+        &axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stats["data"]["total"], 1, "统计要按计划过滤: {stats}");
+}
+
 /// 现场账号（中台 role=common → 业务平台 `is_admin=false`，`zentaiUserId` 非空）
 fn operator_token() -> String {
     let claims = Claims {

@@ -63,8 +63,46 @@ pub const DEFAULT_PAGE_SIZE: i64 = 20;
 /// 每页条数上限：看板每列会一次多拉一点，但不允许「一把梭」把整张表拉进浏览器
 pub const MAX_PAGE_SIZE: i64 = 200;
 
+/// 可见性 +「只看我负责的」+ 按计划筛选：列表 / 计数 / 看板统计必须共用这一套，
+/// 否则顶部数字和列表条数会对不上。
+fn push_scope_filters(
+    builder: &mut QueryBuilder<'_, sqlx::Sqlite>,
+    query: &WorkOrderQuery,
+    claims: &Claims,
+    my_staff: Option<i64>,
+) {
+    if !claims.is_admin {
+        // 非管理员能看到的：
+        //   1. 自己建的；
+        //   2. 系统自动派单（`created_by` 为空）—— 派单本来就是「派给现场人去干」的，
+        //      2026-11-17 现场就因为这里只认创建人，运营账号打开工单管理一片空白；
+        //   3. 但**派给已经绑定了别的账号的责任人**的系统单要藏起来，
+        //      否则「派给谁」在平台上没有意义（未绑定账号的责任人仍按公共待办）。
+        append_visible_filter(builder, claims, my_staff);
+    }
+    if query.mine == Some(true) {
+        match my_staff {
+            Some(staff_id) => {
+                builder.push(" AND w.staff_id = ").push_bind(staff_id);
+            }
+            // 账号没绑责任人：「我的」= 自己建的（否则这个开关点了就空白，更容易误解）
+            None => {
+                builder.push(" AND w.created_by = ").push_bind(claims.sub);
+            }
+        }
+    }
+    if let Some(task_id) = query.task_id {
+        // 工单 ↔ 告警是双向引用：自动派单选 `alerts.work_order_id`，人工转单可能只写
+        // `work_orders.alert_id`；两处都认，EXISTS 保证一单挂多条同计划告警时不重复。
+        builder
+            .push(" AND EXISTS (SELECT 1 FROM alerts a WHERE a.task_id = ")
+            .push_bind(task_id)
+            .push(" AND (a.work_order_id = w.id OR a.id = w.alert_id))");
+    }
+}
+
 /// 列表 / 计数两条 SQL 共用同一份过滤条件。条件只引用 `work_orders w` 的列
-/// （可见性过滤也只碰 `w.`），所以计数用 `FROM work_orders w` 不带 JOIN 也对得上。
+/// 以及按计划筛选的 EXISTS 子查询，所以计数用 `FROM work_orders w` 不带 JOIN 也对得上。
 fn push_filters(
     builder: &mut QueryBuilder<'_, sqlx::Sqlite>,
     query: &WorkOrderQuery,
@@ -105,26 +143,7 @@ fn push_filters(
             .push_bind(like)
             .push(")");
     }
-    if !claims.is_admin {
-        // 非管理员能看到的：
-        //   1. 自己建的；
-        //   2. 系统自动派单（`created_by` 为空）—— 派单本来就是「派给现场人去干」的，
-        //      2026-11-17 现场就因为这里只认创建人，运营账号打开工单管理一片空白；
-        //   3. 但**派给已经绑定了别的账号的责任人**的系统单要藏起来，
-        //      否则「派给谁」在平台上没有意义（未绑定账号的责任人仍按公共待办）。
-        append_visible_filter(builder, claims, my_staff);
-    }
-    if query.mine == Some(true) {
-        match my_staff {
-            Some(staff_id) => {
-                builder.push(" AND w.staff_id = ").push_bind(staff_id);
-            }
-            // 账号没绑责任人：「我的」= 自己建的（否则这个开关点了就空白，更容易误解）
-            None => {
-                builder.push(" AND w.created_by = ").push_bind(claims.sub);
-            }
-        }
-    }
+    push_scope_filters(builder, query, claims, my_staff);
 }
 
 /// 工单列表：**服务端分页**（`page` / `pageSize`，`pageSize` 上限 200）。
@@ -175,20 +194,8 @@ pub async fn work_order_stats(
     let mut builder =
         QueryBuilder::<sqlx::Sqlite>::new("SELECT status, COUNT(*) FROM work_orders w WHERE 1 = 1");
     let my_staff = my_staff_id(&state, &claims).await?;
-    if !claims.is_admin {
-        // 与列表同一套可见性（看板顶部的数字必须和列表条数对得上）
-        append_visible_filter(&mut builder, &claims, my_staff);
-    }
-    if query.mine == Some(true) {
-        match my_staff {
-            Some(staff_id) => {
-                builder.push(" AND w.staff_id = ").push_bind(staff_id);
-            }
-            None => {
-                builder.push(" AND w.created_by = ").push_bind(claims.sub);
-            }
-        }
-    }
+    // 与列表同一套可见性 / 我的 / 计划筛选（看板顶部的数字必须和列表条数对得上）
+    push_scope_filters(&mut builder, &query, &claims, my_staff);
     builder.push(" GROUP BY w.status");
     let rows: Vec<(String, i64)> = builder.build_query_as().fetch_all(&state.db).await?;
     let total: i64 = rows.iter().map(|(_, count)| count).sum();

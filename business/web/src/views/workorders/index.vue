@@ -2,11 +2,12 @@
 import { computed, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { deviceApi, parkApi, staffApi, workOrderApi } from "@/api/ops";
+import { deviceApi, parkApi, staffApi, taskApi, workOrderApi } from "@/api/ops";
 import type {
   Device,
   Park,
   Staff,
+  Task,
   WorkOrder,
   WorkOrderDetail,
   WorkOrderStats
@@ -45,8 +46,11 @@ const pageSize = ref(20);
 const staff = ref<Staff[]>([]);
 const parks = ref<Park[]>([]);
 const devices = ref<Device[]>([]);
+const tasks = ref<Task[]>([]);
 const viewMode = ref<"board" | "list">("board");
 const statusFilter = ref("全部");
+/** 按巡检计划筛选：只显示该计划关联告警派生的工单（null = 全部） */
+const planFilter = ref<number | null>(null);
 /**
  * 只看我负责的：按当前账号绑定的责任人过滤（`staff.user_id`）。
  * 账号没绑责任人时后端退化成「自己建的」，所以这个开关不会一点就空白。
@@ -142,6 +146,7 @@ async function load() {
   try {
     const filters: Record<string, unknown> = {};
     if (mineOnly.value) filters.mine = true;
+    if (planFilter.value !== null) filters.taskId = planFilter.value;
     if (viewMode.value === "board") {
       // 看板：每列各拉一页（先前的列内容直接顶掉，不做事后 merge）
       const [statsData, pages] = await Promise.all([
@@ -215,6 +220,10 @@ function toggleMine() {
   applyFilter();
 }
 
+function applyPlanFilter() {
+  applyFilter();
+}
+
 function setViewMode(mode: "board" | "list") {
   if (viewMode.value === mode) return;
   viewMode.value = mode;
@@ -229,14 +238,16 @@ function showAllOf(status: string) {
 }
 
 async function loadOptions() {
-  const [staffList, parkList, deviceList] = await Promise.all([
+  const [staffList, parkList, deviceList, taskList] = await Promise.all([
     staffApi.list(),
     parkApi.list(),
-    deviceApi.list()
+    deviceApi.list(),
+    taskApi.list()
   ]);
   staff.value = staffList;
   parks.value = parkList;
   devices.value = deviceList;
+  tasks.value = taskList;
 }
 
 function defaultDeadline(): string {
@@ -389,6 +400,7 @@ async function onDrop(status: string) {
 async function exportCsv() {
   const filters: Record<string, unknown> = { pageSize: EXPORT_PAGE_SIZE };
   if (mineOnly.value) filters.mine = true;
+  if (planFilter.value !== null) filters.taskId = planFilter.value;
   // 看板不认状态 tab（四列全显示），导出也就不拿它当筛选
   if (viewMode.value === "list" && statusFilter.value !== "全部") {
     filters.status = statusFilter.value;
@@ -488,6 +500,20 @@ onMounted(async () => {
 
     <div class="card-head" style="background: transparent; border: none; padding: 0 0 12px">
       <div class="card-title" />
+      <div class="seg" style="margin-right: 8px">
+        <select
+          v-model="planFilter"
+          class="select"
+          style="width: 220px"
+          title="按巡检计划筛选：只显示该计划期间告警所派生的工单"
+          @change="applyPlanFilter()"
+        >
+          <option :value="null">按巡检计划筛选：全部</option>
+          <option v-for="task in tasks" :key="task.id" :value="task.id">
+            {{ task.taskName }}
+          </option>
+        </select>
+      </div>
       <div class="seg" style="margin-right: 8px">
         <button
           :class="{ on: mineOnly }"
