@@ -224,6 +224,11 @@ function applyPlanFilter() {
   applyFilter();
 }
 
+function clearPlanFilter() {
+  planFilter.value = null;
+  applyFilter();
+}
+
 function setViewMode(mode: "board" | "list") {
   if (viewMode.value === mode) return;
   viewMode.value = mode;
@@ -498,47 +503,58 @@ onMounted(async () => {
       </div>
     </div>
 
-    <div class="card-head" style="background: transparent; border: none; padding: 0 0 12px">
-      <div class="card-title" />
-      <div class="seg" style="margin-right: 8px">
-        <select
-          v-model="planFilter"
-          class="select"
-          style="width: 220px"
-          title="按巡检计划筛选：只显示该计划期间告警所派生的工单"
-          @change="applyPlanFilter()"
-        >
-          <option :value="null">按巡检计划筛选：全部</option>
+    <div class="wo-filterbar">
+      <div
+        class="wo-plan-pick"
+        :class="{ active: planFilter !== null }"
+        title="按巡检计划筛选：只显示该计划期间告警所派生的工单"
+      >
+        <AppIcon name="task" />
+        <span class="wo-plan-cap">巡检计划</span>
+        <span class="wo-plan-divider" />
+        <select v-model="planFilter" @change="applyPlanFilter()">
+          <option :value="null">全部计划</option>
           <option v-for="task in tasks" :key="task.id" :value="task.id">
             {{ task.taskName }}
           </option>
         </select>
-      </div>
-      <div class="seg" style="margin-right: 8px">
         <button
-          :class="{ on: mineOnly }"
-          title="只看派给「我」（当前账号绑定的责任人）的单。账号未绑定责任人时按「自己建的」算"
-          @click="toggleMine()"
+          v-if="planFilter !== null"
+          type="button"
+          class="wo-plan-clear"
+          title="清除计划筛选"
+          @click="clearPlanFilter()"
         >
-          只看我负责的
+          <AppIcon name="close" :size="11" />
         </button>
       </div>
-      <div class="seg">
-        <button
-          v-for="key in ['全部', ...WO_STATUSES]"
-          :key="key"
-          :class="{ on: statusFilter === key }"
-          @click="pickStatus(key)"
-        >
-          {{ key }}
-        </button>
-        <span style="width: 8px" />
-        <button :class="{ on: viewMode === 'board' }" @click="setViewMode('board')">
-          <AppIcon name="board" />看板
-        </button>
-        <button :class="{ on: viewMode === 'list' }" @click="setViewMode('list')">
-          <AppIcon name="list" />列表
-        </button>
+      <div class="wo-filter-actions">
+        <div class="seg">
+          <button
+            :class="{ on: mineOnly }"
+            title="只看派给「我」（当前账号绑定的责任人）的单。账号未绑定责任人时按「自己建的」算"
+            @click="toggleMine()"
+          >
+            只看我负责的
+          </button>
+        </div>
+        <div class="seg">
+          <button
+            v-for="key in ['全部', ...WO_STATUSES]"
+            :key="key"
+            :class="{ on: statusFilter === key }"
+            @click="pickStatus(key)"
+          >
+            {{ key }}
+          </button>
+          <span style="width: 8px" />
+          <button :class="{ on: viewMode === 'board' }" @click="setViewMode('board')">
+            <AppIcon name="board" />看板
+          </button>
+          <button :class="{ on: viewMode === 'list' }" @click="setViewMode('list')">
+            <AppIcon name="list" />列表
+          </button>
+        </div>
       </div>
     </div>
 
@@ -889,6 +905,110 @@ onMounted(async () => {
   background: #fdecec;
   border-color: #f8c9c9;
   color: #dc2626;
+}
+
+/* 工单筛选条：计划筛选做成带图标 / 标签的独立选择器，和右侧分段按钮分开 */
+.wo-filterbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  background: #fff;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  box-shadow: var(--shadow);
+}
+.wo-filter-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.wo-plan-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f8fafc;
+  color: var(--text-2);
+  transition: border-color 0.15s, background 0.15s, box-shadow 0.15s;
+}
+.wo-plan-pick:focus-within {
+  border-color: var(--brand);
+  box-shadow: 0 0 0 3px rgba(2, 132, 199, 0.11);
+}
+.wo-plan-pick.active {
+  border-color: rgba(2, 132, 199, 0.45);
+  background: #f0f8fd;
+  color: var(--brand);
+}
+.wo-plan-pick .ic {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+.wo-plan-cap {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+.wo-plan-pick.active .wo-plan-cap {
+  color: var(--brand);
+}
+.wo-plan-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--line);
+  flex: none;
+}
+.wo-plan-pick select {
+  appearance: none;
+  -webkit-appearance: none;
+  border: 0;
+  outline: none;
+  background-color: transparent;
+  height: 100%;
+  max-width: 220px;
+  padding: 0 19px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+  cursor: pointer;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2394a3b8' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0 center;
+}
+.wo-plan-clear {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: rgba(2, 132, 199, 0.14);
+  color: var(--brand);
+  cursor: pointer;
+  flex: none;
+}
+.wo-plan-clear:hover {
+  background: rgba(2, 132, 199, 0.24);
+}
+@media (max-width: 640px) {
+  .wo-plan-pick {
+    width: 100%;
+  }
+  .wo-plan-pick select {
+    flex: 1;
+    max-width: none;
+  }
 }
 
 /* 看板列只放最近一页（服务端分页），超出的在列尾说明去哪看全部 */
