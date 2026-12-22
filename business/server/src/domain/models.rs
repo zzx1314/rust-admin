@@ -1096,7 +1096,15 @@ pub struct StaffImportResult {
     pub issues: Vec<StaffImportRow>,
 }
 
-/// 排班：一条 = 某天某班次由某个责任人负责某条巡检计划。
+/// 排班关联的一条巡检计划（快照）。一个排班可以关联多个计划（`shift_tasks`）。
+#[derive(Debug, FromRow, Serialize, Deserialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct ShiftTask {
+    pub task_id: i64,
+    pub task_name: Option<String>,
+}
+
+/// 排班：一条 = 某天某班次由某个责任人负责若干条巡检计划。
 #[derive(Debug, FromRow, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Shift {
@@ -1117,6 +1125,10 @@ pub struct Shift {
     pub zone_name: Option<String>,
     pub task_id: Option<i64>,
     pub task_name: Option<String>,
+    /// 关联的全部巡检计划（`shift_tasks` 联表补入）；`taskId` / `taskName` 保留第一个
+    /// 关联计划，兼容旧调用方。
+    #[sqlx(skip)]
+    pub tasks: Vec<ShiftTask>,
     /// 负责设备台数：按园区/区域里已绑定的设备实时统计
     pub device_count: i64,
     pub status: String,
@@ -1136,7 +1148,11 @@ pub struct ShiftRequest {
     pub owner_name: Option<String>,
     pub park_id: Option<i64>,
     pub zone_id: Option<i64>,
-    /// 关联巡检计划；显式传 null 表示解除
+    /// 关联巡检计划（多选）：`Some([])` = 显式清空，缺省 = 不改 / 不关联。
+    /// 旧字段 `taskId` 仍兼容（单值）；两者同时传时以 `taskIds` 为准。
+    #[serde(default)]
+    pub task_ids: Option<Vec<i64>>,
+    /// 关联巡检计划（单值，旧字段）；显式传 null 表示解除
     #[serde(default, deserialize_with = "double_option")]
     pub task_id: Option<Option<i64>>,
     pub task_name: Option<String>,

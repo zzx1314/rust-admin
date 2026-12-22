@@ -4,7 +4,7 @@ use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::domain::models::{
     Shift, ShiftCopyRequest, ShiftCopyResult, ShiftCopySkip, ShiftDuplicateRequest, ShiftQuery,
-    ShiftRequest, ShiftSlot, ShiftSlotRequest, Staff, StaffImportResult, StaffImportRow,
+    ShiftRequest, ShiftSlot, ShiftSlotRequest, ShiftTask, Staff, StaffImportResult, StaffImportRow,
     StaffQuery, StaffRequest,
 };
 use axum::Extension;

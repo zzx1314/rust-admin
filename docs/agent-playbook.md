@@ -1987,6 +1987,12 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 `business/docs/wecom-alert-push.md`（改这块之前必读）**：架构、代码地图、三层开关、
 去重/限流参数、触发点清单、新增告警源的做法、踩坑记录。
 
+责任排班可关联多个巡检计划（`shift_tasks` 关系表，迁移 057；`shifts.task_id / task_name`
+只保留第一个关联计划兼容旧调用）：新建 / 编辑传 `taskIds: [..]`（显式空数组 = 清空，
+缺省不改），列表 / 详情返回 `tasks: [{taskId, taskName}]`；单条拖拽与整段复制都带上全部计划。
+告警派单的「同一计划 +40」命中任意一条关联计划都算（旧列 `task_id` 仍兼容），
+回归：`business/server/tests/shift_multi_tasks.rs`。
+
 责任人库（`staff`）可绑定平台账号（`staff.user_id`，迁移 025，一个账号最多一个责任人）：
 绑定后「只看我负责的」（`GET /api/workorders?mine=true`）按它过滤，且系统派单的处置权限
 收敛到该责任人 + 管理员；**没绑账号的责任人，其系统单仍是公共待办**（否则派了单没人能动）。

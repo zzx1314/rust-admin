@@ -1351,6 +1351,18 @@ async fn seed_staff_schedules(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         .bind(&created)
         .execute(pool)
         .await?;
+        // 排班 ↔ 计划关系表（单计划也落一份，列表 / 告警匹配统一读它）
+        if let Some(task_id) = task_id {
+            sqlx::query(
+                "INSERT OR IGNORE INTO shift_tasks (shift_id, task_id, task_name)
+                 VALUES (?1, ?2, ?3)",
+            )
+            .bind(shift_id)
+            .bind(task_id)
+            .bind(&task_name)
+            .execute(pool)
+            .await?;
+        }
     }
 
     // 工单：告警转单 / 手动创建 / 核实完成各留一条，覆盖四种状态

@@ -49,7 +49,7 @@ async fn insert_shift(
     zone_id: i64,
     task_id: i64,
 ) -> i64 {
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO shifts (shift_code, shift_date, slot, time_range, staff_id, owner_name,
             park_id, zone_id, task_id, task_name, status, created_at, updated_at, created_by)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, '轮班测试计划', '已发布', ?10, ?10, 1)",
@@ -67,11 +67,17 @@ async fn insert_shift(
     .execute(&state.db)
     .await
     .expect("插入排班失败");
-    sqlx::query_scalar("SELECT id FROM shifts WHERE shift_code = ?1")
-        .bind(code)
-        .fetch_one(&state.db)
-        .await
-        .expect("查排班失败")
+    let shift_id = result.last_insert_rowid();
+    sqlx::query(
+        "INSERT OR IGNORE INTO shift_tasks (shift_id, task_id, task_name)
+         VALUES (?1, ?2, '轮班测试计划')",
+    )
+    .bind(shift_id)
+    .bind(task_id)
+    .execute(&state.db)
+    .await
+    .expect("插入排班关联计划失败");
+    shift_id
 }
 
 /// 插入一条告警（直接落库，调用方自己调 `on_alert`）。
@@ -130,7 +136,7 @@ async fn dispatch_follows_the_duty_shift_at_alert_time() {
     let middle_staff = insert_staff(&state, "EMP-M", "中班员").await;
     let night_staff = insert_staff(&state, "EMP-N", "夜班员").await;
 
-    insert_shift(
+    let early_shift_id = insert_shift(
         &state,
         "SH-E",
         &date,
@@ -143,6 +149,12 @@ async fn dispatch_follows_the_duty_shift_at_alert_time() {
         task_id,
     )
     .await;
+    // 早班故意只留 `shift_tasks` 关系、清掉旧的单值列：验证多计划关系表能独立命中计划
+    sqlx::query("UPDATE shifts SET task_id = NULL, task_name = NULL WHERE id = ?1")
+        .bind(early_shift_id)
+        .execute(&state.db)
+        .await
+        .expect("清早班旧单值列失败");
     insert_shift(
         &state,
         "SH-M",

@@ -55,7 +55,7 @@ pub async fn copy_shifts(
     }
 
     let mut builder = QueryBuilder::<Sqlite>::new(
-        "SELECT shift_date, slot, time_range, staff_id, owner_name, park_id, zone_id,
+        "SELECT id, shift_date, slot, time_range, staff_id, owner_name, park_id, zone_id,
             task_id, task_name, status, note
          FROM shifts WHERE shift_date >= ",
     );
@@ -121,7 +121,7 @@ pub async fn copy_shifts(
         // 取号也走事务里的同一条连接：用池子取号会拿另一条连接，
         // 事务已持有写锁时直接 `SQLITE_BUSY`。
         let shift_code = crate::core::ids::next_id_on(&mut tx, "shifts", "shifts").await?;
-        sqlx::query(
+        let result = sqlx::query(
             "INSERT INTO shifts (shift_code, shift_date, slot, time_range, staff_id, owner_name,
                 park_id, zone_id, task_id, task_name, status, note, created_at, updated_at,
                 created_by)
@@ -149,6 +149,16 @@ pub async fn copy_shifts(
         .bind(claims.sub)
         .execute(&mut *tx)
         .await?;
+        // 多个关联计划一起复制，不能只搬 `shifts.task_id` 里那第一个
+        let new_shift_id = result.last_insert_rowid();
+        sqlx::query(
+            "INSERT OR IGNORE INTO shift_tasks (shift_id, task_id, task_name)
+             SELECT ?1, task_id, task_name FROM shift_tasks WHERE shift_id = ?2",
+        )
+        .bind(new_shift_id)
+        .bind(source.id)
+        .execute(&mut *tx)
+        .await?;
         created += 1;
     }
 
@@ -166,6 +176,7 @@ pub async fn copy_shifts(
 /// 复制源行（只取生成排班需要的列）
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct ShiftSource {
+    id: i64,
     shift_date: String,
     slot: String,
     time_range: String,

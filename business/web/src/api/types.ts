@@ -1103,12 +1103,20 @@ export interface Shift {
   zoneName: string | null;
   taskId: number | null;
   taskName: string | null;
+  /** 关联的全部巡检计划（多选）；`taskId/taskName` 保留第一个兼容旧调用方 */
+  tasks: ShiftTask[];
   deviceCount: number;
   status: string;
   note: string | null;
   createdAt: string;
   updatedAt: string;
   createdBy: number | null;
+}
+
+/** 排班关联的一条巡检计划（快照） */
+export interface ShiftTask {
+  taskId: number;
+  taskName: string | null;
 }
 
 /** 班次定义：早 / 中 / 夜是默认班次，「班次设置」里可以自定义更多班次 */

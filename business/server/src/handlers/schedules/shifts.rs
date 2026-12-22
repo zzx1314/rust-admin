@@ -36,10 +36,11 @@ pub async fn list_shifts(
         builder.push(" AND s.created_by = ").push_bind(claims.sub);
     }
     builder.push(" ORDER BY s.shift_date ASC, s.id ASC");
-    let shifts = builder
+    let mut shifts = builder
         .build_query_as::<Shift>()
         .fetch_all(&state.db)
         .await?;
+    attach_shift_tasks(&state.db, &mut shifts).await?;
     Ok(ApiResponse::ok(shifts))
 }
 
@@ -141,11 +142,22 @@ pub async fn create_shift(
     let time_range = slot_time_range(&state, &slot).await?;
     let (staff_id, owner_name) =
         resolve_staff(&state, payload.staff_id, payload.owner_name).await?;
-    let task_name = resolve_task_name(&state, payload.task_id.flatten(), payload.task_name).await?;
+    // 关联计划改为可多选：优先新字段 `taskIds`，没传时兼容旧字段 `taskId`
+    let requested_task_ids: Vec<i64> = match payload.task_ids {
+        Some(ids) => ids,
+        None => payload.task_id.flatten().into_iter().collect(),
+    };
+    let tasks = resolve_shift_tasks(&state.db, &requested_task_ids).await?;
+    let task_id = tasks.first().map(|task| task.task_id);
+    let task_name = match tasks.first() {
+        Some(task) => task.task_name.clone(),
+        None => payload.task_name.clone(),
+    };
 
     ensure_slot_free(&state, &shift_date, &slot, &owner_name, None).await?;
 
-    let next_id = crate::core::ids::next_id(&state.db, "shifts", "shifts").await?;
+    let mut tx = state.db.begin().await?;
+    let next_id = crate::core::ids::next_id_on(&mut tx, "shifts", "shifts").await?;
     let shift_code = format!("SH-{next_id:03}");
     let timestamp = now();
     let result = sqlx::query(
@@ -161,17 +173,18 @@ pub async fn create_shift(
     .bind(&owner_name)
     .bind(payload.park_id)
     .bind(payload.zone_id)
-    .bind(payload.task_id.flatten())
+    .bind(task_id)
     .bind(&task_name)
     .bind(payload.status.unwrap_or_else(|| "草案".to_string()))
     .bind(payload.note)
     .bind(&timestamp)
     .bind(claims.sub)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
-    Ok(ApiResponse::ok(
-        fetch_shift(&state, result.last_insert_rowid()).await?,
-    ))
+    let shift_id = result.last_insert_rowid();
+    replace_shift_tasks(&mut tx, shift_id, &tasks).await?;
+    tx.commit().await?;
+    Ok(ApiResponse::ok(fetch_shift(&state, shift_id).await?))
 }
 
 pub async fn update_shift(
@@ -194,19 +207,28 @@ pub async fn update_shift(
     } else {
         (existing.staff_id, existing.owner_name.clone())
     };
-    let (task_id, task_name) = match payload.task_id {
-        Some(task_id) => (
-            task_id,
-            resolve_task_name(&state, task_id, payload.task_name.clone()).await?,
-        ),
-        None => (
-            existing.task_id,
-            payload.task_name.or(existing.task_name.clone()),
-        ),
+    // 关联计划更新：优先新字段 `taskIds`；否则兼容旧字段 `taskId`；两者都没传 = 保持原样
+    let tasks_explicit = payload.task_ids.is_some() || payload.task_id.is_some();
+    let requested_task_ids: Vec<i64> = if let Some(ids) = payload.task_ids.clone() {
+        ids
+    } else if let Some(legacy_task_id) = payload.task_id {
+        legacy_task_id.into_iter().collect()
+    } else {
+        existing.tasks.iter().map(|task| task.task_id).collect()
+    };
+    let tasks = resolve_shift_tasks(&state.db, &requested_task_ids).await?;
+    let task_id = tasks.first().map(|task| task.task_id);
+    let task_name = if !tasks.is_empty() {
+        tasks[0].task_name.clone()
+    } else if tasks_explicit {
+        payload.task_name.clone()
+    } else {
+        existing.task_name.clone()
     };
 
     ensure_slot_free(&state, &shift_date, &slot, &owner_name, Some(id)).await?;
 
+    let mut tx = state.db.begin().await?;
     sqlx::query(
         "UPDATE shifts SET shift_date = ?1, slot = ?2, time_range = ?3, staff_id = ?4,
             owner_name = ?5, park_id = ?6, zone_id = ?7, task_id = ?8, task_name = ?9,
@@ -225,8 +247,10 @@ pub async fn update_shift(
     .bind(payload.note.or(existing.note))
     .bind(now())
     .bind(id)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
+    replace_shift_tasks(&mut tx, id, &tasks).await?;
+    tx.commit().await?;
     Ok(ApiResponse::ok(fetch_shift(&state, id).await?))
 }
 
@@ -277,7 +301,8 @@ pub async fn duplicate_shift(
     // 同一个人同一天同一班次只能一条：拖重了就直接说清是谁冲突
     ensure_slot_free(&state, &shift_date, &slot, &source.owner_name, None).await?;
 
-    let next_id = crate::core::ids::next_id(&state.db, "shifts", "shifts").await?;
+    let mut tx = state.db.begin().await?;
+    let next_id = crate::core::ids::next_id_on(&mut tx, "shifts", "shifts").await?;
     let timestamp = now();
     let result = sqlx::query(
         "INSERT INTO shifts (shift_code, shift_date, slot, time_range, staff_id, owner_name,
@@ -298,17 +323,109 @@ pub async fn duplicate_shift(
     .bind(&source.note)
     .bind(&timestamp)
     .bind(claims.sub)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await?;
-    Ok(ApiResponse::ok(
-        fetch_shift(&state, result.last_insert_rowid()).await?,
-    ))
+    let new_id = result.last_insert_rowid();
+    replace_shift_tasks(&mut tx, new_id, &source.tasks).await?;
+    tx.commit().await?;
+    Ok(ApiResponse::ok(fetch_shift(&state, new_id).await?))
 }
 pub(crate) fn ensure_owner(created_by: Option<i64>, claims: &Claims) -> Result<(), AppError> {
     if claims.is_admin || created_by == Some(claims.sub) {
         return Ok(());
     }
     Err(AppError::NotFound("排班记录不存在".to_string()))
+}
+
+/// 校验并解析要关联的巡检计划（去重、保留传入顺序）。
+///
+/// 计划不存在直接 400，不落非法外键；返回值同时用于 `shift_tasks` 关系表
+/// 与 `shifts.task_id / task_name` 的第一条冗余快照。
+pub(crate) async fn resolve_shift_tasks(
+    db: &SqlitePool,
+    task_ids: &[i64],
+) -> Result<Vec<ShiftTask>, AppError> {
+    let mut seen = HashSet::new();
+    let mut tasks = Vec::new();
+    for task_id in task_ids {
+        if !seen.insert(*task_id) {
+            continue;
+        }
+        let name: Option<(String,)> =
+            sqlx::query_as("SELECT task_name FROM tasks WHERE id = ?1")
+                .bind(task_id)
+                .fetch_optional(db)
+                .await?;
+        let Some((name,)) = name else {
+            return Err(AppError::BadRequest(format!(
+                "关联的巡检计划 {task_id} 不存在"
+            )));
+        };
+        tasks.push(ShiftTask {
+            task_id: *task_id,
+            task_name: Some(name),
+        });
+    }
+    Ok(tasks)
+}
+
+/// 覆盖写入一条排班关联的计划（先删后插，事务内调用）。
+pub(crate) async fn replace_shift_tasks(
+    tx: &mut Transaction<'_, Sqlite>,
+    shift_id: i64,
+    tasks: &[ShiftTask],
+) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM shift_tasks WHERE shift_id = ?1")
+        .bind(shift_id)
+        .execute(&mut **tx)
+        .await?;
+    for task in tasks {
+        sqlx::query(
+            "INSERT OR IGNORE INTO shift_tasks (shift_id, task_id, task_name)
+             VALUES (?1, ?2, ?3)",
+        )
+        .bind(shift_id)
+        .bind(task.task_id)
+        .bind(&task.task_name)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
+
+/// 给列表 / 详情里的排班补上 `tasks`（`shift_tasks` 联表一次查完）。
+pub(crate) async fn attach_shift_tasks(
+    db: &SqlitePool,
+    shifts: &mut [Shift],
+) -> Result<(), AppError> {
+    if shifts.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<i64> = shifts.iter().map(|shift| shift.id).collect();
+    let mut builder = QueryBuilder::<Sqlite>::new(
+        "SELECT shift_id, task_id, task_name FROM shift_tasks WHERE shift_id IN (",
+    );
+    {
+        let mut separated = builder.separated(", ");
+        for id in &ids {
+            separated.push_bind(*id);
+        }
+    }
+    builder.push(") ORDER BY shift_id ASC, rowid ASC");
+    let rows: Vec<(i64, i64, Option<String>)> =
+        builder.build_query_as().fetch_all(db).await?;
+    let mut grouped: std::collections::HashMap<i64, Vec<ShiftTask>> =
+        std::collections::HashMap::new();
+    for (shift_id, task_id, task_name) in rows {
+        grouped.entry(shift_id).or_default().push(ShiftTask {
+            task_id,
+            task_name,
+        });
+    }
+    for shift in shifts.iter_mut() {
+        shift.tasks = grouped.remove(&shift.id).unwrap_or_default();
+    }
+    Ok(())
 }
 
 /// 责任人解析：优先 `staffId`（姓名取责任人库），否则按姓名反查 id。
@@ -345,21 +462,6 @@ pub(crate) async fn resolve_staff(
     Ok((matched, name))
 }
 
-pub(crate) async fn resolve_task_name(
-    state: &AppState,
-    task_id: Option<i64>,
-    task_name: Option<String>,
-) -> Result<Option<String>, AppError> {
-    if let Some(task_id) = task_id {
-        let name: Option<String> = sqlx::query_scalar("SELECT task_name FROM tasks WHERE id = ?1")
-            .bind(task_id)
-            .fetch_optional(&state.db)
-            .await?;
-        return Ok(name.or(task_name));
-    }
-    Ok(task_name)
-}
-
 /// 冲突校验：同一责任人、同一天、同一班次只能排一条。
 pub(crate) async fn ensure_slot_free(
     state: &AppState,
@@ -388,9 +490,11 @@ pub(crate) async fn ensure_slot_free(
 }
 pub(crate) async fn fetch_shift(state: &AppState, id: i64) -> Result<Shift, AppError> {
     let sql = format!("{SHIFT_SELECT} WHERE s.id = ?1");
-    sqlx::query_as::<_, Shift>(&sql)
+    let mut shift = sqlx::query_as::<_, Shift>(&sql)
         .bind(id)
         .fetch_optional(&state.db)
         .await?
-        .ok_or_else(|| AppError::NotFound("排班记录不存在".to_string()))
+        .ok_or_else(|| AppError::NotFound("排班记录不存在".to_string()))?;
+    attach_shift_tasks(&state.db, std::slice::from_mut(&mut shift)).await?;
+    Ok(shift)
 }

@@ -184,6 +184,9 @@ pub(crate) struct ShiftCandidate {
     pub zone_id: Option<i64>,
     pub task_id: Option<i64>,
     pub task_name: Option<String>,
+    /// 关联的全部巡检计划 id（逗号分隔，来自 `shift_tasks`）。
+    /// 一个排班可关联多个计划，命中任意一个都算「同一条计划」。
+    pub task_ids_csv: Option<String>,
     pub team: Option<String>,
     pub phone: Option<String>,
     /// 责任人库里的在岗状态（排班没关联责任人库时为空）
@@ -268,6 +271,17 @@ pub(crate) fn pick_shift(
         .map(|(_, candidate)| candidate)
 }
 
+/// 排班是否关联了这条计划：先看 `shift_tasks` 的全部 id，再兼容老列 `task_id`。
+fn candidate_matches_task(candidate: &ShiftCandidate, task_id: i64) -> bool {
+    if candidate.task_id == Some(task_id) {
+        return true;
+    }
+    candidate.task_ids_csv.as_deref().is_some_and(|csv| {
+        csv.split(',')
+            .any(|id| id.trim().parse::<i64>().ok() == Some(task_id))
+    })
+}
+
 /// 匹配打分。**纯函数**，单测直接喂数据（`tests` 里那几条）。
 ///
 /// 权重刻意拉开量级：同一任务(40) > 同一区域(20) > 同一园区(10)，
@@ -279,8 +293,8 @@ pub(crate) fn candidate_score(
     task_id: Option<i64>,
 ) -> i64 {
     let mut score = 0;
-    if let (Some(left), Some(right)) = (candidate.task_id, task_id)
-        && left == right
+    if let Some(right) = task_id
+        && candidate_matches_task(candidate, right)
     {
         score += 40;
     }
@@ -514,7 +528,13 @@ async fn best_shift(
     let (shift_date, _) = alert_clock(occurred_at);
     let candidates: Vec<ShiftCandidate> = sqlx::query_as(
         "SELECT s.shift_code, s.slot, s.time_range, s.status, s.staff_id, s.owner_name,
-                s.park_id, s.zone_id, s.task_id, s.task_name,
+                s.park_id, s.zone_id, s.task_id,
+                COALESCE((SELECT GROUP_CONCAT(t.task_name, '、')
+                            FROM shift_tasks st
+                            JOIN tasks t ON t.id = st.task_id
+                           WHERE st.shift_id = s.id), s.task_name) AS task_name,
+                (SELECT GROUP_CONCAT(st.task_id, ',')
+                   FROM shift_tasks st WHERE st.shift_id = s.id) AS task_ids_csv,
                 st.team, st.phone, st.status AS staff_status
            FROM shifts s
            LEFT JOIN staff st ON st.id = s.staff_id
@@ -870,6 +890,7 @@ mod tests {
             zone_id,
             task_id,
             task_name: Some("装卸平台早班巡查".to_string()),
+            task_ids_csv: None,
             team: Some("运维一组".to_string()),
             phone: Some("13800001203".to_string()),
             staff_status: staff_status.map(str::to_string),
@@ -900,6 +921,20 @@ mod tests {
             candidate_score(&by_task, Some(1), Some(2), Some(9))
                 > candidate_score(&by_park, Some(1), Some(2), Some(9))
         );
+    }
+
+    /// 排班关联多个计划（`shift_tasks`）：命中任意一个都算「同一条计划」。
+    #[test]
+    fn any_linked_task_matches_the_running_task() {
+        let mut multiple = candidate("SH-008", None, Some(1), Some(2), None, "待确认", None);
+        multiple.task_ids_csv = Some("8,9".to_string());
+        assert_eq!(candidate_score(&multiple, Some(1), Some(2), Some(9)), 40 + 20 + 10);
+        assert_eq!(candidate_score(&multiple, Some(1), Some(2), Some(10)), 20 + 10);
+        // 旧列 `task_id` 依旧生效（历史数据 / 单计划写入）
+        let mut legacy = multiple.clone();
+        legacy.task_ids_csv = None;
+        legacy.task_id = Some(7);
+        assert_eq!(candidate_score(&legacy, Some(1), Some(2), Some(7)), 40 + 20 + 10);
     }
 
     #[test]

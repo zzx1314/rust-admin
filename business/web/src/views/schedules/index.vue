@@ -47,7 +47,8 @@ const shiftForm = reactive({
   status: "已发布",
   parkId: null as number | null,
   zoneId: null as number | null,
-  taskId: null as number | null,
+  /** 关联巡检计划（多选；空数组 = 临时计划，不关联任务） */
+  taskIds: [] as number[],
   note: ""
 });
 
@@ -248,7 +249,7 @@ async function onDropCell(date: string, slot: string) {
   try {
     const created = await shiftApi.duplicate(source.id, { shiftDate: date, slot });
     ElMessage.success(
-      `已复制 ${created.ownerName} 的「${created.taskName || "排班"}」到 ${previewDay(date)} ${slot}`
+      `已复制 ${created.ownerName} 的「${shiftTasksLabel(created) || "排班"}」到 ${previewDay(date)} ${slot}`
     );
     await load();
   } catch {
@@ -289,6 +290,24 @@ const tasksOfForm = computed(() =>
     ? tasks.value
     : tasks.value.filter(task => task.parkId === shiftForm.parkId)
 );
+
+/** 排班关联的全部计划名（兼容旧数据里只有单值 `taskName` 的情况） */
+function shiftTasksLabel(shift: Shift): string {
+  const names = (shift.tasks ?? [])
+    .map(task => task.taskName)
+    .filter((name): name is string => Boolean(name));
+  if (names.length) return names.join("、");
+  return shift.taskName ?? "";
+}
+
+/** 周视图卡片空间窄：第一个计划名 + 「+N」 */
+function shiftTasksShort(shift: Shift): string {
+  const names = (shift.tasks ?? [])
+    .map(task => task.taskName)
+    .filter((name): name is string => Boolean(name));
+  if (!names.length) return shift.taskName ?? "未关联计划";
+  return names.length > 1 ? `${names[0]} +${names.length - 1}` : names[0];
+}
 
 /**
  * 复制的源 / 目标区间。
@@ -515,7 +534,7 @@ function openShiftDialog(preset?: { date?: string; slot?: string }) {
   shiftForm.status = "已发布";
   shiftForm.parkId = parks.value[0]?.id ?? null;
   shiftForm.zoneId = null;
-  shiftForm.taskId = null;
+  shiftForm.taskIds = [];
   shiftForm.note = "";
   shiftDialog.value = true;
 }
@@ -526,9 +545,9 @@ watch(
     if (!zonesOfForm.value.some(zone => zone.id === shiftForm.zoneId)) {
       shiftForm.zoneId = zonesOfForm.value[0]?.id ?? null;
     }
-    if (shiftForm.taskId !== null && !tasksOfForm.value.some(task => task.id === shiftForm.taskId)) {
-      shiftForm.taskId = null;
-    }
+    // 换了园区：把不在当前园区计划列表里的已选计划剔掉
+    const available = new Set(tasksOfForm.value.map(task => task.id));
+    shiftForm.taskIds = shiftForm.taskIds.filter(id => available.has(id));
   }
 );
 
@@ -542,7 +561,11 @@ function editShift(shift: Shift) {
   shiftForm.status = shift.status;
   shiftForm.parkId = shift.parkId;
   shiftForm.zoneId = shift.zoneId;
-  shiftForm.taskId = shift.taskId;
+  shiftForm.taskIds = shift.tasks?.length
+    ? shift.tasks.map(task => task.taskId)
+    : shift.taskId !== null
+      ? [shift.taskId]
+      : [];
   shiftForm.note = shift.note ?? "";
   detailVisible.value = false;
   shiftDialog.value = true;
@@ -565,7 +588,7 @@ async function submitShift() {
     status: shiftForm.status,
     parkId: shiftForm.parkId,
     zoneId: shiftForm.zoneId,
-    taskId: shiftForm.taskId,
+    taskIds: shiftForm.taskIds,
     note: shiftForm.note || null
   };
   if (shiftForm.staffId === null) {
@@ -620,7 +643,7 @@ function createOrderFromShift(shift: Shift) {
     path: "/workorders",
     query: {
       create: "1",
-      title: `${shift.taskName ?? "巡检异常"} · 现场处置`,
+      title: `${shiftTasksLabel(shift) || "巡检异常"} · 现场处置`,
       staffId: String(shift.staffId ?? ""),
       parkId: String(shift.parkId ?? ""),
       orderType: "巡检复核"
@@ -900,7 +923,7 @@ onMounted(async () => {
                   off: shift.status === '草案',
                   dragging: dragShift?.id === shift.id
                 }"
-                :title="`${shift.parkName ?? ''} / ${shift.taskName ?? ''}｜拖动可复制到别的日期或班次`"
+                :title="`${shift.parkName ?? ''} / ${shiftTasksLabel(shift)}｜拖动可复制到别的日期或班次`"
                 draggable="true"
                 @dragstart="onDragStart(shift, $event)"
                 @dragend="onDragEnd"
@@ -912,7 +935,7 @@ onMounted(async () => {
                 >{{ initials(shift.ownerName) }}</span>
                 <div style="min-width: 0">
                   <div class="sc-name">{{ shift.ownerName }}</div>
-                  <div class="sc-task">{{ shift.taskName || "未关联计划" }}</div>
+                  <div class="sc-task">{{ shiftTasksShort(shift) }}</div>
                 </div>
               </div>
               <div class="wg-add"><AppIcon name="plus" />添加</div>
@@ -965,7 +988,7 @@ onMounted(async () => {
                 {{ shift.parkName ?? "—" }}
                 <div class="cell-sub">{{ shift.zoneName ?? "" }}</div>
               </td>
-              <td>{{ shift.taskName ?? "—" }}</td>
+              <td>{{ shiftTasksLabel(shift) || "—" }}</td>
               <td class="mono">{{ shift.deviceCount }} 台</td>
               <td>
                 <span class="badge" :class="statusTone(shift.status)">
@@ -1106,7 +1129,7 @@ onMounted(async () => {
                       <span class="cell-main">{{ shift.ownerName }}</span>
                     </div>
                   </td>
-                  <td>{{ shift.taskName ?? "—" }}</td>
+                  <td>{{ shiftTasksLabel(shift) || "—" }}</td>
                 </tr>
                 <tr v-if="!copyPreview.length">
                   <td colspan="4">
@@ -1196,13 +1219,23 @@ onMounted(async () => {
           </select>
         </div>
         <div class="field" style="grid-column: 1 / -1">
-          <label>关联巡检计划</label>
-          <select v-model="shiftForm.taskId" class="select">
-            <option :value="null">临时计划（不关联任务）</option>
-            <option v-for="task in tasksOfForm" :key="task.id" :value="task.id">
-              {{ task.taskName }}（{{ task.taskCode }}）
-            </option>
-          </select>
+          <label>关联巡检计划（可多选）</label>
+          <div v-if="tasksOfForm.length" class="task-picks">
+            <label
+              v-for="task in tasksOfForm"
+              :key="task.id"
+              class="task-pick"
+              :class="{ on: shiftForm.taskIds.includes(task.id) }"
+              :title="`${task.taskName}（${task.taskCode}）`"
+            >
+              <input v-model="shiftForm.taskIds" type="checkbox" :value="task.id" />
+              <span>{{ task.taskName }}（{{ task.taskCode }}）</span>
+            </label>
+          </div>
+          <div v-else class="task-pick-empty">当前园区下暂无巡检计划</div>
+          <div class="link-hint" style="margin-top: 6px">
+            可同时关联多个巡检计划（告警命中任意一个都按「同一计划」匹配当班人）；都不选 = 临时计划。
+          </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
           <label>备注</label>
@@ -1257,7 +1290,7 @@ onMounted(async () => {
           <span>园区 / 区域</span>
           <b>{{ detailShift.parkName ?? "—" }} / {{ detailShift.zoneName ?? "—" }}</b>
         </div>
-        <div class="kv"><span>关联巡检计划</span><b>{{ detailShift.taskName ?? "—" }}</b></div>
+        <div class="kv"><span>关联巡检计划</span><b>{{ shiftTasksLabel(detailShift) || "—" }}</b></div>
         <div class="kv"><span>负责设备</span><b class="mono">{{ detailShift.deviceCount }} 台</b></div>
         <div class="kv">
           <span>技能标签</span>
@@ -1774,6 +1807,48 @@ onMounted(async () => {
 .tag.red {
   background: #fdeced;
   color: #dc2626;
+}
+/* 多选关联计划：勾选列表（可滚动，长计划名不折行） */
+.task-picks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  max-height: 148px;
+  overflow-y: auto;
+  padding: 8px;
+  border: 1px solid var(--line-2);
+  border-radius: 8px;
+  background: #fff;
+}
+.task-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  padding: 3px 7px;
+  border: 1px solid var(--line-2);
+  border-radius: 7px;
+  font-size: 12px;
+  line-height: 1.4;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.task-pick span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.task-pick input {
+  margin: 0;
+  flex: none;
+}
+.task-pick.on {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+}
+.task-pick-empty {
+  font-size: 12px;
+  color: var(--muted);
+  padding: 6px 0;
 }
 @media (max-width: 900px) {
   .staff-form-grid {

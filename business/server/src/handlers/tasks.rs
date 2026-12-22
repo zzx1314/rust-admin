@@ -1944,6 +1944,11 @@ pub async fn delete_task(
         .bind(id)
         .execute(&state.db)
         .await?;
+    // 排班也引用了这条计划：旧的单值列先断开（`shift_tasks` 关系行由外键级联删）
+    sqlx::query("UPDATE shifts SET task_id = NULL WHERE task_id = ?1")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
     let result = sqlx::query("DELETE FROM tasks WHERE id = ?1")
         .bind(id)
         .execute(&state.db)
