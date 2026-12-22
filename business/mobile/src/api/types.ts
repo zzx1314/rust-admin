@@ -218,7 +218,13 @@ export interface RoutePointAction {
   labels?: string[];
   checkType?: "exist" | "count";
   expectCount?: number | null;
+  /** 存在性任务的告警条件：`present` 检出告警 / `missing` 未检出告警 */
+  alertOn?: "present" | "missing";
+  /** 未触发告警时也通知企业微信（不落告警、不建工单） */
+  notifyWhenOk?: boolean;
+  /** @deprecated 老字段，等价于 `alertOn: "missing"` */
   alertWhenMissing?: boolean;
+  /** @deprecated 老字段，等价于 `notifyWhenOk`（仅数量任务） */
   notifyWhenCountOk?: boolean;
   speakText?: string;
   speakSeconds?: number;

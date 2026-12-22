@@ -269,6 +269,45 @@ pub(crate) fn normalize_check_type(explicit: Option<&str>, expect: Option<i64>) 
     }
 }
 
+/// `exist` 任务告警条件：检出目标时告警（默认，适合「不该出现」的目标）。
+pub(crate) const ALERT_ON_PRESENT: &str = "present";
+/// `exist` 任务告警条件：看满停留时长仍零检出时告警（适合「必须有」的目标）。
+pub(crate) const ALERT_ON_MISSING: &str = "missing";
+
+/// 存在性任务的告警条件归一化：显式 `alertOn` 优先（`present` / `missing`），
+/// 老数据只有 `alertWhenMissing` 时按 `missing` 映射，其余一律 `present`。
+///
+/// 注意：`alertWhenMissing` 以前的语义是「命中告警之外，未检出**也**告警」，
+/// 现场配在「必须有」的灭火器上会每轮都报；现在 `missing` 模式下命中只写任务
+/// 时间线、不落告警，语义才真的对得上「不存在触发告警」。
+pub(crate) fn normalize_alert_on(
+    explicit: Option<&str>,
+    legacy_alert_when_missing: bool,
+) -> String {
+    let text = explicit.map(str::trim).unwrap_or_default();
+    if text.is_empty() {
+        return if legacy_alert_when_missing {
+            ALERT_ON_MISSING
+        } else {
+            ALERT_ON_PRESENT
+        }
+        .to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    if lower == "missing"
+        || lower == "absent"
+        || lower == "none"
+        || text.contains("不存在")
+        || text.contains("未检出")
+        || text.contains("未找到")
+        || text.contains("缺失")
+    {
+        ALERT_ON_MISSING.to_string()
+    } else {
+        ALERT_ON_PRESENT.to_string()
+    }
+}
+
 /// 一次识别最多同时用几路相机（`dogcam` + `cam0`~`cam3` = 5 路，与板端
 /// `DETECT_ALLOWED_CAMS` 一致）。超出的按顺序丢掉：板端 NPU 是分时轮询，
 /// 路数越多每路帧率越低，不能让脏数据把帧率摊薄。
@@ -400,7 +439,7 @@ pub(crate) fn plan_hit_count_ok(
     event: &Value,
     config: &WindowConfig,
 ) -> Option<(i64, i64, String, String, String)> {
-    if config.check_type != "count" || !config.notify_when_count_ok {
+    if config.check_type != "count" || !config.notify_when_ok {
         return None;
     }
     if event.get("type").and_then(Value::as_str) != Some("plan_hit") {

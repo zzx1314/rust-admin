@@ -228,10 +228,19 @@ pub struct AiPointPayload {
     /// 动作 `checkType`：任务类型，`exist` = 检测是否存在 / `count` = 检测数量是否正确
     #[serde(default)]
     pub check_type: Option<String>,
-    /// 动作 `alertWhenMissing`：`exist` 任务未检出时是否也告警（路线数据优先）
+    /// 动作 `alertOn`：`exist` 任务的告警条件 `present`（检出告警）/ `missing`（未检出告警）
+    ///
+    /// 路线数据优先；客户端读不到路线时才用这里兜底（老客户端不发 = 按
+    /// `alertWhenMissing` 映射）。
+    #[serde(default)]
+    pub alert_on: Option<String>,
+    /// 动作 `alertWhenMissing`：老字段（`exist` 未检出时也告警），新代码只做兼容兜底
     #[serde(default)]
     pub alert_when_missing: Option<bool>,
-    /// 动作 `notifyWhenCountOk`：`count` 任务数量**一致**时是否也推企业微信（路线数据优先）
+    /// 动作 `notifyWhenOk`：未触发告警时也推企业微信回执（路线数据优先）
+    #[serde(default)]
+    pub notify_when_ok: Option<bool>,
+    /// 动作 `notifyWhenCountOk`：老字段（`count` 任务数量**一致**时也推企业微信）
     #[serde(default)]
     pub notify_when_count_ok: Option<bool>,
     /// 板端 `GET /api/detect/tasks` 原样
@@ -430,7 +439,7 @@ pub struct AiAlertPayload {
 /// 客户端 → 服务端：AI 检出数量与「检查目标数量」**一致**
 ///
 /// 数量任务默认只有「不一致」才出声（[`AiAlertPayload`]）；有的现场想把「这轮核对上了」
-/// 也当成回执留在企业微信群里（动作字段 `notifyWhenCountOk`）。这类消息**不是告警**：
+/// 也当成回执留在企业微信群里（动作字段 `notifyWhenOk`，老字段 `notifyWhenCountOk`）。这类消息**不是告警**：
 /// 平台只推一条群消息，不落 `alerts`、不派单、不建工单。
 #[derive(Debug, Deserialize, Clone, Default)]
 #[serde(rename_all = "camelCase")]

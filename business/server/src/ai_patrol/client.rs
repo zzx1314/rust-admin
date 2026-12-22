@@ -58,21 +58,28 @@ fn resolve_action(
             }
         });
     let threshold_text = pick_text(action.map(|a| a.threshold.as_str()), &payload.threshold);
-    // 数量核对：路线动作优先，缺了用客户端随 `ai_point` 带的那一份（只有主作用得上）
-    let (expect_count, check_type, alert_when_missing, notify_when_count_ok) = match action {
+    // 告警条件 / 正常通知 / 数量核对：路线动作优先，缺了用客户端随 `ai_point` 带的那一份
+    // （只有主作用得上）。老客户端只发 `alertWhenMissing` / `notifyWhenCountOk`，照样兼容。
+    let (expect_count, check_type, alert_on, notify_when_ok) = match action {
         Some(action) => (
             action.expect_count,
             action.check_type.clone(),
-            action.alert_when_missing,
-            action.notify_when_count_ok,
+            action.alert_on.clone(),
+            action.notify_when_ok,
         ),
         None => {
             let expect = payload.expect_count.filter(|value| *value > 0);
             (
                 expect,
                 normalize_check_type(payload.check_type.as_deref(), expect),
-                payload.alert_when_missing.unwrap_or(false),
-                payload.notify_when_count_ok.unwrap_or(false),
+                normalize_alert_on(
+                    payload.alert_on.as_deref(),
+                    payload.alert_when_missing.unwrap_or(false),
+                ),
+                payload
+                    .notify_when_ok
+                    .or(payload.notify_when_count_ok)
+                    .unwrap_or(false),
             )
         }
     };
@@ -172,8 +179,8 @@ fn resolve_action(
         threshold_text,
         expect_count,
         check_type: check_type.clone(),
-        alert_when_missing,
-        notify_when_count_ok,
+        alert_on: alert_on.clone(),
+        notify_when_ok,
         cams: cameras.clone(),
         leg_min_box_ratio,
         leg_alert_interval_secs,
@@ -185,6 +192,8 @@ fn resolve_action(
         action_index: index,
         actions: total,
     };
+    let legacy_alert_when_missing = alert_on == ALERT_ON_MISSING;
+    let legacy_notify_count_ok = notify_when_ok && check_type == "count";
     ResolvedAction {
         model_json: json!({
             "task": model_task,
@@ -199,8 +208,11 @@ fn resolve_action(
             "labelNotes": label_notes,
             "checkType": check_type,
             "expectCount": expect_count,
-            "alertWhenMissing": alert_when_missing,
-            "notifyWhenCountOk": notify_when_count_ok,
+            "alertOn": alert_on,
+            // 老客户端 / 老板端只认这两个旧字段
+            "alertWhenMissing": legacy_alert_when_missing,
+            "notifyWhenOk": notify_when_ok,
+            "notifyWhenCountOk": legacy_notify_count_ok,
             "actionIndex": index,
             // 这个动作自己的识别相机（路线动作 `aiCameras`）：同一航点两个
             // 「AI 识别」动作可以各配右前 / 右后，板端只跑自己那一路。
@@ -215,6 +227,7 @@ fn resolve_action(
             cfg,
             hits: Arc::new(Mutex::new(Vec::new())),
             alerted: Arc::new(AtomicBool::new(false)),
+            notified: Arc::new(AtomicBool::new(false)),
             errors: Arc::new(Mutex::new(HashSet::new())),
         },
     }
@@ -528,6 +541,10 @@ impl AiPatrol {
             "planId": payload.task_code,
             "checkType": primary_model["checkType"],
             "expectCount": primary_model["expectCount"],
+            "alertOn": primary_model["alertOn"],
+            "notifyWhenOk": primary_model["notifyWhenOk"],
+            // 老客户端 / 老板端只认 `alertWhenMissing`
+            "alertWhenMissing": primary_model["alertWhenMissing"],
             // 数量一致也通知：客户端据此把板端 `plan_hit.count_ok=true` 转成 `ai_count`
             // （平台只推企业微信回执，不落告警、不建工单）
             "notifyWhenCountOk": primary_model["notifyWhenCountOk"],
@@ -798,7 +815,7 @@ impl AiPatrol {
         };
         let hits = window.total_hits().await;
         let at = now();
-        // 「看满了一个都没找到」：数量任务算数量不一致，exist + alertWhenMissing 算未检出。
+        // 「看满了一个都没找到」：数量任务算数量不一致，exist + alertOn=missing 算未检出。
         // 看满 = 客户端回报窗口正常到期，或窗口实际已开够 `dwell` 秒（见 [`settle_no_hit`]）。
         //
         // **每个动作各结算自己的结论**（板端多个模型同时识别，各自有检查数量）：
@@ -810,13 +827,28 @@ impl AiPatrol {
             // 老客户端（单动作）只报总检出数 `payload.hits`；多模型时每个动作各算各的
             // ——不能拿窗口总检出数去顶主动作，否则「另一个模型看到了」会把主动作的
             // 「数量不一致」吞掉。
-            let action_hits = !action.hits.lock().await.is_empty();
+            let action_hit_count = action.hits.lock().await.len();
+            let action_hits = action_hit_count > 0;
             let seen = if index == 0 && !multi {
                 payload.hits > 0 || action_hits
             } else {
                 action_hits
             };
-            settle_no_hit(state, &action.cfg, seen, &action.alerted, enough).await;
+            let found = if index == 0 && !multi {
+                payload.hits.max(action_hit_count as i64).max(0) as usize
+            } else {
+                action_hit_count
+            };
+            settle_no_hit(
+                state,
+                &action.cfg,
+                seen,
+                &action.alerted,
+                &action.notified,
+                enough,
+                found,
+            )
+            .await;
         }
         info!(
             "航点 AI 识别结束（客户端回报）：任务 {} 航点 {}「{}」{}，上报 {hits} 类目标（{} 个模型）",
@@ -926,7 +958,7 @@ impl AiPatrol {
     /// 客户端转发的「数量核对一致」（`ai_count`）：**只推企业微信回执**。
     ///
     /// 数量任务默认只有「不一致」才出声（[`record_count_alert`]）；有的现场想把
-    /// 「这轮核对上了」也留在群里，动作里勾了 `notifyWhenCountOk` 才走到这里。
+    /// 「这轮核对上了」也留在群里，动作里勾了 `notifyWhenOk`（老字段 `notifyWhenCountOk`）才走到这里。
     /// 这类消息不是告警：不落 `alerts`、不派单、不建工单（见 [`crate::alert::notify::count_matched`]）。
     pub async fn on_client_count(
         &self,
@@ -970,7 +1002,7 @@ impl AiPatrol {
             debug!("航点 AI 识别：本窗口是存在性任务，忽略数量一致通知");
             return;
         }
-        if !cfg.notify_when_count_ok {
+        if !cfg.notify_when_ok {
             // 动作里没勾「数量一致也通知」：客户端本不该发（新客户端会按 `ai_start` 自己门控）
             debug!("航点 AI 识别：本窗口未开启「数量一致也通知」，忽略 ai_count");
             return;

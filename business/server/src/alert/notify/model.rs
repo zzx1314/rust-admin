@@ -122,7 +122,7 @@ pub struct Notice {
     pub cleanup: Option<EvidenceCleanup>,
     /// 忽略 `wecom_min_level`（部署级「只推 ≥ 某级别」的过滤）。
     ///
-    /// 只给**航点级别显式打开**的通知用（`notifyWhenCountOk`）：运维在航点上勾了
+    /// 只给**航点级别显式打开**的通知用（`notifyWhenOk` / 老字段 `notifyWhenCountOk`）：运维在航点上勾了
     /// 「数量一致也通知」就是明确要这条回执，再被全局的 `min_level=警告` 静默掉
     /// 会表现为「配了却什么都不发」。告警（`alert:` / `task:`）一律 `false`。
     pub bypass_min_level: bool,

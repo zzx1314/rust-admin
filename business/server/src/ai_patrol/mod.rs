@@ -42,7 +42,7 @@
 //!   `expectCount` 比对，不一致（含「一个都没找到」= 0 ≠ N）就上报数量告警。
 //!   ⚠️ `count` 任务的**检出只进任务时间线**（不落告警、不建工单、不推企业微信）：
 //!   数量任务只有一个结论要处置，检出是它的中间过程。见 [`record_hit`]。
-//!   核对**一致**默认也不出声；动作勾了 `notifyWhenCountOk` 时只推一条企业微信群回执
+//!   核对**一致**默认也不出声；动作勾了 `notifyWhenOk`（老字段 `notifyWhenCountOk`）时只推一条企业微信群回执
 //!   （`ai_count` → [`record_count_ok`]，**不落告警、不建工单**）。
 //!
 //! 不一致时板端上报 `ai_alert`（客户端代调）或在 SSE 里带 `count_alert`（服务端直连），
@@ -187,6 +187,8 @@ pub(crate) struct ActionState {
     pub(crate) hits: Arc<Mutex<Vec<Hit>>>,
     /// 本动作是否已报过「数量不一致 / 未检出」：告警只落一条
     pub(crate) alerted: Arc<AtomicBool>,
+    /// 本动作是否已发过「未触发告警」的正常回执（幂等：一个窗口只推一条）
+    pub(crate) notified: Arc<AtomicBool>,
     /// 本动作已写进任务事件流的调用失败原因（幂等：客户端 / 直连重复上报不刷屏）
     pub(crate) errors: Arc<Mutex<HashSet<String>>>,
 }
@@ -414,6 +416,8 @@ impl AiPatrol {
                         "threshold": action.cfg.threshold_text,
                         "checkType": action.cfg.check_type,
                         "expectCount": action.cfg.expect_count,
+                        "alertOn": action.cfg.alert_on,
+                        "notifyWhenOk": action.cfg.notify_when_ok,
                         "cams": action.cfg.cams,
                     })).collect::<Vec<_>>(),
                     // 收尾宽限期里窗口还「在」，但已经不再接受新的一轮（见 `CLOSE_GRACE`）
@@ -658,6 +662,7 @@ impl AiPatrol {
         let stop = Arc::new(Notify::new());
         let hits = Arc::new(Mutex::new(Vec::new()));
         let alerted = Arc::new(AtomicBool::new(false));
+        let notified = Arc::new(AtomicBool::new(false));
         let config = WindowConfig {
             device_code: device_code.to_string(),
             device_id: task.device_id,
@@ -673,8 +678,8 @@ impl AiPatrol {
             threshold_text: action.threshold.clone(),
             expect_count: action.expect_count,
             check_type: action.check_type.clone(),
-            alert_when_missing: action.alert_when_missing,
-            notify_when_count_ok: action.notify_when_count_ok,
+            alert_on: action.alert_on.clone(),
+            notify_when_ok: action.notify_when_ok,
             cams: action.ai_cameras.clone(),
             leg_min_box_ratio: action.leg_min_box_ratio,
             leg_alert_interval_secs: action.leg_alert_interval_secs,
@@ -713,6 +718,7 @@ impl AiPatrol {
                     cfg: config.clone(),
                     hits: hits.clone(),
                     alerted: alerted.clone(),
+                    notified: notified.clone(),
                     errors: Arc::new(Mutex::new(HashSet::new())),
                 }],
                 closing: None,
@@ -721,7 +727,7 @@ impl AiPatrol {
 
         let state = state.clone();
         tokio::spawn(async move {
-            run_window(state, config, stop, hits, alerted).await;
+            run_window(state, config, stop, hits, alerted, notified).await;
         });
     }
 
@@ -808,10 +814,20 @@ impl AiPatrol {
     /// 关窗、宽限期到点、被新航点顶替都走这里：判定规则只有 [`settle_no_hit`] 一份。
     async fn settle_and_remember(&self, state: &AppState, window: Window) {
         let enough = watched_enough(&window.primary().cfg, window.watched());
-        // 每个动作各结算「没找到」：板端多个模型同时识别，各自的检查数量 / 告警规则不同
+        // 每个动作各结算结论：板端多个模型同时识别，各自的检查数量 / 告警规则不同
         for action in &window.actions {
-            let hit_seen = !action.hits.lock().await.is_empty();
-            settle_no_hit(state, &action.cfg, hit_seen, &action.alerted, enough).await;
+            let hit_count = action.hits.lock().await.len();
+            let hit_seen = hit_count > 0;
+            settle_no_hit(
+                state,
+                &action.cfg,
+                hit_seen,
+                &action.alerted,
+                &action.notified,
+                enough,
+                hit_count,
+            )
+            .await;
         }
         self.remember(window).await;
     }

@@ -233,16 +233,21 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 不一致含「一个都没找到」都告警，且要「看满了」——客户端 `ai_end.expired`，或狗在这个点
 停满 `dwell` 之后离开（平台先收到「已离开航点」关窗也算，窗口时长是 `dwell+8`，只认 `expired`
 会让这类告警**永远报不出来**，2026-11-18 垃圾桶溢出漏报就是这么来的）。没有这个字段的历史数据按「有没有
-`expectCount`」推断。`exist` 默认**只在检出时告警**（适合「不该出现」的目标）；
-要「应该有却没有」，用 `count` + `expectCount`，或给 `exist` 勾上 `alertWhenMissing`
-（看满停留时长且零检出 → 「AI 识别未检出」告警）。**`count` 任务只有「数量核对不一致」
-会建单推群**：`ai_detect` 的检出只写任务时间线（`record_hit` 对 `count` 跳过告警入库），
+`expectCount`」推断。**`exist` 的告警条件是互斥的二选一 `alertOn`**（2026-12 起）：
+`present`（默认）= 检出目标即告警/建单（适合「不该出现」：明火、通道占用）；
+`missing` = 看满停留时长仍零检出才告警（适合「必须有」：灭火器、钢瓶），**命中只写任务
+时间线、不落告警/不建单/不推告警群**。老字段 `alertWhenMissing=true` 映射为 `missing`
+（旧语义里勾上后命中仍告警，等于每轮都建单，已修正）。**`count` 任务只有「数量核对不一致」
+会建单推群**：`ai_detect` 的检出只写任务时间线（`record_hit` 对 `count` / `missing` 跳过告警入库），
 不然一个航点检出几类目标就是几张工单几条群消息，把真正的数量结论淹掉
 （回归 `ai_client_mode::count_task_detections_stay_out_of_alerts_and_wecom`）。
-**核对一致默认不出声**；要在群里留一条「这轮核对上了」的回执，给动作勾
-`notifyWhenCountOk`：板端 `plan_hit.count_ok=true` → 客户端转 `ai_count`（或服务端直连
-模式自己识别）→ `notify::count_matched` **只推企业微信群，不落告警、不建工单**
-（回归 `ai_client_mode::matched_count_notifies_wecom_without_alert_or_work_order`）。正式环境的云端
+**未触发告警时也通知**统一用动作字段 `notifyWhenOk`（老字段 `notifyWhenCountOk` 兼容）：
+`present` 模式看满零检出 / `missing` 模式检出目标 / `count` 数量一致时，只推一条企业微信
+巡检正常回执（`notify::exist_normal` / `notify::count_matched`），**不落告警、不派单、不建工单**；
+需要看够停留 / 窗口收口时才结算，链路断 / 提前打断 / 云端调用失败不会推「正常」。
+`count` 一致回执链路：板端 `plan_hit.count_ok=true` → 客户端转 `ai_count`（或服务端直连
+模式自己识别）→ `notify::count_matched`（回归
+`ai_client_mode::matched_count_notifies_wecom_without_alert_or_work_order`）。正式环境的云端
 平台连不到内网 Agent，`auto` 走的就是客户端这条路；改这块先读
 `business/docs/official-app-parity.md` §5.6。
 **「现在站在哪个航点」只认 `task_progress.waypointIndex`（0 基下标），

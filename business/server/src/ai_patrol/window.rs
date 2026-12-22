@@ -109,16 +109,19 @@ pub(crate) struct WindowConfig {
     pub(crate) expect_count: Option<i64>,
     /// 任务类型：`exist`（是否存在）/ `count`（数量是否正确）
     pub(crate) check_type: String,
-    /// 动作 `alertWhenMissing`：`exist` 任务看满停留时长、**一个都没检出**时也告警
+    /// 动作 `alertOn`：`exist` 任务的告警条件（`present` 检出触发 / `missing` 未检出触发）
     ///
-    /// `exist` 默认只在「检出」时告警；「应该有却没有」这种语义靠这个开关（否则只能用
-    /// `count` + `expectCount`）。`count` 任务自带「0 ≠ N」告警，这个字段对它无效。
-    pub(crate) alert_when_missing: bool,
-    /// 动作 `notifyWhenCountOk`：`count` 任务数量**一致**时也推一条企业微信回执
+    /// - `present`（默认）：检出目标就告警，适合「不该出现」的目标（明火、通道占用）；
+    /// - `missing`：看满停留时长仍零检出才告警，适合「必须有」的目标（灭火器、钢瓶）；
+    ///   命中只写任务时间线，**不落告警、不建工单、不推告警群**。
     ///
-    /// 只发群消息：不进告警中心、不派单、不建工单（见 `notify::count_matched`）。
-    /// `exist` 任务没有「数量一致」这种结论，这个字段对它无效。
-    pub(crate) notify_when_count_ok: bool,
+    /// `count` 任务自带「0 ≠ N」数量告警，不看这个字段。
+    pub(crate) alert_on: String,
+    /// 动作 `notifyWhenOk`：**未触发告警**时也推一条企业微信回执（巡检正常通知）
+    ///
+    /// 只发群消息：不进告警中心、不派单、不建工单（见 `notify::exist_normal` /
+    /// `notify::count_matched`）。`count` 任务兼容老字段 `notifyWhenCountOk`。
+    pub(crate) notify_when_ok: bool,
     /// 动作 `aiCameras`（多选，新字段）/ `aiCamera`（单选，历史数据）：这个航点 /
     /// 航段用哪几路识别（`dogcam` / `cam0`~`cam3`）
     ///
@@ -157,6 +160,7 @@ pub(crate) async fn run_window(
     stop: Arc<Notify>,
     hits: Arc<Mutex<Vec<Hit>>>,
     alerted: Arc<AtomicBool>,
+    notified: Arc<AtomicBool>,
 ) {
     let started = Instant::now();
     let Ok(base) = backpack::agent_base(&state.config).map(str::to_string) else {
@@ -313,12 +317,23 @@ pub(crate) async fn run_window(
         alerted: alerted.clone(),
     };
     let expired = consume_events(&state, &base, &config, threshold, &stop, &sink, deadline).await;
-    // 看满了一个都没找到：数量任务算「数量不一致」，exist + alertWhenMissing 算「未检出」。
+    // 结算本轮结论：数量任务算「数量不一致」，exist + alertOn=missing 算「未检出」；
+    // 未触发告警且勾了 notifyWhenOk 时推巡检正常回执。
     // 到期算看满；被「已离开航点」提前摘掉时，只要窗口已开够 dwell 也算看满
     // （否则这类告警永远报不出来，见 [`watched_enough`]）。
-    let hit_seen = !hits.lock().await.is_empty();
+    let hit_seen_now = hits.lock().await.len();
+    let hit_seen = hit_seen_now > 0;
     let enough = expired || watched_enough(&config, started.elapsed());
-    settle_no_hit(&state, &config, hit_seen, &alerted, enough).await;
+    settle_no_hit(
+        &state,
+        &config,
+        hit_seen,
+        &alerted,
+        &notified,
+        enough,
+        hit_seen_now,
+    )
+    .await;
 
     // 只在「本窗口还是当前窗口」时才去停 Agent：
     // - 被新窗口顶替时，新窗口已经接管（且可能有操作员的识别在跑），不能停；
@@ -617,14 +632,15 @@ pub(crate) async fn record_hit(
     }
     info!("{content}");
 
-    // 数量核对任务（`checkType=count`）**只认数量结论**：检出本身不是结论，
-    // 「检查 N 个，实际检出 M 个」才是。每检出一种目标就落一条告警，会把真正要处置的
-    // 那条数量告警淹掉（一个航点检出 3 类目标就是 4 条告警 / 4 张工单 / 4 条群消息），
-    // 现场要的是「只推数量不一致」。所以这里只留任务时间线：不落告警、不建工单、
-    // 不推企业微信，数量结论统一由 [`record_count_alert`] 出。
+    // 检出**是否触发告警**由任务类型 + 告警条件决定：
+    // - `count`：只认数量结论（「检查 N 个，实际检出 M 个」），检出本身只留任务时间线；
+    // - `exist` + `alertOn=missing`：命中是「目标存在」（未触发告警），同样只留时间线，
+    //   勾了 `notifyWhenOk` 时在窗口结算推一条巡检正常回执；
+    // - `exist` + `alertOn=present`（默认）：检出即告警 / 建单 / 推群。
     let count_task = config.check_type == "count";
+    let alert_on_hit = !count_task && config.alert_on != ALERT_ON_MISSING;
     let has_image = image.is_some();
-    let alert_code = if count_task {
+    let alert_code = if !alert_on_hit {
         None
     } else {
         match insert_alert(&state.db, config, &content, &key).await {
@@ -654,9 +670,9 @@ pub(crate) async fn record_hit(
         label: label.to_string(),
         conf,
         alert_code,
-        // 数量任务的检出没有告警可补图（`ai_evidence` 认领的是「还没带过图的检出」），
+        // 没落告警的检出没有告警可补图（`ai_evidence` 认领的是「还没带过图的检出」），
         // 标记成已带图，免得晚到的图白认领一次、还打一条「都已带过图」的日志
-        image: has_image || count_task,
+        image: has_image || !alert_on_hit,
     });
     if let Err(error) = insert_task_event(&state.db, config, &at, &content).await {
         warn!("AI 识别：写任务事件失败: {error}");
@@ -715,7 +731,7 @@ pub(crate) async fn record_count_alert(
 /// 数量核对一致 → 企业微信回执 + 任务时间线（**不落告警、不派单、不建工单**）
 ///
 /// 与 [`record_count_alert`] 是两条路：那条是「对不上，要处置」，这条是「对上了，
-/// 留个回执」。只在动作勾了 `notifyWhenCountOk` 时才会被调用（见
+/// 留个回执」。只在动作勾了 `notifyWhenOk`（数量任务，老字段 `notifyWhenCountOk`）时才会被调用（见
 /// [`AiPatrol::on_client_count`] 与 `plan_hit_count_ok`）。
 ///
 /// 为什么不能复用 `insert_alert` + `alert_created`：那条链路的第一步就是自动派单
@@ -767,40 +783,97 @@ pub(crate) async fn record_count_ok(
     }
 }
 
-/// 「应该有、但一个都没找到」→ 告警中心 + 任务时间线 + 企业微信。
-///
-/// 只给 `exist` + `alertWhenMissing` 的航点用：`exist` 本来只会在**检出**时告警，
-/// 「灭火器不见了」这类「缺失」语义以前根本报不出来（只能用 `count` + `expectCount`）。
-/// 与数量告警同理，只在「狗看够了」时才算（见 [`watched_enough`]）
-/// ——被任务结束/新航点打断且停留时间没走完时，狗可能还没看够。
-pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig) {
-    let at = now();
-    let targets = if config.labels.is_empty() {
+/// 目标描述（告警 / 回执正文用）：勾了类别写类别，否则写场景 / 提示词。
+fn target_label(config: &WindowConfig) -> String {
+    let text = if config.labels.is_empty() {
         config.scene.clone().unwrap_or_else(|| config.hint.clone())
     } else {
         config.labels.join("/")
     };
+    if text.trim().is_empty() {
+        "目标".to_string()
+    } else {
+        text
+    }
+}
+
+/// 未触发告警 → 企业微信回执 + 任务时间线（**不落告警、不派单、不建工单**）
+///
+/// 两种「正常」都走这里：
+/// - `hit_seen=true`：规则是「未检出时才告警」（`alertOn=missing`），本轮检出了目标；
+/// - `hit_seen=false`：规则是「检出时才告警」（`alertOn=present`），本轮看满停留仍零检出。
+///
+/// 与 [`record_count_ok`] 同一条路：只推群 + 留痕，不能走 `insert_alert` 那条自动建单链路。
+pub(crate) async fn record_exist_ok(
+    state: &AppState,
+    config: &WindowConfig,
+    hit_seen: bool,
+    found: usize,
+) {
+    let at = now();
+    let targets = target_label(config);
+    let content = if hit_seen {
+        format!(
+            "AI 识别未触发告警：任务「{}」{}检出 {}（共 {} 类目标；告警条件：未检出时告警）",
+            config.task_name,
+            place_label(config),
+            targets,
+            found.max(1),
+        )
+    } else {
+        format!(
+            "AI 识别未触发告警：任务「{}」{}窗口 {}s 内未检出 {}（告警条件：检出时告警）",
+            config.task_name,
+            place_label(config),
+            config.secs,
+            targets,
+        )
+    };
+    info!("{content}");
+
+    crate::alert::notify::exist_normal(
+        &state.notify(),
+        crate::alert::notify::ExistNormal {
+            device_code: &config.device_code,
+            task_code: &config.task_code,
+            task_name: &config.task_name,
+            point_index: config.point_index,
+            point_name: &config.point_name,
+            scope_label: scope_label(config),
+            alert_on: &config.alert_on,
+            action_index: config.action_index,
+            hit_seen,
+            found,
+            content: &content,
+        },
+    )
+    .await;
+    if let Err(error) = insert_task_event(&state.db, config, &at, &content).await {
+        warn!("AI 识别：写任务事件失败: {error}");
+    }
+}
+
+/// 「应该有、但一个都没找到」→ 告警中心 + 任务时间线 + 企业微信。
+///
+/// 只给 `exist` + `alertOn=missing` 的航点用：命中只记任务时间线，未检出才是要
+/// 处置的结论。与数量告警同理，只在「狗看够了」时才算（见 [`watched_enough`]）
+/// ——被任务结束/新航点打断且停留时间没走完时，狗可能还没看够。
+pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig) {
+    let at = now();
+    let targets = target_label(config);
+    let scene = config
+        .scene
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("-");
     let content = format!(
         "AI 识别未检出：任务「{}」{}窗口 {}s 内没找到 {}（场景 {}）",
         config.task_name,
         place_label(config),
         config.secs,
-        if targets.trim().is_empty() {
-            "目标"
-        } else {
-            targets.as_str()
-        },
-        if config
-            .scene
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
-        {
-            "-"
-        } else {
-            config.scene.as_deref().unwrap_or_default()
-        }
+        targets,
+        scene
     );
     info!("{content}");
 
@@ -814,23 +887,35 @@ pub(crate) async fn record_missing_alert(state: &AppState, config: &WindowConfig
     }
 }
 
-/// 「一个都没找到」的记账入口：数量任务落「数量不一致（0 ≠ N）」，
-/// `exist` + `alertWhenMissing` 落「AI 识别未检出」。
+/// 窗口结算入口：判定「告警」还是「未触发告警（正常回执）」。
 ///
-/// 两个调用前提都由调用方给：
-/// - `hit_seen`：本窗口有没有报过检出（报过就不再判「没找到」）；
-/// - `enough`：狗在这个点上看够了没有（见 [`watched_enough`]）。
+/// 调用前提由调用方给：
+/// - `hit_seen` / `found`：本窗口有没有报过检出、报了几类；
+/// - `enough`：狗在这个点上看够了没有（见 [`watched_enough`]）；
+/// - `alerted` / `notified`：每个动作各一份，保证一个窗口只落一条结论。
 ///
-/// 三条路（直连到期 / 客户端 `ai_end` / 平台「已离开航点」关窗）都会走到这里，
-/// 用共享的 `alerted` 保证一个窗口只落一条告警。
+/// 三条路（直连到期 / 客户端 `ai_end` / 平台「已离开航点」关窗）都会走到这里。
 pub(crate) async fn settle_no_hit(
     state: &AppState,
     config: &WindowConfig,
     hit_seen: bool,
     alerted: &Arc<AtomicBool>,
+    notified: &Arc<AtomicBool>,
     enough: bool,
+    found: usize,
 ) {
-    if hit_seen || !enough {
+    if hit_seen {
+        // exist + alertOn=missing：命中 = 目标存在（没触发告警）；勾了通知就发正常回执
+        if config.check_type == "exist"
+            && config.alert_on == ALERT_ON_MISSING
+            && config.notify_when_ok
+            && !notified.swap(true, Ordering::Relaxed)
+        {
+            record_exist_ok(state, config, true, found.max(1)).await;
+        }
+        return;
+    }
+    if !enough {
         return;
     }
     if config.check_type == "count" {
@@ -840,11 +925,15 @@ pub(crate) async fn settle_no_hit(
             // 未命中/数量为 0：没有结论帧，也就没有「哪一路拍的」
             record_count_alert(state, config, 0, expect, "", "", None, "", "").await;
         }
-    } else if config.check_type == "exist"
-        && config.alert_when_missing
-        && !alerted.swap(true, Ordering::Relaxed)
-    {
-        record_missing_alert(state, config).await;
+    } else if config.check_type == "exist" {
+        if config.alert_on == ALERT_ON_MISSING {
+            if !alerted.swap(true, Ordering::Relaxed) {
+                record_missing_alert(state, config).await;
+            }
+        } else if config.notify_when_ok && !notified.swap(true, Ordering::Relaxed) {
+            // present 模式看满停留仍零检出 = 未触发告警（正常）
+            record_exist_ok(state, config, false, 0).await;
+        }
     }
 }
 

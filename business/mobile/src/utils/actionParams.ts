@@ -183,8 +183,8 @@ export interface ActionForm {
   aiConf: number;
   checkType: "exist" | "count";
   expectCount: number | null;
-  alertWhenMissing: boolean;
-  notifyWhenCountOk: boolean;
+  alertOn: "present" | "missing";
+  notifyWhenOk: boolean;
   aiCameras: string[];
   aiLegAlertInterval: number;
   lightFill: boolean;
@@ -246,8 +246,8 @@ export function defaultActionForm(type: string, kind: ActionKind): ActionForm {
     aiConf: 0.35,
     checkType: "exist",
     expectCount: null,
-    alertWhenMissing: false,
-    notifyWhenCountOk: false,
+    alertOn: "present",
+    notifyWhenOk: false,
     aiCameras: [],
     aiLegAlertInterval: 10,
     lightFill: false,
@@ -283,8 +283,11 @@ export function actionToForm(action: RoutePointAction, kind: ActionKind): Action
       action.checkType ??
       (action.expectCount != null && Number(action.expectCount) > 0 ? "count" : "exist"),
     expectCount: action.expectCount ?? null,
-    alertWhenMissing: action.alertWhenMissing === true,
-    notifyWhenCountOk: action.notifyWhenCountOk === true,
+    alertOn:
+      action.alertOn === "missing" || (!action.alertOn && action.alertWhenMissing === true)
+        ? "missing"
+        : "present",
+    notifyWhenOk: (action.notifyWhenOk ?? action.notifyWhenCountOk ?? false) === true,
     aiCameras: aiCamerasOf(action),
     aiLegAlertInterval: Math.max(
       0,
@@ -382,18 +385,22 @@ export function actionParamSummary(
 export function actionCheckTypeLabel(action: {
   checkType?: string;
   expectCount?: number | null;
+  alertOn?: string;
+  notifyWhenOk?: boolean;
   alertWhenMissing?: boolean;
   notifyWhenCountOk?: boolean;
 }): string {
   const countMode = action.checkType
     ? action.checkType === "count"
     : action.expectCount != null && Number(action.expectCount) > 0;
+  const notify = action.notifyWhenOk ?? action.notifyWhenCountOk === true;
   if (countMode) {
-    return `检查 ${action.expectCount ?? "—"} 个${
-      action.notifyWhenCountOk ? "，一致也通知" : ""
-    }`;
+    return `检查 ${action.expectCount ?? "—"} 个${notify ? "，一致也通知" : ""}`;
   }
-  return action.alertWhenMissing ? "未找到也告警" : "";
+  const missingMode = action.alertOn
+    ? action.alertOn === "missing"
+    : action.alertWhenMissing === true;
+  return `${missingMode ? "未检出告警" : "检出告警"}${notify ? "，正常也通知" : ""}`;
 }
 
 /** 动作卡片上的一行摘要（已保存动作，不依赖表单） */
@@ -521,8 +528,11 @@ export function buildActionFromForm(
     );
   }
   if (countTask) action.expectCount = expectCount;
-  if (countTask && form.notifyWhenCountOk) action.notifyWhenCountOk = true;
-  if (ai && !countTask && form.alertWhenMissing) action.alertWhenMissing = true;
+  if (ai && !countTask) action.alertOn = form.alertOn;
+  if (ai && form.notifyWhenOk) action.notifyWhenOk = true;
+  // 兼容老平台 / 老客户端：旧字段别名（新服务端优先读 alertOn / notifyWhenOk）
+  if (ai && !countTask && form.alertOn === "missing") action.alertWhenMissing = true;
+  if (countTask && form.notifyWhenOk) action.notifyWhenCountOk = true;
   if (ai && form.aiCameras.length) {
     action.aiCameras = [...form.aiCameras].slice(0, AI_CAMERA_MAX);
     action.aiCamera = form.aiCameras[0];

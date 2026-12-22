@@ -2009,13 +2009,37 @@ onMounted(() => {
             />
           </div>
         </div>
-        <label v-if="actionForm.checkType === 'count'" class="chk" style="margin-top: 10px">
-          <input v-model="actionForm.notifyWhenCountOk" type="checkbox" />
-          数量一致也通知
-        </label>
-        <label v-else class="chk" style="margin-top: 10px">
-          <input v-model="actionForm.alertWhenMissing" type="checkbox" />
-          未找到目标也告警
+        <template v-if="actionForm.checkType === 'exist'">
+          <div class="field" style="margin-top: 10px">
+            <label>
+              告警条件
+              <span
+                style="
+                  display: inline-flex;
+                  align-items: center;
+                  margin-left: 4px;
+                  color: var(--muted);
+                  cursor: help;
+                  vertical-align: -2px;
+                "
+                title="检出目标时告警：适合不该出现的目标（明火、消防通道占用）；未检出目标时告警：适合必须存在的目标（灭火器、气体钢瓶），命中只落任务时间线、不告警"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
+            <label class="chk" title="检出目标即告警（告警中心 + 企业微信 + 自动建单）">
+              <input v-model="actionForm.alertOn" type="radio" value="present" />
+              检出目标时告警
+            </label>
+            <label class="chk" title="看满停留时长仍零检出才告警；命中只记任务时间线、不告警">
+              <input v-model="actionForm.alertOn" type="radio" value="missing" />
+              未检出目标时告警
+            </label>
+          </div>
+        </template>
+        <label class="chk" style="margin-top: 10px">
+          <input v-model="actionForm.notifyWhenOk" type="checkbox" />
+          {{ actionForm.checkType === "count" ? "数量一致也通知" : "未触发告警也通知" }}
         </label>
         <div v-if="!aiSceneSelected" class="field">
           <label>执行参数关键词</label>

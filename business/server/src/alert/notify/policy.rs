@@ -505,7 +505,7 @@ pub async fn alert_evidence(ctx: &NotifyCtx, alert_code: &str, image: NoticeImag
 ///
 /// 为什么要有它：`count` 任务默认只有「不一致」才出声（见 `ai_patrol::record_count_alert`），
 /// 但有的现场想把「这一轮核对上了」当巡检回执留在群里——动作字段
-/// `notifyWhenCountOk` 就是这个开关（按航点开，默认关）。
+/// `notifyWhenOk`（数量任务老字段 `notifyWhenCountOk`）就是这个开关（按航点开，默认关）。
 #[derive(Debug, Clone)]
 pub struct CountMatched<'a> {
     pub device_code: &'a str,
@@ -612,6 +612,113 @@ pub async fn count_matched(ctx: &NotifyCtx, matched: CountMatched<'_>) {
     {
         notice.image = Some(image);
     }
+    ctx.notifier.enqueue(notice);
+}
+
+/// 一条「存在性任务未触发告警」的巡检正常回执。
+///
+/// 与 [`count_matched`] 同一类：**不是告警**，不落告警中心、不派单、不建工单，
+/// 只推企业微信群。`exist` 的两种正常情况都走它：
+/// - `alertOn=present`（检出才告警）看满停留却零检出；
+/// - `alertOn=missing`（未检出才告警）本轮检出了目标。
+#[derive(Debug, Clone)]
+pub struct ExistNormal<'a> {
+    pub device_code: &'a str,
+    pub task_code: &'a str,
+    pub task_name: &'a str,
+    pub point_index: i64,
+    pub point_name: &'a str,
+    /// 位置名（`航点` / `航段`）
+    pub scope_label: &'static str,
+    /// 动作 `alertOn`：`present` / `missing`
+    pub alert_on: &'a str,
+    /// 第几个「AI 识别」动作（0 基）：同一航点多动作不能互相顶掉
+    pub action_index: usize,
+    /// 本轮有没有检出目标
+    pub hit_seen: bool,
+    /// 检出了几类目标（`hit_seen=false` 时为 0）
+    pub found: usize,
+    /// 与任务时间线同一句正文
+    pub content: &'a str,
+}
+
+/// 「存在性任务未触发告警」→ **只推企业微信群，不落告警、不派单、不建工单**。
+///
+/// 门禁与 [`count_matched`] 一致：共用告警通道开关，但绕开 `alert_only_in_task`
+/// （能走到这里的只有执行计划到点开窗那条链路）。
+pub async fn exist_normal(ctx: &NotifyCtx, normal: ExistNormal<'_>) {
+    if !ctx.notifier.is_enabled() {
+        return;
+    }
+    if !channel_enabled(ctx, Channel::Alert).await {
+        return;
+    }
+    let park: Option<String> = sqlx::query_scalar(
+        "SELECT p.park_name
+           FROM devices d
+           LEFT JOIN parks p ON p.id = d.park_id
+          WHERE d.device_id = ?1",
+    )
+    .bind(normal.device_code)
+    .fetch_optional(&ctx.db)
+    .await
+    .ok()
+    .flatten();
+    let location = if normal.scope_label == "航段" {
+        normal.point_name.to_string()
+    } else {
+        format!("P{} {}", normal.point_index.max(0) + 1, normal.point_name)
+    };
+    let rule = if normal.alert_on == "missing" {
+        "未检出时告警（本轮已检出目标，正常）"
+    } else {
+        "检出时告警（本轮未检出目标，正常）"
+    };
+    let result = if normal.hit_seen {
+        format!("检出 {} 类目标（未触发告警）", normal.found.max(1))
+    } else {
+        "未检出目标（未触发告警）".to_string()
+    };
+    let notice = Notice {
+        level: Level::Info,
+        // 推送记录里能看出「这是存在性任务的正常回执」，不是告警
+        ref_type: "exist",
+        ref_id: None,
+        // 一轮巡检每条动作一条回执：同一窗口重复结算合并 1 分钟，下一轮照发
+        dedupe_key: format!(
+            "exist-ok:{}:{}:{}:{}:a{}",
+            normal.device_code,
+            normal.task_code,
+            normal.scope_label,
+            normal.point_index,
+            normal.action_index
+        ),
+        dedupe_window: Some(AI_HIT_DEDUPE_WINDOW),
+        title: "AI 识别未触发告警".to_string(),
+        fields: vec![
+            ("设备", normal.device_code.to_string()),
+            ("园区", park.unwrap_or_else(|| "未绑定园区".to_string())),
+            (
+                "计划",
+                format!("{}（{}）", normal.task_name, normal.task_code),
+            ),
+            (normal.scope_label, location),
+            ("告警条件", rule.to_string()),
+            ("识别结果", result),
+            ("时间", now()),
+        ],
+        body: Some(without_evidence_path(normal.content)),
+        // 正常结论：不派单、不建议处置，只说清本轮未触发告警
+        action: Some("未触发告警，本条仅为巡检回执，不生成告警与工单".to_string()),
+        link: None,
+        mention_all: false,
+        mentions: Vec::new(),
+        image: None,
+        image_only: false,
+        // 没有告警行可挂存证清理：由计划跑完删目录那条统一收
+        cleanup: None,
+        bypass_min_level: true,
+    };
     ctx.notifier.enqueue(notice);
 }
 

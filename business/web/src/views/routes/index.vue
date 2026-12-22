@@ -4,6 +4,7 @@ import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
 import { parkApi, mapApi, routeApi, zoneApi, deviceApi } from "@/api/ops";
 import type {
+  AiAlertOn,
   AiCheckType,
   Device,
   MapMarker,
@@ -281,16 +282,17 @@ const actionForm = reactive({
    */
   expectCount: null as number | null,
   /**
-   * AI 识别：未检出也告警（仅 `exist` 任务）。
-   * 适合「必须有」的目标（灭火器、气体钢瓶）：到期没找到就告警；
-   * `exist` 默认只在**检出**时告警，适合「不该出现」的目标（消防通道占用、明火）。
+   * AI 识别（仅 `exist` 任务）：告警条件（二选一）。
+   * - `present`：检出目标就告警，适合「不该出现」的目标（明火、消防通道占用）；
+   * - `missing`：看满停留仍零检出才告警，适合「必须有」的目标（灭火器、气体钢瓶），
+   *   命中只写任务时间线、不告警。
    */
-  alertWhenMissing: false,
+  alertOn: "present" as AiAlertOn,
   /**
-   * AI 识别：数量**一致**时也通知（仅 `count` 任务）。
-   * 只发企业微信群回执，不落告警、不建工单；默认关（数量任务只报不一致）。
+   * AI 识别：未触发告警时也通知（存在性 / 数量任务通用）。
+   * 只发企业微信群回执，不落告警、不派单、不建工单；默认关。
    */
-  notifyWhenCountOk: false,
+  notifyWhenOk: false,
   /**
    * AI 识别同时用哪几路相机（`aiCameras`，可多选）：`dogcam` 机器狗前置 +
    * `cam0`~`cam3` 背包四路，空数组 = 不指定（板端用当前那几路）。
@@ -685,19 +687,27 @@ function onRecordCameraChange(value: string, event: Event) {
 function actionCheckTypeLabel(action: {
   checkType?: string;
   expectCount?: number | null;
+  alertOn?: string;
+  notifyWhenOk?: boolean;
   alertWhenMissing?: boolean;
   notifyWhenCountOk?: boolean;
 }) {
   const countMode = action.checkType
     ? action.checkType === "count"
     : action.expectCount != null && Number(action.expectCount) > 0;
+  const notify = action.notifyWhenOk ?? action.notifyWhenCountOk === true;
   if (countMode) {
     return `数量是否正确（检查 ${action.expectCount ?? "—"} 个，不一致告警${
-      action.notifyWhenCountOk ? "，一致也通知" : ""
+      notify ? "，一致也通知" : ""
     }）`;
   }
-  // 存在性任务里「找不到也告警」是另一种语义，卡片上必须能看出来，否则现场会以为配错
-  return action.alertWhenMissing ? "是否存在（找不到也告警）" : "是否存在";
+  // 存在性任务：告警条件是二选一，卡片上必须能看出配的是哪种，否则现场会以为配错
+  const missingMode = action.alertOn
+    ? action.alertOn === "missing"
+    : action.alertWhenMissing === true;
+  return `${missingMode ? "是否存在（未检出告警）" : "是否存在（检出告警）"}${
+    notify ? "，正常也通知" : ""
+  }`;
 }
 
 /** 从动作里读多选相机：新字段 `aiCameras` 优先，老数据 `aiCamera` 单路兜底 */
@@ -2754,8 +2764,13 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
         existing.checkType ??
         (existing.expectCount != null && Number(existing.expectCount) > 0 ? "count" : "exist"),
       expectCount: existing.expectCount ?? null,
-      alertWhenMissing: existing.alertWhenMissing === true,
-      notifyWhenCountOk: existing.notifyWhenCountOk === true,
+      alertOn:
+        existing.alertOn === "missing" ||
+        (!existing.alertOn && existing.alertWhenMissing === true)
+          ? "missing"
+          : "present",
+      notifyWhenOk:
+        (existing.notifyWhenOk ?? existing.notifyWhenCountOk ?? false) === true,
       // 识别相机：新字段 `aiCameras`（多选）优先，老数据只有 `aiCamera` 单路。
       // 留空 = 板端当前那几路（历史路线行为不变）
       aiCameras: actionAiCameras(existing),
@@ -2804,8 +2819,8 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
     aiConf: 0.35,
     checkType: "exist",
     expectCount: null,
-    alertWhenMissing: false,
-    notifyWhenCountOk: false,
+    alertOn: "present",
+    notifyWhenOk: false,
     aiCameras: [],
     aiLegAlertInterval: 10,
     lightFill: false,
@@ -2838,8 +2853,8 @@ function syncActionDefaults() {
   actionForm.aiConf = 0.35;
   actionForm.checkType = "exist";
   actionForm.expectCount = null;
-  actionForm.alertWhenMissing = false;
-  actionForm.notifyWhenCountOk = false;
+  actionForm.alertOn = "present";
+  actionForm.notifyWhenOk = false;
   actionForm.aiCameras = [];
   actionForm.aiLegAlertInterval = 10;
   actionForm.lightFill = false;
@@ -3072,10 +3087,15 @@ function saveAction() {
         }
       : {}),
     ...(countTask ? { expectCount } : {}),
-    // 数量任务：核对一致也发群消息（只推企业微信，不落告警、不建工单）
-    ...(countTask && actionForm.notifyWhenCountOk ? { notifyWhenCountOk: true } : {}),
-    // 「未检出也告警」只对存在性任务有意义（数量任务自带「0 ≠ N」告警）
-    ...(ai && !countTask && actionForm.alertWhenMissing ? { alertWhenMissing: true } : {}),
+    // 存在性任务的告警条件（二选一）：检出告警 / 未检出告警
+    ...(ai && !countTask ? { alertOn: actionForm.alertOn } : {}),
+    // 未触发告警时也通知（只推企业微信，不落告警、不建工单）：两种任务通用
+    ...(ai && actionForm.notifyWhenOk ? { notifyWhenOk: true } : {}),
+    // 兼容老平台 / 老客户端：旧字段别名（新服务端优先读 alertOn / notifyWhenOk）
+    ...(ai && !countTask && actionForm.alertOn === "missing"
+      ? { alertWhenMissing: true }
+      : {}),
+    ...(countTask && actionForm.notifyWhenOk ? { notifyWhenCountOk: true } : {}),
     // 识别相机：多选。空 = 不写字段（平台不下发 cams，板端保持当前那几路）；
     // 同时写老字段 `aiCamera`（首路）给老客户端 / 老平台兜底。
     ...(ai && actionForm.aiCameras.length
@@ -4657,20 +4677,41 @@ onBeforeUnmount(() => {
               placeholder="如 3"
               title="板端把 AI 检出的目标数与它比对，不一致（含一个都没找到）上报数量告警"
             />
+          </div>
+          <!-- 存在性任务：告警条件二选一 -->
+          <div v-else class="field">
+            <label>
+              告警条件
+              <span
+                class="rt-info"
+                title="检出目标时告警：适合不该出现的目标（明火、消防通道占用）；未检出目标时告警：适合必须存在的目标（灭火器、气体钢瓶），命中只落任务时间线、不告警"
+              >
+                <AppIcon name="info" :size="13" />
+              </span>
+            </label>
             <label
               class="chk"
-              title="勾上后：核对一致也发一条企业微信群消息作为巡检回执，但不落告警、不建工单"
+              title="检出目标即告警（告警中心 + 企业微信 + 自动建单）；适合「不该出现」的目标"
             >
-              <input v-model="actionForm.notifyWhenCountOk" type="checkbox" />
-              数量一致也通知
+              <input v-model="actionForm.alertOn" type="radio" value="present" />
+              检出目标时告警
+            </label>
+            <label
+              class="chk"
+              title="看满停留时长仍零检出才告警；适合「必须有」的目标，命中只记任务时间线、不告警"
+            >
+              <input v-model="actionForm.alertOn" type="radio" value="missing" />
+              未检出目标时告警
             </label>
           </div>
-          <!-- 存在性任务的另一半语义：“应该有却没有”也要告警 -->
-          <div v-else class="field">
-            <label>未检出时</label>
-            <label class="chk" title="勾上后：窗口结束（航点看满停留 / 航段走完这一段）却一个目标都没找到，也上报告警（含自动派单）">
-              <input v-model="actionForm.alertWhenMissing" type="checkbox" />
-              未找到目标也告警
+          <!-- 未触发告警也通知：两种任务通用，只推企微回执，不落告警、不建工单 -->
+          <div class="field" style="grid-column: 1 / -1">
+            <label
+              class="chk"
+              title="本轮未达到告警条件时，也发一条企业微信群回执（不落告警、不建工单）；数量任务即「数量一致也通知」"
+            >
+              <input v-model="actionForm.notifyWhenOk" type="checkbox" />
+              {{ actionForm.checkType === "count" ? "数量一致也通知" : "未触发告警也通知" }}
             </label>
           </div>
         </template>

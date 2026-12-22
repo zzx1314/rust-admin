@@ -360,8 +360,9 @@ export interface RoutePointAction {
   threshold?: string;
   retry?: number;
   /*
-   * 下面的 `scene` / `labels` / `checkType` / `expectCount` / `alertWhenMissing` /
-   * `notifyWhenCountOk` 都是「AI 识别」专用，**航点动作与航段动作共用**：
+   * 下面的 `scene` / `labels` / `checkType` / `expectCount` / `alertOn` /
+   * `notifyWhenOk`（及兼容旧字段 `alertWhenMissing` / `notifyWhenCountOk`）
+   * 都是「AI 识别」专用，**航点动作与航段动作共用**：
    * 航点 = 到点开窗、离开航点关；航段 = 起步（离开起点航点）开窗、到达下一个航点关。
    */
   /**
@@ -406,22 +407,26 @@ export interface RoutePointAction {
    */
   expectCount?: number | null;
   /**
-   * 「AI 识别」专用（仅 `checkType: "exist"`）：**未检出也告警**。
+   * 「AI 识别」专用（仅 `checkType: "exist"`）：告警条件，**二选一**。
    *
-   * `exist` 默认只在「检出」时告警（适合「不该出现」的目标：消防通道占用、明火、闯入）。
-   * 勾上它，窗口正常到期却一个目标都没找到时会落一条「AI 识别未检出」告警——
-   * 适合「必须有」的东西（灭火器、气体钢瓶、值班人员）。
+   * - `present`（默认）：检出目标即告警（适合「不该出现」的目标：明火、消防通道占用）；
+   * - `missing`：看满停留时长仍零检出才告警（适合「必须有」的目标：灭火器、气体钢瓶），
+   *   命中只写任务时间线，**不落告警、不建工单、不推告警群**。
    *
-   * `count` 任务自带「0 ≠ N」数量告警，这个字段对它无效。
+   * 老数据没有这个字段时按 `alertWhenMissing === true` 映射为 `missing`。
    */
-  alertWhenMissing?: boolean;
+  alertOn?: AiAlertOn;
   /**
-   * 「AI 识别」专用（仅 `checkType: "count"`）：数量**一致**时也通知企业微信。
+   * 「AI 识别」专用：**未触发告警**时也通知企业微信（巡视正常回执）。
    *
-   * 默认关闭：数量任务只在「不一致」时告警（告警中心 + 企业微信 + 自动派单）。
-   * 勾上后，核对一致也会发一条群消息作为巡检回执，但**不落告警、不建工单**——
-   * 正常结论不该进处置列表。
+   * 存在性任务：`present` 模式看满停留零检出 / `missing` 模式检出了目标；
+   * 数量任务：数量一致（老字段即 `notifyWhenCountOk`）。
+   * 只发企业微信群消息，**不落告警、不派单、不建工单**。
    */
+  notifyWhenOk?: boolean;
+  /** @deprecated 老字段，等价于 `alertOn: "missing"` */
+  alertWhenMissing?: boolean;
+  /** @deprecated 老字段，等价于 `notifyWhenOk`（仅数量任务） */
   notifyWhenCountOk?: boolean;
   /**
    * 「AI 识别」专用：同时用哪几路相机识别（**多选**，`dogcam` / `cam0`~`cam3`）。
@@ -615,6 +620,9 @@ export interface TaskPhoto {
 
 /** AI 识别的两类任务：检测是否存在 / 检测数量是否正确 */
 export type AiCheckType = "exist" | "count";
+
+/** 存在性任务（`checkType=exist`）的告警条件：检出告警 / 未检出告警 */
+export type AiAlertOn = "present" | "missing";
 
 export interface RoutePoint {
   name: string;

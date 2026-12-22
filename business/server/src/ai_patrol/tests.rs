@@ -183,8 +183,8 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         threshold_text: String::new(),
         expect_count: Some(3),
         check_type: check_type.to_string(),
-        alert_when_missing: false,
-        notify_when_count_ok: notify,
+        alert_on: ALERT_ON_PRESENT.to_string(),
+        notify_when_ok: notify,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
@@ -222,8 +222,20 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
 }
 
 #[test]
-fn notify_when_count_ok_is_parsed_from_the_action() {
+fn notify_when_ok_is_parsed_from_new_and_legacy_fields() {
     let point = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({
+            "type": "AI 识别", "checkType": "count", "expectCount": 3,
+            "notifyWhenOk": true
+        })],
+    };
+    let action = point.find_ai_action().expect("应识别出 AI 动作");
+    assert!(action.notify_when_ok, "编辑器写的 notifyWhenOk 要生效");
+
+    // 老客户端 / 老路线只写 `notifyWhenCountOk`
+    let legacy = PointRow {
         name: "P1".to_string(),
         dwell: 5,
         actions: vec![json!({
@@ -231,18 +243,56 @@ fn notify_when_count_ok_is_parsed_from_the_action() {
             "notifyWhenCountOk": true
         })],
     };
-    let action = point.find_ai_action().expect("应识别出 AI 动作");
-    assert!(
-        action.notify_when_count_ok,
-        "编辑器写的 notifyWhenCountOk 要生效"
-    );
+    assert!(legacy.find_ai_action().unwrap().notify_when_ok);
+    // 新字段显式 false 优先于旧字段
+    let overridden = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({
+            "type": "AI 识别", "checkType": "count", "expectCount": 3,
+            "notifyWhenOk": false, "notifyWhenCountOk": true
+        })],
+    };
+    assert!(!overridden.find_ai_action().unwrap().notify_when_ok);
     // 老数据没这个字段：默认关
-    let legacy = PointRow {
+    let plain = PointRow {
         name: "P1".to_string(),
         dwell: 5,
         actions: vec![json!({"type": "AI 识别", "checkType": "count", "expectCount": 3})],
     };
-    assert!(!legacy.find_ai_action().unwrap().notify_when_count_ok);
+    assert!(!plain.find_ai_action().unwrap().notify_when_ok);
+}
+
+#[test]
+fn alert_on_is_parsed_with_legacy_fallback() {
+    // 新字段显式指定
+    let point = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({
+            "type": "AI 识别", "checkType": "exist", "alertOn": "missing"
+        })],
+    };
+    assert_eq!(point.find_ai_action().unwrap().alert_on, ALERT_ON_MISSING);
+
+    // 老字段 `alertWhenMissing` 映射为 missing（新语义：未检出才告警）
+    let legacy = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({
+            "type": "AI 识别", "checkType": "exist", "alertWhenMissing": true
+        })],
+    };
+    assert_eq!(legacy.find_ai_action().unwrap().alert_on, ALERT_ON_MISSING);
+
+    // 默认 / 显式 present / 中文别名
+    assert_eq!(normalize_alert_on(None, false), ALERT_ON_PRESENT);
+    assert_eq!(normalize_alert_on(Some("present"), false), ALERT_ON_PRESENT);
+    assert_eq!(normalize_alert_on(Some("missing"), false), ALERT_ON_MISSING);
+    assert_eq!(normalize_alert_on(Some("不存在"), false), ALERT_ON_MISSING);
+    assert_eq!(normalize_alert_on(Some("未检出"), false), ALERT_ON_MISSING);
+    // 新字段优先于旧字段
+    assert_eq!(normalize_alert_on(Some("present"), true), ALERT_ON_PRESENT);
 }
 
 #[test]
@@ -594,7 +644,7 @@ fn point_row_picks_the_nth_ai_action() {
     let second = point.ai_action_at(1).expect("第二个 AI 动作");
     assert_eq!(second.scene.as_deref(), Some("model_1209_trash_overflow"));
     assert_eq!(second.check_type, "exist");
-    assert!(second.alert_when_missing);
+    assert_eq!(second.alert_on, ALERT_ON_MISSING);
     assert!(point.ai_action_at(2).is_none(), "只有两个 AI 动作");
     // 老调用方（客户端直连 / 单动作节点）拿到的还是第一个
     assert_eq!(
@@ -624,8 +674,8 @@ fn dedup_keys_keep_the_actions_apart() {
         threshold_text: String::new(),
         expect_count: Some(1),
         check_type: "count".to_string(),
-        alert_when_missing: false,
-        notify_when_count_ok: false,
+        alert_on: ALERT_ON_PRESENT.to_string(),
+        notify_when_ok: false,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
@@ -681,8 +731,8 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         threshold_text: String::new(),
         expect_count: None,
         check_type: "exist".to_string(),
-        alert_when_missing: false,
-        notify_when_count_ok: false,
+        alert_on: ALERT_ON_PRESENT.to_string(),
+        notify_when_ok: false,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,

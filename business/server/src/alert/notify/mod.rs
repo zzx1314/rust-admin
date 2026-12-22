@@ -51,8 +51,8 @@ pub use model::{
     EvidenceCleanup, Level, Notice, NoticeImage, evidence_cleanup, evidence_image, truncate_bytes,
 };
 pub use policy::{
-    CountMatched, alert_created, alert_created_with_image, alert_evidence, count_matched,
-    send_test, task_abnormal,
+    CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence,
+    count_matched, exist_normal, send_test, task_abnormal,
 };
 pub use webhook::{WebhookSource, key_tail, mask_webhook, stored_webhook, validate_webhook};
 

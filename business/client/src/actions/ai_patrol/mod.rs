@@ -179,11 +179,11 @@ pub struct AiPoint {
     pub expect_count: Option<i64>,
     /// 任务类型：`exist` = 检测是否存在 / `count` = 检测数量是否正确
     pub check_type: String,
-    /// 动作 `alertWhenMissing`：`exist` 任务未检出时也告警（「应该有却没有」）
+    /// 动作 `alertWhenMissing`：老字段（`exist` 未检出时告警，新平台映射为 `alertOn=missing`）
     ///
     /// 客户端不判定告警，只把配置转给平台（告警文案/去重都在服务端）。
     pub alert_when_missing: bool,
-    /// 动作 `notifyWhenCountOk`：`count` 任务数量**一致**时也通知企业微信
+    /// 动作 `notifyWhenCountOk`：老字段（`count` 数量一致时也通知；新平台字段 `notifyWhenOk`）
     ///
     /// 只影响「要不要把板端的 `plan_hit.count_ok=true` 转成 `ai_count`」；
     /// 平台收到后**只推群消息，不落告警、不建工单**（见 `server/src/alert/notify/`）。

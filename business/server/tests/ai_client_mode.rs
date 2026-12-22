@@ -1495,6 +1495,29 @@ async fn exist_task_never_judges_quantity() {
     );
 }
 
+/// 给已播种路线的第一个 AI 动作合并若干字段（模拟编辑器保存的新字段）。
+async fn patch_first_ai_action(state: &AppState, patch: Value) {
+    let raw: (Option<String>,) =
+        sqlx::query_as("SELECT route_data FROM routes WHERE route_code = 'RT-AI-C'")
+            .fetch_one(&state.db)
+            .await
+            .expect("读路线失败");
+    let mut data: Value =
+        serde_json::from_str(raw.0.as_deref().unwrap_or("{}")).expect("路线不是合法 JSON");
+    if let Some(action) = data["points"][0]["actions"][0].as_object_mut()
+        && let Some(fields) = patch.as_object()
+    {
+        for (key, value) in fields {
+            action.insert(key.clone(), value.clone());
+        }
+    }
+    sqlx::query("UPDATE routes SET route_data = ?1 WHERE route_code = 'RT-AI-C'")
+        .bind(data.to_string())
+        .execute(&state.db)
+        .await
+        .expect("更新路线失败");
+}
+
 /// 把已播种路线的 AI 动作改成「未检出也告警」（编辑器写 `alertWhenMissing`）。
 ///
 /// 单独改 JSON 而不是给 `seed_ai_route` 加参数：那 9 个调用点都不需要这个开关。
@@ -1852,6 +1875,269 @@ async fn leaving_the_point_early_stays_quiet() {
 
     let contents = alert_contents(&state).await;
     assert!(contents.is_empty(), "没看够就不算「未检出」: {contents:?}");
+}
+
+/// `alertOn=missing`（未检出才告警）+ `notifyWhenOk`：检出目标**不告警/不建单**，
+/// 窗口收尾只推一条「未触发告警」企业微信回执 + 任务时间线。
+#[tokio::test]
+async fn exist_alert_on_missing_hit_stays_out_of_alerts_and_notifies_normal() {
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企微就该有消费端");
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    patch_first_ai_action(
+        &state,
+        json!({ "alertOn": "missing", "notifyWhenOk": true }),
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let start = &start["payload"];
+    assert_eq!(
+        start["alertOn"], "missing",
+        "新字段要下发给客户端 / 泵: {start}"
+    );
+    assert_eq!(start["notifyWhenOk"], true, "{start}");
+    assert_eq!(start["alertWhenMissing"], true, "老客户端兼容字段: {start}");
+    assert_eq!(start["models"][0]["alertOn"], "missing", "{start}");
+    assert_eq!(start["models"][0]["notifyWhenOk"], true, "{start}");
+    let window_id = start["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    // 命中：`missing` 模式下这是「正常」（目标存在），不能落告警
+    ws.send(Message::Text(
+        detect(&window_id, "extinguisher", 0.9).to_string(),
+    ))
+    .await
+    .expect("发送 ai_detect 失败");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        alert_contents(&state).await.is_empty(),
+        "未检出才告警的任务，命中不能落告警: {:?}",
+        alert_contents(&state).await
+    );
+    assert!(rx.try_recv().is_err(), "命中后窗口还没结算，先不发正常回执");
+
+    // 窗口收尾：只推一条正常回执，不落告警、不建工单
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-16 10:01:48",
+            "payload": {
+                "windowId": window_id,
+                "reason": "窗口到期（108s）",
+                "hits": 1,
+                "expired": true
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let notice = rx.try_recv().expect("未触发告警要推一条企业微信回执");
+    assert_eq!(notice.ref_type, "exist", "推送里要能认出是存在性任务回执");
+    assert!(
+        notice.title.contains("未触发告警"),
+        "标题要说清未触发告警: {}",
+        notice.title
+    );
+    assert!(
+        notice
+            .fields
+            .iter()
+            .any(|(name, value)| *name == "告警条件" && value.contains("未检出时告警")),
+        "卡片要写清配的是哪种告警条件: {:?}",
+        notice.fields
+    );
+    assert!(
+        notice
+            .fields
+            .iter()
+            .any(|(name, value)| *name == "识别结果" && value.contains("检出")),
+        "卡片要写清本轮结果: {:?}",
+        notice.fields
+    );
+    assert!(
+        alert_contents(&state).await.is_empty(),
+        "正常回执不能落告警"
+    );
+    let orders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_orders")
+        .fetch_one(&state.db)
+        .await
+        .expect("查工单失败");
+    assert_eq!(orders, 0, "正常回执不能建工单");
+    let events = event_descriptions(&state).await;
+    assert!(
+        events.iter().any(|text| text.contains("AI 识别未触发告警")),
+        "任务时间线要留正常回执: {events:?}"
+    );
+    assert!(
+        events.iter().any(|text| text.contains("检出 extinguisher")),
+        "命中本身仍要写任务时间线: {events:?}"
+    );
+
+    state.ai_patrol.stop("用例结束").await;
+}
+
+/// `alertOn=present`（默认，检出才告警）+ `notifyWhenOk`：看满停留仍零检出
+/// （未触发告警）→ 只推一条正常回执，不落告警、不建工单。
+#[tokio::test]
+async fn exist_alert_on_present_notifies_when_nothing_found() {
+    let (state, _temp, rx) = test_state_with_wecom("client", true).await;
+    let mut rx = rx.expect("开了企微就该有消费端");
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    patch_first_ai_action(
+        &state,
+        json!({ "alertOn": "present", "notifyWhenOk": true }),
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+    assert_eq!(start["payload"]["alertOn"], "present");
+    assert_eq!(start["payload"]["notifyWhenOk"], true);
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-16 10:01:48",
+            "payload": {
+                "windowId": window_id,
+                "reason": "窗口到期（108s）",
+                "hits": 0,
+                "expired": true
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    let notice = rx.try_recv().expect("未触发告警要推一条企业微信回执");
+    assert_eq!(notice.ref_type, "exist");
+    assert!(notice.title.contains("未触发告警"), "{}", notice.title);
+    assert!(
+        notice
+            .fields
+            .iter()
+            .any(|(name, value)| *name == "告警条件" && value.contains("检出时告警")),
+        "卡片要写清配的是哪种告警条件: {:?}",
+        notice.fields
+    );
+    assert!(
+        notice
+            .fields
+            .iter()
+            .any(|(name, value)| *name == "识别结果" && value.contains("未检出")),
+        "卡片要写清本轮零检出: {:?}",
+        notice.fields
+    );
+    assert!(alert_contents(&state).await.is_empty(), "零检出不是告警");
+    let orders: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM work_orders")
+        .fetch_one(&state.db)
+        .await
+        .expect("查工单失败");
+    assert_eq!(orders, 0, "正常回执不能建工单");
+    let events = event_descriptions(&state).await;
+    assert!(
+        events.iter().any(|text| text.contains("AI 识别未触发告警")),
+        "任务时间线要留正常回执: {events:?}"
+    );
+
+    state.ai_patrol.stop("用例结束").await;
+}
+
+/// 老字段 `alertWhenMissing=true` 现在映射为 `alertOn=missing`：
+/// 命中不再落告警（只写时间线），避免「灭火器好好在那儿也每轮建单」。
+#[tokio::test]
+async fn legacy_alert_when_missing_only_alerts_when_missing() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    enable_alert_when_missing(&state).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    ws.send(Message::Text(
+        detect(&window_id, "extinguisher", 0.9).to_string(),
+    ))
+    .await
+    .expect("发送 ai_detect 失败");
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-16 10:01:48",
+            "payload": {
+                "windowId": window_id,
+                "reason": "窗口到期（108s）",
+                "hits": 1,
+                "expired": true
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    assert!(
+        alert_contents(&state).await.is_empty(),
+        "老字段映射为 missing 后，命中只写任务时间线: {:?}",
+        alert_contents(&state).await
+    );
+    let events = event_descriptions(&state).await;
+    assert!(
+        events.iter().any(|text| text.contains("检出 extinguisher")),
+        "命中不能连时间线都丢: {events:?}"
+    );
+
+    state.ai_patrol.stop("用例结束").await;
 }
 
 /// 同一航点同一类别的 AI 问题，跨轮巡检只挂**一张**在办工单。
@@ -3060,7 +3346,7 @@ async fn add_second_ai_action(state: &AppState, task_code: &str) {
         "threshold": "置信度 ≥ 0.40",
         "retry": 1,
         "checkType": "exist",
-        "alertWhenMissing": true,
+        "alertOn": "missing",
     }));
     sqlx::query(
         "UPDATE routes SET route_data = ?1
@@ -3142,7 +3428,7 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     assert_eq!(models[1]["task"], "fire");
     assert_eq!(models[1]["labels"], json!(["flame"]));
     assert_eq!(models[1]["checkType"], "exist");
-    assert_eq!(models[1]["alertWhenMissing"], true);
+    assert_eq!(models[1]["alertOn"], "missing");
     // 每个动作自己的识别相机：一个模型看右前、另一个看右后（不再都跑主动作那几路）
     assert_eq!(models[0]["cams"], json!(["cam1"]), "{start}");
     assert_eq!(models[1]["cams"], json!(["cam2"]), "{start}");
@@ -3174,11 +3460,10 @@ async fn several_ai_actions_at_one_point_share_one_window() {
         .await
         .expect("发送检出失败");
     tokio::time::sleep(Duration::from_millis(300)).await;
-    let contents = alert_contents(&state).await;
-    assert_eq!(contents.len(), 1, "只有一条检出告警: {contents:?}");
     assert!(
-        contents[0].contains("flame"),
-        "检出要归到第二个动作: {contents:?}"
+        alert_contents(&state).await.is_empty(),
+        "第二个动作是「未检出才告警」，命中只写任务时间线、不落告警: {:?}",
+        alert_contents(&state).await
     );
 
     // 窗口结束：第一个动作（count 1）没检出 → 数量不一致；第二个动作检出过 flame，
@@ -3202,6 +3487,11 @@ async fn several_ai_actions_at_one_point_share_one_window() {
     assert!(
         !keys.iter().any(|key| key.ends_with(":missing")),
         "第二个动作检出过 flame，不该报未检出: {keys:?}"
+    );
+    let events = event_descriptions(&state).await;
+    assert!(
+        events.iter().any(|text| text.contains("flame")),
+        "第二个动作的检出要归到 flame 并写任务时间线: {events:?}"
     );
 
     // 第二个窗口：两个动作都没检出 → 各自结算，第二个动作的「未检出」用自己的键

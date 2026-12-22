@@ -33,10 +33,14 @@ pub(crate) struct AiAction {
     pub(crate) expect_count: Option<i64>,
     /// 动作 `checkType`：`exist`（是否存在）/ `count`（数量是否正确）
     pub(crate) check_type: String,
-    /// 动作 `alertWhenMissing`：`exist` 任务未检出时也告警（「应该有却没有」）
-    pub(crate) alert_when_missing: bool,
-    /// 动作 `notifyWhenCountOk`：`count` 任务数量一致时也推企业微信（不建单）
-    pub(crate) notify_when_count_ok: bool,
+    /// 动作 `alertOn`：`exist` 任务的告警条件（`present` 检出告警 / `missing` 未检出告警）
+    ///
+    /// 兼容老字段 `alertWhenMissing`：缺 `alertOn` 时 `true` 映射为 `missing`。
+    pub(crate) alert_on: String,
+    /// 动作 `notifyWhenOk`：未达到告警条件时也推一条企业微信回执（不落告警、不建单）
+    ///
+    /// `count` 任务兼容老字段 `notifyWhenCountOk`（数量一致时通知）。
+    pub(crate) notify_when_ok: bool,
     /// 动作 `aiCameras`（多选，新字段）/ `aiCamera`（单选，历史数据）：识别用哪几路
     ///
     /// 空 = 没配（历史数据）：不下发 `cams`，板端用它自己那一路。
@@ -89,6 +93,19 @@ impl PointRow {
                     .is_some_and(is_ai_action)
             })
             .nth(ordinal)?;
+        let expect_count = parse_expect_count(action.get("expectCount"));
+        let alert_on = normalize_alert_on(
+            action.get("alertOn").and_then(Value::as_str),
+            action
+                .get("alertWhenMissing")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        );
+        let notify_when_ok = action
+            .get("notifyWhenOk")
+            .and_then(Value::as_bool)
+            .or_else(|| action.get("notifyWhenCountOk").and_then(Value::as_bool))
+            .unwrap_or(false);
         Some(AiAction {
             hint: action
                 .get("param")
@@ -100,19 +117,13 @@ impl PointRow {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string(),
-            expect_count: parse_expect_count(action.get("expectCount")),
+            expect_count,
             check_type: normalize_check_type(
                 action.get("checkType").and_then(Value::as_str),
-                parse_expect_count(action.get("expectCount")),
+                expect_count,
             ),
-            alert_when_missing: action
-                .get("alertWhenMissing")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            notify_when_count_ok: action
-                .get("notifyWhenCountOk")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
+            alert_on,
+            notify_when_ok,
             // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
             ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
             leg_min_box_ratio: parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
