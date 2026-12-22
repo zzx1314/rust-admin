@@ -11,12 +11,20 @@
 //! ```
 //!
 //! 所以「通过计划找到关联责任人」= 拿告警的园区 / 区域 / 正在执行的任务，
-//! 去**当天**的排班里找最匹配的那一条。匹配是打分制（见 [`candidate_score`]）：
+//! 去**告警发生当天**的排班里找最匹配的那一条。匹配是打分制（见 [`candidate_score`]）：
 //! 同一任务 > 同一区域 > 同一园区 > 已发布 > 在岗，取最高分那一条。
+//!
+//! # 当班时段是硬条件
+//!
+//! 早 / 中 / 夜班都关联同一条计划时，不能靠打分区分（三项业务匹配同分）。
+//! 所以候选先按**告警发生时刻**过滤（[`pick_shift`] + [`on_duty`]）：
+//! 只看 `time_range` 覆盖该时刻的排班（左闭右开 `[start, end)`，
+//! `end <= start` 视为跨零点，`16:00 - 00:00` 到当天 24:00），
+//! 再在在岗排班里打分取最高。
 //!
 //! # 兜底顺序
 //!
-//! 1. 当天当班排班（最准）
+//! 1. 该时刻在岗的排班（最准）
 //! 2. 园区负责人（`parks.owner_name`，能对上责任人库就带上 id/电话）
 //! 3. `未指派` —— 工单仍然建，让值班长在看板上改派，而不是把告警闷掉
 //!
@@ -124,9 +132,9 @@ impl Assignment {
         let lead = if self.slot.is_some() {
             format!("已按当班排班派给 {}（{}）", self.summary(), self.note)
         } else if self.staff_id.is_some() {
-            format!("当天没有当班排班，已派给园区负责人 {}", self.name)
+            format!("该时段没有当班排班，已派给园区负责人 {}", self.name)
         } else {
-            "当天没有排班也没有园区负责人".to_string()
+            "该时段没有排班也没有园区负责人".to_string()
         };
         match (&self.work_order_code, self.staff_id) {
             (Some(order), _) => {
@@ -147,6 +155,8 @@ struct AlertContext {
     alert_code: String,
     level: String,
     content: String,
+    /// 告警发生时间（`YYYY-MM-DD HH:MM:SS`，本地时间）：决定看哪天的排班、哪个班次在岗
+    occurred_at: String,
     effective_park_id: Option<i64>,
     device_pk: Option<i64>,
     device_code: Option<String>,
@@ -178,6 +188,84 @@ pub(crate) struct ShiftCandidate {
     pub phone: Option<String>,
     /// 责任人库里的在岗状态（排班没关联责任人库时为空）
     pub staff_status: Option<String>,
+}
+
+/// 告警发生时刻的（日期, 时刻）；格式不认识时退回当前时间。
+///
+/// 告警写入点统一用 `YYYY-MM-DD HH:MM:SS`（`core::db::now`），这里顺带兼容
+/// ISO `T` 分隔与不带秒的写法，避免老数据 / 手工导入的告警落到「不在岗」。
+fn alert_clock(raw: &str) -> (String, chrono::NaiveTime) {
+    let raw = raw.trim();
+    let parsed = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S")
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S"))
+        .or_else(|_| chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M"));
+    match parsed {
+        Ok(at) => (at.format("%Y-%m-%d").to_string(), at.time()),
+        Err(_) => {
+            let now = chrono::Local::now().naive_local();
+            (now.format("%Y-%m-%d").to_string(), now.time())
+        }
+    }
+}
+
+/// 解析 `HH:MM - HH:MM`（时段快照由 `shift_slots` 生成）。
+fn parse_time_range(range: &str) -> Option<(chrono::NaiveTime, chrono::NaiveTime)> {
+    let (start, end) = range.split_once('-')?;
+    let parse = |value: &str| {
+        let value = value.trim();
+        chrono::NaiveTime::parse_from_str(value, "%H:%M")
+            .or_else(|_| chrono::NaiveTime::parse_from_str(value, "%H:%M:%S"))
+            .ok()
+    };
+    Some((parse(start)?, parse(end)?))
+}
+
+/// 班次时段是否覆盖这一刻：左闭右开 `[start, end)`，`end <= start` 视为跨零点。
+///
+/// - `08:00 - 16:00`：08:00 含、16:00 不含（16:00 整归下一班）；
+/// - `16:00 - 00:00`：16:00 到当天 24:00；`00:00 - 08:00`：凌晨 0~8 点；
+/// - `22:00 - 06:00`：22:00 到次日 06:00；`00:00 - 00:00` 等价全天。
+///
+/// 格式不认识（手工改库写坏）按「不在岗」处理：宁可走园区负责人兜底，
+/// 也不能把告警派给时段对不上的人。
+fn on_duty(time_range: &str, at: chrono::NaiveTime) -> bool {
+    use chrono::Timelike;
+    let Some((start, end)) = parse_time_range(time_range) else {
+        return false;
+    };
+    let t = at.hour() * 60 + at.minute();
+    let start = start.hour() * 60 + start.minute();
+    let end = end.hour() * 60 + end.minute();
+    if end > start {
+        t >= start && t < end
+    } else {
+        t >= start || t < end
+    }
+}
+
+/// 在候选排班里挑出**告警发生时刻在岗**且打分最高的一条。
+///
+/// 时间窗是硬条件：早 / 中 / 夜班即使关联同一条计划，也只留下覆盖告警时刻的
+/// 那一条（16:00 整归中班、不归早班）。同分仍按 `id` 升序取最晚建的那条。
+pub(crate) fn pick_shift(
+    candidates: Vec<ShiftCandidate>,
+    occurred_at: &str,
+    park_id: Option<i64>,
+    zone_id: Option<i64>,
+    task_id: Option<i64>,
+) -> Option<ShiftCandidate> {
+    let (_, at) = alert_clock(occurred_at);
+    candidates
+        .into_iter()
+        .filter(|candidate| on_duty(&candidate.time_range, at))
+        .map(|candidate| {
+            let score = candidate_score(&candidate, park_id, zone_id, task_id);
+            (score, candidate)
+        })
+        // 同分时 `max_by_key` 取最后一个，所以先按 id 升序排 → 稳定地取最晚建的那条
+        .filter(|(score, _)| *score > 0)
+        .max_by_key(|(score, _)| *score)
+        .map(|(_, candidate)| candidate)
 }
 
 /// 匹配打分。**纯函数**，单测直接喂数据（`tests` 里那几条）。
@@ -224,7 +312,7 @@ pub(crate) fn candidate_score(
 /// 全程只碰本地 SQLite（校验上限都在毫秒级），不 await 外网。
 pub async fn on_alert(db: &SqlitePool, alert_code: &str) -> Option<Assignment> {
     let context: AlertContext = sqlx::query_as(
-        "SELECT a.id, a.alert_code, a.level, a.content, a.dedup_key,
+        "SELECT a.id, a.alert_code, a.level, a.content, a.occurred_at, a.dedup_key,
                 COALESCE(a.park_id, d.park_id) AS effective_park_id,
                 d.id AS device_pk, d.device_id AS device_code,
                 d.zone_id, z.zone_name, a.work_order_id
@@ -260,6 +348,7 @@ pub async fn on_alert(db: &SqlitePool, alert_code: &str) -> Option<Assignment> {
         context.effective_park_id,
         context.zone_id,
         running_task_id,
+        &context.occurred_at,
     )
     .await;
     if assignment.task_name.is_none() {
@@ -343,19 +432,22 @@ pub async fn responsible_for_task(
     park_id: Option<i64>,
     task_id: Option<i64>,
 ) -> Option<Assignment> {
-    let assignment = resolve(db, park_id, None, task_id).await;
+    // 任务异常推送没有告警行，按「现在」看谁在岗
+    let now = crate::core::db::now();
+    let assignment = resolve(db, park_id, None, task_id, &now).await;
     // 「未指派」等于没找到人，别把空派单塞进消息里
     (assignment.name != "未指派").then_some(assignment)
 }
 
-/// 责任人解析：当天排班 → 园区负责人 → 未指派。
+/// 责任人解析：告警发生时刻在岗的排班 → 园区负责人 → 未指派。
 async fn resolve(
     db: &SqlitePool,
     park_id: Option<i64>,
     zone_id: Option<i64>,
     task_id: Option<i64>,
+    occurred_at: &str,
 ) -> Assignment {
-    if let Some(candidate) = best_shift(db, park_id, zone_id, task_id).await {
+    if let Some(candidate) = best_shift(db, park_id, zone_id, task_id, occurred_at).await {
         return Assignment {
             staff_id: candidate.staff_id,
             name: candidate.owner_name.clone(),
@@ -399,24 +491,27 @@ async fn resolve(
                 name: owner,
                 team,
                 phone,
-                note: "当天没有当班排班，派给园区负责人".to_string(),
+                note: "该时段没有当班排班，派给园区负责人".to_string(),
                 ..Default::default()
             };
         }
     }
 
-    Assignment::unassigned("当天没有当班排班，园区也没登记负责人")
+    Assignment::unassigned("该时段没有当班排班，园区也没登记负责人")
 }
 
-/// 当天排班里分数最高的一条（分数为 0 视为没匹配上）。
+/// 告警发生当天的排班里，**该时刻在岗**且分数最高的一条（分数为 0 视为没匹配上）。
 ///
-/// 只看「今天」+ 非草案：草案是还没发布的想法，不该收到告警推送。
+/// 日期取告警 `occurred_at` 的日期（不是「今天」：迟到 / 补传的告警要对到发生那天的班）；
+/// 草案不参与：草案是还没发布的想法，不该收到告警推送。
 async fn best_shift(
     db: &SqlitePool,
     park_id: Option<i64>,
     zone_id: Option<i64>,
     task_id: Option<i64>,
+    occurred_at: &str,
 ) -> Option<ShiftCandidate> {
+    let (shift_date, _) = alert_clock(occurred_at);
     let candidates: Vec<ShiftCandidate> = sqlx::query_as(
         "SELECT s.shift_code, s.slot, s.time_range, s.status, s.staff_id, s.owner_name,
                 s.park_id, s.zone_id, s.task_id, s.task_name,
@@ -426,21 +521,12 @@ async fn best_shift(
           WHERE s.shift_date = ?1 AND s.status <> '草案'
           ORDER BY s.id ASC",
     )
-    .bind(crate::core::db::today())
+    .bind(&shift_date)
     .fetch_all(db)
     .await
     .unwrap_or_default();
 
-    candidates
-        .into_iter()
-        .map(|candidate| {
-            let score = candidate_score(&candidate, park_id, zone_id, task_id);
-            (score, candidate)
-        })
-        // 同分时 `max_by_key` 取最后一个，所以先按 id 升序排 → 稳定地取最晚建的那条
-        .filter(|(score, _)| *score > 0)
-        .max_by_key(|(score, _)| *score)
-        .map(|(_, candidate)| candidate)
+    pick_shift(candidates, occurred_at, park_id, zone_id, task_id)
 }
 
 /// 自动建单开关（`settings.alert_auto_workorder`）。
@@ -857,6 +943,98 @@ mod tests {
         // 只有「已发布/在岗」这类通用加分，没有任何业务匹配时应当判为"没匹配上"
         let zero = candidate("SH-007", None, Some(2), Some(7), Some(9), "待确认", None);
         assert_eq!(candidate_score(&zero, Some(1), Some(2), Some(8)), 0);
+    }
+
+    #[test]
+    fn duty_window_is_half_open_and_handles_midnight() {
+        let at = |h: u32, m: u32| chrono::NaiveTime::from_hms_opt(h, m, 0).unwrap();
+        // 早班 08:00-16:00：左闭右开，16:00 整归下一班
+        assert!(!on_duty("08:00 - 16:00", at(7, 59)));
+        assert!(on_duty("08:00 - 16:00", at(8, 0)));
+        assert!(on_duty("08:00 - 16:00", at(15, 59)));
+        assert!(!on_duty("08:00 - 16:00", at(16, 0)));
+        // 中班 16:00-00:00：到当天 24:00
+        assert!(on_duty("16:00 - 00:00", at(16, 0)));
+        assert!(on_duty("16:00 - 00:00", at(23, 59)));
+        assert!(!on_duty("16:00 - 00:00", at(0, 0)));
+        // 夜班 00:00-08:00：凌晨
+        assert!(on_duty("00:00 - 08:00", at(0, 0)));
+        assert!(on_duty("00:00 - 08:00", at(7, 59)));
+        assert!(!on_duty("00:00 - 08:00", at(8, 0)));
+        // 自定义跨零点 22:00-06:00
+        assert!(on_duty("22:00 - 06:00", at(23, 0)));
+        assert!(on_duty("22:00 - 06:00", at(5, 59)));
+        assert!(!on_duty("22:00 - 06:00", at(12, 0)));
+        // 起止相同 = 全天；写坏的时段按「不在岗」
+        assert!(on_duty("00:00 - 00:00", at(12, 0)));
+        assert!(!on_duty("写坏的时段", at(12, 0)));
+        assert!(!on_duty("", at(12, 0)));
+    }
+
+    /// 早 / 中 / 夜三个班都关联同一条计划且都「已发布」时，按告警发生时刻选班，
+    /// 不再由「谁 id 大」决定。
+    #[test]
+    fn on_duty_shift_is_picked_when_three_shifts_share_the_plan() {
+        let mut early = candidate(
+            "SH-E",
+            Some(1),
+            Some(1),
+            Some(2),
+            Some(9),
+            "已发布",
+            Some("在岗"),
+        );
+        early.owner_name = "早班人".to_string();
+        early.time_range = "08:00 - 16:00".to_string();
+        let mut middle = early.clone();
+        middle.shift_code = "SH-M".to_string();
+        middle.owner_name = "中班人".to_string();
+        middle.time_range = "16:00 - 00:00".to_string();
+        let mut night = early.clone();
+        night.shift_code = "SH-N".to_string();
+        night.owner_name = "夜班人".to_string();
+        night.time_range = "00:00 - 08:00".to_string();
+        let candidates = vec![early, middle, night];
+
+        let picked = pick_shift(
+            candidates.clone(),
+            "2026-12-18 09:30:00",
+            Some(1),
+            Some(2),
+            Some(9),
+        )
+        .expect("早班时段应选到早班");
+        assert_eq!(picked.owner_name, "早班人");
+
+        let picked = pick_shift(
+            candidates.clone(),
+            "2026-12-18 16:00:00",
+            Some(1),
+            Some(2),
+            Some(9),
+        )
+        .expect("16:00 整应归中班");
+        assert_eq!(picked.owner_name, "中班人");
+
+        let picked = pick_shift(
+            candidates.clone(),
+            "2026-12-18 02:15:00",
+            Some(1),
+            Some(2),
+            Some(9),
+        )
+        .expect("凌晨应选到夜班");
+        assert_eq!(picked.owner_name, "夜班人");
+
+        // 三个班都覆盖不到的时段（比如排班时段之间留了空档）→ 不选排班，走兜底
+        let mut gap = candidates;
+        for item in &mut gap {
+            item.time_range = "08:00 - 12:00".to_string();
+        }
+        assert!(
+            pick_shift(gap, "2026-12-18 20:00:00", Some(1), Some(2), Some(9)).is_none(),
+            "不在任何排班时段内不能硬派给某人"
+        );
     }
 
     #[test]

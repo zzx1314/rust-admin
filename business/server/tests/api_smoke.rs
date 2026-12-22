@@ -5285,6 +5285,15 @@ async fn alert_auto_dispatches_to_duty_owner() {
     ))
     .await;
     assert_eq!(status, StatusCode::OK, "建当班排班失败: {shift}");
+    // 用例不依赖跑测试时的钟点：把这条排班的时段改成全天（`00:00 - 00:00`），
+    // 保证告警的 `occurred_at`（= now）落在当班时段内；时段匹配本身由
+    // `alert_flow::tests` 与 `alert_duty_shift` 覆盖。
+    let shift_id = shift["data"]["id"].as_i64().unwrap();
+    sqlx::query("UPDATE shifts SET time_range = '00:00 - 00:00' WHERE id = ?1")
+        .bind(shift_id)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // 告警落库 → 自动派单
     let (status, alert) = send(post(

@@ -1478,7 +1478,16 @@ SELECT created_at, status, level, ref_type, ref_id, attempts, last_error
 派单会直接因为电量不足失败，等到「执行计划期间」再报就来不及了。所以 `battery:` 键
 直接走「建单 + 推群」，开关不影响它。
 
-### 派单规则（打分取最高）
+### 派单规则（在岗时段硬过滤 + 打分取最高）
+
+候选排班先按**告警发生时间**（`alerts.occurred_at`）过滤：只看 `shift_date = 告警发生日期`
+且 `time_range` 覆盖告警发生时刻的排班——**左闭右开** `[start, end)`，`end <= start` 视为跨零点
+（`16:00 - 00:00` 到当天 24:00、`22:00 - 06:00` 跨到次日、`00:00 - 00:00` 等价全天），
+`16:00` 整归下一班。所以早 / 中 / 夜班即使都关联同一条计划，也只派给告警那一刻在岗的那班，
+不再由「哪条排班 id 大」决定；没有任何排班覆盖该时刻（或时段写坏）才落到园区负责人兜底。
+草案不参与匹配。
+
+在岗排班里再按下面权重打分取最高：
 
 | 匹配 | 加分 | 说明 |
 | --- | --- | --- |
@@ -1491,6 +1500,7 @@ SELECT created_at, status, level, ref_type, ref_id, attempts, last_error
 
 分数为 0 视为没匹配上，按 **园区负责人（`parks.owner_name`）→ `未指派`** 兜底；
 兜底也会建单，让值班长在看板上改派，而不是把告警闷掉。
+回归：`server/tests/alert_duty_shift.rs`、`alert_flow::tests::duty_window_is_half_open_and_handles_midnight`。
 
 ### 建单与推送
 

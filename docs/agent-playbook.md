@@ -2022,6 +2022,13 @@ SIGTERM 是默认终止 —— 进程没了、**灯珠停在最后一帧一直�
 「同一设备 + 同一键 + 24h 内在办」复用老单。**新增告警源请带 key**——不要靠标题：
 标题是「设备号 + 内容前 60 字」，内容里一有置信度/证据路径就会每轮新建一张工单。
 
+派单选人先按**告警发生时刻**硬过滤排班（`alert_flow::pick_shift` / `on_duty`）：
+只取 `shift_date = 告警发生日期` 且 `time_range` 覆盖该时刻的排班（左闭右开 `[start, end)`，
+`end <= start` 视为跨零点，`16:00` 整归下一班），再按 `candidate_score` 打分取最高。
+早 / 中 / 夜班都挂同一条计划且都「已发布」时不再靠「id 大」取胜，只派给告警那一刻在岗的班；
+没有任何排班覆盖该时刻才走园区负责人兜底。回归：`business/server/tests/alert_duty_shift.rs`、
+`alert_flow::tests::duty_window_is_half_open_and_handles_midnight`。
+
 「哪些告警才建单 + 推群」由 `settings.alert_only_in_task`（默认开）决定：只有**执行计划
 期间**的告警（该告警绑定的设备当时有 `执行中` 的任务，`alert_flow::in_task_execution`）
 才自动建工单、推企业微信；掉线（`hb:`）/ 控制权抢占（`ctrl:`）/ 页面手动新建 一律**只落库**
