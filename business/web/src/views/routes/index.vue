@@ -1627,6 +1627,24 @@ const insertPreview = ref<{ index: number; x: number; y: number; onReturn: boole
   null
 );
 
+/** 地图米制坐标下的点到线段投影：返回投影参数 t（0~1）与最短距离（实时打点判段用） */
+function projectMapPoint(
+  a: { x: number; y: number } | undefined,
+  b: { x: number; y: number } | undefined,
+  x: number,
+  y: number
+) {
+  if (!a || !b) return null;
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const lengthSq = dx * dx + dy * dy;
+  if (lengthSq < 1e-9) return null;
+  const t = Math.max(0, Math.min(1, ((x - a.x) * dx + (y - a.y) * dy) / lengthSq));
+  const px = a.x + dx * t;
+  const py = a.y + dy * t;
+  return { t, distance: Math.hypot(x - px, y - py) };
+}
+
 /** 画布上一段（两点直连）的投影：线段上的最近点 + **屏幕**垂直距离 */
 function projectOnSegment(
   a: { cx: number; cy: number } | undefined,
@@ -1706,7 +1724,7 @@ function appendPointAt(raw: { x: number; y: number }) {
  * 播报重头再念一遍，数量核对还会各判一次。要覆盖整条原路线，在右侧「航段任务」里
  * 用「复制上一段任务」补一次。
  */
-function insertPointAt(legIndex: number, x: number, y: number) {
+function insertPointAt(legIndex: number, x: number, y: number, origin = "") {
   const route = draft.value;
   if (!route) return;
   const kept = route.data.legs[legIndex]?.actions.length ?? 0;
@@ -1724,10 +1742,11 @@ function insertPointAt(legIndex: number, x: number, y: number) {
   // 落点提示是「点之前」的预览：已经插完就别再挂着，否则停留鼠标会看到一个错位的虚圆
   insertPreview.value = null;
   const span = `P${legIndex + 1}→P${index + 2}`;
+  const head = origin ? `${origin} 在 ${span} 中间插入` : `已在 ${span} 中间插入`;
   ElMessage.success(
     kept
-      ? `已在 ${span} 中间插入 P${index + 1}：原航段 ${kept} 项任务留在前半段（P${legIndex + 1}→P${index + 1}），后半段为空 —— 右侧「航段任务」可一键复制`
-      : `已在 ${span} 中间插入 P${index + 1}（途经点，停留 0 s）`
+      ? `${head} P${index + 1}：原航段 ${kept} 项任务留在前半段（P${legIndex + 1}→P${index + 1}），后半段为空 —— 右侧「航段任务」可一键复制`
+      : `${head} P${index + 1}（途经点，停留 0 s）`
   );
 }
 
@@ -2027,13 +2046,17 @@ function round3(value: number) {
 
 /* ---------------- 实时打点 ----------------
  * 现场摆点 / 遥控走位时，直接在编辑器里拿机器狗当前上报的坐标（`devices.position`，
- * 心跳里的 1401 位姿，格式 `"x, y"`，单位地图米、与航点同一坐标系）追加一个航点，
- * 不用手抄坐标。几条门禁：
+ * 心跳里的 1401 位姿，格式 `"x, y"`，单位地图米、与航点同一坐标系）打一个航点
+ * （贴在航线上就插进最近航段，贴着末尾 / 离航线太远则追加），不用手抄坐标。几条门禁：
  * - 路线必须有真实地图基线（示意坐标和历史坐标对不上设备的米制坐标）；
  * - 设备必须在线、本体链路在线、定位就绪（100）且位置在当前地图范围内；
  * - 设备已上报当前载图时必须与路线地图一致：载着别的图时位姿不在同一坐标系，
  *   照着打点会整体偏移（载图未知 = 老客户端，不拦）。
  * 多个可用设备时优先同区域、再取心跳最新的那台，并在提示里写明用的哪台。 */
+/** 实时打点：贴着最后一个航点这么近（地图米）= 接着录路线，仍追加到末尾 */
+const LIVE_TAIL_APPEND_M = 0.5;
+/** 实时打点：离最近航段超过这个距离（地图米）不算「在航线上」，仍追加到末尾 */
+const LIVE_LEG_NEAR_M = 5;
 const livePicking = ref(false);
 
 function liveBlockReason(device: Device, mapIds: Set<string>): string | null {
@@ -2123,19 +2146,82 @@ async function addLiveWaypoint() {
     if (draft.value !== route) return;
     const x = round3(fix.x);
     const y = round3(fix.y);
-    snapshot();
-    const pointIndex = route.data.points.length + 1;
-    route.data.points.push(newPoint(pointIndex, x, y));
-    if (route.data.points.length > 1) {
-      route.data.legs.push(newLeg(route.defaultSpeed));
+    const data = route.data;
+    const tail = data.points[data.points.length - 1];
+    const tailDistance = tail ? Math.hypot(x - tail.x, y - tail.y) : Infinity;
+    const nearTail = tailDistance <= LIVE_TAIL_APPEND_M;
+    // 落点口径：贴在航线上（离某条段 ≤ LIVE_LEG_NEAR_M）就**插进离得最近的那条段**
+    // （原段任务留在前半段、新点途经 dwell=0，与画布点航段一致）；贴着路线末尾
+    // （≤ LIVE_TAIL_APPEND_M，边开边录下一点）或离航线太远时仍按原行为追加到末尾。
+    // 闭环返航段由本体按 endTaskMode 规划，不参与插点。
+    let nearestLeg: { index: number; distance: number } | null = null;
+    for (let index = 0; index < data.legs.length; index += 1) {
+      const hit = projectMapPoint(data.points[index], data.points[index + 1], x, y);
+      if (hit && (!nearestLeg || hit.distance < nearestLeg.distance)) {
+        nearestLeg = { index, distance: hit.distance };
+      }
     }
-    selType.value = "point";
-    activeTab.value = "point";
-    selIdx.value = route.data.points.length - 1;
-    insertPreview.value = null;
-    ElMessage.success(
-      `已按设备 ${device.deviceId} 实时位置 (${fix.x.toFixed(2)}, ${fix.y.toFixed(2)}) 添加航点 P${pointIndex}`
-    );
+    if (nearestLeg && nearestLeg.distance > LIVE_LEG_NEAR_M) nearestLeg = null;
+    if (data.loop === "闭环" && data.returnLeg && data.points.length > 2) {
+      const back = projectMapPoint(tail, data.points[0], x, y);
+      if (
+        back &&
+        back.distance <= LIVE_LEG_NEAR_M &&
+        back.distance + 0.05 < (nearestLeg?.distance ?? Infinity)
+      ) {
+        ElMessage.warning(
+          "设备当前位置在闭环返航段上：返程段由本体自动规划，不能中间插点；请在前一段插入"
+        );
+        return;
+      }
+    }
+    const origin = `已按设备 ${device.deviceId} 实时位置 (${fix.x.toFixed(2)}, ${fix.y.toFixed(2)})`;
+    const appendAtTail = () => {
+      snapshot();
+      const pointIndex = route.data.points.length + 1;
+      route.data.points.push(newPoint(pointIndex, x, y));
+      if (route.data.points.length > 1) {
+        route.data.legs.push(newLeg(route.defaultSpeed));
+      }
+      selType.value = "point";
+      activeTab.value = "point";
+      selIdx.value = route.data.points.length - 1;
+      insertPreview.value = null;
+      ElMessage.success(`${origin} 添加航点 P${pointIndex}`);
+    };
+    // 既贴在航段中间、又贴着最后一个航点（典型：闭环路线首尾都在起点附近，
+    // 点位落在起始航段上）：几何上分不清是插进这条段还是接在末尾，问一下操作员。
+    if (nearestLeg && nearTail) {
+      const span = `P${nearestLeg.index + 1}→P${nearestLeg.index + 2}`;
+      let insertIntoLeg = true;
+      try {
+        await ElMessageBox.confirm(
+          `设备位置落在航段 ${span} 中间（距该段 ${nearestLeg.distance.toFixed(2)} m），` +
+            `同时距最后一个航点 P${data.points.length} 只有 ${tailDistance.toFixed(2)} m。` +
+            `插进这条航段，还是追加到路线末尾？`,
+          "实时打点：落点确认",
+          {
+            confirmButtonText: `插进 ${span}`,
+            cancelButtonText: "追加到末尾",
+            distinguishCancelAndClose: true,
+            type: "warning"
+          }
+        );
+      } catch (action) {
+        if (action === "cancel") insertIntoLeg = false;
+        else return; // 关闭 / ESC：不落点
+      }
+      // 确认框期间可能已经切了路线 / 离开页面
+      if (draft.value !== route) return;
+      if (insertIntoLeg) insertPointAt(nearestLeg.index, x, y, origin);
+      else appendAtTail();
+      return;
+    }
+    if (nearestLeg) {
+      insertPointAt(nearestLeg.index, x, y, origin);
+      return;
+    }
+    appendAtTail();
   } catch (error) {
     console.warn("实时打点失败", error);
     ElMessage.error("获取设备实时位置失败，请稍后重试");
@@ -3482,7 +3568,7 @@ onBeforeUnmount(() => {
               <button
                 class="rt-tool rt-ico"
                 :disabled="livePicking"
-                data-tip="实时打点：按设备当前上报的实时位置追加一个航点"
+                data-tip="实时打点：按设备当前上报的实时位置打点，贴在航线上就插进最近的航段（靠近末尾或离航线太远则追加到末尾；两者都贴上时会让你选）"
                 aria-label="实时打点"
                 @click="addLiveWaypoint"
               >

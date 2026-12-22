@@ -484,7 +484,12 @@ wrap 就会掉到第二行右端变成一座孤岛（现场反馈「小屏幕右
 
 **实时打点（`business/web/src/views/routes/index.vue::addLiveWaypoint`）**：工具栏 `i-locate` 图标按钮，
 点击时拉一次本园区设备列表，用设备心跳里的 `devices.position`（`"x, y"`，地图米，与航点同坐标系，
-解析用 `utils/coords.ts::parseMapPosition`）在路线末尾追加一个航点（默认停留 60 s、无动作，和手点画布追加一致）。
+解析用 `utils/coords.ts::parseMapPosition`）打一个航点：**贴在航线上（离某条航段 ≤ 5 m，`LIVE_LEG_NEAR_M`）就插进离得最近的那条段**
+（走 `insertPointAt` / `format.ts::insertPointInLeg`，原段任务留在前半段、新点途经 `dwell=0`，与画布点航段同一口径；
+闭环返航段不给插点，提示后不落点）；贴着路线末尾（离最后一个航点 ≤ 0.5 m，`LIVE_TAIL_APPEND_M`）或离航线超过 5 m
+仍按原行为追加到路线末尾（默认停留 60 s、无动作，边开边录下一点不会被插到上一点前面）。
+**两者同时成立时（既在某条航段中间、又离最后一个航点 ≤ 0.5 m，典型是闭环首尾相邻的点位落在起始航段上）**
+弹 `ElMessageBox.confirm` 让操作员选「插进这条段」还是「追加到末尾」（关闭 / ESC = 不落点）；不要静默猜一个。
 门禁：示意坐标 / 历史坐标路线不打；设备须在线、本体链路在线、定位 100、位置在当前地图范围内；
 设备已上报 `activeMapId` 时必须等于路线 `mapVersionId`（或 `sourceId`）——载着别的图时位姿不在同一坐标系，
 照点会整体偏；多个可用设备时先挑明确载着本图的，再按「同区域 → 心跳最新」。失败提示带具体原因和可选设备编号。
