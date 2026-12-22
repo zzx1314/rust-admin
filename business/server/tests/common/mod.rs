@@ -103,6 +103,8 @@ pub fn test_config(dir: &Path) -> Config {
         photo_dir: dir.join("photos"),
         recording_keep_days: 30,
         photo_keep_days: 90,
+        alert_evidence_dir: dir.join("alert_evidence"),
+        alert_evidence_keep_days: 90,
         service_token: None,
         zentai_ws_url: None,
         device_timeout_secs: 90,

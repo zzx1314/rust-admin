@@ -127,6 +127,13 @@ pub struct Config {
     /// 照片是巡检报告的主要证据，通常比录像留得久（默认 90 天）；
     /// 超期的行与文件由 `schedule::sweep` 每分钟顺手收掉。
     pub photo_keep_days: i64,
+    /// 告警证据图（AI 识别命中 / 数量核对不一致）平台侧留档目录。
+    ///
+    /// 板端 `detect_jobs/...` 推送成功后就删了，平台必须在收到图片字节时留一份，
+    /// 工单详情 / 告警详情才能真的看到图。默认 `<data>/alert_evidence`。
+    pub alert_evidence_dir: PathBuf,
+    /// 告警证据图保留天数（`0` = 永不自动清理）；默认 90 天，与航点照片一致。
+    pub alert_evidence_keep_days: i64,
     /// 中台调用业务平台内部接口的服务令牌；为空时内部触发接口拒绝请求。
     pub service_token: Option<String>,
     /// 反向控制信道的中台地址（`ws://` / `wss://`）。
@@ -263,6 +270,8 @@ struct ServerFile {
     recording_keep_days: Option<i64>,
     photo_dir: Option<String>,
     photo_keep_days: Option<i64>,
+    alert_evidence_dir: Option<String>,
+    alert_evidence_keep_days: Option<i64>,
     device_timeout_secs: Option<i64>,
     task_timeout_secs: Option<i64>,
     task_stuck_secs: Option<i64>,
@@ -488,6 +497,16 @@ impl Config {
             photo_keep_days: env_text(&env, "ROBODOG_PHOTO_KEEP_DAYS")
                 .and_then(|value| value.trim().parse().ok())
                 .or(file.photo_keep_days)
+                .unwrap_or(90)
+                .max(0),
+            alert_evidence_dir: path(
+                "ROBODOG_ALERT_EVIDENCE_DIR",
+                file.alert_evidence_dir,
+                base_dir_default.join("data/alert_evidence"),
+            ),
+            alert_evidence_keep_days: env_text(&env, "ROBODOG_ALERT_EVIDENCE_KEEP_DAYS")
+                .and_then(|value| value.trim().parse().ok())
+                .or(file.alert_evidence_keep_days)
                 .unwrap_or(90)
                 .max(0),
             service_token: env_text(&env, "ROBODOG_SERVICE_TOKEN")

@@ -1064,6 +1064,15 @@ impl AiPatrol {
             payload.point_index,
             payload.evidence.trim()
         );
+        // 晚到的图同样留档到平台：工单详情 / 告警中心要能看到这张图（不只是群里那一张）
+        crate::alert::evidence::store(
+            state,
+            &alert_code,
+            payload.label.as_deref(),
+            &payload.evidence,
+            Some(&image),
+        )
+        .await;
         crate::alert::notify::alert_evidence(&state.notify(), &alert_code, image).await;
     }
 }

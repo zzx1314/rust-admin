@@ -2125,6 +2125,8 @@ mod zentai_service_token {
             photo_dir: std::env::temp_dir().join("photos"),
             recording_keep_days: 30,
             photo_keep_days: 90,
+            alert_evidence_dir: std::env::temp_dir().join("alert_evidence"),
+            alert_evidence_keep_days: 90,
             service_token: Some(TOKEN.to_string()),
             zentai_ws_url: None,
             device_timeout_secs: 90,

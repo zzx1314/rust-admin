@@ -2001,6 +2001,164 @@ async fn hit_alert_carries_the_relayed_evidence_image() {
     state.ai_patrol.stop("用例结束").await;
 }
 
+/// 平台侧留档 + 工单详情可看：客户端随检出上报的证据图不只发企业微信，
+/// 还要落到 `<alert_evidence_dir>/<alert_id>/`，`GET /api/workorders/{id}` 的
+/// `alerts[].evidence` 要带出来，文件接口能取到原图；删除告警时文件一并收掉。
+#[tokio::test]
+async fn alert_evidence_is_stored_and_served_in_work_order_detail() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    ws.send(Message::Text(
+        detect_with_evidence(&window_id, "extinguisher", 0.64).to_string(),
+    ))
+    .await
+    .expect("发送带证据图的检出失败");
+
+    // WS 处理是异步的：等告警 + 证据图都落库
+    let (alert_id, order_id, evidence_id) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let row: Option<(i64, Option<i64>, Option<i64>)> = sqlx::query_as(
+                "SELECT a.id, a.work_order_id, e.id
+                       FROM alerts a
+                       LEFT JOIN alert_evidence e ON e.alert_id = a.id
+                      WHERE a.content LIKE 'AI 识别%'
+                      ORDER BY a.id DESC LIMIT 1",
+            )
+            .fetch_optional(&state.db)
+            .await
+            .expect("查告警与证据图失败");
+            if let Some((alert_id, Some(order_id), Some(evidence_id))) = row {
+                return (alert_id, order_id, evidence_id);
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("等证据图留档超时");
+
+    let (label, source_path, file_path, file_size, mime): (
+        Option<String>,
+        Option<String>,
+        String,
+        i64,
+        String,
+    ) = sqlx::query_as(
+        "SELECT label, source_path, file_path, file_size, mime
+           FROM alert_evidence WHERE id = ?1",
+    )
+    .bind(evidence_id)
+    .fetch_one(&state.db)
+    .await
+    .expect("读证据图记录失败");
+    assert_eq!(label.as_deref(), Some("extinguisher"));
+    assert!(
+        source_path
+            .as_deref()
+            .is_some_and(|path| path.contains("dogcam_1.jpg")),
+        "板端原始路径应保留用于展示: {source_path:?}"
+    );
+    assert_eq!(mime, "image/jpeg");
+    use base64::Engine as _;
+    let expected = base64::engine::general_purpose::STANDARD
+        .decode(JPEG_BASE64)
+        .expect("样本图 base64 非法");
+    assert_eq!(file_size as usize, expected.len());
+    let disk_path = state.config.alert_evidence_dir.join(&file_path);
+    let disk = tokio::fs::read(&disk_path).await.expect("证据图文件应落盘");
+    assert_eq!(disk, expected, "落盘字节应与上报的图片一致");
+
+    // 工单详情接口把证据图元数据带给前端
+    let http = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{port}");
+    let login: Value = http
+        .post(format!("{base}/api/auth/login"))
+        .json(&json!({"username": "admin", "password": "admin123"}))
+        .send()
+        .await
+        .expect("登录请求失败")
+        .json()
+        .await
+        .expect("登录响应不是 JSON");
+    let token = login["data"]["token"].as_str().expect("登录应回 token");
+    let detail: Value = http
+        .get(format!("{base}/api/workorders/{order_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("取工单详情失败")
+        .json()
+        .await
+        .expect("工单详情不是 JSON");
+    let alert = detail["data"]["alerts"]
+        .as_array()
+        .expect("alerts 应为数组")
+        .iter()
+        .find(|item| item["id"].as_i64() == Some(alert_id))
+        .expect("工单详情应包含关联告警");
+    let evidence = alert["evidence"]
+        .as_array()
+        .expect("关联告警应带 evidence 数组");
+    assert_eq!(evidence.len(), 1, "{evidence:?}");
+    assert_eq!(evidence[0]["id"].as_i64(), Some(evidence_id));
+    assert_eq!(evidence[0]["label"].as_str(), Some("extinguisher"));
+    assert_eq!(evidence[0]["fileName"].as_str(), Some("dogcam_1.jpg"));
+
+    // 文件接口按 Blob 返回原图
+    let response = http
+        .get(format!("{base}/api/alerts/evidence/{evidence_id}/file"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("取证据图失败");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/jpeg")
+    );
+    let bytes = response.bytes().await.expect("读证据图字节失败");
+    assert_eq!(bytes.as_ref(), expected.as_slice());
+
+    // 删除告警：数据库行随外键删掉，磁盘文件也一起收
+    let response = http
+        .delete(format!("{base}/api/alerts/{alert_id}"))
+        .bearer_auth(token)
+        .send()
+        .await
+        .expect("删除告警失败");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence WHERE id = ?1")
+        .bind(evidence_id)
+        .fetch_one(&state.db)
+        .await
+        .expect("查证据图记录失败");
+    assert_eq!(left, 0, "删除告警应级联删掉证据图行");
+    assert!(!disk_path.exists(), "删除告警应删掉证据图文件");
+
+    state.ai_patrol.stop("用例结束").await;
+}
+
 /// 「卡片已发、图晚到」补发一张图（2026-11-18 19:35 现场回归）：
 /// 板端只命中一帧、采样（连采 3 帧）一直没跑完，`plan_hit` 到窗口收尾
 /// `_plan_flush` 才发；客户端 8s 兜底先把卡片发了，停识别扫到图后单独报 `ai_evidence`。
@@ -2068,6 +2226,19 @@ async fn late_evidence_is_pushed_as_an_image_only_message() {
         1,
         "补图不能重复落告警（群里会以为是第二条）"
     );
+    // 晚到的图也要留档到平台，工单详情才能看到
+    let (stored, source): (i64, Option<String>) =
+        sqlx::query_as("SELECT COUNT(*), MAX(source_path) FROM alert_evidence")
+            .fetch_one(&state.db)
+            .await
+            .expect("查证据图留档失败");
+    assert_eq!(stored, 1, "晚到的证据图应留档一条");
+    assert!(
+        source
+            .as_deref()
+            .is_some_and(|path| path.contains("dogcam_20261118_193557.jpg")),
+        "应保留晚到图的板端路径: {source:?}"
+    );
 
     // 重复补发要被吃掉（同一窗口只补一张）
     ws.send(Message::Text(late_evidence(&window_id).to_string()))
@@ -2079,6 +2250,11 @@ async fn late_evidence_is_pushed_as_an_image_only_message() {
             .is_err(),
         "重复补发不该再入队"
     );
+    let stored: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM alert_evidence")
+        .fetch_one(&state.db)
+        .await
+        .expect("查证据图留档失败");
+    assert_eq!(stored, 1, "重复补发不能重复留档");
 
     state.ai_patrol.stop("用例结束").await;
 }

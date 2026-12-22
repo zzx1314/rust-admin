@@ -115,8 +115,9 @@ pub struct Notice {
     pub image_only: bool,
     /// 推完这条（含 `msgtype=image`）之后要清掉的板端存证目录。
     ///
-    /// 只有**真的带了证据图**的 AI 告警才有（见 [`EvidenceCleanup`]）：图进了群，
-    /// 板端那一轮存证（画框 JPG + `result.json`）就没有第二次用途了。
+    /// 只有**真的带了证据图**的 AI 告警才有（见 [`EvidenceCleanup`]）：图进了群、
+    /// 平台侧也留档了一份（`alert::evidence`），板端那一轮存证（画框 JPG +
+    /// `result.json`）就没有第二次用途了。
     /// `None`、或者图片那一条发送失败，都不删（删了不可逆，留着还能人工补推）。
     pub cleanup: Option<EvidenceCleanup>,
     /// 忽略 `wecom_min_level`（部署级「只推 ≥ 某级别」的过滤）。
@@ -131,9 +132,9 @@ pub struct Notice {
 ///
 /// 板端每命中一次就往 `<存证根>/<计划>/pt<航点>/` 写一张画框 JPG 和一份
 /// `result.json`（见 `backpack_dashboard/backend/evidence.py`）；巡检一天几十轮，
-/// 板子存储很快被图片吃满。这些图的唯一去处是群里那条 `msgtype=image`
-/// （平台读不到板端磁盘，没有第二次用途），所以**推送成功后**让现场客户端把这一轮
-/// 的存证删掉。
+/// 板子存储很快被图片吃满。图片字节已经随告警上报到平台（`notify` 推群、
+/// `alert::evidence` 在平台侧留档一份给工单详情回看），板端本地这份没有第二次用途，
+/// 所以**推送成功后**让现场客户端把这一轮的存证删掉。
 ///
 /// 为什么不在这里直接删：路径在**板端**磁盘上，只有与 Agent 同机的设备客户端能删，
 /// 所以下发一条 `ai_cleanup` 走已有的设备 WS（见 [`dispatch_evidence_cleanup`]）。

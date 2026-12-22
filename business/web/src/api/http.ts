@@ -222,10 +222,11 @@ export function download(url: string, filename: string) {
  * 所以前端先取成 Blob 再挂给播放器。航段录像按 5 分钟切片，单段几 MB～几十 MB，
  * 超时放宽到 2 分钟（弱网下多等一会儿，别报「请求失败」）。
  */
-export function getBlob(url: string) {
+export function getBlob(url: string, options?: RequestOptions) {
   return service.get<unknown, Blob>(url, {
     responseType: "blob",
-    timeout: 120000
+    timeout: 120000,
+    ...options
   });
 }
 

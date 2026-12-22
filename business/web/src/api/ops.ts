@@ -343,7 +343,9 @@ export const alertApi = {
   update: (id: number, data: object) => put<Alert>(`/alerts/${id}`, data),
   remove: (id: number) => del<boolean>(`/alerts/${id}`),
   handle: (id: number) => post<Alert>(`/alerts/${id}/handle`),
-  handleAll: () => post<number>("/alerts/handle-all")
+  handleAll: () => post<number>("/alerts/handle-all"),
+  /** 告警证据图原图（平台留档）：带 Bearer 取 Blob 后挂 `<img>` */
+  evidenceBlob: (id: number) => getBlob(`/alerts/evidence/${id}/file`, { silent: true })
 };
 
 export const settingApi = {

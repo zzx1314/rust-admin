@@ -3,8 +3,8 @@ use crate::core::auth::Claims;
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::domain::models::{
-    Paged, WorkOrder, WorkOrderAlert, WorkOrderDetail, WorkOrderLog, WorkOrderLogRequest,
-    WorkOrderQuery, WorkOrderRequest, WorkOrderStatusRequest,
+    AlertEvidence, Paged, WorkOrder, WorkOrderAlert, WorkOrderDetail, WorkOrderLog,
+    WorkOrderLogRequest, WorkOrderQuery, WorkOrderRequest, WorkOrderStatusRequest,
 };
 use axum::Extension;
 use axum::Json;
@@ -902,14 +902,43 @@ async fn fetch_logs(state: &AppState, id: i64) -> Result<Vec<WorkOrderLog>, AppE
 }
 
 /// 这张工单挂着的全部告警（自动派单 = 告警建单，同类告警会持续挂到同一张单上）
+#[derive(sqlx::FromRow)]
+struct WorkOrderAlertRow {
+    id: i64,
+    alert_code: String,
+    level: String,
+    content: String,
+    status: String,
+    occurred_at: String,
+}
+
 async fn fetch_alerts(state: &AppState, id: i64) -> Result<Vec<WorkOrderAlert>, AppError> {
-    let alerts = sqlx::query_as::<_, WorkOrderAlert>(
+    let rows = sqlx::query_as::<_, WorkOrderAlertRow>(
         "SELECT id, alert_code, level, content, status, occurred_at
            FROM alerts WHERE work_order_id = ?1 ORDER BY id ASC",
     )
     .bind(id)
     .fetch_all(&state.db)
     .await?;
+    let mut alerts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let evidence = sqlx::query_as::<_, AlertEvidence>(
+            "SELECT id, alert_id, label, source_path, file_name, mime, file_size, created_at
+               FROM alert_evidence WHERE alert_id = ?1 ORDER BY id ASC",
+        )
+        .bind(row.id)
+        .fetch_all(&state.db)
+        .await?;
+        alerts.push(WorkOrderAlert {
+            id: row.id,
+            alert_code: row.alert_code,
+            level: row.level,
+            content: row.content,
+            status: row.status,
+            occurred_at: row.occurred_at,
+            evidence,
+        });
+    }
     Ok(alerts)
 }
 

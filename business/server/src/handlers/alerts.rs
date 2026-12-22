@@ -236,6 +236,12 @@ pub async fn delete_alert(
     // 告警与工单是双向引用（`work_orders.alert_id` ← 转单/自动派单，
     // `alerts.work_order_id` → 自动派单）。直接删会撞 FOREIGN KEY，
     // 所以先把指着本告警的工单解除引用 —— 工单本身保留，`source_ref` 里还有 AL 编号。
+    // 证据图文件要先记下来：告警行删掉后 `alert_evidence` 由外键一并 cascade
+    let evidence_files: Vec<String> =
+        sqlx::query_scalar("SELECT file_path FROM alert_evidence WHERE alert_id = ?1")
+            .bind(id)
+            .fetch_all(&state.db)
+            .await?;
     let mut tx = state.db.begin().await?;
     sqlx::query("UPDATE work_orders SET alert_id = NULL WHERE alert_id = ?1")
         .bind(id)
@@ -246,6 +252,10 @@ pub async fn delete_alert(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    if result.rows_affected() > 0 {
+        crate::alert::evidence::remove_files(&state.config.alert_evidence_dir, &evidence_files)
+            .await;
+    }
     Ok(ApiResponse::ok(result.rows_affected() > 0))
 }
 

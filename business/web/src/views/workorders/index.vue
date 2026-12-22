@@ -1,14 +1,16 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { ElMessage, ElMessageBox } from "element-plus";
-import { deviceApi, parkApi, staffApi, taskApi, workOrderApi } from "@/api/ops";
+import { alertApi, deviceApi, parkApi, staffApi, taskApi, workOrderApi } from "@/api/ops";
 import type {
+  AlertEvidence,
   Device,
   Park,
   Staff,
   Task,
   WorkOrder,
+  WorkOrderAlert,
   WorkOrderDetail,
   WorkOrderStats
 } from "@/api/types";
@@ -80,6 +82,12 @@ const form = reactive({
 const detailVisible = ref(false);
 const detail = ref<WorkOrderDetail | null>(null);
 const progressNote = ref("");
+/** 证据图 Blob → objectURL（按 alert_evidence.id 缓存；关了详情弹窗就 revoke） */
+const evidenceUrls = reactive(new Map<number, string>());
+const evidenceLoading = ref(false);
+const evidenceDialog = ref(false);
+const evidenceViewing = ref<{ alert: WorkOrderAlert; item: AlertEvidence } | null>(null);
+let evidenceLoadSeq = 0;
 
 const counts = computed(() => {
   const result: Record<string, number> = { 全部: stats.value.total };
@@ -322,10 +330,79 @@ async function openDetail(order: WorkOrder) {
 /** 按 id 打开详情：分页后链接里的 `?focus=` 可能不在当前这一页（甚至不在看板那页），直接按 id 取 */
 async function openDetailById(id: number) {
   if (!Number.isFinite(id) || id <= 0) return;
+  clearEvidenceUrls();
   detail.value = await workOrderApi.get(id);
   progressNote.value = "";
   detailVisible.value = true;
+  void loadEvidence();
 }
+
+function clearEvidenceUrls() {
+  evidenceLoadSeq += 1;
+  for (const url of evidenceUrls.values()) URL.revokeObjectURL(url);
+  evidenceUrls.clear();
+  evidenceViewing.value = null;
+  evidenceDialog.value = false;
+}
+
+/** 拉取当前工单关联告警的全部证据图（逐张取 Blob；单张失败不影响其他图） */
+async function loadEvidence() {
+  const pending = (detail.value?.alerts ?? [])
+    .flatMap(alert => alert.evidence ?? [])
+    .filter(item => !evidenceUrls.has(item.id));
+  if (!pending.length) return;
+  const seq = ++evidenceLoadSeq;
+  evidenceLoading.value = true;
+  try {
+    for (const item of pending) {
+      if (seq !== evidenceLoadSeq) return;
+      if (evidenceUrls.has(item.id)) continue;
+      try {
+        const blob = await alertApi.evidenceBlob(item.id);
+        if (seq !== evidenceLoadSeq) return;
+        evidenceUrls.set(item.id, URL.createObjectURL(blob));
+      } catch {
+        // 文件可能被保留期清理 / 请求失败：缩略图位置留占位，不打断其他图
+      }
+    }
+  } finally {
+    if (seq === evidenceLoadSeq) evidenceLoading.value = false;
+  }
+}
+
+function onDetailClosed() {
+  clearEvidenceUrls();
+  evidenceLoading.value = false;
+}
+
+function evidenceCaption(alert: WorkOrderAlert, item: AlertEvidence) {
+  const label = item.label?.trim();
+  return label ? `${label} · ${item.fileName}` : item.fileName;
+}
+
+function openEvidence(alert: WorkOrderAlert, item: AlertEvidence) {
+  evidenceViewing.value = { alert, item };
+  evidenceDialog.value = true;
+}
+
+function downloadEvidence() {
+  const viewing = evidenceViewing.value;
+  if (!viewing) return;
+  const url = evidenceUrls.get(viewing.item.id);
+  if (!url) return;
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = (viewing.item.fileName || `evidence-${viewing.item.id}.jpg`).replace(
+    /[\\/:*?"<>|]/g,
+    "_"
+  );
+  link.style.display = "none";
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+}
+
+onBeforeUnmount(clearEvidenceUrls);
 
 function nextStatus(order: WorkOrder) {
   const index = WO_STATUSES.indexOf(order.status);
@@ -343,6 +420,7 @@ async function advance() {
 async function changeStatus(id: number, status: string) {
   const updated = await workOrderApi.updateStatus(id, { status });
   detail.value = updated;
+  void loadEvidence();
   ElMessage.success(`${updated.orderCode} 已流转至「${updated.status}」`);
   await load();
   // 导航栏红点跟着刷新
@@ -356,6 +434,7 @@ async function addNote() {
     return;
   }
   detail.value = await workOrderApi.addLog(detail.value.id, progressNote.value.trim());
+  void loadEvidence();
   progressNote.value = "";
   ElMessage.success("已记录处理进展");
 }
@@ -787,6 +866,7 @@ onMounted(async () => {
       title="工单详情"
       width="720px"
       class="wo-detail-dialog"
+      @closed="onDetailClosed"
     >
       <template v-if="detail">
         <div
@@ -841,7 +921,7 @@ onMounted(async () => {
         </div>
 
         <!-- 关联告警：自动派单是「告警建单」，同类告警会持续挂到这张单上；
-             板端 result.json 每轮覆盖，历次结论 / 证据图路径要从这里翻 -->
+             板端 result.json 每轮覆盖，历次结论 / 留档证据图要从这里翻 -->
         <div
           v-if="detail.alerts?.length"
           class="card-head"
@@ -849,7 +929,7 @@ onMounted(async () => {
         >
           <div class="card-title">
             <AppIcon name="warn" />关联告警
-            <span class="card-sub">共 {{ detail.alerts.length }} 条（含证据路径）</span>
+            <span class="card-sub">共 {{ detail.alerts.length }} 条（含证据图）</span>
           </div>
         </div>
         <div v-if="detail.alerts?.length" class="timeline">
@@ -864,6 +944,28 @@ onMounted(async () => {
                 {{ alert.status }}
                 <time>{{ alert.occurredAt }}</time>
               </p>
+              <!-- 平台留档的证据图：点开看大图 / 下载；旧告警没有留档就只剩正文路径 -->
+              <div v-if="alert.evidence?.length" class="alert-evidence">
+                <div
+                  v-for="item in alert.evidence"
+                  :key="item.id"
+                  class="alert-evidence-card"
+                  :title="item.sourcePath || evidenceCaption(alert, item)"
+                  @click="openEvidence(alert, item)"
+                >
+                  <img
+                    v-if="evidenceUrls.get(item.id)"
+                    :src="evidenceUrls.get(item.id)"
+                    alt=""
+                  />
+                  <div v-else class="alert-evidence-pending">
+                    {{ evidenceLoading ? "加载中…" : "暂无图片" }}
+                  </div>
+                  <div class="alert-evidence-name">
+                    {{ evidenceCaption(alert, item) }}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -892,6 +994,47 @@ onMounted(async () => {
         </button>
       </template>
     </el-dialog>
+
+    <el-dialog
+      v-model="evidenceDialog"
+      :title="evidenceViewing ? evidenceCaption(evidenceViewing.alert, evidenceViewing.item) : '证据图'"
+      width="min(960px, 94vw)"
+      top="6vh"
+      destroy-on-close
+      @closed="evidenceViewing = null"
+    >
+      <template v-if="evidenceViewing">
+        <div class="rt-hint" style="margin-bottom: 8px; word-break: break-all">
+          <span class="mono">{{ evidenceViewing.alert.alertCode }}</span>
+          <template v-if="evidenceViewing.item.sourcePath">
+            · 板端路径：{{ evidenceViewing.item.sourcePath }}
+          </template>
+          <template v-if="evidenceViewing.item.createdAt">
+            · 留档 {{ evidenceViewing.item.createdAt }}
+          </template>
+        </div>
+        <img
+          v-if="evidenceUrls.get(evidenceViewing.item.id)"
+          :src="evidenceUrls.get(evidenceViewing.item.id)"
+          alt=""
+          style="width: 100%; max-height: 68vh; object-fit: contain; background: #000; border-radius: 8px"
+        />
+        <div v-else class="empty-box" style="padding: 40px 0">正在取证据图…</div>
+      </template>
+      <template #footer>
+        <button
+          v-if="evidenceViewing && evidenceUrls.get(evidenceViewing.item.id)"
+          class="btn"
+          title="下载原图"
+          @click="downloadEvidence"
+        >
+          <AppIcon name="download" />下载
+        </button>
+        <button class="btn" @click="evidenceDialog = false">
+          <AppIcon name="close" />关闭
+        </button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -905,6 +1048,45 @@ onMounted(async () => {
   background: #fdecec;
   border-color: #f8c9c9;
   color: #dc2626;
+}
+/* 关联告警下方的证据图缩略图（平台留档），点开看大图 */
+.alert-evidence {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.alert-evidence-card {
+  width: 132px;
+  border: 1px solid #e2e8f0;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0f172a;
+  cursor: zoom-in;
+}
+.alert-evidence-card img {
+  width: 100%;
+  height: 92px;
+  object-fit: cover;
+  display: block;
+}
+.alert-evidence-pending {
+  height: 92px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #94a3b8;
+  font-size: 11.5px;
+}
+.alert-evidence-name {
+  padding: 3px 6px;
+  background: #111827;
+  color: #cbd5e1;
+  font-size: 10.5px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 工单筛选条：计划筛选做成带图标 / 标签的独立选择器，和右侧分段按钮分开 */

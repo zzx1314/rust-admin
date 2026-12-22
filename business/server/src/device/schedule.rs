@@ -498,6 +498,10 @@ pub async fn sweep(state: &AppState) -> Result<SweepReport, AppError> {
     if let Err(error) = crate::media::photos::sweep_expired(state).await {
         warn!("航点照片超期清理失败: {error}");
     }
+    // 告警证据图留档：与照片同一处顺手收（默认 90 天）
+    if let Err(error) = crate::alert::evidence::sweep_expired(state).await {
+        warn!("告警证据图超期清理失败: {error}");
+    }
     // 地图状态：中台才是主库，发布 / 归档后得把 `map_versions.status` 拉回来，
     // 否则业务平台一直显示入库时的「部分标定」。同步失败不能让计划调度停摆。
     if let Err(error) = crate::handlers::maps::sync_map_statuses(state).await {

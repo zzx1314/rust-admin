@@ -1187,6 +1187,20 @@ export interface WorkOrderLog {
   createdAt: string;
 }
 
+/** 告警证据图（平台侧留档）：板端 AI 命中 / 数量不一致的画框 JPG */
+export interface AlertEvidence {
+  id: number;
+  alertId: number;
+  /** 命中类别（英文标签名），数量核对告警为空 */
+  label: string | null;
+  /** 板端原始路径（只用于展示 / 排查，服务端不按它取文件） */
+  sourcePath: string | null;
+  fileName: string;
+  mime: string;
+  fileSize: number;
+  createdAt: string;
+}
+
 /** 工单关联的告警：自动派单时由告警建单，同类告警会持续挂到同一张单上 */
 export interface WorkOrderAlert {
   id: number;
@@ -1196,6 +1210,8 @@ export interface WorkOrderAlert {
   content: string;
   status: string;
   occurredAt: string;
+  /** 平台留档的证据图列表（图片字节走 `/alerts/evidence/{id}/file` 取 Blob） */
+  evidence: AlertEvidence[];
 }
 
 export type WorkOrderDetail = WorkOrder & {

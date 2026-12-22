@@ -255,6 +255,11 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/alerts/stats", get(alerts::alert_stats))
         .route("/alerts/handle-all", post(alerts::handle_all_alerts))
+        // 告警证据图原图（前端取 Blob 后挂 <img> / 下载；静态段要在 /alerts/{id} 之前）
+        .route(
+            "/alerts/evidence/{id}/file",
+            get(crate::alert::evidence::download_evidence),
+        )
         .route(
             "/alerts/{id}",
             get(alerts::get_alert)

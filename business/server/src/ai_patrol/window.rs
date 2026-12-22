@@ -629,6 +629,16 @@ pub(crate) async fn record_hit(
     } else {
         match insert_alert(&state.db, config, &content, &key).await {
             Ok(alert_code) => {
+                // 平台侧留档一份证据图：板端推完群就删，告警正文里的路径点不开，
+                // 工单详情要能真的看到这张图（见 `alert::evidence`）。
+                crate::alert::evidence::store(
+                    state,
+                    &alert_code,
+                    Some(label),
+                    evidence,
+                    image.as_ref(),
+                )
+                .await;
                 crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image)
                     .await;
                 Some(alert_code)
@@ -691,6 +701,7 @@ pub(crate) async fn record_count_alert(
     let key = ai_dedup_key(config, "count");
     match insert_alert(&state.db, config, &content, &key).await {
         Ok(alert_code) => {
+            crate::alert::evidence::store(state, &alert_code, None, evidence, image.as_ref()).await;
             crate::alert::notify::alert_created_with_image(&state.notify(), &alert_code, image)
                 .await;
         }

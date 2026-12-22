@@ -567,6 +567,25 @@ pub struct Alert {
     pub assignee_note: Option<String>,
 }
 
+/// 告警证据图（平台侧留档）：板端 AI 命中 / 数量不一致的画框 JPG。
+///
+/// 图片字节在告警上报时已随 `ai_detect` / `ai_alert` / `ai_evidence` 到服务端，
+/// 以前只拿去做企业微信 `msgtype=image`、推送成功就让板端删掉，告警正文只剩路径。
+/// 现在同步落一份到 `<alert_evidence_dir>/<alert_id>/`，工单详情按 id 取 Blob 显示。
+/// `source_path` 是板端原始路径（仅展示 / 排查），服务端从不按它打开磁盘。
+#[derive(Debug, FromRow, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct AlertEvidence {
+    pub id: i64,
+    pub alert_id: i64,
+    pub label: Option<String>,
+    pub source_path: Option<String>,
+    pub file_name: String,
+    pub mime: String,
+    pub file_size: i64,
+    pub created_at: String,
+}
+
 #[derive(Debug, FromRow, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Setting {
@@ -1274,8 +1293,9 @@ pub struct WorkOrderLog {
 /// 工单关联的告警（自动派单时由告警建单，一条工单可能挂多条同类告警）。
 ///
 /// 现场用途：`result.json` 每轮会被覆盖、群里也只推关键几条，
-/// 所以「这个航点历次识别的结论 + 证据图路径」要能在工单详情里翻到。
-#[derive(Debug, Serialize, Clone, sqlx::FromRow)]
+/// 所以「这个航点历次识别的结论 + 证据图」要能在工单详情里翻到。
+/// `evidence` 是平台侧留档的证据图（`alert_evidence` 表），图片字节走独立文件接口取。
+#[derive(Debug, Serialize, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkOrderAlert {
     pub id: i64,
@@ -1284,6 +1304,7 @@ pub struct WorkOrderAlert {
     pub content: String,
     pub status: String,
     pub occurred_at: String,
+    pub evidence: Vec<AlertEvidence>,
 }
 
 /// 工单详情 = 主记录 + 处理轨迹 + 关联告警（列表不返回，避免翻页时体量翻倍）
