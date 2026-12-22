@@ -698,6 +698,76 @@ async fn terminal_task_sends_ai_stop_to_device() {
     assert_eq!(state.ai_patrol.status().await["active"], false);
 }
 
+/// 同一节点的重复 `ai_point`（现场：平台给「已离开的航点窗口」下发的 `ai_stop` 与
+/// 客户端航段起步赛跑，客户端 120ms 内发了两条 `ai_point`）：只开一个窗口、只发
+/// 一条 `ai_start`，不能把前一个窗口顶掉再开第二个 —— 两个窗口并发调板端
+/// `/api/detect/start`，后到的必吃「识别已在运行，请先停止」，整段 AI 丢失
+/// （2026-12-22 `TK-1222-43`）。`ai_stop` 也要带上被关窗口的 `scope` / `windowId`，
+/// 客户端据此只收那一个窗口。
+#[tokio::test]
+async fn duplicate_ai_point_for_the_same_node_opens_one_window() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("exist"),
+        None,
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 必须带 windowId")
+        .to_string();
+
+    // 120ms 后再来一条一模一样的请求
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    assert_no_msg(&mut ws, "ai_start", Duration::from_millis(400)).await;
+    assert_eq!(
+        state.ai_patrol.status().await["windowId"].as_str(),
+        Some(window_id.as_str()),
+        "重复的 ai_point 不能把窗口顶替掉"
+    );
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "task_progress",
+            "ts": "2026-11-16 10:01:00",
+            "payload": {
+                "taskCode": task_code,
+                "status": "已完成",
+                "progress": 100,
+                "pointIndex": 0,
+                "stage": "patrol.completed",
+                "totalPoints": 1
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送终态失败");
+    let stop = next_msg_type(&mut ws, "ai_stop").await;
+    assert_eq!(
+        stop["payload"]["scope"], "point",
+        "ai_stop 要带被关窗口的 scope: {stop}"
+    );
+    assert_eq!(
+        stop["payload"]["windowId"],
+        window_id.as_str(),
+        "ai_stop 要带被关窗口的 windowId: {stop}"
+    );
+}
+
 /// 狗开始走向下一个点（`stage` 不再是 `patrol.point_*`）时必须立刻关窗：
 /// 长停留窗口不再靠「30 s 截断」防误报，改成靠阶段收口，这条是它的回归保护。
 #[tokio::test]

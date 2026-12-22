@@ -51,6 +51,92 @@ async fn leg_started_reports_the_leg_scope_once() {
     );
 }
 
+/// 现场回归（2026-12-22 `TK-1222-43` 航段「航段 4→5」/「航段 10→11」）：
+/// 起步那一帧刚发出 `ai_point`（`requested` 已置），平台对**已离开的航点窗口**
+/// 下发的 `ai_stop`（已离开航点）恰好到达。它只能收航点 scope，不能清掉航段的
+/// 「已请求」记录 / 队列 —— 否则下一帧 5009 又发一遍 `ai_point`，平台开两个窗口，
+/// 两个窗口并发调板端 `/api/detect/start`，后到的拿「识别已在运行，请先停止」。
+#[tokio::test]
+async fn platform_point_stop_does_not_clear_the_leg_request() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent(calls).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, mut rx) = mpsc::channel(8);
+
+    ai.leg_started(&tx, "TK-1", &[leg()]).await;
+    let msg = rx.recv().await.expect("应上报 ai_point");
+    assert_eq!(msg.payload["scope"], "leg");
+
+    // 老平台不带 scope（只有 reason）/ 新平台带 scope=point：两种都不能清航段的已请求
+    ai.stop_from_platform("已离开航点", None, None).await;
+    ai.stop_from_platform("已离开航点", Some("point"), None)
+        .await;
+    assert!(
+        ai.requested.lock().await.is_some(),
+        "航点窗口的 ai_stop 不能清掉航段的已请求记录"
+    );
+    ai.leave_point("已离开航点").await;
+    assert!(
+        ai.requested.lock().await.is_some(),
+        "离开航点只收航点窗口，不能清航段的已请求"
+    );
+    ai.leg_started(&tx, "TK-1", &[leg()]).await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err(),
+        "同一段不能再发一次 ai_point（会开第二个窗口）"
+    );
+
+    // 任务终态才是全停：清掉航段的已请求与队列，重新起步可以再请求
+    ai.stop("任务终态").await;
+    assert!(ai.requested.lock().await.is_none());
+    ai.leg_started(&tx, "TK-1", &[leg()]).await;
+    let again = rx.recv().await.expect("任务终态后重新起步应能再请求");
+    assert_eq!(again.msg_type, "ai_point");
+}
+
+/// 旧窗口收尾时 `stop_detection` 会在板端 `/api/detect/stop` 上等（现场 2~3s），
+/// 这期间下一个节点的新窗口已经登记：旧窗口收尾不能把新窗口的槽位清成 `None`
+/// （槽位被清后新窗口的 `post_detect` 会把 `superseded` 误判为真、跳过
+/// 「已在运行 → stop 再 start」自愈，直接上报启动失败 —— 2026-12-22 `TK-1222-43`）。
+#[tokio::test]
+async fn a_stale_window_finish_does_not_clear_the_newer_window() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_slow_stop_agent(calls, Duration::from_millis(300)).await;
+    let ai = Arc::new(AiPatrol::new(agent, true));
+    let (tx, _rx) = mpsc::channel(64);
+
+    // 旧窗口（航点 0）先跑起来
+    let mut old = start_payload(30, false);
+    old.window_id = "AIW-old".to_string();
+    old.scope = AiScope::Point;
+    ai.start(&tx, old).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // 离开航点：旧窗口收尾（板端 /stop 要 300ms）
+    ai.leave_point("已离开航点").await;
+    // 收尾期间新的航段窗口登记
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let mut new = start_payload(30, false);
+    new.window_id = "AIW-new".to_string();
+    new.scope = AiScope::Leg;
+    new.point_index = 1;
+    ai.start(&tx, new).await;
+
+    // 等旧窗口的 stop 回来 + 收尾写完
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(
+        ai.window
+            .lock()
+            .await
+            .as_ref()
+            .map(|window| window.id.clone()),
+        Some("AIW-new".to_string()),
+        "旧窗口收尾不能把期间登记的新窗口槽位清掉"
+    );
+}
+
 /// 航段窗口：**直接带计划开识别**（不预热、不等本体停稳），收尾照旧停识别。
 ///
 /// 航点那套两段式（`start` 预热 → `config` 登记计划）在航段上是有害的：

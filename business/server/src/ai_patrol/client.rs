@@ -259,6 +259,39 @@ impl AiPatrol {
         };
 
         let scope = normalize_scope(payload.scope.as_deref());
+        // 同一节点的重复开窗（现场：客户端 `ai_stop` 与起步帧赛跑，120ms 内发了两条
+        // `ai_point`）：当前窗口就是同一个节点、刚开出来且还没进收尾，第二条直接忽略。
+        // 不能让它把上一个窗口顶掉——两个窗口并发调板端 `/api/detect/start`，后到的必吃
+        // 「识别已在运行，请先停止」，整段识别丢失（2026-12-22 `TK-1222-43`）。
+        {
+            let guard = self.active.lock().await;
+            if let Some(window) = guard.as_ref()
+                && window.closing.is_none()
+                && window.device_code == device_code
+                && window.task_code == payload.task_code
+                && window.point_index == payload.point_index
+                && window.scope == scope
+                && window.started.elapsed() < DUPLICATE_POINT_WINDOW
+                // 客户端说板端已经在识别（`agentRunning=true`）是要 `config` 热更新参数，
+                // 不是突发重复，照旧开窗
+                && payload.agent_running != Some(true)
+            {
+                debug!(
+                    "航点 AI 识别：任务 {} {} {}「{}」的重复开窗请求（窗口 {} 刚开 {}ms），忽略",
+                    payload.task_code,
+                    if scope == SCOPE_LEG {
+                        "航段"
+                    } else {
+                        "航点"
+                    },
+                    payload.point_index,
+                    window.point_name,
+                    window.window_id,
+                    window.started.elapsed().as_millis()
+                );
+                return;
+            }
+        }
         // 路线数据先读出来：一个节点配了几个「AI 识别」动作、这次要跑哪些，都以路线为准
         // （新平台 + 老客户端也认得出来）。
         let route = match (task.route_id, scope) {

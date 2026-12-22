@@ -145,6 +145,12 @@ pub(crate) static WINDOW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// 已关窗口的留痕保留时长 / 条数：给迟到的 `ai_evidence` 找「该归到哪条告警」用。
 pub(crate) const RECENT_WINDOW_TTL: Duration = Duration::from_secs(30 * 60);
 pub(crate) const RECENT_WINDOW_KEEP: usize = 32;
+/// 客户端代调模式下「同一节点」的重复 `ai_point` 去重窗口（见 `AiPatrol::on_client_point`）：
+/// 现场（2026-12-22 `TK-1222-43`）客户端在航段起步那一帧 120ms 内发过两条一样的
+/// `ai_point`，开了两个窗口、两个窗口并发调板端 `/api/detect/start`。
+/// 只吸收「窗口刚开出来」这种突发重复；超过这个时间的重发可能是客户端重启后重开，照旧重建。
+pub(crate) const DUPLICATE_POINT_WINDOW: Duration = Duration::from_secs(3);
+
 /// 客户端模式关窗后的宽限期（秒）：见 [`AiPatrol::close_client`]。
 ///
 /// 平台收到「已离开航点」时**不能立刻**判「一个都没找到」：客户端的结论天然比它晚
@@ -761,7 +767,7 @@ impl AiPatrol {
     /// 所以：窗口标成 `closing` 留在 `active` 里（迟到的上报还能归到它身上），超时
     /// `CLOSE_GRACE` 或客户端 `ai_end` 到了才结算（后者在 [`Self::on_client_end`]）。
     async fn close_client(&self, state: &AppState, device_code: &str, reason: &str) {
-        let stop = {
+        let (stop, scope, window_id) = {
             let mut guard = self.active.lock().await;
             let Some(window) = guard.as_mut() else {
                 return;
@@ -782,13 +788,16 @@ impl AiPatrol {
                 window.point_name,
                 CLOSE_GRACE.as_secs()
             );
-            window.stop.clone()
+            (window.stop.clone(), window.scope, window.window_id.clone())
         };
+        // `scope` / `windowId` 告诉客户端「关的是哪一个窗口」：离开航点那一帧客户端可能
+        // 正在给下一段（scope=leg）开窗，不能把那条在途请求一起去重掉（2026-12-22
+        // `TK-1222-43`）。
         let _ = crate::device::gateway::send_message_to_device(
             &state.device_connections,
             device_code,
             "ai_stop",
-            json!({ "reason": reason }),
+            json!({ "reason": reason, "scope": scope, "windowId": window_id }),
         )
         .await;
         spawn_close_grace(state.clone(), stop);

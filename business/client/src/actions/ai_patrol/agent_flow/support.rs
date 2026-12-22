@@ -282,6 +282,65 @@ pub(super) async fn spawn_stateful_agent(calls: Calls, state: &'static str, aliv
     format!("http://127.0.0.1:{port}")
 }
 
+/// 带可配置 `/api/detect/stop` 延迟的假 Agent：复刻板端停识别收尾（flush 计划 /
+/// 等推理进程退出）要 2~3s，用来验「旧窗口收尾期间新窗口已登记」的槽位竞态
+/// （2026-12-22 `TK-1222-43`）。
+pub(super) async fn spawn_slow_stop_agent(calls: Calls, stop_delay: Duration) -> String {
+    let app = Router::new()
+        .route("/api/detect/tasks", get(|| async { TASKS }))
+        .route("/api/detect/status", get(|| async { STATUS }))
+        .route(
+            "/api/detect/start",
+            post(
+                |axum::extract::State(calls): axum::extract::State<Calls>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("start".to_string(), body));
+                    axum::Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/config",
+            post(
+                |axum::extract::State(calls): axum::extract::State<Calls>,
+                 axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("config".to_string(), body));
+                    axum::Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/api/detect/stop",
+            post(
+                move |axum::extract::State(calls): axum::extract::State<Calls>,
+                      axum::Json(body): axum::Json<Value>| async move {
+                    calls.lock().await.push(("stop".to_string(), body));
+                    tokio::time::sleep(stop_delay).await;
+                    axum::Json(json!({"ok": true}))
+                },
+            ),
+        )
+        .route(
+            "/api/events",
+            get(|| async {
+                let stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        )
+        .with_state(calls);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假 Agent 失败");
+    let port = listener.local_addr().expect("取端口失败").port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    format!("http://127.0.0.1:{port}")
+}
+
 pub(super) fn point() -> AiPoint {
     AiPoint {
         index: 0,

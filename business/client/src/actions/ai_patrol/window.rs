@@ -28,6 +28,19 @@ impl AiPatrol {
         cancel: Arc<Notify>,
         cancelled: Arc<AtomicBool>,
     ) {
+        // 这个窗口在起来之前就被新窗口顶替 / 被平台关掉了：别再去板端起识别。
+        // 两个窗口并发 `start` 时后到的必吃板端「识别已在运行，请先停止」，而先起的那个
+        // 随后被顶替又会把它停掉（2026-12-22 `TK-1222-43`：`ai_stop` 与航段起步赛跑，
+        // 客户端 120ms 内发了两条 `ai_point`）。
+        if cancelled.load(Ordering::Acquire) || self.superseded(&start).await {
+            debug!(
+                "航点 AI 识别：窗口 {} 在启动前已被顶替 / 关闭，跳过（{} {}）",
+                start.window_id,
+                start.scope.label(),
+                start.point_index
+            );
+            return;
+        }
         // 这个窗口要同时识别哪几个模型（新平台下发 `models`；老平台 = 单模型自己）
         let mut views = start.model_views();
         let multi = views.len() > 1;
@@ -403,8 +416,18 @@ impl AiPatrol {
         );
         self.send_ai_end(out_tx, start, reason, total, expired)
             .await;
-        if !replaced {
-            *self.window.lock().await = None;
+        // 槽位清理只认「还是自己 / 已经空了」。`stop_detection` 可能在板端
+        // `/api/detect/stop` 上等 2~3s，这期间下一个节点的新窗口可能已经登记 ——
+        // 无条件写 `None` 会把新窗口的槽位抹掉，随后它的 `post_detect` 误判
+        // 「已被顶替」跳过「已在运行」自愈（2026-12-22 `TK-1222-43`）。
+        {
+            let mut guard = self.window.lock().await;
+            if guard
+                .as_ref()
+                .is_none_or(|window| window.id == start.window_id)
+            {
+                *guard = None;
+            }
         }
         self.release_evidence(start).await;
         !replaced
@@ -878,8 +901,15 @@ impl AiPatrol {
             start.task
         );
         self.send_ai_end(out_tx, start, reason, hits, expired).await;
-        if !replaced {
-            *self.window.lock().await = None;
+        // 同 `close_session`：收尾期间可能已有新窗口登记，只清「还是自己 / 已经空了」的槽位。
+        {
+            let mut guard = self.window.lock().await;
+            if guard
+                .as_ref()
+                .is_none_or(|window| window.id == start.window_id)
+            {
+                *guard = None;
+            }
         }
         self.release_evidence(start).await;
         !replaced

@@ -48,7 +48,7 @@ impl AiPatrol {
     }
 
     /// 这个窗口是不是已经被下一个窗口顶替了（收尾 / 重试前先看一眼，别动别人）。
-    async fn superseded(&self, start: &AiStart) -> bool {
+    pub(crate) async fn superseded(&self, start: &AiStart) -> bool {
         let guard = self.window.lock().await;
         guard
             .as_ref()

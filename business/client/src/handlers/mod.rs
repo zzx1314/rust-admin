@@ -228,10 +228,17 @@ pub(crate) async fn handle_server_message(
         // 背包页的请求（模型目录 / 运行态 / AI 启停）：本机代调 Agent 后回 agent_result
         "agent_request" => relay.on_request(out_tx, &msg.payload).await,
 
-        // 平台关窗（任务终态 / 暂停 / 取消）：窗口任务自己停 Agent 并回报 ai_end
+        // 平台关窗（任务终态 / 暂停 / 取消 / 已离开航点）：窗口任务自己停 Agent 并回报 ai_end。
+        // 新平台会带 `scope` / `windowId`：只收那一个窗口（见 `stop_from_platform`），
+        // 老平台不带就按 reason 认「已离开航点」= 航点窗口。
         "ai_stop" => {
             let reason = msg.payload["reason"].as_str().unwrap_or("平台关闭窗口");
-            ai.stop(reason).await;
+            ai.stop_from_platform(
+                reason,
+                msg.payload["scope"].as_str(),
+                msg.payload["windowId"].as_str(),
+            )
+            .await;
         }
 
         // 证据图已经进了企业微信群：删掉板端这一轮的存证

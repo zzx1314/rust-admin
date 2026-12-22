@@ -1484,47 +1484,61 @@ impl AiPatrol {
     /// 「已请求」记录——5009 每 500ms 一帧，清一次就会把同一个航段重报一次
     /// （现场表现是 Agent 每 0.5s 收到一次 `ai_point`，窗口反复重建）。
     pub async fn leave_point(&self, reason: &str) {
-        let point_window = {
-            let mut guard = self.window.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|window| window.scope == AiScope::Point)
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        if let Some(window) = point_window {
-            info!(
-                "航点 AI 识别窗口关闭（{reason}）：航点 {}，窗口 {}",
-                window.point_index, window.id
-            );
-            window.cancelled.store(true, Ordering::Release);
-            window.cancel.notify_waiters();
-            window.cancel.notify_one();
-        }
-        // 停稳标记只对航点窗口有意义（航段不等停稳）
-        self.settled.lock().await.take();
-        // 离开航点 = 这个节点的 AI 作业结束了：队列里剩下的动作不再开窗
-        // （否则「离开航点」之后还会冒出一条 `ai_point`，两边状态对不上）
-        *self.queue.lock().await = None;
-        let mut requested = self.requested.lock().await;
-        if requested
-            .as_ref()
-            .is_some_and(|(_, _, scope, _)| *scope == AiScope::Point)
-        {
-            *requested = None;
-        }
+        self.stop_scoped(reason, Some(AiScope::Point), None).await;
     }
 
-    /// 停掉当前窗口（任务终态 / 暂停 / 取消时由主循环调用）
+    /// 平台下发 `ai_stop` 的收口：只收**这条消息指的那个窗口**，别把同刻正在开窗的
+    /// 另一类窗口的「已请求」/ 队列一起清掉。
+    ///
+    /// 现场（2026-12-22 `TK-1222-43` 航段「航段 4→5」/「航段 10→11」）：离开航点那一帧
+    /// 客户端刚发出 `ai_point`（scope=leg，正在探板端 `/api/detect/tasks`），平台对
+    /// **已离开的航点窗口**下发的 `ai_stop` 恰好这时到达；旧的 `stop()` 无条件清
+    /// `requested` + `queue`，下一帧 5009（120ms 后）又发一遍 `ai_point` → 平台开了第二个
+    /// 航段窗口 → 两个窗口并发调板端 `/api/detect/start`，后到的必吃「识别已在运行，
+    /// 请先停止」，整段航段识别就丢了。
+    ///
+    /// - 新平台（`ai_stop.scope` 带 `point` / `leg`）：只收这一类窗口、只清这一类的
+    ///   已请求 / 队列；`windowId` 对不上（更老的窗口已经收过了）就不动当前窗口。
+    /// - 老平台不发 `scope`：按 reason 认「已离开航点」= 航点窗口，其余（终态 / 暂停 /
+    ///   取消 / 无原因）= 全停。
+    pub async fn stop_from_platform(
+        &self,
+        reason: &str,
+        scope: Option<&str>,
+        window_id: Option<&str>,
+    ) {
+        let scope = match scope.map(str::trim).filter(|text| !text.is_empty()) {
+            Some(text) if text.eq_ignore_ascii_case(AiScope::Leg.as_str()) => Some(AiScope::Leg),
+            Some(text) if text.eq_ignore_ascii_case(AiScope::Point.as_str()) => {
+                Some(AiScope::Point)
+            }
+            _ if reason.contains("已离开航点") => Some(AiScope::Point),
+            _ => None,
+        };
+        self.stop_scoped(reason, scope, window_id).await;
+    }
+
+    /// 停掉当前窗口（任务终态 / 暂停 / 取消时由主循环调用）：**全停**。
     pub async fn stop(&self, reason: &str) {
-        // 停稳标记只是「计数器放行」用的，窗口关了就没意义（下个点会重新写）
-        self.settled.lock().await.take();
-        // 队列也一起清：任务终态 / 取消时不能再开下一个动作的窗
-        *self.queue.lock().await = None;
-        let taken = self.window.lock().await.take();
+        self.stop_scoped(reason, None, None).await;
+    }
+
+    /// 收窗口 + 清去重记录：`scope = None` 全收；`Some(scope)` 只收这一类（航点窗口
+    /// 关掉不能顺手把同刻在开的航段请求清掉）。
+    async fn stop_scoped(&self, reason: &str, scope: Option<AiScope>, window_id: Option<&str>) {
+        // 停稳标记只对航点窗口有意义（航段不等停稳）：
+        // 全停或只收航点窗口时清掉；只收航段窗口时别动在等停稳的航点窗口。
+        if scope != Some(AiScope::Leg) {
+            self.settled.lock().await.take();
+        }
+        let taken = {
+            let mut guard = self.window.lock().await;
+            let matches = guard.as_ref().is_some_and(|window| {
+                scope.is_none_or(|scope| window.scope == scope)
+                    && window_id.is_none_or(|id| id.is_empty() || window.id == id)
+            });
+            if matches { guard.take() } else { None }
+        };
         if let Some(window) = taken {
             info!(
                 "航点 AI 识别窗口关闭（{reason}）：{} {}，窗口 {}",
@@ -1536,7 +1550,29 @@ impl AiPatrol {
             window.cancel.notify_waiters();
             window.cancel.notify_one();
         }
-        *self.requested.lock().await = None;
+        match scope {
+            None => {
+                // 队列也一起清：任务终态 / 取消时不能再开下一个动作的窗
+                *self.queue.lock().await = None;
+                *self.requested.lock().await = None;
+            }
+            Some(scope) => {
+                // 只清这一类的队列 / 已请求：另一类窗口同刻可能正在开窗
+                {
+                    let mut queue = self.queue.lock().await;
+                    if queue.as_ref().is_some_and(|queue| queue.key.2 == scope) {
+                        *queue = None;
+                    }
+                }
+                let mut requested = self.requested.lock().await;
+                if requested
+                    .as_ref()
+                    .is_some_and(|(_, _, requested_scope, _)| *requested_scope == scope)
+                {
+                    *requested = None;
+                }
+            }
+        }
     }
 }
 
