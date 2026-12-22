@@ -2390,7 +2390,20 @@ async function optimizeRoute() {
     return;
   }
   await persist(true);
-  const updated = await routeApi.optimize(draft.value.id);
+  if (!draft.value) return;
+  let updated: Route;
+  try {
+    updated = await routeApi.optimize(draft.value.id);
+  } catch (error) {
+    console.warn("顺序优化失败", error);
+    return;
+  }
+  // 等接口期间可能已经切了路线：只写回发起时那条草稿，别把 A 的顺序写到 B 上
+  if (draft.value?.id !== updated.id) return;
+  // 顺序优化在服务端直接改写了 route_data：先记一份重排前的快照（成功后再压，失败
+  // 不会在撤销栈里留空位）；撤销时走 autoSave 把旧顺序 PUT 回服务端，update 会
+  // 顺带把里程 / 时长等指标重算回来。
+  snapshot();
   // 服务端回来的重排结果是「结果渲染」，不是用户编辑：不再自动存一趟
   withoutAutoSave(() => {
     if (!draft.value) return;
@@ -2402,7 +2415,7 @@ async function optimizeRoute() {
   draft.value.updatedAt = updated.updatedAt;
   const index = routes.value.findIndex(item => item.id === updated.id);
   if (index >= 0) routes.value[index] = updated;
-  ElMessage.success("已按最近邻算法重排航点，缩短总里程");
+  ElMessage.success("已按最近邻算法重排航点，缩短总里程（可撤销）");
 }
 
 async function validateRoute() {
