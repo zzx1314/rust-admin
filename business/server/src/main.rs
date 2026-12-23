@@ -28,6 +28,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(error) => tracing::warn!("地图设备编号回填失败: {error}"),
     }
     seed::seed(&pool).await?;
+    // 历史路线动作里的 AI 自定义标签 + 说明补进共享字典（升级前只有动作里有）
+    match robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&pool).await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!(count, "AI 标签 / 说明共享字典回填完成"),
+        Err(error) => tracing::warn!("AI 标签 / 说明共享字典回填失败: {error}"),
+    }
 
     // 企业微信推送句柄：地址可以只在平台设置页里（settings.wecom_webhook），
     // 也可以只在环境变量里；两边都空时句柄「不说话」，但消费端照样启动，
