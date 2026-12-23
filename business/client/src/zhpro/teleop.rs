@@ -59,11 +59,12 @@ pub enum BodyCommand {
     StandUp,
     /// 卧倒
     LieDown,
-    /// 锁定（`1302 cmd=13`）：到点/坡道驻车用。协议枚举里有，现场固件未实测——
-    /// 效果只能看 `1315 motion_status`（本固件不回 `1303`，锁定态报 `locked`）
+    /// 锁定（`1302 cmd=13`）：到点/坡道驻车用。**2026-12-23 现场实测**（`.236`）：
+    /// 0.1s 后 1315 回读 `motion_status=locked`，`estop.software` 不变（不是急停）；
+    /// 解锁发「站立」（`cmd=10`）→ 1s 内 `stand_up` → `walk`。锁定态摇杆/任务被门禁拦住
     Lock,
-    /// 步态行走（`1302 cmd=19`，`1315 motion_status` 报 `gait`）：锁定后的解锁候选
-    /// （另一候选是「站立」`cmd=10`），两个按钮都留给现场实测分辨
+    /// 步态行走（`1302 cmd=19`，`motion_status=gait`）：锁定后的另一个候选，实测
+    /// 「站立」已能解锁，本命令备用
     GaitWalk,
     /// 前补光灯开
     LightOn,

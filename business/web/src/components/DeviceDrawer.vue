@@ -110,6 +110,10 @@ const canReconnect = computed(
 
 /** 恢复类动作不要求接管、也不受急停/控制权门禁限制（与后端一致） */
 const RECOVERY_ACTIONS = ["clear_emergency_stop", "avoid_on", "avoid_off"];
+/** 危险动作二次确认时的补充说明（避免误以为“点了没反应”） */
+const ACTION_NOTES: Record<string, string> = {
+  lock: "锁定后摇杆与任务类指令会被禁用（设计如此），需点「站立」解锁；锁定不是急停，不会置 estop.software。"
+};
 function actionDisabled(code: string) {
   if (RECOVERY_ACTIONS.includes(code)) return !online.value;
   return !canControl.value;
@@ -136,11 +140,12 @@ const statusText = computed(() => {
 const actions = [
   { code: "stand_up", label: "站立", icon: "trend-up", danger: false },
   { code: "lie_down", label: "卧倒", icon: "trend-down", danger: true },
-  // 1302 cmd=13：锁定（驻车）。协议枚举里有、现场固件未实测：按下后看设备抽屉
-  // 的「运动状态」是否变成「锁定」
-  { code: "lock", label: "锁定", icon: "shield", danger: false },
-  // 1302 cmd=19：步态行走（motion_status 报 `gait`）——锁定的解锁候选之一，
-  // 另一个是「站立」（cmd=10），实测哪个能把 `locked` 解掉
+  // 1302 cmd=13：锁定（驻车）。**实测（2026-12-23 .236 / Hermes 固件）**：
+  // 0.1s 后 1315 `motion_status=locked`，`estop.software` 不变（与急停 `cmd=0` 是两回事，
+  // 急停才会变 `unknown` + `estop.software=true`）；解锁发 `站立`（cmd=10）→ 1s 后 `walk`。
+  // 锁定后摇杆会被禁用（`canGait`），所以加二次确认
+  { code: "lock", label: "锁定", icon: "shield", danger: true },
+  // 1302 cmd=19：步态行走（`motion_status=gait`）。实测「站立」就能解锁，本按钮仅作备用
   { code: "gait_walk", label: "步态行走", icon: "activity", danger: false },
   // 1302 cmd=1：现场 X30-Pro 没有物理急停按钮，`estop.software=true` 时只能靠它解锁
   { code: "clear_emergency_stop", label: "解除急停", icon: "shield", danger: false },
@@ -359,11 +364,16 @@ async function sendAction(code: string, label: string, danger: boolean) {
   // 危险动作二次确认，防误触
   if (danger) {
     try {
-      await ElMessageBox.confirm(`确定让 ${props.device.deviceId} 执行「${label}」？`, "确认动作", {
-        type: "warning",
-        confirmButtonText: "执行",
-        cancelButtonText: "取消"
-      });
+      const note = ACTION_NOTES[code];
+      await ElMessageBox.confirm(
+        `确定让 ${props.device.deviceId} 执行「${label}」？${note ? `\n${note}` : ""}`,
+        "确认动作",
+        {
+          type: "warning",
+          confirmButtonText: "执行",
+          cancelButtonText: "取消"
+        }
+      );
     } catch {
       return;
     }
@@ -712,7 +722,7 @@ async function emergencyStop() {
               <p v-else-if="holding && !gaitReady" class="diag-tip">
                 <AppIcon name="warn" />
                 本体当前是「{{ motionStatusLabel(device.motionStatus) }}」，摇杆不会动。请先点
-                「站立」，等运动状态变成站立中再遥控。
+                「站立」，等运动状态变成「行走」再遥控。
               </p>
               <p v-else-if="holding && (!ctrlByOther || forceHeld) && gaitReady" class="diag-tip ok">
                 <AppIcon name="check-circle" />
@@ -727,6 +737,11 @@ async function emergencyStop() {
             </div>
 
             <div class="teleop-panel" :class="{ locked: !canControl }">
+              <p v-if="device?.motionStatus === 'locked'" class="diag-tip">
+                <AppIcon name="warn" />
+                本体当前为「锁定」姿态（1302 cmd=13 已生效，不是急停）：摇杆与任务类指令已按
+                设计禁用。点下方「站立」即可解锁，运动状态回到「行走」后即可遥控。
+              </p>
               <TeleopJoystick
                 :disabled="!canControl || takeoverBlocked"
                 :speed="speed"
@@ -755,6 +770,7 @@ async function emergencyStop() {
                 v-for="action in actions"
                 :key="action.code"
                 class="action-btn"
+                :class="{ hint: device?.motionStatus === 'locked' && action.code === 'stand_up' }"
                 :disabled="actionDisabled(action.code)"
                 @click="sendAction(action.code, action.label, action.danger)"
               >
@@ -1113,6 +1129,13 @@ async function emergencyStop() {
 .action-btn:hover:not(:disabled) {
   border-color: #2563eb;
   color: #2563eb;
+}
+
+/* 锁定态时把「站立」标出来：它是解锁入口（实测 10 站立 → 1s 后 walk） */
+.action-btn.hint {
+  border-color: #f59e0b;
+  color: #b45309;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
 }
 
 .action-btn:disabled {

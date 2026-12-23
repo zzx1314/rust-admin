@@ -64,11 +64,10 @@ fn is_moving(motion_status: Option<&str>) -> bool {
 const BODY_ACTIONS: [(&str, &str); 13] = [
     ("stand_up", "站立"),
     ("lie_down", "卧倒"),
-    // 1302 cmd=13：锁定（驻车）。协议枚举里有，现场固件未实测，效果看 1315 motion_status
-    //（锁定态报 `locked`）
+    // 1302 cmd=13：锁定（驻车）。2026-12-23 `.236` 实测：1315 回读 `motion_status=locked`，
+    // `estop.software` 不变（不是急停）；解锁走「站立」（cmd=10）
     ("lock", "锁定"),
-    // 1302 cmd=19：步态行走（1315 报 `gait`）。锁定的解锁候选之一，与「站立」一起留给
-    // 现场实测分辨哪个能把 `locked` 解掉
+    // 1302 cmd=19：步态行走（1315 报 `gait`）。实测「站立」已能解锁，本命令备用
     ("gait_walk", "步态行走"),
     ("emergency_stop", "急停"),
     // 1302 cmd=1：清 `estop.software`。软件急停没解除时，本体会把运动/导航指令全部拒掉，
