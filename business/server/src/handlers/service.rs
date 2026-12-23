@@ -522,6 +522,7 @@ pub async fn runtime_snapshot(state: &AppState, device_code: &str) -> Result<Val
         "robotMode": device.robot_mode,
         "temperature": device.temperature,
         "position": device.position,
+        "heading": device.heading,
         "lastHeartbeat": device.last_heartbeat,
         // 本体链路与客户端模式：false 时电量/温度等数值不可信（模拟模式 / 本体掉线）
         "bodyOnline": device.body_online,

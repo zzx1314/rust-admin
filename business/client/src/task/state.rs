@@ -1369,6 +1369,9 @@ impl RobotState {
             battery: self.heartbeatable_battery(),
             temperature: f64::trunc(self.temperature * 10.0) / 10.0,
             position: self.position.clone(),
+            // 当前朝向（度）：只取可信位姿（定位就绪 + 过了稳定窗、四元数非零），
+            // 拿不到就不带 —— 实时打点宁可退回自动朝向，也不要按旧图 / odom 的朝向落点。
+            heading: self.last_pose.map(|pose| heading_degrees(pose.yaw())),
             // 上报客户端估算的累计米读数（不是 `mile_data` 原始值，也不是公里）：
             // 平台按增量累加到设备累计里程（km），并兼容老客户端的 `mile_data` 米值。
             odometer: f64::trunc(self.distance_m * 10.0) / 10.0,
@@ -1397,6 +1400,14 @@ impl RobotState {
             ai_catalog: self.ai_catalog.clone(),
         }
     }
+}
+
+/// 地图系偏航角（弧度）→ 航点 / 心跳口径的朝向（度）：0° = +X、逆时针为正，
+/// 归一化到 [0, 360) 并保留 1 位小数（与路线航点 `heading` 同一口径）。
+fn heading_degrees(yaw: f64) -> f64 {
+    let deg = ((yaw.to_degrees() % 360.0) + 360.0) % 360.0;
+    let rounded = (deg * 10.0).round() / 10.0;
+    if rounded >= 360.0 { 0.0 } else { rounded }
 }
 
 /// 1401 `pose.orientation` → 四元数；缺字段 / 非有限数 / **全零**（协议里表示
@@ -2161,6 +2172,31 @@ mod pose_snapshot_tests {
         assert!(age < Duration::from_secs(1));
         // 心跳要用的字符串照旧
         assert_eq!(state.position, "3.00, -4.00");
+        assert_eq!(
+            state.heartbeat().heading,
+            Some(45.0),
+            "心跳要带上可信位姿换算出的当前朝向（度）"
+        );
+    }
+
+    /// 朝北 / 朝西这种负角度或超过 180° 的朝向，要归一化到 [0, 360) 的航点口径
+    #[test]
+    fn heartbeat_heading_is_normalized_like_waypoint_heading() {
+        let mut state = robot();
+        assert_eq!(state.heartbeat().heading, None, "还没收到可信 1401");
+        state.on_status_snapshot(true, "boot-1", 100, None);
+        state.apply_pose(&json!({
+            "pose": {
+                "position": { "x": 2.0, "y": 3.0, "z": 0.0 },
+                "orientation": { "x": 0.0, "y": 0.0, "z": -0.70710678, "w": 0.70710678 }
+            }
+        }));
+        assert_eq!(state.heartbeat().heading, Some(270.0), "-90° 应归一化成 270°");
+        assert_eq!(
+            super::heading_degrees(359.96_f64.to_radians()),
+            0.0,
+            "四舍五入到 360° 归 0"
+        );
     }
 
     /// 拍完之后本体又动过 → 那帧位姿不再等于「现在在哪」，不能拿去返程
@@ -2191,10 +2227,12 @@ mod pose_snapshot_tests {
         }));
         assert!(state.standstill_pose().is_none());
         assert_eq!(state.position, "5.00, 6.00", "心跳里的位置照旧更新");
+        assert_eq!(state.heartbeat().heading, None, "不可信位姿不带朝向");
 
         // 缺 orientation 也一样：没有可信位姿就不记
         state.apply_pose(&json!({ "pose": { "position": { "x": 1.0, "y": 1.0 } } }));
         assert!(state.standstill_pose().is_none());
+        assert_eq!(state.heartbeat().heading, None);
     }
 
     /// 载图 / 重定位期间推的 `1401` 不是「起步点」：那时是 odom 系 / 上一张图的旧值。

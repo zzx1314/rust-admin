@@ -77,6 +77,9 @@ export interface Device {
   /** 累计里程（公里，服务端按设备上报的米读数增量累计，本体重启不回退） */
   odometer: number;
   position: string | null;
+  /** 本体当前朝向（度，地图系：0° = +X、逆时针为正，[0,360)，1 位小数）：
+   * null = 老客户端 / 还没收到可信位姿。实时打点用它设新航点的「到点朝向」。 */
+  heading: number | null;
   currentTaskName: string | null;
   lastHeartbeat: string | null;
   firmware: string | null;

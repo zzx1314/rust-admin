@@ -157,6 +157,8 @@ pub struct Device {
     pub runtime_minutes: i64,
     pub odometer: f64,
     pub position: Option<String>,
+    /// 本体当前朝向（度，地图系：0° = +X、逆时针为正）；NULL = 老客户端 / 未上报可信位姿
+    pub heading: Option<f64>,
     pub current_task_name: Option<String>,
     pub last_heartbeat: Option<String>,
     pub firmware: Option<String>,

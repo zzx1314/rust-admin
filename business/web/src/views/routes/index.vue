@@ -76,6 +76,7 @@ import {
   newLeg,
   newPoint,
   newRouteData,
+  normalizeHeadingDegrees,
   parseRouteData,
   pointHoldConflictMessage,
   pointHoldConflicts,
@@ -1723,7 +1724,13 @@ function appendPointAt(raw: { x: number; y: number }) {
  * 播报重头再念一遍，数量核对还会各判一次。要覆盖整条原路线，在右侧「航段任务」里
  * 用「复制上一段任务」补一次。
  */
-function insertPointAt(legIndex: number, x: number, y: number, origin = "") {
+function insertPointAt(
+  legIndex: number,
+  x: number,
+  y: number,
+  origin = "",
+  heading: number | null = null
+) {
   const route = draft.value;
   if (!route) return;
   const kept = route.data.legs[legIndex]?.actions.length ?? 0;
@@ -1735,6 +1742,12 @@ function insertPointAt(legIndex: number, x: number, y: number, origin = "") {
     ElMessage.error("插入失败：这条航段不存在");
     return;
   }
+  const point = route.data.points[index];
+  if (point && heading !== null) {
+    // 实时打点带设备当前朝向：落成手动朝向（到点转头对准当时狗朝的方向）
+    point.headingMode = "manual";
+    point.heading = heading;
+  }
   selType.value = "point";
   activeTab.value = "point";
   selIdx.value = index;
@@ -1742,10 +1755,11 @@ function insertPointAt(legIndex: number, x: number, y: number, origin = "") {
   insertPreview.value = null;
   const span = `P${legIndex + 1}→P${index + 2}`;
   const head = origin ? `${origin} 在 ${span} 中间插入` : `已在 ${span} 中间插入`;
+  const facing = heading === null ? "" : `，到点朝向 ${heading.toFixed(1)}°（设备当前朝向）`;
   ElMessage.success(
     kept
-      ? `${head} P${index + 1}：原航段 ${kept} 项任务留在前半段（P${legIndex + 1}→P${index + 1}），后半段为空 —— 右侧「航段任务」可一键复制`
-      : `${head} P${index + 1}（途经点，停留 0 s）`
+      ? `${head} P${index + 1}${facing}：原航段 ${kept} 项任务留在前半段（P${legIndex + 1}→P${index + 1}），后半段为空 —— 右侧「航段任务」可一键复制`
+      : `${head} P${index + 1}${facing}（途经点，停留 0 s）`
   );
 }
 
@@ -2088,8 +2102,10 @@ function round3(value: number) {
 
 /* ---------------- 实时打点 ----------------
  * 现场摆点 / 遥控走位时，直接在编辑器里拿机器狗当前上报的坐标（`devices.position`，
- * 心跳里的 1401 位姿，格式 `"x, y"`，单位地图米、与航点同一坐标系）打一个航点
- * （贴在航线上就插进最近航段，贴着末尾 / 离航线太远则追加），不用手抄坐标。几条门禁：
+ * 心跳里的 1401 位姿，格式 `"x, y"`，单位地图米、与航点同一坐标系）和当前朝向
+ * （`devices.heading`，度，地图系 0° = +X、逆时针为正）打一个航点：位置按原规则
+ * 落在航线上 / 追加，朝向写成新航点的「到点朝向」（`headingMode = manual`）；
+ * 设备没上报朝向（老客户端 / 还没收到可信位姿）时退回默认的自动朝向。几条门禁：
  * - 路线必须有真实地图基线（示意坐标和历史坐标对不上设备的米制坐标）；
  * - 设备必须在线、本体链路在线、定位就绪（100）且位置在当前地图范围内；
  * - 设备已上报当前载图时必须与路线地图一致：载着别的图时位姿不在同一坐标系，
@@ -2188,6 +2204,11 @@ async function addLiveWaypoint() {
     if (draft.value !== route) return;
     const x = round3(fix.x);
     const y = round3(fix.y);
+    // 设备当前朝向（度）：缺失 / 非有限 = 老客户端或还没收到可信位姿 → 新点保持自动朝向
+    const heading =
+      typeof device.heading === "number" && Number.isFinite(device.heading)
+        ? normalizeHeadingDegrees(device.heading)
+        : null;
     const data = route.data;
     const tail = data.points[data.points.length - 1];
     const tailDistance = tail ? Math.hypot(x - tail.x, y - tail.y) : Infinity;
@@ -2221,7 +2242,12 @@ async function addLiveWaypoint() {
     const appendAtTail = () => {
       snapshot();
       const pointIndex = route.data.points.length + 1;
-      route.data.points.push(newPoint(pointIndex, x, y));
+      const point = newPoint(pointIndex, x, y);
+      if (heading !== null) {
+        point.headingMode = "manual";
+        point.heading = heading;
+      }
+      route.data.points.push(point);
       if (route.data.points.length > 1) {
         route.data.legs.push(newLeg(route.defaultSpeed));
       }
@@ -2229,7 +2255,11 @@ async function addLiveWaypoint() {
       activeTab.value = "point";
       selIdx.value = route.data.points.length - 1;
       insertPreview.value = null;
-      ElMessage.success(`${origin} 添加航点 P${pointIndex}`);
+      const facing =
+        heading === null
+          ? "（设备未上报朝向，按自动朝向）"
+          : `，到点朝向 ${heading.toFixed(1)}°（设备当前朝向）`;
+      ElMessage.success(`${origin} 添加航点 P${pointIndex}${facing}`);
     };
     // 既贴在航段中间、又贴着最后一个航点（典型：闭环路线首尾都在起点附近，
     // 点位落在起始航段上）：几何上分不清是插进这条段还是接在末尾，问一下操作员。
@@ -2255,12 +2285,12 @@ async function addLiveWaypoint() {
       }
       // 确认框期间可能已经切了路线 / 离开页面
       if (draft.value !== route) return;
-      if (insertIntoLeg) insertPointAt(nearestLeg.index, x, y, origin);
+      if (insertIntoLeg) insertPointAt(nearestLeg.index, x, y, origin, heading);
       else appendAtTail();
       return;
     }
     if (nearestLeg) {
-      insertPointAt(nearestLeg.index, x, y, origin);
+      insertPointAt(nearestLeg.index, x, y, origin, heading);
       return;
     }
     appendAtTail();
@@ -4196,7 +4226,7 @@ onBeforeUnmount(() => {
               <button
                 class="rt-tool rt-ico"
                 :disabled="livePicking"
-                data-tip="实时打点：按设备当前上报的实时位置打点，贴在航线上就插进最近的航段（靠近末尾或离航线太远则追加到末尾；两者都贴上时会让你选）"
+                data-tip="实时打点：按设备当前上报的实时位置与朝向打点（新点「到点朝向」取设备当前朝向），贴在航线上就插进最近的航段（靠近末尾或离航线太远则追加到末尾；两者都贴上时会让你选）"
                 aria-label="实时打点"
                 @click="addLiveWaypoint"
               >

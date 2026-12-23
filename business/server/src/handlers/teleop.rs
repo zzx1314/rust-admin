@@ -782,6 +782,7 @@ mod tests {
             runtime_minutes: 0,
             odometer: 0.0,
             position: None,
+            heading: None,
             current_task_name: None,
             last_heartbeat: None,
             firmware: None,

@@ -63,6 +63,11 @@ pub struct HeartbeatPayload {
     pub battery: Option<i64>,
     pub temperature: Option<f64>,
     pub position: Option<String>,
+    /// 本体当前朝向（度，地图系：0° = +X、逆时针为正，[0,360)，1 位小数）
+    ///
+    /// 设备客户端从可信的 1401 位姿（定位就绪 + 过了稳定窗）换算后随心跳上报。
+    /// 老客户端 / 拿不到可信位姿时不带该字段 → 平台保留库里上次的值。
+    pub heading: Option<f64>,
     /// 设备上报的**累计米读数**（老客户端 = 1315 `mile_data`；新客户端 = 含
     /// `speed` 兜底的客户端估算累计距离）。平台按增量折算成累计公里落 `devices.odometer`。
     pub odometer: Option<f64>,

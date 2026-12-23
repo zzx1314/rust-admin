@@ -580,6 +580,13 @@ fn next_odometer_tick(
     (next_km, Some(reported_m))
 }
 
+/// 朝向度数归一化到 [0, 360) 并保留 1 位小数（客户端已经归一过，这里防手写 / 老数据越界）
+fn normalize_heading_degrees(value: f64) -> f64 {
+    let deg = ((value % 360.0) + 360.0) % 360.0;
+    let rounded = (deg * 10.0).round() / 10.0;
+    if rounded >= 360.0 { 0.0 } else { rounded }
+}
+
 /// 心跳处理
 ///
 /// 运行态（电量/信号/温度/里程/任务）每次覆写；台账类字段（型号/固件/状态）
@@ -695,6 +702,16 @@ pub(crate) async fn handle_heartbeat(
                 .bind(&device_id_clone)
                 .execute(db)
                 .await;
+    }
+    if let Some(heading) = payload.heading.filter(|value| value.is_finite()) {
+        let _ = sqlx::query(
+            "UPDATE devices SET heading = ?1, updated_at = ?2 WHERE device_id = ?3",
+        )
+        .bind(normalize_heading_degrees(heading))
+        .bind(&timestamp_clone)
+        .bind(&device_id_clone)
+        .execute(db)
+        .await;
     }
     if let Some((total_km, raw_m)) = odometer_update {
         let _ = sqlx::query(

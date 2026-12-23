@@ -364,6 +364,13 @@ export function bearingDegrees(from: { x: number; y: number }, to: { x: number; 
   return Math.round(((deg % 360) + 360) % 360 * 10) / 10;
 }
 
+/** 任意角度 → 航点偏航角口径（[0, 360)，1 位小数；四舍五入到 360 归 0） */
+export function normalizeHeadingDegrees(value: number): number {
+  const deg = ((value % 360) + 360) % 360;
+  const rounded = Math.round(deg * 10) / 10;
+  return rounded >= 360 ? 0 : rounded;
+}
+
 /** 航点是否「自动朝向」（缺省 / `manual` = 手动，历史路线行为不变） */
 export function isAutoHeading(point: RoutePoint): boolean {
   return point.headingMode === "auto";

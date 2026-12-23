@@ -643,6 +643,7 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
         battery: None,
         temperature: None,
         position: None,
+        heading: None,
         odometer: None,
         runtime_minutes: None,
         current_task: None,

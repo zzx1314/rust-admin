@@ -32,6 +32,12 @@ pub(crate) struct HeartbeatPayload {
     pub(crate) battery: Option<i64>,
     pub(crate) temperature: f64,
     pub(crate) position: String,
+    /// 本体当前朝向（度，地图系：0° = +X、逆时针为正，[0,360)，1 位小数）。
+    ///
+    /// 取自定位就绪后的可信 1401 位姿；老客户端 / 拿不到可信位姿时不带该字段
+    /// （平台保留上次值）。实时打点用它给新航点设「到点朝向」。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) heading: Option<f64>,
     pub(crate) odometer: f64,
     pub(crate) runtime_minutes: i64,
     pub(crate) current_task: Option<String>,

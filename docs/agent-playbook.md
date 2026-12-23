@@ -510,7 +510,10 @@ wrap 就会掉到第二行右端变成一座孤岛（现场反馈「小屏幕右
 
 **实时打点（`business/web/src/views/routes/index.vue::addLiveWaypoint`）**：工具栏 `i-locate` 图标按钮，
 点击时拉一次本园区设备列表，用设备心跳里的 `devices.position`（`"x, y"`，地图米，与航点同坐标系，
-解析用 `utils/coords.ts::parseMapPosition`）打一个航点：**贴在航线上（离某条航段 ≤ 5 m，`LIVE_LEG_NEAR_M`）就插进离得最近的那条段**
+解析用 `utils/coords.ts::parseMapPosition`）打一个航点，同时用 `devices.heading`（度，地图系 0° = +X、
+逆时针为正，来自客户端心跳：1401 位姿 orientation 换算，只在定位就绪 + 稳定窗后的可信位姿才带值，
+归一化 `[0,360)`）把**新航点的到点朝向**落成 `headingMode = manual` + 该角度（位置插进航段 / 追加末尾两条路径都要带；
+老客户端 / 没上报朝向时退回默认自动朝向，提示里注明）；**贴在航线上（离某条航段 ≤ 5 m，`LIVE_LEG_NEAR_M`）就插进离得最近的那条段**
 （走 `insertPointAt` / `format.ts::insertPointInLeg`，原段任务留在前半段、新点途经 `dwell=0`，与画布点航段同一口径；
 闭环返航段不给插点，提示后不落点）；贴着路线末尾（离最后一个航点 ≤ 0.5 m，`LIVE_TAIL_APPEND_M`）或离航线超过 5 m
 仍按原行为追加到路线末尾（默认停留 60 s、无动作，边开边录下一点不会被插到上一点前面）。
