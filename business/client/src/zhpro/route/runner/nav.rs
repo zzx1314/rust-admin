@@ -1015,6 +1015,11 @@ impl RouteRunner {
     ///
     /// 进度取 `5009 detail.last_arrived_goal.index`（段内 0 基，加回段起点才是路线下标）；
     /// 导航的终态只是「这一段跑完了」，业务任务是否结束由外层继续发下一段决定。
+    // 参数确实多，但每一项都是 `run_navigation_segment` 手上已经算好的本段上下文
+    // （载荷 / 起点下标 / 总数 / 本段目标数 / 预算 / 是否返程）；拆成结构体只会让
+    // 唯一的调用点多一层转手、看循环里的引用更难对读。与仓库里其它
+    // `too_many_arguments` 的写法一致。
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn create_navigation_task(
         &self,
         plan: &FlightPlan,
