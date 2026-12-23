@@ -23,7 +23,7 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// 表里最多留这么多条（自定义标签候选列表只展示最近 50 条，说明默认值跟着标签走）。
 const MAX_ROWS: i64 = 200;
@@ -254,62 +254,91 @@ pub async fn backfill_from_routes(pool: &SqlitePool) -> Result<u64, sqlx::Error>
     if routes.is_empty() {
         return Ok(0);
     }
+    // 1) 同一标签在多条路线里说明不同：取**最近更新**路线里的那份。
+    //    倒序（最新路线优先）扫一遍，先见到的留下。
+    let mut latest_notes: HashMap<String, (String, String)> = HashMap::new();
+    for route_data in routes.iter().rev() {
+        let Ok(data) = serde_json::from_str::<Value>(route_data) else {
+            continue;
+        };
+        for action in ai_actions_of(&data) {
+            let Some(notes) = action.get("aiLabelNotes").and_then(Value::as_object) else {
+                continue;
+            };
+            for (raw_label, raw_note) in notes {
+                let label = normalize_label(raw_label);
+                let note = normalize_note(raw_note.as_str().unwrap_or_default());
+                if label.is_empty() || note.is_empty() {
+                    continue;
+                }
+                latest_notes
+                    .entry(label.to_lowercase())
+                    .or_insert_with(|| (label.clone(), note));
+            }
+        }
+    }
+    if latest_notes.is_empty() {
+        return Ok(0);
+    }
     let mut seq: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(last_used_seq), 0) FROM ai_label_memory")
             .fetch_one(pool)
             .await?;
     let timestamp = now();
     let mut touched = 0u64;
-    for route_data in routes {
-        let Ok(data) = serde_json::from_str::<Value>(&route_data) else {
+    // 2) 按路线从旧到新补进共享字典：已存在的非空说明保持不动（可能已被新界面更新过），
+    //    只补缺失的标签行 / 空说明；最新更新路线里的标签排在前面。
+    for route_data in &routes {
+        let Ok(data) = serde_json::from_str::<Value>(route_data) else {
             continue;
         };
         for action in ai_actions_of(&data) {
-            let notes = action.get("aiLabelNotes").and_then(Value::as_object);
-            // 1) 说明：优先补进共享字典（只补空位，不覆盖已有说明）
-            if let Some(notes) = notes {
-                for (raw_label, raw_note) in notes {
-                    let label = normalize_label(raw_label);
-                    let note = normalize_note(raw_note.as_str().unwrap_or_default());
-                    if label.is_empty() || note.is_empty() {
-                        continue;
+            let Some(notes) = action.get("aiLabelNotes").and_then(Value::as_object) else {
+                continue;
+            };
+            for raw_label in notes.keys() {
+                let label = normalize_label(raw_label);
+                if label.is_empty() {
+                    continue;
+                }
+                let Some((canonical, note)) = latest_notes.get(&label.to_lowercase()) else {
+                    continue;
+                };
+                let existing: Option<(String,)> =
+                    sqlx::query_as("SELECT note FROM ai_label_memory WHERE label = ?1")
+                        .bind(canonical)
+                        .fetch_optional(pool)
+                        .await?;
+                match existing {
+                    Some((old,)) if !old.trim().is_empty() => {}
+                    Some(_) => {
+                        sqlx::query(
+                            "UPDATE ai_label_memory
+                             SET note = ?1, note_updated_at = ?2, updated_at = ?2
+                             WHERE label = ?3",
+                        )
+                        .bind(note)
+                        .bind(&timestamp)
+                        .bind(canonical)
+                        .execute(pool)
+                        .await?;
+                        touched += 1;
                     }
-                    let existing: Option<(String,)> =
-                        sqlx::query_as("SELECT note FROM ai_label_memory WHERE label = ?1")
-                            .bind(&label)
-                            .fetch_optional(pool)
-                            .await?;
-                    match existing {
-                        Some((old,)) if !old.trim().is_empty() => {}
-                        Some(_) => {
-                            sqlx::query(
-                                "UPDATE ai_label_memory
-                                 SET note = ?1, note_updated_at = ?2, updated_at = ?2
-                                 WHERE label = ?3",
-                            )
-                            .bind(&note)
-                            .bind(&timestamp)
-                            .bind(&label)
-                            .execute(pool)
-                            .await?;
-                            touched += 1;
-                        }
-                        None => {
-                            seq += 1;
-                            sqlx::query(
-                                "INSERT INTO ai_label_memory
-                                    (label, note, last_used_seq, last_used_at, note_updated_at,
-                                     created_at, updated_at)
-                                 VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?4)",
-                            )
-                            .bind(&label)
-                            .bind(&note)
-                            .bind(seq)
-                            .bind(&timestamp)
-                            .execute(pool)
-                            .await?;
-                            touched += 1;
-                        }
+                    None => {
+                        seq += 1;
+                        sqlx::query(
+                            "INSERT INTO ai_label_memory
+                                (label, note, last_used_seq, last_used_at, note_updated_at,
+                                 created_at, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, ?4, ?4, ?4)",
+                        )
+                        .bind(canonical)
+                        .bind(note)
+                        .bind(seq)
+                        .bind(&timestamp)
+                        .execute(pool)
+                        .await?;
+                        touched += 1;
                     }
                 }
             }

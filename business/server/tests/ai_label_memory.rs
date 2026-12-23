@@ -215,77 +215,79 @@ async fn backfill_seeds_memory_from_existing_route_actions() {
     let token = login_http(port).await;
 
     // 模拟升级前保存的路线：说明只在动作 `aiLabelNotes` 里，共享表还是空的
-    let route_data = json!({
-        "schemaVersion": 3,
-        "coordFrame": "map",
-        "loop": "闭环",
-        "points": [
-            {
-                "name": "新航点 1",
+    let make_route = |note: &str| {
+        json!({
+            "schemaVersion": 3,
+            "coordFrame": "map",
+            "loop": "闭环",
+            "points": [
+                {
+                    "name": "新航点 1",
+                    "actions": [{
+                        "type": "AI 识别",
+                        "scene": "fire-lane",
+                        "aiEngine": "cloud",
+                        "labels": ["未规范停车"],
+                        "aiLabelNotes": { "未规范停车": note }
+                    }]
+                },
+                { "name": "新航点 2", "actions": [] }
+            ],
+            "legs": [{
                 "actions": [{
                     "type": "AI 识别",
                     "scene": "fire-lane",
-                    "aiEngine": "cloud",
-                    "labels": ["未规范停车"],
-                    "aiLabelNotes": { "未规范停车": "车辆未正确停入专属车位" }
+                    "aiEngine": "hybrid",
+                    "labels": ["自定义无说明"],
+                    "aiLabelNotes": {}
                 }]
-            },
-            { "name": "新航点 2", "actions": [] }
-        ],
-        "legs": [{
-            "actions": [{
-                "type": "AI 识别",
-                "scene": "fire-lane",
-                "aiEngine": "hybrid",
-                "labels": ["自定义无说明"],
-                "aiLabelNotes": {}
-            }]
-        }],
-        "returnLeg": null
-    });
-    let timestamp = "2026-12-20 10:00:00";
-    sqlx::query(
-        "INSERT INTO routes
-            (route_code, route_name, status, version, loop_mode, default_speed,
-             route_data, created_at, updated_at)
-         VALUES (?1, ?2, '草稿', 'v0.1', '闭环', 1.2, ?3, ?4, ?4)",
-    )
-    .bind("RT-BACKFILL")
-    .bind("历史路线回填测试")
-    .bind(route_data.to_string())
-    .bind(timestamp)
-    .execute(&state.db)
-    .await
-    .expect("插入历史路线失败");
-
-    let touched =
-        robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&state.db)
+            }],
+            "returnLeg": null
+        })
+    };
+    let insert_route = |code: &'static str, name: &'static str, note: &'static str, at: &'static str| {
+        let data = make_route(note).to_string();
+        let db = state.db.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO routes
+                    (route_code, route_name, status, version, loop_mode, default_speed,
+                     route_data, created_at, updated_at)
+                 VALUES (?1, ?2, '草稿', 'v0.1', '闭环', 1.2, ?3, ?4, ?4)",
+            )
+            .bind(code)
+            .bind(name)
+            .bind(data)
+            .bind(at)
+            .execute(&db)
             .await
-            .expect("回填失败");
-    assert_eq!(touched, 1, "应只补进带说明的那一条标签，实际 {touched}");
+            .expect("插入历史路线失败");
+        }
+    };
+    insert_route("RT-OLD", "旧路线", "旧路线里的说明", "2026-12-20 10:00:00").await;
+    insert_route("RT-NEW", "新路线", "最近路线里的说明", "2026-12-21 10:00:00").await;
+
+    let touched = robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&state.db)
+        .await
+        .expect("回填失败");
+    assert_eq!(touched, 1, "同一标签应只补一条，实际 {touched}");
 
     let rows = list(port, &token).await;
-    assert!(
-        rows.contains(&(
-            "未规范停车".to_string(),
-            "车辆未正确停入专属车位".to_string()
-        )),
-        "应带出动作里已有的说明: {rows:?}"
-    );
-    // 只有 labels 没有说明的类别名（多半是模型自带类别）不回填，避免污染自定义标签候选
-    assert!(
-        !rows.iter().any(|(label, _)| label == "自定义无说明"),
-        "无说明的 labels 不应回填: {rows:?}"
+    assert_eq!(
+        rows,
+        vec![("未规范停车".to_string(), "最近路线里的说明".to_string())],
+        "应带出最近更新路线里的说明，且无说明的 labels 不应回填"
     );
 
-    // 之后在新界面保存了新说明：重复回填不能把新说明覆盖回旧值
+    // 之后在新界面保存了新说明：重复回填不能把新说明覆盖回去
     save_notes(port, &token, json!({ "未规范停车": "新的判定口径" })).await;
     robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&state.db)
         .await
         .expect("重复回填失败");
     let rows = list(port, &token).await;
-    assert!(
-        rows.contains(&("未规范停车".to_string(), "新的判定口径".to_string())),
-        "回填只补空位、不覆盖已有说明: {rows:?}"
+    assert_eq!(
+        rows,
+        vec![("未规范停车".to_string(), "新的判定口径".to_string())],
+        "回填只补空位、不覆盖已有说明"
     );
 }
