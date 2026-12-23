@@ -240,6 +240,99 @@ const filteredTasks = computed(() =>
     : tasks.value.filter(task => task.taskStatus === activeStatus.value)
 );
 
+/**
+ * 列表视图的查询条件（仅落前端：/tasks 不分页、本来就要全量拉回来看板，
+ * 所以这里按需过滤，不再多发请求）。
+ *
+ * 状态复用顶部统计工作台 / 统计 tab 的 `activeStatus`，其余条件只在列表视图生效：
+ * 看板的列本身就是状态，多一层「发布状态 / 园区」会让人以为任务凭空消失了。
+ */
+const tableFilter = reactive({
+  keyword: "",
+  publishStatus: "全部",
+  taskType: "全部",
+  executeMode: "全部",
+  parkId: "全部",
+  deviceId: "全部"
+});
+
+/** 选中园区后，设备下拉只列该园区的设备 */
+const filterDeviceOptions = computed(() =>
+  tableFilter.parkId === "全部"
+    ? devices.value
+    : devices.value.filter(device => String(device.parkId ?? "") === tableFilter.parkId)
+);
+
+watch(
+  () => tableFilter.parkId,
+  () => {
+    if (
+      tableFilter.deviceId !== "全部" &&
+      !filterDeviceOptions.value.some(device => String(device.id) === tableFilter.deviceId)
+    ) {
+      tableFilter.deviceId = "全部";
+    }
+  }
+);
+
+const hasTableFilter = computed(
+  () =>
+    activeStatus.value !== "全部" ||
+    tableFilter.keyword.trim() !== "" ||
+    tableFilter.publishStatus !== "全部" ||
+    tableFilter.taskType !== "全部" ||
+    tableFilter.executeMode !== "全部" ||
+    tableFilter.parkId !== "全部" ||
+    tableFilter.deviceId !== "全部"
+);
+
+const listTasks = computed(() => {
+  const keyword = tableFilter.keyword.trim().toLowerCase();
+  const parkId = tableFilter.parkId === "全部" ? null : Number(tableFilter.parkId);
+  const deviceId = tableFilter.deviceId === "全部" ? null : Number(tableFilter.deviceId);
+  return filteredTasks.value.filter(task => {
+    if (tableFilter.publishStatus !== "全部" && task.publishStatus !== tableFilter.publishStatus) {
+      return false;
+    }
+    if (tableFilter.taskType !== "全部" && (task.taskType ?? "") !== tableFilter.taskType) {
+      return false;
+    }
+    if (tableFilter.executeMode !== "全部" && (task.executeMode ?? "") !== tableFilter.executeMode) {
+      return false;
+    }
+    if (parkId !== null && task.parkId !== parkId) return false;
+    if (deviceId !== null && task.deviceId !== deviceId) return false;
+    if (!keyword) return true;
+    const haystack = [
+      task.taskCode,
+      task.taskName,
+      task.deviceCode ?? "",
+      task.routeCode ?? "",
+      task.routeName ?? "",
+      task.parkName ?? "",
+      task.zoneName ?? "",
+      task.taskType ?? "",
+      task.executeMode ?? ""
+    ]
+      .join(" ")
+      .toLowerCase();
+    return haystack.includes(keyword);
+  });
+});
+
+/** 表格状态列可选项：含历史 / 后续新增状态（与看板列口径一致） */
+const statusOptions = computed(() => columns.value.map(column => column.key));
+
+function resetTableFilters() {
+  tableFilter.keyword = "";
+  tableFilter.publishStatus = "全部";
+  tableFilter.taskType = "全部";
+  tableFilter.executeMode = "全部";
+  tableFilter.parkId = "全部";
+  tableFilter.deviceId = "全部";
+  activeStatus.value = "全部";
+}
+
 const zonesOfPark = computed(() =>
   zones.value.filter(zone => zone.parkId === taskForm.parkId)
 );
@@ -479,7 +572,21 @@ async function changeStatus(task: Task, status: string) {
   const progress = status === "已完成" ? 100 : status === "待执行" ? 0 : task.progress;
   await taskApi.updateStatus(task.id, status, progress);
   await load();
-  ElMessage.info(`${task.taskCode} 已移动至「${status}」`);
+  ElMessage.info(`${task.taskCode} 状态已改为「${status}」`);
+}
+
+/** 列表视图状态下拉：走后端状态机（与看板拖动同一套 changeStatus） */
+async function onStatusSelect(task: Task, event: Event) {
+  const select = event.target as HTMLSelectElement;
+  const status = select.value;
+  if (status === task.taskStatus) return;
+  try {
+    await changeStatus(task, status);
+  } catch (error) {
+    // 失败原因 http.ts 已弹过；把下拉还原成任务真实状态，别停在未生效的值上
+    select.value = task.taskStatus;
+    console.error(error);
+  }
 }
 
 function onDragStart(task: Task) {
@@ -1931,6 +2038,86 @@ onBeforeUnmount(() => {
       </span>
     </div>
 
+    <div v-if="viewMode === 'table' && tasks.length" class="toolbar tasks-filterbar">
+      <div class="search">
+        <AppIcon name="search" />
+        <input
+          v-model="tableFilter.keyword"
+          class="input"
+          placeholder="搜索计划编号 / 名称 / 设备 / 路线 / 园区"
+          title="按计划编号、名称、设备、路线、园区、区域、类型搜索"
+        />
+      </div>
+      <select
+        v-model="activeStatus"
+        class="select"
+        style="width: 130px"
+        title="按执行状态筛选"
+      >
+        <option value="全部">全部状态</option>
+        <option v-for="status in statusOptions" :key="status" :value="status">
+          {{ status }}
+        </option>
+      </select>
+      <select
+        v-model="tableFilter.publishStatus"
+        class="select"
+        style="width: 130px"
+        title="按发布状态筛选"
+      >
+        <option value="全部">全部发布状态</option>
+        <option v-for="status in PUBLISH_STATUSES" :key="status" :value="status">
+          {{ status }}
+        </option>
+      </select>
+      <select
+        v-model="tableFilter.taskType"
+        class="select"
+        style="width: 130px"
+        title="按计划类型筛选"
+      >
+        <option value="全部">全部类型</option>
+        <option v-for="type in TASK_TYPES" :key="type" :value="type">{{ type }}</option>
+      </select>
+      <select
+        v-model="tableFilter.executeMode"
+        class="select"
+        style="width: 130px"
+        title="按执行模式筛选"
+      >
+        <option value="全部">全部执行模式</option>
+        <option v-for="mode in EXECUTE_MODES" :key="mode" :value="mode">{{ mode }}</option>
+      </select>
+      <select
+        v-model="tableFilter.parkId"
+        class="select"
+        style="width: 140px"
+        title="按园区筛选"
+      >
+        <option value="全部">全部园区</option>
+        <option v-for="park in parks" :key="park.id" :value="String(park.id)">
+          {{ park.parkName }}
+        </option>
+      </select>
+      <select
+        v-model="tableFilter.deviceId"
+        class="select"
+        style="width: 150px"
+        title="按执行设备筛选"
+      >
+        <option value="全部">全部设备</option>
+        <option v-for="device in filterDeviceOptions" :key="device.id" :value="String(device.id)">
+          {{ device.deviceId }}
+        </option>
+      </select>
+      <button v-if="hasTableFilter" class="btn sm" title="清空列表视图的全部查询条件" @click="resetTableFilters()">
+        <AppIcon name="close" />重置查询
+      </button>
+      <span class="muted" style="font-size: 12px">
+        共 {{ listTasks.length }} / {{ tasks.length }} 项
+      </span>
+    </div>
+
     <div v-if="!tasks.length && !loading" class="card tasks-empty">
       <div class="tasks-empty-icon"><AppIcon name="task" /></div>
       <b>还没有巡检任务</b>
@@ -2208,7 +2395,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="task in filteredTasks" :key="task.id">
+            <tr v-for="task in listTasks" :key="task.id">
               <td class="mono cell-main">{{ task.taskCode }}</td>
               <td>
                 <div class="cell-main">
@@ -2235,7 +2422,24 @@ onBeforeUnmount(() => {
               </td>
               <td class="mono muted">{{ scheduleSummary(task) }}</td>
               <td>
-                <StatusBadge :status="task.taskStatus" @click="clickStatusBadge(task.taskStatus)" />
+                <div class="status-cell">
+                  <StatusBadge
+                    :status="task.taskStatus"
+                    title="点击按此状态筛选"
+                    @click="clickStatusBadge(task.taskStatus)"
+                  />
+                  <select
+                    class="select status-select"
+                    :value="task.taskStatus"
+                    title="修改计划状态"
+                    aria-label="修改计划状态"
+                    @change="onStatusSelect(task, $event)"
+                  >
+                    <option v-for="status in statusOptions" :key="status" :value="status">
+                      {{ status }}
+                    </option>
+                  </select>
+                </div>
                 <div v-if="resumePoint(task) !== null" class="cell-sub">
                   断点 {{ resumeLabel(task) }}
                 </div>
@@ -2338,13 +2542,13 @@ onBeforeUnmount(() => {
                 </div>
               </td>
             </tr>
-            <tr v-if="!filteredTasks.length">
+            <tr v-if="!listTasks.length">
               <td colspan="12"><div class="empty-box">没有符合条件的任务</div></td>
             </tr>
           </tbody>
         </table>
       </div>
-      <div class="tfoot"><span>共 {{ filteredTasks.length }} 项任务</span></div>
+      <div class="tfoot"><span>共 {{ listTasks.length }} 项任务</span></div>
     </div>
 
     <el-dialog
@@ -3337,6 +3541,22 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+/* 列表视图：状态列 = 状态徽标（点击筛选）+ 状态下拉（直接改状态） */
+.status-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.status-select {
+  width: auto;
+  min-width: 84px;
+  height: 28px;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
 /* 手机端拖动卡片：跟手浮层 + 目标列高亮 */
 .touch-drag-ghost {
   position: fixed;
