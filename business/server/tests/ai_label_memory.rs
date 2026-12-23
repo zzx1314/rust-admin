@@ -262,7 +262,7 @@ async fn backfill_seeds_memory_from_existing_route_actions() {
         robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&state.db)
             .await
             .expect("回填失败");
-    assert!(touched >= 2, "应至少补进两条标签，实际 {touched}");
+    assert_eq!(touched, 1, "应只补进带说明的那一条标签，实际 {touched}");
 
     let rows = list(port, &token).await;
     assert!(
@@ -272,9 +272,10 @@ async fn backfill_seeds_memory_from_existing_route_actions() {
         )),
         "应带出动作里已有的说明: {rows:?}"
     );
+    // 只有 labels 没有说明的类别名（多半是模型自带类别）不回填，避免污染自定义标签候选
     assert!(
-        rows.contains(&("自定义无说明".to_string(), String::new())),
-        "没写说明的自定义标签也应进候选列表: {rows:?}"
+        !rows.iter().any(|(label, _)| label == "自定义无说明"),
+        "无说明的 labels 不应回填: {rows:?}"
     );
 
     // 之后在新界面保存了新说明：重复回填不能把新说明覆盖回旧值

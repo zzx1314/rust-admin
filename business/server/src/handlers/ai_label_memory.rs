@@ -23,7 +23,7 @@ use axum::{Extension, Json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::SqlitePool;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 /// 表里最多留这么多条（自定义标签候选列表只展示最近 50 条，说明默认值跟着标签走）。
 const MAX_ROWS: i64 = 200;
@@ -230,39 +230,16 @@ fn ai_actions_of(data: &Value) -> Vec<&Value> {
     out
 }
 
-/// 平台模型库（`ai_scenes`）里已经内置的类别名（小写）：补标签时用来区分
-/// 「场景自带类别」和「云端 / 混合自定义标签」。
-async fn builtin_scene_labels(pool: &SqlitePool) -> HashSet<String> {
-    let mut out = HashSet::new();
-    let Ok(rows) = sqlx::query_scalar::<_, String>("SELECT payload FROM ai_scenes")
-        .fetch_all(pool)
-        .await
-    else {
-        return out;
-    };
-    for payload in rows {
-        let Ok(value) = serde_json::from_str::<Value>(&payload) else {
-            continue;
-        };
-        if let Some(labels) = value.get("labels").and_then(Value::as_array) {
-            for label in labels {
-                if let Some(name) = label.get("name").and_then(Value::as_str) {
-                    let name = name.trim();
-                    if !name.is_empty() {
-                        out.insert(name.to_lowercase());
-                    }
-                }
-            }
-        }
-    }
-    out
-}
-
 /// 从历史路线动作里补齐共享字典（升级前保存的 AI 动作里的自定义标签 + 说明）。
 ///
 /// 为什么需要：共享表 `ai_label_memory` 是这次才加的，以前写好的说明只存在各路线
 /// 动作的 `aiLabelNotes` 里；不补的话老路线（例如「广汇园区二期-功能测试」）在别的
 /// 航点新加 AI 识别时勾不到标签、也带不出说明。
+///
+/// 只回填**带说明**的自定义标签（`aiLabelNotes` 键）：动作 `labels` 里的普通类别名
+/// 大多是模型自带的场景类别（老的模型包目录可能已经不在 `ai_scenes` 里，区分不出来），
+/// 全塞进「自定义标签」候选只会污染下拉列表。新界面保存过的自定义标签（即使没写说明）
+/// 会通过 `POST /api/ai-label-memory/labels` 正常入表，不走这里。
 ///
 /// 只补不覆盖：
 /// - 已经有非空说明的标签保持原样（新界面保存过的更新）；
@@ -277,7 +254,6 @@ pub async fn backfill_from_routes(pool: &SqlitePool) -> Result<u64, sqlx::Error>
     if routes.is_empty() {
         return Ok(0);
     }
-    let builtin = builtin_scene_labels(pool).await;
     let mut seq: i64 =
         sqlx::query_scalar("SELECT COALESCE(MAX(last_used_seq), 0) FROM ai_label_memory")
             .fetch_one(pool)
@@ -291,7 +267,6 @@ pub async fn backfill_from_routes(pool: &SqlitePool) -> Result<u64, sqlx::Error>
         for action in ai_actions_of(&data) {
             let notes = action.get("aiLabelNotes").and_then(Value::as_object);
             // 1) 说明：优先补进共享字典（只补空位，不覆盖已有说明）
-            let mut noted_labels = Vec::new();
             if let Some(notes) = notes {
                 for (raw_label, raw_note) in notes {
                     let label = normalize_label(raw_label);
@@ -299,7 +274,6 @@ pub async fn backfill_from_routes(pool: &SqlitePool) -> Result<u64, sqlx::Error>
                     if label.is_empty() || note.is_empty() {
                         continue;
                     }
-                    noted_labels.push(label.clone());
                     let existing: Option<(String,)> =
                         sqlx::query_as("SELECT note FROM ai_label_memory WHERE label = ?1")
                             .bind(&label)
@@ -337,43 +311,6 @@ pub async fn backfill_from_routes(pool: &SqlitePool) -> Result<u64, sqlx::Error>
                             touched += 1;
                         }
                     }
-                }
-            }
-            // 2) 动作里勾选过的自定义标签（场景目录里没有的类别）：没写过说明也补进候选
-            let noted_lower: HashSet<String> = noted_labels
-                .iter()
-                .map(|item| item.to_lowercase())
-                .collect();
-            if let Some(labels) = action.get("labels").and_then(Value::as_array) {
-                for raw in labels {
-                    let label = normalize_label(raw.as_str().unwrap_or_default());
-                    if label.is_empty() {
-                        continue;
-                    }
-                    let lower = label.to_lowercase();
-                    if noted_lower.contains(&lower) || builtin.contains(&lower) {
-                        continue;
-                    }
-                    let existing: Option<(i64,)> =
-                        sqlx::query_as("SELECT id FROM ai_label_memory WHERE label = ?1")
-                            .bind(&label)
-                            .fetch_optional(pool)
-                            .await?;
-                    if existing.is_some() {
-                        continue;
-                    }
-                    seq += 1;
-                    sqlx::query(
-                        "INSERT INTO ai_label_memory
-                            (label, note, last_used_seq, last_used_at, created_at, updated_at)
-                         VALUES (?1, '', ?2, ?3, ?3, ?3)",
-                    )
-                    .bind(&label)
-                    .bind(seq)
-                    .bind(&timestamp)
-                    .execute(pool)
-                    .await?;
-                    touched += 1;
                 }
             }
         }
