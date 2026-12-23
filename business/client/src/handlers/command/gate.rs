@@ -34,6 +34,8 @@ fn motion_command(command: &str, action: &str) -> bool {
         command,
         "站立"
             | "卧倒"
+            | "锁定"
+            | "步态行走"
             | "通用模式"
             | "原地模式"
             | "导航模式"
@@ -45,7 +47,7 @@ fn motion_command(command: &str, action: &str) -> bool {
             | "下发地图"
     ) || matches!(
         action,
-        "stand_up" | "lie_down" | "generic_mode" | "in_place_mode" | "navigation_mode"
+        "stand_up" | "lie_down" | "lock" | "gait_walk" | "generic_mode" | "in_place_mode" | "navigation_mode"
     )
 }
 
@@ -82,10 +84,16 @@ pub(super) async fn blocked(msg: &WsMessage, state: &Shared<RobotState>) -> Opti
     // `ctrl_source = 3` 拒绝：本体在遥控器手里时导航能力不可用。
     let manual_action = matches!(
         command,
-        "站立" | "卧倒" | "通用模式" | "原地模式" | "导航模式"
+        "站立" | "卧倒" | "锁定" | "步态行走" | "通用模式" | "原地模式" | "导航模式"
     ) || matches!(
         action,
-        "stand_up" | "lie_down" | "generic_mode" | "in_place_mode" | "navigation_mode"
+        "stand_up"
+            | "lie_down"
+            | "lock"
+            | "gait_walk"
+            | "generic_mode"
+            | "in_place_mode"
+            | "navigation_mode"
     );
     let guard = state.lock().await;
     let allow_preempt = guard.teleop_force && manual_action;

@@ -861,6 +861,9 @@ struct MockState {
     /// （见 `zhpro::mapping::LOCATE_SETTLE_GRACE`）。
     loc_pending: u8,
     mode: String,
+    /// 1315 `motion_status`：默认 `stand`；`1302 cmd=10/12/13` 分别改成
+    /// `stand` / `lie_down` / `locked`（锁定按钮的假本体回读）。
+    motion_status: String,
     ctrl_source: i64,
     owner: Option<u32>,
     map_dirs: Vec<String>,
@@ -923,6 +926,7 @@ impl MockState {
             loc_status: options.initial_loc_status.unwrap_or(100),
             loc_pending: 0,
             mode: "remote".to_string(),
+            motion_status: "stand".to_string(),
             ctrl_source: options.ctrl_source.unwrap_or(2),
             owner: options.owner_client_id,
             map_dirs,
@@ -1074,7 +1078,7 @@ impl MockState {
             "mile_data": self.odometer,
             "mode": self.mode,
             "ctrl_source": self.ctrl_source,
-            "motion_status": "stand",
+            "motion_status": self.motion_status,
             "estop": { "software": false },
             "charging_pile_connect": false,
             "fill_light": { "front": false },
@@ -1405,6 +1409,16 @@ async fn run_control<S>(
                 // 1302：固件实测不回 1303，这里按文档回一条不带 msg_id 的受理通知
                 // （客户端的 1302 走 send，不等人，所以这条只是日志价值）
                 let cmd = env.data.get("cmd").and_then(Value::as_u64).unwrap_or(0);
+                match cmd {
+                    // 1302 姿态类：站立 10 / 卧倒 12 / 锁定 13。真机不回 1303，
+                    // 效果只能看 1315 的 motion_status；假本体就改这个字段，
+                    // 供「锁定 → 站立解锁」链路的回归用。
+                    10 => guard.motion_status = "stand".to_string(),
+                    12 => guard.motion_status = "lie_down".to_string(),
+                    13 => guard.motion_status = "locked".to_string(),
+                    19 => guard.motion_status = "gait".to_string(),
+                    _ => {}
+                }
                 if cmd == 62 {
                     // 有些固件在「还没载图 / 没定位」时会把切模式直接丢掉
                     // （见 `MockOptions::mode_switch_requires_localization`）。

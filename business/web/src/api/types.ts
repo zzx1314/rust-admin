@@ -181,6 +181,10 @@ export interface DeviceCommandResult {
 export type DeviceAction =
   | "stand_up"
   | "lie_down"
+  /** 1302 cmd=13：锁定（驻车）；现场固件待实测 */
+  | "lock"
+  /** 1302 cmd=19：步态行走（`gait`）；锁定的解锁候选 */
+  | "gait_walk"
   | "emergency_stop"
   /** 1302 cmd=1：清 estop.software（现场 X30-Pro 无物理急停按钮，只能靠它解锁） */
   | "clear_emergency_stop"

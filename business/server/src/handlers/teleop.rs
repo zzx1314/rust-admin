@@ -61,9 +61,15 @@ fn is_moving(motion_status: Option<&str>) -> bool {
 ///
 /// 协议 1302 的枚举里没有「位姿复位」，所以不再对外暴露这个动作
 /// （以前下发的字符串 `reset_pose` 本体根本不认）。
-const BODY_ACTIONS: [(&str, &str); 11] = [
+const BODY_ACTIONS: [(&str, &str); 13] = [
     ("stand_up", "站立"),
     ("lie_down", "卧倒"),
+    // 1302 cmd=13：锁定（驻车）。协议枚举里有，现场固件未实测，效果看 1315 motion_status
+    //（锁定态报 `locked`）
+    ("lock", "锁定"),
+    // 1302 cmd=19：步态行走（1315 报 `gait`）。锁定的解锁候选之一，与「站立」一起留给
+    // 现场实测分辨哪个能把 `locked` 解掉
+    ("gait_walk", "步态行走"),
     ("emergency_stop", "急停"),
     // 1302 cmd=1：清 `estop.software`。软件急停没解除时，本体会把运动/导航指令全部拒掉，
     // 而现场（X30-Pro）没有物理急停按钮，只能靠这条命令解除。
@@ -983,5 +989,12 @@ mod tests {
     fn drops_unsupported_body_action() {
         assert!(!BODY_ACTIONS.iter().any(|(code, _)| *code == "reset_pose"));
         assert!(BODY_ACTIONS.iter().any(|(code, _)| *code == "stand_up"));
+    }
+
+    /// `1302 cmd=13` 锁定 / `cmd=19` 步态行走：协议枚举里有，先做成手动按钮供现场实测
+    #[test]
+    fn exposes_lock_action() {
+        assert!(BODY_ACTIONS.contains(&("lock", "锁定")));
+        assert!(BODY_ACTIONS.contains(&("gait_walk", "步态行走")));
     }
 }

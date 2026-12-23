@@ -9,7 +9,7 @@
 //!
 //! 协议对齐（智航 Pro v1.0.3，见 `business/docs/zhihang-pro-api-v1.0.3.txt`）：
 //!
-//! - `1302 data.cmd` 是 **uint32 枚举**（站立 10 / 卧倒 12 / 紧急停止 0 …），
+//! - `1302 data.cmd` 是 **uint32 枚举**（站立 10 / 卧倒 12 / 锁定 13 / 紧急停止 0 …），
 //!   不是字符串；现场固件**不回 `1303`**，只能单向下发，执行效果看 1315；
 //! - `1303` / `1311` 用 `status_code` + `message` 判受理，不是 `code` / `msg`；
 //! - `1304 data` 字段名是 `lx / ly / rx / ry / turn / high_low`，值域 `[-1, 1]`，
@@ -59,6 +59,12 @@ pub enum BodyCommand {
     StandUp,
     /// 卧倒
     LieDown,
+    /// 锁定（`1302 cmd=13`）：到点/坡道驻车用。协议枚举里有，现场固件未实测——
+    /// 效果只能看 `1315 motion_status`（本固件不回 `1303`，锁定态报 `locked`）
+    Lock,
+    /// 步态行走（`1302 cmd=19`，`1315 motion_status` 报 `gait`）：锁定后的解锁候选
+    /// （另一候选是「站立」`cmd=10`），两个按钮都留给现场实测分辨
+    GaitWalk,
     /// 前补光灯开
     LightOn,
     /// 前补光灯关
@@ -87,6 +93,8 @@ impl BodyCommand {
             Self::ClearEmergencyStop => 1,
             Self::StandUp => 10,
             Self::LieDown => 12,
+            Self::Lock => 13,
+            Self::GaitWalk => 19,
             Self::LightOn => 102,
             Self::LightOff => 104,
             Self::GenericMode => 60,
@@ -104,6 +112,8 @@ impl BodyCommand {
             Self::ClearEmergencyStop => "clear_emergency_stop",
             Self::StandUp => "stand_up",
             Self::LieDown => "lie_down",
+            Self::Lock => "lock",
+            Self::GaitWalk => "gait_walk",
             Self::LightOn => "light_on",
             Self::LightOff => "light_off",
             Self::GenericMode => "generic_mode",
@@ -121,6 +131,8 @@ impl BodyCommand {
             Self::ClearEmergencyStop => "解除急停",
             Self::StandUp => "站立",
             Self::LieDown => "卧倒",
+            Self::Lock => "锁定",
+            Self::GaitWalk => "步态行走",
             Self::LightOn => "开灯",
             Self::LightOff => "关灯",
             Self::GenericMode => "通用模式",
@@ -138,6 +150,8 @@ impl BodyCommand {
             Self::ClearEmergencyStop,
             Self::StandUp,
             Self::LieDown,
+            Self::Lock,
+            Self::GaitWalk,
             Self::LightOn,
             Self::LightOff,
             Self::GenericMode,
@@ -662,6 +676,8 @@ mod tests {
     fn body_command_codes_match_protocol() {
         assert_eq!(BodyCommand::StandUp.code(), 10);
         assert_eq!(BodyCommand::LieDown.code(), 12);
+        assert_eq!(BodyCommand::Lock.code(), 13);
+        assert_eq!(BodyCommand::GaitWalk.code(), 19);
         assert_eq!(BodyCommand::EmergencyStop.code(), 0);
         assert_eq!(BodyCommand::ClearEmergencyStop.code(), 1);
         assert_eq!(BodyCommand::LightOn.code(), 102);
@@ -673,6 +689,10 @@ mod tests {
         assert_eq!(BodyCommand::parse("stand_up"), Some(BodyCommand::StandUp));
         assert_eq!(BodyCommand::parse("站立"), Some(BodyCommand::StandUp));
         assert_eq!(BodyCommand::parse("卧倒"), Some(BodyCommand::LieDown));
+        assert_eq!(BodyCommand::parse("锁定"), Some(BodyCommand::Lock));
+        assert_eq!(BodyCommand::parse("lock"), Some(BodyCommand::Lock));
+        assert_eq!(BodyCommand::parse("步态行走"), Some(BodyCommand::GaitWalk));
+        assert_eq!(BodyCommand::parse("gait_walk"), Some(BodyCommand::GaitWalk));
         assert_eq!(BodyCommand::parse("急停"), Some(BodyCommand::EmergencyStop));
         // 协议里没有「位姿复位」，不能静默映射成别的动作
         assert_eq!(BodyCommand::parse("reset_pose"), None);

@@ -903,8 +903,17 @@ impl RobotState {
                     .to_string(),
             );
         }
-        if require_posture && matches!(self.motion_status.as_deref(), Some("lie_down")) {
-            return Some("本体当前为卧倒姿态，请先点「站立」再执行".to_string());
+        if require_posture {
+            match self.motion_status.as_deref() {
+                Some("lie_down") => {
+                    return Some("本体当前为卧倒姿态，请先点「站立」再执行".to_string());
+                }
+                // `1302 cmd=13`：锁定态同样不能迈步（解锁走「站立」，见 `zhpro::teleop`）
+                Some("locked") => {
+                    return Some("本体当前为锁定姿态，请先点「站立」解锁再执行".to_string());
+                }
+                _ => {}
+            }
         }
         None
     }

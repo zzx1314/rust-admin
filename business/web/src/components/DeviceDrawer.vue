@@ -136,6 +136,12 @@ const statusText = computed(() => {
 const actions = [
   { code: "stand_up", label: "站立", icon: "trend-up", danger: false },
   { code: "lie_down", label: "卧倒", icon: "trend-down", danger: true },
+  // 1302 cmd=13：锁定（驻车）。协议枚举里有、现场固件未实测：按下后看设备抽屉
+  // 的「运动状态」是否变成「锁定」
+  { code: "lock", label: "锁定", icon: "shield", danger: false },
+  // 1302 cmd=19：步态行走（motion_status 报 `gait`）——锁定的解锁候选之一，
+  // 另一个是「站立」（cmd=10），实测哪个能把 `locked` 解掉
+  { code: "gait_walk", label: "步态行走", icon: "activity", danger: false },
   // 1302 cmd=1：现场 X30-Pro 没有物理急停按钮，`estop.software=true` 时只能靠它解锁
   { code: "clear_emergency_stop", label: "解除急停", icon: "shield", danger: false },
   { code: "light_on", label: "开灯", icon: "scan", danger: false },
