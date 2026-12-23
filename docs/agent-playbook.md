@@ -1396,6 +1396,19 @@ P3 到点后控制权交回 APP（3 → 1 / `mode=remote`），「返回起步�
 `a_recent_movement_in_1315_counts_as_walking` /
 `segment_entry_uses_the_departure_pose_for_the_first_leg`。
 
+**到点停留期溜车 → 自动锁定驻车，解锁走「站立」（2026-12-23 加，`nav.rs::hold_with_slip_guard`）**：
+2026-12-17 `TK-1217-40` 到点停在坡上做作业期间滑了 ~2 m，而 `is_travel_stage` 为假时
+（`hold_at_point` 期间）完全不判溜车。现在停留期盯 1315：`speed` 模长连续 3 帧 ≥ 0.15 m/s
+或里程相对停留起点涨 ≥ 0.3 m → 下发 `1302 cmd=13` 锁定驻车。
+**现场实测（`.236` / `Hermes`，2026-12-23 10:26）**：`13` 是**姿态锁定不是急停** ——
+0.1 s 后 1315 `motion_status=locked`、`estop.software` 不变；解锁发 `1302 cmd=10`（站立）→
+0.2 s `stand_up` → 1 s 后 `walk`；`19 步态行走` 用不上（按钮留作备用）。
+锁定态 `motion_status=locked` 与卧倒一样拦任务类指令（提示点站立解锁），网页摇杆也禁用（`canGait`）。
+停留结束（含取消 / 低电 / 出错）**一律解锁**并等 1315 离开 `locked`（`UNLOCK_TIMEOUT`=10s）；
+锁了还在滑 / 解锁超时 → 断点留在当前点并报「停留期溜车」。
+回归 `slipping_during_the_point_hold_locks_and_unlocks_by_standing` /
+`slipping_after_lock_fails_the_point_and_still_unlocks`（`mock_body::MockOptions::slip_while_idle`）。
+
 ⛔ **厂商 2026-12 起不再提供 `.1`（RK3588 运控机）的登录账号密码：“重启算法服务”不再是兜底**：
 `robot-launch restart dog_task` 靠 `[body] ssh_*` 密码 ssh，凭据没了那条就只能白等 45s 超时。
 所以分两条收口：① 现场置 `[body] restart_enabled = false`（`ROBODOG_BODY_RESTART_ENABLED=0`）

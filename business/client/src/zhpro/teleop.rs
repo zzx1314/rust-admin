@@ -412,6 +412,18 @@ pub async fn enter_navigation_mode(client: &ZhProClient) -> Result<String, Strin
     Ok("已取得控制权并切导航模式".to_string())
 }
 
+/// 自动流程（到点溜车驻车 / 解锁）下发一条本体动作（`1302`）。
+///
+/// 与遥控面板那条路（[`send_body_command`]）的区别：**不走接管态门禁** —— 溜车驻车
+/// 锁定（`cmd=13`）与解锁（`cmd=10` 站立）是客户端自己的安全动作，本体在任务里
+/// （`ctrl_source=3`）时同样要能发。本固件不回 `1303`，效果只能看 `1315`。
+pub(crate) async fn send_auto_action(
+    client: &ZhProClient,
+    cmd: BodyCommand,
+) -> Result<(), String> {
+    send_cmd(client, cmd).await
+}
+
 /// 立即补一帧全零摇杆，用于门禁拒绝/看门狗之外的兜底停车。
 pub async fn send_stop(client: &ZhProClient) {
     let _ = client

@@ -22,6 +22,20 @@ const DEPARTURE_POSE_WAIT: Duration = Duration::from_millis(2500);
 /// 等起步位姿的轮询间隔
 const DEPARTURE_POSE_POLL: Duration = Duration::from_millis(100);
 
+/// 到点停留期「溜车」判据：1315 `speed` 模长（m/s）连续这么久就算在滑
+///
+/// 2026-12-17 `TK-1217-40`：到点停在坡上往下滑了约 2 m。静止时 1315 `speed` 是 0.005
+/// 这种噪声，0.15 m/s 能滤掉噪声、又能在滑到 0.5 m 之前抓到。
+const SLIP_SPEED_MPS: f64 = 0.15;
+/// 连续多少帧 1315 报在动才算溜车（1315 是 1Hz；单帧噪声不算）
+const SLIP_FRAMES: u32 = 3;
+/// 或：`mile_data` 相对停留起点涨这么多（米）也算溜车（不等速度连续帧）
+const SLIP_DISTANCE_METERS: f64 = 0.3;
+/// 锁定指令下发失败时的重试间隔（不每 200ms 重发）
+const SLIP_LOCK_RETRY: Duration = Duration::from_secs(3);
+/// 解锁（`1302 cmd=10` 站立）后等 1315 离开 `locked` 的上限（实测 1s 内 `walk`）
+const UNLOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl RouteRunner {
     /// 起步卡住时补一对 `5004` → `5006`：等价现场人工在平台上点「暂停 → 继续」。
     ///
@@ -281,7 +295,32 @@ impl RouteRunner {
                     // 压住节奏；pump 在这段时间里跑 AI / 拍照 / 录像 / 播报 / 灯光 / 测温。
                     // 下一段一开（`navigation.navigating`）或 runner 收尾时才收口。
                     if let Some(last) = seg_points.last() {
-                        self.hold_at_point(last).await;
+                        if let Err(e) = self.hold_at_point(last).await {
+                            // 溜车驻车失败（锁了还在滑 / 解锁超时）：位姿已经不可信，不能
+                            // 带着它去跑下一段。断点 = 当前这个点（补电 / 处理后重跑它）。
+                            let held = absolute_start
+                                .saturating_add(seg_points.len().saturating_sub(1))
+                                .min(total.saturating_sub(1));
+                            *self.failed_index.lock().await = Some(held as i64);
+                            self.abort_task().await;
+                            if self.is_cancelled() {
+                                return Ok(self
+                                    .outcome(false, "任务已取消".to_string(), total)
+                                    .await);
+                            }
+                            let name = plan
+                                .waypoints
+                                .get(held)
+                                .map(|point| point.name.as_str())
+                                .unwrap_or("");
+                            return Ok(self
+                                .outcome(
+                                    false,
+                                    format!("航点 P{}「{name}」停留期溜车: {e}", held + 1),
+                                    total,
+                                )
+                                .await);
+                        }
                         if self.is_cancelled() {
                             return Ok(self.outcome(false, "任务已取消".to_string(), total).await);
                         }
@@ -656,7 +695,10 @@ impl RouteRunner {
     /// 一帧都跑不到，或者窗口刚开狗就走了（`stopped_early`，数量结论拿不到）。
     /// 公式与平台 `ai_patrol::parse::action_dwell_share` 一致，见
     /// [`crate::actions::ai_patrol::node_hold_secs`]。
-    pub(crate) async fn hold_at_point(&self, point: &Waypoint) {
+    ///
+    /// 停留期间还会盯**溜车**（见 [`Self::hold_with_slip_guard`]）：到点停在坡上
+    /// 往下滑 → 触发 `1302 cmd=13` 锁定驻车，停留结束（含取消 / 低电）用「站立」解锁。
+    pub(crate) async fn hold_at_point(&self, point: &Waypoint) -> Result<(), String> {
         let dwell = point.dwell.max(0) as u64;
         let record = point.record_seconds().map(u64::from).unwrap_or(0);
         let ai_actions = point.ai_action_count();
@@ -673,7 +715,7 @@ impl RouteRunner {
             crate::actions::ai_patrol::node_hold_secs(point.dwell, record, ai_actions)
         };
         if hold == 0 {
-            return;
+            return Ok(());
         }
         info!(
             "导航段尾 {}：停留 {}s（dwell={dwell}s，录像={record}s，AI 动作={ai_actions} 个，\
@@ -687,8 +729,171 @@ impl RouteRunner {
             }
         );
         // 不能直接 `sleep`：停留期间也要能被「取消」与**执行中低电**打断。
-        // 一段 300s 的录像点干等满分，电就留给路上趴下的狗了（见 `sleep_checked`）。
-        self.sleep_checked(Duration::from_secs(hold)).await;
+        // 一段 300s 的录像点干等满分，电就留给路上趴下的狗了（见 `hold_with_slip_guard`）。
+        // 同时盯溜车：到点停在坡上滑下去是 2026-12-17 `TK-1217-40` 的现场
+        //（滑了 ~2 m，`progress` / 里程还在涨，看门狗当成「已经在走」）。
+        self.hold_with_slip_guard(point, Duration::from_secs(hold))
+            .await
+    }
+
+    /// 到点停留 + **溜车驻车守卫**。
+    ///
+    /// 停留期间狗本该一动不动；但现场 `ctrl_source` 没交回本体任务时（nav2 不再出
+    /// `cmd_vel`、底盘也不主动驻车），坡上会顺坡往下溜。判据只用 1315（本固件不回
+    /// `1303`，`5009` 那时已是段终态）：
+    /// - `speed` 模长连续 [`SLIP_FRAMES`] 帧 ≥ [`SLIP_SPEED_MPS`]；
+    /// - 或 `mile_data` 相对停留起点涨 ≥ [`SLIP_DISTANCE_METERS`]（里程恒 0 的固件
+    ///   只有速度可用）。
+    ///
+    /// 命中 → 下发 `1302 cmd=13` 锁定驻车（实测 `motion_status=locked`、**不是急停**，
+    /// `estop.software` 不变）；停留结束（正常结束 / 取消 / 低电 / 出错）一律用
+    /// `1302 cmd=10` 站立解锁，并等 1315 真的离开 `locked` 才继续。
+    ///
+    /// 锁了之后还在滑（坡太陡 / 固件没锁住）→ 返回 `Err`，由调用方把断点留在当前点：
+    /// 位姿已经不可信，不能带着它去跑下一段。
+    async fn hold_with_slip_guard(
+        &self,
+        point: &Waypoint,
+        hold: Duration,
+    ) -> Result<(), String> {
+        let deadline = tokio::time::Instant::now() + hold;
+        let mut base_mile = self.body_odometer().await;
+        let mut moving_frames = 0_u32;
+        let mut locked = false;
+        let mut last_lock_attempt: Option<tokio::time::Instant> = None;
+        let mut failure: Option<String> = None;
+        loop {
+            if self.is_cancelled() || self.low_battery_abort().await {
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            let speed = self.body_speed_mps().await;
+            let mile = self.body_odometer().await;
+            // 里程基准：读数回落（本体重启 / 固件清零）就重设，不把负向跳变当位移
+            if let (Some(base), Some(now)) = (base_mile, mile) {
+                if now < base - 1.0 {
+                    base_mile = Some(now);
+                }
+            } else if base_mile.is_none() {
+                base_mile = mile;
+            }
+            let moved_by_mile = match (base_mile, mile) {
+                (Some(base), Some(now)) => now - base >= SLIP_DISTANCE_METERS,
+                _ => false,
+            };
+            if speed.is_some_and(|v| v >= SLIP_SPEED_MPS) {
+                moving_frames = moving_frames.saturating_add(1);
+            } else {
+                moving_frames = 0;
+            }
+            let slipping = moved_by_mile || moving_frames >= SLIP_FRAMES;
+            if slipping && !locked {
+                let retry_ok = last_lock_attempt
+                    .is_none_or(|at| at.elapsed() >= SLIP_LOCK_RETRY);
+                if retry_ok {
+                    last_lock_attempt = Some(tokio::time::Instant::now());
+                    warn!(
+                        "到点停留期溜车（{}，speed={:?} m/s，里程位移={:?} m，停留点 {}）：\
+                         下发 1302 锁定（cmd=13）驻车",
+                        if moved_by_mile {
+                            "里程在涨"
+                        } else {
+                            "1315 speed 持续非零"
+                        },
+                        speed,
+                        match (base_mile, mile) {
+                            (Some(base), Some(now)) => Some(now - base),
+                            _ => None,
+                        },
+                        point.name,
+                    );
+                    match crate::zhpro::teleop::send_auto_action(
+                        &self.client,
+                        crate::zhpro::teleop::BodyCommand::Lock,
+                    )
+                    .await
+                    {
+                        Ok(()) => {
+                            locked = true;
+                            moving_frames = 0;
+                            base_mile = mile;
+                        }
+                        Err(e) => warn!("溜车驻车锁定（1302 cmd=13）下发失败: {e}"),
+                    }
+                }
+            } else if slipping && locked {
+                failure = Some(format!(
+                    "到点停留期间溜车：已下发锁定（1302 cmd=13）仍在滑动\
+                     （speed={speed:?} m/s，里程位移={:?} m，停留点 {}）",
+                    match (base_mile, mile) {
+                        (Some(base), Some(now)) => Some(now - base),
+                        _ => None,
+                    },
+                    point.name,
+                ));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        // 无论正常结束 / 取消 / 低电 / 出错：锁了就必须解锁，否则下一段 5000 会被
+        // 锁着的本体拒掉（或原地不动），狗就被留在坡上了。
+        let unlock_result = if locked {
+            self.unlock_posture(point).await
+        } else {
+            Ok(())
+        };
+        match (failure, unlock_result) {
+            (Some(e), Err(e2)) => Err(format!("{e}；解锁也失败：{e2}")),
+            (Some(e), Ok(())) => Err(e),
+            (None, Err(e)) => Err(e),
+            (None, Ok(())) => Ok(()),
+        }
+    }
+
+    /// 溜车驻车解锁：下发 `1302 cmd=10`（站立），并等 1315 离开 `locked`。
+    ///
+    /// 2026-12-23 `.236` 实测：`站立` → 0.2 s `stand_up` → 1 s 后 `walk`，摇杆可用。
+    /// 本固件不回 `1303`，所以只能看 1315：超时仍在 `locked` 就返回 `Err`（不能
+    /// 带着锁去发下一段 `5000`）。
+    async fn unlock_posture(&self, point: &Waypoint) -> Result<(), String> {
+        info!("到点驻车解锁（{}）：下发 1302 站立（cmd=10）", point.name);
+        crate::zhpro::teleop::send_auto_action(
+            &self.client,
+            crate::zhpro::teleop::BodyCommand::StandUp,
+        )
+        .await
+        .map_err(|e| format!("到点驻车解锁（1302 cmd=10 站立）下发失败: {e}"))?;
+        let Some(state) = self.state.lock().await.clone() else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + UNLOCK_TIMEOUT;
+        loop {
+            let (fresh, motion) = {
+                let guard = state.lock().await;
+                (guard.body_status_fresh(), guard.motion_status.clone())
+            };
+            if !fresh {
+                // 1315 过期：判不了，不拿它卡住任务（下一段 5000 自己会报）
+                return Ok(());
+            }
+            if motion.as_deref() != Some("locked") {
+                info!(
+                    "到点驻车已解锁（{}）：1315 motion_status={}",
+                    point.name,
+                    motion.as_deref().unwrap_or("未知")
+                );
+                return Ok(());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "到点驻车解锁失败：{}s 内 1315 仍报 motion_status=locked（已下发 1302 cmd=10 站立）",
+                    UNLOCK_TIMEOUT.as_secs()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// 下发一段导航任务（`5000 kind=2`）并跟到终态。

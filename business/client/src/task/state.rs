@@ -104,6 +104,9 @@ pub(crate) struct RobotState {
     pub(crate) odometer: f64,
     /// 上一次 1315 `mile_data`：判「本体在动」的基准（`None` = 还没有基准，第一帧不算动）
     mile_last: Option<f64>,
+    /// 最近一帧 1315 的线速度模长（m/s）：停留期「溜车」判据用（见
+    /// [`crate::zhpro::route::runner`] 的到点驻车守卫）。1315 过期 / 没带 `speed` 时为 `None`
+    pub(crate) last_speed_mps: Option<f64>,
     /// 客户端估算的累计行驶距离（米，随心跳作为 `odometer` 上报）：
     /// `mile_data` 增量优先；固件 `mile_data` 恒 0（`.246` 实测）时用 1315 `speed` 积分兜底。
     /// 平台按增量累加成设备累计公里数（见 server `next_odometer_tick`）。
@@ -345,6 +348,7 @@ impl RobotState {
             runtime_minutes: 0,
             odometer: 0.0,
             mile_last: None,
+            last_speed_mps: None,
             distance_m: 0.0,
             mile_alive: false,
             runtime_day: chrono::Local::now().format("%Y-%m-%d").to_string(),
@@ -1090,6 +1094,7 @@ impl RobotState {
         }
         // 累计里程估算：`mile_data` 可用时按增量记；恒 0 的固件用 `speed` 模长积分兜底。
         let speed_mps = speed_snapshot.map(|[x, y, _]| (x * x + y * y).sqrt());
+        self.last_speed_mps = speed_mps;
         self.note_distance(mile_reading, speed_mps, frame_dt);
 
         // 运动状态 / 急停 / 补光灯：

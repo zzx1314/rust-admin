@@ -226,6 +226,12 @@ pub struct MockOptions {
     /// `navigation.navigating`、progress 涨到 27%，`MotionWatch` 就把「起步卡住」
     /// 误判成「已经在走」，看门狗整段没触发。用来回归这种假位移不能盖住控制权未对齐。
     pub navigation_slips_while_stalled: bool,
+    /// **空闲（到点停留）时溜车**：没有任务在跑也报 1315 `speed` 并在涨里程，
+    /// 直到收到 `1302 cmd=13` 锁定才停（锁定后才不滑）。
+    ///
+    /// 复刻 2026-12-17 `TK-1217-40` 的另一半：到点停坡上作业期间滑走 → 客户端
+    /// 应下发 `1302 cmd=13` 驻车，停留结束用 `1302 cmd=10` 站立解锁。
+    pub slip_while_idle: bool,
     /// 一上来 RoamerX owner 就是别的客户端（`client_id` 固定成这个值）。
     /// 配 [`Self::task_frames_require_control`] 用：不先发 `1204` 什么都做不了。
     pub owner_client_id: Option<u32>,
@@ -904,6 +910,12 @@ struct MockState {
     /// 导航任务卡住时是否模拟「溜车」：progress / 里程在涨但控制权没在任务里
     /// （见 [`MockOptions::navigation_slips_while_stalled`]）。
     navigation_slips_while_stalled: bool,
+    /// **空闲（到点停留）时溜车**：没有任务在跑也报 1315 `speed` 并在涨里程，
+    /// 直到收到 `1302 cmd=13` 锁定才停（锁定后才不滑）。
+    ///
+    /// 复刻 2026-12-17 `TK-1217-40` 的另一半：到点停坡上作业期间滑走 → 客户端
+    /// 应下发 `1302 cmd=13` 驻车，停留结束用 `1302 cmd=10` 站立解锁。
+    slip_while_idle: bool,
     /// 导航任务受理后多久自行失败（见 [`MockOptions::navigation_fail_after`]）。
     navigation_fail_after: Option<Duration>,
 }
@@ -950,8 +962,14 @@ impl MockState {
             mode_switch_requires_localization: options.mode_switch_requires_localization,
             navigation_mode_switch_ignored: options.navigation_mode_switch_ignored,
             navigation_slips_while_stalled: options.navigation_slips_while_stalled,
+            slip_while_idle: options.slip_while_idle,
             navigation_fail_after: options.navigation_fail_after,
         }
+    }
+
+    /// 空闲（无任务）且在坡上溜：`slip_while_idle` 打开且没被锁定
+    fn slipping_idle(&self) -> bool {
+        self.slip_while_idle && self.current.is_none() && self.motion_status != "locked"
     }
 
     fn next_task_id(&mut self, prefix: &str) -> String {
@@ -961,6 +979,10 @@ impl MockState {
 
     /// 推进一步：到点结束当前任务，并按航线进度推进
     fn tick(&mut self) {
+        // 空闲时溜车（到点停留期）：没任务在跑也在滑，直到被 `1302 cmd=13` 锁定
+        if self.slipping_idle() {
+            self.odometer += MOCK_METERS_PER_TICK;
+        }
         let fail_after = self.navigation_fail_after;
         let mut failed_now = false;
         {
@@ -1079,6 +1101,12 @@ impl MockState {
             "mode": self.mode,
             "ctrl_source": self.ctrl_source,
             "motion_status": self.motion_status,
+            // 溜车时 1315 `speed` 非零（客户端停留期溜车判据用）
+            "speed": if self.slipping_idle() {
+                json!({ "x": 0.25, "y": 0.0, "yaw": 0.0 })
+            } else {
+                json!({ "x": 0.0, "y": 0.0, "yaw": 0.0 })
+            },
             "estop": { "software": false },
             "charging_pile_connect": false,
             "fill_light": { "front": false },

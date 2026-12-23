@@ -620,15 +620,6 @@ impl RouteRunner {
         }
     }
 
-    /// 分片 sleep：取消 / **执行中低电**都尽快退出（不要睡满 300 s 的录像 / 停留，
-    /// 电要留着返航）。低电判定见 [`Self::low_battery_abort`]。
-    pub(crate) async fn sleep_checked(&self, duration: Duration) {
-        let deadline = tokio::time::Instant::now() + duration;
-        while tokio::time::Instant::now() < deadline
-            && !self.is_cancelled()
-            && !self.low_battery_abort().await
-        {
-            tokio::time::sleep(Duration::from_millis(200)).await;
-        }
-    }
+    // 旧的 `sleep_checked`（分片 sleep，取消 / 执行中低电尽快退出）已经并进
+    // `nav::hold_with_slip_guard`：那里除了同样的 200ms 分片轮询，还要盯停留期溜车。
 }

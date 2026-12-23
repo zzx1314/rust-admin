@@ -69,6 +69,22 @@ impl RouteRunner {
         value
     }
 
+    /// 1315 瞬时线速度模长（m/s）：到点停留期「溜车」判据用。
+    ///
+    /// 没装状态源 / 1315 超过新鲜窗口没更新 / 该帧没带 `speed` → `None`（**不判**，
+    /// 绝不拿本地 0 冒充「没在动」）。
+    pub(crate) async fn body_speed_mps(&self) -> Option<f64> {
+        let state = self.state.lock().await.clone()?;
+        let guard = state.lock().await;
+        let value = if guard.body_status_fresh() {
+            guard.last_speed_mps
+        } else {
+            None
+        };
+        drop(guard);
+        value
+    }
+
     /// 本体「已经多久没动过」（1315 里程 / 速度刷新 `moved_at`，见 `RobotState::note_movement`）。
     ///
     /// 「前往某个航点却进不去」靠它：规划类故障 + **停在原地**才是「点到不了」，

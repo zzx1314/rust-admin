@@ -2906,3 +2906,156 @@ async fn low_battery_with_return_to_charge_sends_the_recall_command() {
         "走返充就不该再发一段回起点的导航任务：{log:?}"
     );
 }
+
+/// 到点停留期溜车 → 下发 `1302 cmd=13` 锁定驻车；停留结束用 `1302 cmd=10` 站立解锁。
+///
+/// 2026-12-17 `TK-1217-40`：到点停在坡上做作业期间往下滑了约 2 m。锁定的现场实测
+/// （2026-12-23 `.236`）：`cmd=13` → 1315 `motion_status=locked`（不是急停，`estop.software`
+/// 不变）；解锁发 `cmd=10` 站立 → `stand_up` → `walk`。
+#[tokio::test]
+async fn slipping_during_the_point_hold_locks_and_unlocks_by_standing() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let state = robot_state_with(3, 12.4).await;
+
+    // 喂 1315：停留期溜车（speed 非零 + 里程在涨），一旦锁定就不滑了（现实里锁住就停）；
+    // 收到站立解锁后 `motion_status` 回到 `stand_up`。
+    let feeder = {
+        let state = state.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            let mut mile = 12.4_f64;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let log = events.lock().await.clone();
+                let locked = log.iter().any(|event| event == "1302:13");
+                let unlocked = log
+                    .iter()
+                    .rev()
+                    .position(|event| event == "1302:10")
+                    .is_some_and(|unlock| {
+                        log.iter().rev().position(|e| e == "1302:13").is_none_or(|lock| unlock < lock)
+                    });
+                let motion = if unlocked {
+                    "stand_up"
+                } else if locked {
+                    "locked"
+                } else {
+                    "walk"
+                };
+                if !locked {
+                    mile += 0.1;
+                }
+                let speed = if locked {
+                    json!({ "x": 0.0, "y": 0.0, "yaw": 0.0 })
+                } else {
+                    json!({ "x": 0.25, "y": 0.0, "yaw": 0.0 })
+                };
+                state.lock().await.apply_robot_status(&json!({
+                    "speed": speed,
+                    "mile_data": mile,
+                    "motion_status": motion,
+                }));
+            }
+        })
+    };
+
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_state(state).await;
+    let mut route = plan("原地");
+    route.end_task = "原地".to_string();
+    route.waypoints = vec![point("P1", 0.0)];
+    route.waypoints[0].dwell = 2;
+    runner.prepare(route).await;
+
+    let out = tokio::time::timeout(Duration::from_secs(30), runner.run())
+        .await
+        .expect("溜车驻车不能挂死")
+        .expect("run 应返回执行结果");
+    feeder.abort();
+    assert!(out.success, "锁定 + 站立解锁后任务应正常收尾: {}", out.message);
+
+    let log = events.lock().await.clone();
+    let lock_at = log
+        .iter()
+        .position(|event| event == "1302:13")
+        .unwrap_or_else(|| panic!("停留期溜车应下发 1302 cmd=13 锁定: {log:?}"));
+    let unlock_at = log
+        .iter()
+        .rposition(|event| event == "1302:10")
+        .unwrap_or_else(|| panic!("停留结束应下发 1302 cmd=10 站立解锁: {log:?}"));
+    assert!(
+        lock_at < unlock_at,
+        "先锁定、停留结束再解锁: {log:?}"
+    );
+    assert!(
+        !log.iter().any(|event| event == "1302:62"),
+        "溜车驻车不需要切导航模式（切模式会重置已收敛的定位）: {log:?}"
+    );
+}
+
+/// 锁了之后还在滑（坡太陡 / 固件没锁住）：不能带着不可信的位姿去跑下一段，
+/// 断点留在当前点（`failedIndex`），并且**仍然尝试解锁**，别把狗锁在坡上。
+#[tokio::test]
+async fn slipping_after_lock_fails_the_point_and_still_unlocks() {
+    let (host, events) =
+        crate::body::mock_body::start_with_log(0, Duration::from_millis(100), vec![], true)
+            .await
+            .expect("假本体启动失败");
+    let client = Arc::new(ZhProClient::connect(&host).await.expect("连接假本体失败"));
+    let state = robot_state_with(3, 12.4).await;
+
+    // 一直滑（锁定也不停）：第一次触发锁定后，下一帧就该判「已锁定仍滑动」
+    let feeder = {
+        let state = state.clone();
+        let events = events.clone();
+        tokio::spawn(async move {
+            let mut mile = 12.4_f64;
+            loop {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                let locked = events.lock().await.iter().any(|event| event == "1302:13");
+                mile += 0.1;
+                state.lock().await.apply_robot_status(&json!({
+                    "speed": { "x": 0.3, "y": 0.0, "yaw": 0.0 },
+                    "mile_data": mile,
+                    "motion_status": if locked { "locked" } else { "walk" },
+                }));
+            }
+        })
+    };
+
+    let runner = RouteRunner::new(client);
+    runner.set_mode(DispatchMode::Navigation).await;
+    runner.set_state(state).await;
+    let mut route = plan("原地");
+    route.end_task = "原地".to_string();
+    route.waypoints = vec![point("P1", 0.0), point("P2", 1.0)];
+    route.waypoints[1].dwell = 3;
+    runner.prepare(route).await;
+
+    let out = tokio::time::timeout(Duration::from_secs(30), runner.run())
+        .await
+        .expect("溜车失败要及时收尾")
+        .expect("run 应返回执行结果");
+    feeder.abort();
+    assert!(!out.success, "锁了还在滑不能当成功: {out:?}");
+    assert!(
+        out.message.contains("溜车") && out.message.contains("P2"),
+        "结论要说清是哪个点溜车: {}",
+        out.message
+    );
+    assert_eq!(
+        runner.failed_index().await,
+        Some(1),
+        "断点必须留在溜车的那个点（P2，0 基下标 1）"
+    );
+    let log = events.lock().await.clone();
+    assert!(
+        log.iter().any(|event| event == "1302:10"),
+        "失败路径也要解锁（别把狗锁在坡上）: {log:?}"
+    );
+}
