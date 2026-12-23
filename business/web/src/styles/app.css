@@ -509,6 +509,48 @@
   background: var(--brand-soft);
 }
 
+/* 执行时序里的「↓ 段 N：N 项行进任务」是可点的：窄路线上画布点不中航段
+   （`.wp-hit` 盖住 `.leg-hit`、徽标按间距隐藏），这里是不靠几何命中的选段入口。
+   样式与同步骤的 `<span>` 信息行保持一致（10px・一行・省略号），只多一个可点态。 */
+.rt-step-leg {
+  display: block;
+  margin-top: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 10px;
+  line-height: 1.4;
+  text-align: left;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.rt-step-leg:hover:not(:disabled) {
+  text-decoration: underline;
+}
+.rt-step-leg.on {
+  font-weight: 700;
+  text-decoration: underline;
+}
+.rt-step-leg:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+.leg-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.leg-switch .rt-mini-btn {
+  height: 22px;
+  padding: 0 6px;
+  font-size: 10px;
+}
+
 .sim-dog {
   pointer-events: none;
 }

@@ -1050,6 +1050,18 @@ const isReturnLeg = computed(
   () => Boolean(draft.value) && selIdx.value >= (draft.value?.data.legs.length ?? 0)
 );
 
+/**
+ * 可选中的航段数量：普通航段 + 闭环返航段（返航段也能选中看段长 / 改速度，只是不能插点）。
+ * 航点密集时画布上的航段点不中（`.wp-hit` 盖住 `.leg-hit`，徽标又按间距隐藏），
+ * 面板 / 执行时序 / `[` `]` 都按这个上界走。
+ */
+const legSlotCount = computed(() => {
+  const data = draft.value?.data;
+  if (!data) return 0;
+  const closed = data.loop === "闭环" && data.points.length > 2;
+  return data.legs.length + (closed ? 1 : 0);
+});
+
 const pointActions = computed(() => selectedPoint.value?.actions ?? []);
 const legActions = computed(() => selectedLeg.value?.actions ?? []);
 
@@ -1981,6 +1993,44 @@ function selectLeg(index: number) {
   selIdx.value = index;
   activeTab.value = "leg";
   revealPropsOnMobile();
+}
+
+/**
+ * 相邻航段切换（面板「上一段 / 下一段」、`[` `]` 快捷键）。
+ * 从航点进段：往下选 = 该点出发的下一段（`P_i → P_{i+1}`），往上选 = 上一段；
+ * 段内切换就是 index ± 1，到边界不动（不循环绕回去）。
+ */
+function selectAdjacentLeg(delta: number) {
+  if (!draft.value) return;
+  const total = legSlotCount.value;
+  if (!total) return;
+  const base =
+    selType.value === "leg" ? selIdx.value : delta > 0 ? selIdx.value - 1 : selIdx.value;
+  const next = Math.max(0, Math.min(total - 1, base + delta));
+  selectLeg(next);
+}
+
+/** 执行时序里点「↓ 段 N：N 项行进任务」直接选中这一段（批选态下不抢勾选） */
+function onTimelineLegClick(index: number) {
+  if (batchMode.value) return;
+  selectLeg(index);
+}
+
+/** `[` / `]` 切换航段：只在选择模式下、没有弹窗 / 输入框聚焦时生效 */
+const LEG_NAV_KEYS: Record<string, number> = { "[": -1, "]": 1 };
+
+function onLegNavKey(event: KeyboardEvent) {
+  if (!draft.value || mode.value !== "select" || batchMode.value) return;
+  if (routeDialog.value || baseDialog.value || baselineDialog.value || actionDialog.value) return;
+  if (batchDialog.value || skipDialog.value) return;
+  const target = event.target as HTMLElement | null;
+  const tag = target?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target?.isContentEditable) return;
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const delta = LEG_NAV_KEYS[event.key];
+  if (!delta) return;
+  event.preventDefault();
+  selectAdjacentLeg(delta);
 }
 
 /** 双指手势刚结束时浏览器可能补一条 click：吞掉它，不误选航点 / 航段 */
@@ -3829,6 +3879,7 @@ onMounted(() => {
   const zoneId = Number(vueRoute.query.zoneId);
   load(zoneId || undefined);
   window.addEventListener("keydown", onNudgeKey);
+  window.addEventListener("keydown", onLegNavKey);
   skeletonTimer = window.setTimeout(() => {
     if (!draft.value) showSkeleton.value = true;
   }, 120);
@@ -3841,6 +3892,7 @@ onBeforeUnmount(() => {
   window.clearTimeout(skeletonTimer);
   window.clearTimeout(nudgeTimer);
   window.removeEventListener("keydown", onNudgeKey);
+  window.removeEventListener("keydown", onLegNavKey);
   pinch.reset();
   // 还在 400ms 防抖窗口里就离开页面：立刻补一次写库，别把最后一次动作改动丢掉
   if (autoSaveTimer) {
@@ -4536,7 +4588,8 @@ onBeforeUnmount(() => {
                   点空白追加航点 · 点航段中间插点 · 拖拽航点移动 · 滚轮 / 双指缩放 · 拖空白平移
                 </template>
                 <template v-else>
-                  点航点 / 航段编辑属性 · 双击航点放大定位 · 滚轮 / 双指缩放 · 拖空白平移
+                  点航点 / 航段编辑属性 · [ / ] 切换航段 · 双击航点放大定位 · 滚轮 / 双指缩放 ·
+                  拖空白平移
                 </template>
               </span>
             </span>
@@ -4669,10 +4722,31 @@ onBeforeUnmount(() => {
                 {{ step.heading }}°{{ step.auto ? "（自动朝向）" : "" }} · 异常：{{ step.fail
                 }}{{ step.skip ? " · 已跳过（不下发）" : "" }}</span
               >
-              <span v-if="!step.isLast" style="color: #0284c7">
+              <button
+                v-if="!step.isLast"
+                type="button"
+                class="rt-step-leg"
+                :class="{ on: selType === 'leg' && selIdx === step.index }"
+                :disabled="batchMode"
+                style="color: #0284c7"
+                :title="`选中航段 S${step.index + 1}（P${step.index + 1} → P${step.index + 2}）：窄路线上画布点不中段时从这里进`"
+                @click.stop="onTimelineLegClick(step.index)"
+              >
                 ↓ 段 {{ step.index + 1 }}：{{ step.legActions }} 项行进任务
-              </span>
-              <span v-else-if="draft.data.loop === '闭环'" style="color: #64748b">↓ 闭环返航</span>
+              </button>
+              <button
+                v-else-if="draft.data.loop === '闭环'"
+                type="button"
+                class="rt-step-leg"
+                :class="{ on: selType === 'leg' && isReturnLeg }"
+                :disabled="batchMode"
+                style="color: #64748b"
+                title="选中闭环返航段（只参与显示与里程估算）"
+                @click.stop="onTimelineLegClick(draft.data.legs.length)"
+              >
+                ↓ 闭环返航
+              </button>
+              <span v-else style="color: #64748b">↓ 闭环返航</span>
             </div>
             <div v-if="!draft.data.points.length" class="empty-box" style="padding: 18px 0">
               暂无航点，请在画布上添加
@@ -4745,6 +4819,21 @@ onBeforeUnmount(() => {
                 <div class="rt-sec-title">
                   <span>航点 P{{ selIdx + 1 }} · 导航参数</span><AppIcon name="waypoint" />
                 </div>
+                <button
+                  v-if="selIdx < legSlotCount"
+                  type="button"
+                  class="rt-mini-btn"
+                  style="margin-bottom: 10px"
+                  :title="
+                    selIdx === draft.data.legs.length
+                      ? '选中本点之后的闭环返航段'
+                      : `选中本点之后的航段 S${selIdx + 1}（P${selIdx + 1} → P${selIdx + 2}）`
+                  "
+                  @click="selectLeg(selIdx)"
+                >
+                  <AppIcon name="route" />
+                  {{ selIdx === draft.data.legs.length ? "选中闭环返航段" : `选中此点之后的航段 S${selIdx + 1} ›` }}
+                </button>
                 <div class="rt-field">
                   <label>航点名称</label>
                   <input v-model="selectedPoint.name" class="input" />
@@ -4964,7 +5053,27 @@ onBeforeUnmount(() => {
               <template v-if="selectedLeg">
                 <div class="rt-sec-title">
                   <span>{{ isReturnLeg ? "闭环返航段" : `航段 S${selIdx + 1} · P${selIdx + 1} → P${selIdx + 2}` }}</span>
-                  <AppIcon name="route" />
+                  <span class="leg-switch">
+                    <button
+                      type="button"
+                      class="rt-mini-btn"
+                      :disabled="selIdx <= 0"
+                      title="上一段（快捷键 [）：航点密集点不中段时用它逐段选"
+                      @click="selectAdjacentLeg(-1)"
+                    >
+                      ‹ 上一段
+                    </button>
+                    <button
+                      type="button"
+                      class="rt-mini-btn"
+                      :disabled="selIdx >= legSlotCount - 1"
+                      title="下一段（快捷键 ]）"
+                      @click="selectAdjacentLeg(1)"
+                    >
+                      下一段 ›
+                    </button>
+                    <AppIcon name="route" />
+                  </span>
                 </div>
                 <div class="rt-field">
                   <label>段长</label>

@@ -498,6 +498,16 @@ wrap 就会掉到第二行右端变成一座孤岛（现场反馈「小屏幕右
 `click` 会被重定向到 `<svg>`（Chrome 独有行为），航段上的 `@click.stop` 永远收不到 ——
 现场表现就是「航点能选中、航段怎么点都选不中」；平移继续用中键 / Shift+左键 / 空白处拖动。
 
+**路线编辑器「密集航点选段入口」**（`business/web/src/views/routes/index.vue`）：航点间距 < ~28 屏幕像素时
+选择模式**画布上根本点不中航段**（`.wp-hit` 隐形圆 `r=14` 后绘制盖住 `.leg-hit`，`.leg-badge` 又被
+`LEG_BADGE_MIN_GAP = 56` 隐藏），这是 DOM 命中的既有代价，尚未几何化（添加模式的 `legAt` 是几何判定）。
+先用**不靠画布命中的三个入口**兜：
+① 执行时序里「↓ 段 N：N 项行进任务」/「↓ 闭环返航」改成 `<button class="rt-step-leg">` → `onTimelineLegClick`
+（批选态禁用，不抢勾选）；② 航段面板标题旁「‹ 上一段 / 下一段 ›」→ `selectAdjacentLeg(±1)`；
+③ 航点属性面板顶部「选中此点之后的航段 S{i+1} ›」。④ 选择模式下 `[` / `]` 快捷键（`onLegNavKey`，
+输入框聚焦 / 弹窗打开 / 批选态不抢）。可选航段上界统一走 `legSlotCount` = `legs.length` + 闭环返航段
+（返航段可选但 `insertPointAtSelectedLegCenter` 仍拒绝插点）。
+
 **实时打点（`business/web/src/views/routes/index.vue::addLiveWaypoint`）**：工具栏 `i-locate` 图标按钮，
 点击时拉一次本园区设备列表，用设备心跳里的 `devices.position`（`"x, y"`，地图米，与航点同坐标系，
 解析用 `utils/coords.ts::parseMapPosition`）打一个航点：**贴在航线上（离某条航段 ≤ 5 m，`LIVE_LEG_NEAR_M`）就插进离得最近的那条段**
