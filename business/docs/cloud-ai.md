@@ -23,7 +23,7 @@
 | `DASHSCOPE_MODELS` | `qwen3.8-omni-flash,deepseek-v4.1-flash-1214` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
 | `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
-| `DASHSCOPE_MAX_TOKENS` | `512` | 模型返回 JSON 的最大 token（普通模型） |
+| `DASHSCOPE_MAX_TOKENS` | `1024` | 模型返回 JSON 的最大 token（普通模型；判断原因不限制字数，多检出时 512 容易把 JSON 截断） |
 | `DASHSCOPE_ENABLE_THINKING` | `0`（关） | 是否让云端模型思考。请求体顶层带 `enable_thinking: false`（DashScope 非标准字段，raw JSON 直接放顶层，相当于 OpenAI SDK 的 `extra_body`）；设 `1` 打开 |
 
 请求为非流式 OpenAI Chat Completions，带结构化输出 `response_format: {"type":"json_object"}`
@@ -60,9 +60,14 @@
   `ai_start.models[*].labelNotes`（+ 顶层 `labelNotes`）→ 板端 `/api/detect/start|config`
   的 `model(s)[*].labelNotes` → `cloud_ai.build_prompt()`，写进提示词当判定依据。
   本地 RKNN 引擎忽略该字段（模型包类别固定）。
-- 云端提示词要求每条检出带 `reason`（一句话中文判断原因，≤30 字）；板端把它放进
-  `boxes[*].reason`、每帧 `detect.judge_reason` 与 `plan_hit.judge_reason`（注意
-  `plan_hit.reason` 仍是「窗口结束 / 计划切换」原因，两者别混）。
+- 云端提示词要求模型输出两级 `reason`（中文，**不限制字数**，不再 30 字 / 120 字截断）：
+  顶层 `reason` 是**一句话总结本帧所有检出**（所有类别、每处实例的位置 / 数量 / 状态
+  都要覆盖，不能只描述一处）；每条检出各自的 `reason` 说明这一处（同类别多处实例要
+  分别写清位置，不能复用同一句）。板端把顶层总结作为 `detect.judge_reason` /
+  `plan_hit.judge_reason` 优先下发，`reasons` 里同类别多处原因用 `；` 合并，逐框
+  `reason` 放进 `boxes[*].reason`（注意 `plan_hit.reason` 仍是「窗口结束 / 计划切换」
+  原因，两者别混）。设备客户端 / 平台都优先把 `judge_reason`（整体总结）写进告警
+  「判断原因」，逐框 `reason` 只是兜底，告警正文不再按 120 字截断。
 - 设备客户端把 `reason` / `judge_reason` 回传成 `ai_detect.reason` / `ai_alert.reason`；
   平台写进 `alerts.content`：`（判断原因：…）`，因此企业微信卡片正文与自动工单的
   「告警内容」都自带这句话（`without_evidence_path` 只去掉板端证据路径）。本地模型

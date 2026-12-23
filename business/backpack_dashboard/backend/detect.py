@@ -381,13 +381,31 @@ def _norm_label_notes(value):
     return out
 
 
-def _first_reason(reasons):
-    """取第一条非空的判断原因（告警正文只写一句话）。"""
-    for value in (reasons or {}).values():
+def _join_reasons(*values):
+    """把多条判断原因去重后拼成一句话（「；」分隔，**不限制字数**）。
+
+    同一个类别可能检出多处 / 一帧可能有多个类别：以前只取第一条（`_first_reason`
+    或 `label not in reasons`），告警里就只描述了一处。这里按出现顺序把每处原因
+    拼进同一句话，重复的句子只留一条。
+    """
+    parts = []
+    for value in values:
         text = str(value or "").strip()
-        if text:
-            return text
-    return ""
+        if not text:
+            continue
+        for piece in re.split(r"[；;]+", text):
+            piece = piece.strip()
+            if piece and piece not in parts:
+                parts.append(piece)
+    return "；".join(parts)
+
+
+def _summary_reason(reasons=None, summary=""):
+    """判断原因统一成一句话总结：优先云端顶层总结，否则把所有类别/各处原因拼起来。"""
+    text = str(summary or "").strip()
+    if text:
+        return text
+    return _join_reasons(*((reasons or {}).values()))
 
 
 def _evidence_stamp(ts=None):
@@ -1388,7 +1406,8 @@ class DetectManager:
                     # 证据文件名用它（写盘时间不再冒充画面时刻）。
                     if boxes and det["task"] in self.plans:
                         self._plan_frame(res_cam, res_jpg, boxes, counts, frame,
-                                         task=det["task"], ts=res_ts)
+                                         task=det["task"], ts=res_ts,
+                                         judge_reason=resp.get("judge_reason") or "")
                 # 板端 OSD 一次画完所有模型的框（`osd.update` 是整表替换，多模型必须合并）
                 for osd_cam, bucket in osd_by_cam.items():
                     frame = bucket.get("frame") or {}
@@ -1660,7 +1679,8 @@ class DetectManager:
     def _evidence_file_prefix(task):
         return _safe_label(task) + "__"
 
-    def _plan_frame(self, cam, jpg, boxes, counts, frame, task=None, ts=None):
+    def _plan_frame(self, cam, jpg, boxes, counts, frame, task=None, ts=None,
+                    judge_reason=""):
         """计划模式的一帧命中：按类别收证据图 + 采样 `DETECT_PLAN_COUNT_SAMPLE` 帧出结论。
 
         为什么采样：数量核对只看一帧时，遮挡 / 运动模糊少画一个框就会误报
@@ -1699,6 +1719,8 @@ class DetectManager:
                 # 都要按「这一帧是哪一路、什么时候」落盘（不再统一用 st["cam"]）。
                 "cam": cam,
                 "ts": ts,
+                # 云端顶层总结（一句话覆盖本帧所有检出；本地引擎为空）
+                "judge_reason": str(judge_reason or "").strip(),
             }
             label_items = _track_label_evidence(plan, record)
             if not plan["done"]:
@@ -1717,6 +1739,7 @@ class DetectManager:
                         # 结论帧自己的相机 / 抓帧时刻（可能是后一路的命中帧）
                         "best_cam": cam,
                         "best_ts": ts,
+                        "best_judge_reason": record.get("judge_reason") or "",
                         # 每个类别自己那帧（框数最多的一帧）：证据图按类别各出一份，见
                         # `_track_label_best` / `_plan_write_labels`
                         "best_by_label": {},
@@ -1733,7 +1756,8 @@ class DetectManager:
                         st.update(best_total=total, best_counts=dict(counts or {}),
                                   best_boxes=boxes, best_jpg=jpg,
                                   best_frame=dict(frame or {}),
-                                  best_cam=cam, best_ts=ts)
+                                  best_cam=cam, best_ts=ts,
+                                  best_judge_reason=record.get("judge_reason") or "")
                     st["left"] -= 1
                 if st is not None and st["left"] <= 0:
                     plan["sampling"] = None
@@ -1985,8 +2009,11 @@ class DetectManager:
         for box in boxes:
             label = box.get("label")
             box_reason = str(box.get("reason") or "").strip()
-            if label and box_reason and label not in reasons:
-                reasons[label] = box_reason[:120]
+            if label and box_reason:
+                # 同类别多处实例的原因合并，不能只留第一处
+                reasons[label] = _join_reasons(reasons.get(label), box_reason)
+        # 判断原因：优先云端顶层一句话总结（覆盖本帧所有检出），否则合并各条原因
+        judge_reason = _summary_reason(reasons, st.get("best_judge_reason"))
         result = {
             "type": "plan_hit",
             "plan_id": plan["id"],
@@ -2011,7 +2038,7 @@ class DetectManager:
             # 判断原因（云端模型给的一句话；本地引擎为空）：告警正文写「判断原因」
             # 注意别叫 `reason`：上面那个 `reason` 是窗口结束原因（「窗口结束」/「计划切换」）
             "reasons": reasons,
-            "judge_reason": _first_reason(reasons),
+            "judge_reason": judge_reason,
             "boxes": boxes,
             "elapsed_s": round(time.monotonic() - plan["t_start"], 3),
             "finished_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
@@ -2208,7 +2235,8 @@ class DetectManager:
             }
             reason = str(b.get("reason") or "").strip()
             if reason:
-                box["reason"] = reason[:120]
+                # 判断原因不限制字数（多处实例都要写全），这里不再截断
+                box["reason"] = reason
             boxes.append(box)
             if len(boxes) >= config.DETECT_MAX_BOXES:
                 break
@@ -2223,8 +2251,9 @@ class DetectManager:
         for b in boxes:
             key = b["label"]
             counts[key] = counts.get(key, 0) + 1
-            if b.get("reason") and key not in reasons:
-                reasons[key] = b["reason"]
+            if b.get("reason"):
+                # 同类别多处实例：原因合并成一句（不能只描述第一处）
+                reasons[key] = _join_reasons(reasons.get(key), b["reason"])
         for b in boxes:
             n = counts[b["label"]]
             b["count"] = n
@@ -2254,9 +2283,11 @@ class DetectManager:
             "reasons": reasons,
             "multi_model": len(self.cfg.get("models") or []) > 1,
         }
-        if reasons:
-            # 与 plan_hit 的「窗口结束原因」区分开，判断原因统一叫 judge_reason
-            event["judge_reason"] = _first_reason(reasons)
+        judge_reason = _summary_reason(reasons, resp.get("judge_reason"))
+        if judge_reason and (boxes or reasons):
+            # 与 plan_hit 的「窗口结束原因」区分开，判断原因统一叫 judge_reason；
+            # 优先云端顶层「一句话总结本帧所有检出」，避免只描述其中一处
+            event["judge_reason"] = judge_reason
         if label_paths:
             event["evidence_by_label"] = label_paths
         # 云端引擎信息 + 调用失败原因：`cloud_error` 绝不能只在日志 / status 里

@@ -2039,12 +2039,17 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<D
             continue;
         }
         seen.insert(label.to_string());
-        let reason = item
-            .get("reason")
-            .and_then(Value::as_str)
-            .unwrap_or(event_reason.as_str())
-            .trim()
-            .to_string();
+        // judge_reason 是顶层一句话总结（覆盖本帧所有检出），逐框 reason 只描述
+        // 这一处：优先用总结，避免告警里只描述一处。
+        let reason = if event_reason.is_empty() {
+            item.get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string()
+        } else {
+            event_reason.clone()
+        };
         out.push(Detected {
             label: label.to_string(),
             conf,
@@ -2157,7 +2162,7 @@ impl HitTracker {
             .unwrap_or_default()
             .to_string();
         let event_reason = event
-            .get("reason")
+            .get("judge_reason")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .trim()
@@ -2186,12 +2191,16 @@ impl HitTracker {
                 continue;
             }
             let rank = ratio.unwrap_or(-1.0);
-            let reason = item
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or(event_reason.as_str())
-                .trim()
-                .to_string();
+            // 同上：judge_reason 总结优先，逐框 reason 兜底
+            let reason = if event_reason.is_empty() {
+                item.get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            } else {
+                event_reason.clone()
+            };
             let replace = candidates
                 .get(label)
                 .map(|(old_conf, _, old_rank, _)| {

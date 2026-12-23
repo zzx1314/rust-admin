@@ -157,6 +157,19 @@ fn plan_hit_alerts_only_when_count_flagged() {
         "（判断原因：画面里只看到 1 个垃圾桶）"
     );
     assert_eq!(reason_note("  "), "");
+    // 判断原因一句话总结所有检出：不限字数、换行压成一行（不截断后几处描述）
+    let long_reason = format!(
+        "画面左侧有一个垃圾桶，右侧有两个垃圾桶，{}",
+        "很长的判断说明".repeat(40)
+    );
+    assert_eq!(
+        reason_note(&long_reason),
+        format!("（判断原因：{long_reason}）")
+    );
+    assert_eq!(
+        reason_note("第一行描述左侧\n第二行描述右侧"),
+        "（判断原因：第一行描述左侧 第二行描述右侧）"
+    );
     // 相机标注拼进正文：` · 摄像头 左后(cam3)`；没有就空串（不出现空括号）
     assert_eq!(cam_note("cam3", "左后"), " · 摄像头 左后(cam3)");
     assert_eq!(cam_note("cam3", ""), " · 摄像头 cam3");
@@ -427,6 +440,25 @@ fn detect_hit_needs_type_and_threshold() {
     );
     assert_eq!(detect_hit(&event, 0.95), None);
     assert_eq!(detect_hit(&json!({"type": "telemetry"}), 0.1), None);
+    // 顶层 judge_reason 是「一句话总结所有检出」，优先于只描述一处的逐框 reason
+    let summarized = json!({
+        "type": "detect", "cam": "cam3", "cam_title": "左后",
+        "judge_reason": "画面左侧和右侧各有一个火焰，共 2 处",
+        "boxes": [{
+            "zh": "火焰", "conf": 0.91,
+            "reason": "画面左侧有一处火焰"
+        }]
+    });
+    assert_eq!(
+        detect_hit(&summarized, 0.8),
+        Some((
+            "火焰".to_string(),
+            0.91,
+            "cam3".to_string(),
+            "左后".to_string(),
+            "画面左侧和右侧各有一个火焰，共 2 处".to_string()
+        ))
+    );
     // 老板端不带 cam：空串（正文不出现「摄像头」）
     assert_eq!(
         detect_hit(

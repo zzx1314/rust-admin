@@ -257,8 +257,9 @@ DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.
 # 请求体顶层，相当于 OpenAI SDK 的 `extra_body`）。默认关闭：识别只要一段 JSON，
 # 思考过程只会多花 token / 拖慢响应；需要时设成 `1`。
 DASHSCOPE_ENABLE_THINKING = os.getenv("DASHSCOPE_ENABLE_THINKING", "0") == "1"
-# 返回 JSON 的最大 token；只要求 detections 数组，512 足够。
-DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "512"))
+# 返回 JSON 的最大 token：判断原因（顶层总结 + 逐框原因）不限制字数，多检出时
+# 512 会把 JSON 截断成非法内容，放宽到 1024（仍可用环境变量覆盖）。
+DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "1024"))
 # 推理模型（名称含 deepseek/reason/thinking）的最小输出 token 预算：它先输出
 # `reasoning_content` 与正文共用 max_tokens，512 时正文还没开始就 finish_reason=length
 # （2026-12 实测 content 为空）；3072 才能把 JSON 输出完整。实际取两者最大值。

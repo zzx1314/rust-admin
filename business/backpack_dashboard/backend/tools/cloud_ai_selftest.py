@@ -118,6 +118,24 @@ def main():
     unknown = cloud_ai.parse_detections('{"detections":[{"label":"cat","box":[0,0,1,1]}]}',
                                         scene_info, ["trash_bin"], 640, 360)
     check("列表外类别被忽略", unknown == [], str(unknown))
+    many_boxes, summary = cloud_ai.parse_result(
+        '{"reason":"左上角和右下角各有一个垃圾桶",'
+        '"detections":[{"label":"trash_bin","box":[0,0,0.2,0.2],'
+        '"reason":"左上角一个垃圾桶"},'
+        '{"label":"trash_bin","box":[0.5,0.5,0.9,0.9],'
+        '"reason":"右下角还有一个垃圾桶"}]}',
+        scene_info, ["trash_bin"], 1000, 500)
+    check("顶层 reason 作为一句话整体判断原因", summary == "左上角和右下角各有一个垃圾桶",
+          str(summary))
+    check("多处同类检出各自保留自己的 reason",
+          len(many_boxes) == 2
+          and many_boxes[0].get("reason") == "左上角一个垃圾桶"
+          and many_boxes[1].get("reason") == "右下角还有一个垃圾桶",
+          str(many_boxes))
+    long_text = "画面中多处检出：" + "很长的判断说明" * 40
+    check("判断原因不限制字数（不再 120 字截断）",
+          cloud_ai._one_line_reason(long_text) == long_text,
+          str(len(cloud_ai._one_line_reason(long_text))))
 
     print("== 3. 假 DashScope 服务（非流式 JSON / 结构化输出 → boxes / 失败安全）==")
     seen_requests = []
@@ -136,6 +154,7 @@ def main():
             })
             if body.get("model") in ("qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"):
                 content = json.dumps({
+                    "reason": "画面中央可见一个垃圾桶",
                     "detections": [{
                         "label": "trash_bin", "confidence": 0.9,
                         "box": [0.25, 0.25, 0.75, 0.75],
@@ -176,6 +195,8 @@ def main():
                                task="trash")
         check("云端调用成功返回 1 框", resp.get("ok") is True
               and len(resp.get("boxes") or []) == 1, str(resp))
+        check("云端顶层 reason 随响应带出（judge_reason 整体判断原因）",
+              resp.get("judge_reason") == "画面中央可见一个垃圾桶", str(resp))
         req = seen_requests[-1] if seen_requests else {}
         check("请求路径 / 鉴权 / modalities / 结构化输出 / 关思考 正确",
               req.get("path", "").endswith("/chat/completions")
@@ -282,9 +303,13 @@ def main():
                           label_notes=None):
         notes_seen.append(dict(label_notes or {}))
         return {"ok": True, "task": task, "cloud": True,
+                "judge_reason": "画面左侧和右侧各有一个垃圾桶，共 2 个",
                 "boxes": [{"label": "trash_bin", "score": 0.93,
                            "x1": 100, "y1": 100, "x2": 400, "y2": 300,
-                           "reason": "画面中央可见一个垃圾桶"}],
+                           "reason": "画面左侧可见一个垃圾桶"},
+                          {"label": "trash_bin", "score": 0.91,
+                           "x1": 600, "y1": 260, "x2": 900, "y2": 460,
+                           "reason": "画面右侧还有一个垃圾桶"}],
                 "frame": {"w": 1000, "h": 500}, "infer_ms": 12}
 
     cloud_ai.detect = fake_cloud_detect
@@ -297,9 +322,9 @@ def main():
     try:
         r = m.start(task="trash", labels=["trash_bin"], conf=0.3,
                     cams=["cam0"], fps=20, plan_id="CLOUD-SELFTEST",
-                    point_index=0, check_type="count", expect_count=1,
+                    point_index=0, check_type="count", expect_count=2,
                     models=[{"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
-                             "checkType": "count", "expectCount": 1,
+                             "checkType": "count", "expectCount": 2,
                              "engine": "cloud",
                              "labelNotes": {"trash_bin": "装满垃圾的桶"},
                              "model": "deepseek-v4.1-flash-1214"}])
@@ -323,17 +348,20 @@ def main():
             time.sleep(0.05)
         check("云端结果走通 _emit → plan_hit", hit is not None, str(events[-5:]))
         if hit:
-            check("数量核对正确（1 == expectCount）",
-                  hit.get("found_count") == 1 and hit.get("count_ok") is True, str(hit))
+            check("数量核对正确（2 == expectCount）",
+                  hit.get("found_count") == 2 and hit.get("count_ok") is True, str(hit))
             check("plan_hit 带云端相机 / 模型 task",
                   hit.get("task") == "trash" and hit.get("found_cam") == "cam0", str(hit))
             check("自定义标签说明随模型下发到云端调用",
                   notes_seen and notes_seen[0].get("trash_bin") == "装满垃圾的桶",
                   str(notes_seen))
             check("云端判断原因随 plan_hit 下发（judge_reason，不与窗口 reason 冲突）",
-                  hit.get("judge_reason") == "画面中央可见一个垃圾桶"
-                  and hit.get("reasons", {}).get("trash_bin") == "画面中央可见一个垃圾桶",
+                  hit.get("judge_reason") == "画面左侧和右侧各有一个垃圾桶，共 2 个",
                   str(hit.get("judge_reason")))
+            check("多次检出：同类别多处原因合并（不只描述一处）",
+                  hit.get("reasons", {}).get("trash_bin")
+                  == "画面左侧可见一个垃圾桶；画面右侧还有一个垃圾桶",
+                  str(hit.get("reasons")))
             check("plan_hit 的 reason 仍是窗口结束原因",
                   hit.get("reason") == "命中目标", str(hit.get("reason")))
 
@@ -590,8 +618,10 @@ def main():
         {"custom_flag": "车停在划线车位内且未压线"})
     check("自定义标签说明写进提示词", "类别说明：车停在划线车位内且未压线" in noted,
           noted[:240])
-    check("提示词要求输出简洁一句话判断原因", "reason" in noted and "判断原因" in noted,
-          noted[:240])
+    check("提示词要求顶层 reason 一句话总结所有检出且不限字数",
+          "reason" in noted and "判断原因" in noted
+          and "顶层 reason" in noted and "所有检出" in noted
+          and "不超过 30 字" not in noted, noted[:300])
     boxes = cloud_ai.parse_detections(
         '{"detections":[{"label":"custom_flag","confidence":0.9,"box":[0.1,0.1,0.5,0.5],'
         '"reason":"车辆停在划线车位内，未压线"},'
@@ -599,7 +629,7 @@ def main():
         info, ["smoke", "custom_flag"], 1000, 800)
     check("自定义标签结果能解析且按勾选过滤",
           [b["label"] for b in boxes] == ["custom_flag", "smoke"], boxes)
-    check("判断原因随框解析（去空白 / 限长）",
+    check("判断原因随框解析（去空白 / 不截断）",
           boxes[0].get("reason") == "车辆停在划线车位内，未压线"
           and "reason" not in boxes[1], str(boxes))
     bad_reason = cloud_ai.parse_detections(
@@ -608,6 +638,21 @@ def main():
         info, ["smoke"], 1000, 800)
     check("判断原因压成一行", bad_reason[0].get("reason") == "第一行 第二行",
           str(bad_reason))
+
+    print("== 9. 多条判断原因合并（detect 侧，不限制字数）==")
+    check("同类别多处 / 多类别原因拼成一句话且去重",
+          detect._join_reasons("左侧一个", "右侧两个") == "左侧一个；右侧两个"
+          and detect._join_reasons("左侧一个", "左侧一个") == "左侧一个"
+          and detect._summary_reason({"a": "左侧一个", "b": "右侧两个"})
+          == "左侧一个；右侧两个",
+          str(detect._summary_reason({"a": "左侧一个", "b": "右侧两个"})))
+    check("云端顶层总结优先于逐框原因",
+          detect._summary_reason({"a": "左侧一个"}, "整体总结：左侧一个、右侧两个")
+          == "整体总结：左侧一个、右侧两个")
+    long_a, long_b = "长" * 200, "另" * 200
+    merged = detect._join_reasons(long_a, long_b)
+    check("判断原因合并后不截断字数", merged == long_a + "；" + long_b,
+          str(len(merged)))
 
     print()
     if failures:

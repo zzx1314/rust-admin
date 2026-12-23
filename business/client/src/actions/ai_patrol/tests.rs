@@ -934,6 +934,19 @@ fn cloud_label_notes_and_judge_reason_flow_through_payloads() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].reason, "画面左侧车辆停在划线车位内，未压线");
 
+    // 顶层 judge_reason 是「一句话总结所有检出」，优先于只描述一处的逐框 reason
+    let summarized = json!({
+        "type": "detect", "cam": "dogcam", "cam_title": "机器狗前置",
+        "judge_reason": "画面左侧和右侧各有一辆车，都停在划线车位内",
+        "boxes": [{
+            "label": "车停在停车位中", "conf": 0.9,
+            "reason": "画面左侧车辆停在划线车位内"
+        }]
+    });
+    let hits = take_hits(&summarized, 0.35, &mut HashSet::new());
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].reason, "画面左侧和右侧各有一辆车，都停在划线车位内");
+
     // 板端 plan_hit 的 judge_reason → ai_alert.reason（注意不能拿窗口结束原因 reason）
     let start = AiStart::from_value(&json!({
         "windowId": "AIW-2", "task": "fire", "taskCode": "TK-1", "pointIndex": 0,

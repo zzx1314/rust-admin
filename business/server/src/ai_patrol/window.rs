@@ -549,20 +549,16 @@ pub(crate) async fn record_ai_error(
 
 /// 告警正文里的「判断原因」：`（判断原因：…）`；没有就空串。
 ///
-/// 只有云端 / 混合引擎的模型会返回（`plan_hit.reason` / `detect` 框上的 `reason`）：
-/// 一句简短的中文说明，写进 `alerts.content` 后企业微信卡片正文与自动工单的
-/// 「告警内容」里都会带上。去掉换行、按字符截断，避免模型输出脏数据把正文撑爆。
+/// 只有云端 / 混合引擎的模型会返回（`plan_hit.judge_reason` / `detect` 的
+/// `judge_reason`）：**一句话总结本帧所有检出**（多处位置 / 数量 / 状态都要覆盖）。
+/// 写进 `alerts.content` 后企业微信卡片正文与自动工单的「告警内容」里都会带上。
+/// 去掉换行压成一行，**不限制字数**（以前截断到 120 字会把后面几处描述切掉）。
 pub(crate) fn reason_note(reason: &str) -> String {
-    let text = reason
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty())
-        .unwrap_or_default();
-    let text: String = text.chars().take(120).collect();
+    let text: Vec<&str> = reason.split_whitespace().collect();
     if text.is_empty() {
         String::new()
     } else {
-        format!("（判断原因：{text}）")
+        format!("（判断原因：{}）", text.join(" "))
     }
 }
 

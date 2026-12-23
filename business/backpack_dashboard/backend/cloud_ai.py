@@ -99,7 +99,7 @@ def max_tokens_for(model):
     推理模型（deepseek 等）会先输出一大段 `reasoning_content`，共用 `max_tokens`；
     512 时正文还没开始就被 `length` 截断（2026-12 实测 content 为空），要抬高。
     """
-    base = int(getattr(config, "DASHSCOPE_MAX_TOKENS", 512))
+    base = int(getattr(config, "DASHSCOPE_MAX_TOKENS", 1024))
     name = str(model or "").lower()
     if "deepseek" in name or "reason" in name or "thinking" in name:
         base = max(base, int(getattr(config, "DASHSCOPE_REASONING_MIN_TOKENS", 3072)))
@@ -239,13 +239,14 @@ def _label_note(notes, item):
 
 
 def _one_line_reason(raw):
-    """把模型给的判断原因压成简洁一句话（去换行 / 多余空白 / 长度上限）。"""
+    """把模型给的判断原因压成一行（去换行 / 多余空白，**不限制字数**）。
+
+    判断原因要一句话总结本帧**所有**检出（多处位置 / 数量 / 状态都要写到），
+    以前 30 字提示词 + 120 字硬截断会把后面几处描述切掉，所以这里不再截断。
+    """
     if not isinstance(raw, str):
         return ""
-    text = re.sub(r"\s+", " ", raw).strip().strip("「」\"'“”")
-    if len(text) > 120:
-        text = text[:119].rstrip() + "…"
-    return text
+    return re.sub(r"\s+", " ", raw).strip().strip("「」\"'“”")
 
 
 def build_prompt(info, labels, label_notes=None):
@@ -267,15 +268,19 @@ def build_prompt(info, labels, label_notes=None):
         "类别说明是判定该标签的依据：\n"
         f"{label_block}\n\n"
         "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
-        '{"detections":[{"label":"类别英文名","confidence":0.9,'
-        '"box":[x1,y1,x2,y2],"reason":"判断原因"}]}\n'
+        '{"reason":"本帧所有检出的整体判断原因",'
+        '"detections":[{"label":"类别英文名","confidence":0.9,'
+        '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"}]}\n'
         "要求：\n"
         "1. label 必须使用上面给出的英文名；\n"
         "2. box 为归一化坐标，范围 0~1，左上角为原点 [x1,y1,x2,y2]；\n"
-        "3. 同一类别有多个实例就输出多条；\n"
-        "4. 每条检出必须带 reason 字段：用简洁的一句话（中文，不超过 30 字）说明"
-        "判断原因（例如画面中哪个位置 / 什么状态符合类别说明）；\n"
-        "5. 没有发现任何目标就输出 {\"detections\":[]}。"
+        "3. 同一类别有多个实例就输出多条，每条都要有自己的 box；\n"
+        "4. 顶层 reason 字段必须是**一句话总结本帧所有检出**（中文）：哪几个类别、"
+        "每一处的位置 / 数量 / 状态都要覆盖，不能只描述其中一处；不限制字数，"
+        "不要截断，把判定依据说完整；\n"
+        "5. 每条检出的 reason 字段说明**这一处**的判断原因（中文）：同一类别有多个"
+        "实例时，每处分别写清自己的位置和状态，不要复用同一句，也不限制字数；\n"
+        "6. 没有发现任何目标就输出 {\"reason\":\"\",\"detections\":[]}。"
     )
 
 
@@ -446,8 +451,12 @@ def _fallback_box(index, frame_w, frame_h):
             min(float(frame_w), cx + half_w + off), min(float(frame_h), cy + half_h))
 
 
-def parse_detections(text, info, labels, frame_w, frame_h):
-    """把模型文本解析成 `_emit` 消费的 `{label, score, x1..y2, reason?}` 列表。"""
+def parse_result(text, info, labels, frame_w, frame_h):
+    """把模型文本解析成 `(boxes, summary)`。
+
+    `boxes` 是 `_emit` 消费的 `{label, score, x1..y2, reason?}` 列表；
+    `summary` 是模型给的顶层 `reason`（一句话总结本帧**所有**检出，不截断）。
+    """
     data = _parse_json_object(text)
     lookup = _label_lookup(info)
     selected = _selected_labels(info, labels)
@@ -467,7 +476,8 @@ def parse_detections(text, info, labels, frame_w, frame_h):
         allowed &= wanted
     boxes = []
     top_reason = _one_line_reason(
-        data.get("reason") or data.get("summary") or data.get("explanation"))
+        data.get("reason") or data.get("summary") or data.get("explanation")
+        or data.get("judge_reason"))
 
     def resolve_label(raw):
         key = str(raw or "").strip()
@@ -553,6 +563,12 @@ def parse_detections(text, info, labels, frame_w, frame_h):
                 continue
             for _ in range(min(50, int(count))):
                 add(label, 0.9, None)
+    return boxes, top_reason
+
+
+def parse_detections(text, info, labels, frame_w, frame_h):
+    """把模型文本解析成 `_emit` 消费的 `{label, score, x1..y2, reason?}` 列表。"""
+    boxes, _summary = parse_result(text, info, labels, frame_w, frame_h)
     return boxes
 
 
@@ -582,7 +598,8 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None,
     `model`：这次用哪个模型（路线动作 `aiCloudModel` / 实时视频面板选的 `model`）；
     空 = 板端默认 `DASHSCOPE_MODEL`。
     `label_notes`：自定义标签说明 `{标签: 补充说明}`，写进提示词当判定依据；
-    模型返回的 `reason` 随框带回（`boxes[*].reason`），平台告警写「判断原因」。
+    模型返回的顶层 `reason` 作为 `judge_reason`（一句话总结本帧所有检出），
+    逐框 `reason` 随框带回（`boxes[*].reason`），平台告警写「判断原因」。
     """
     started = time.monotonic()
     jpg = jpg if isinstance(jpg, (bytes, bytearray)) else b""
@@ -656,9 +673,14 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None,
         with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
         content = _extract_content(raw)
-        boxes = parse_detections(content, info or {}, labels, w, h)
+        boxes, summary = parse_result(content, info or {}, labels, w, h)
         infer_ms = int(round((time.monotonic() - started) * 1000))
-        return dict(base, boxes=boxes, infer_ms=infer_ms)
+        out = dict(base, boxes=boxes, infer_ms=infer_ms)
+        if summary:
+            # 一句话总结本帧所有检出：detect.py 优先拿它当 judge_reason
+            # （比逐框 reason 更全，不能只描述一处）
+            out["judge_reason"] = summary
+        return out
     except urllib.error.HTTPError as e:
         detail = ""
         try:

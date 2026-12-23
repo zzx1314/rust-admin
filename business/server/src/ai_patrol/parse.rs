@@ -499,10 +499,13 @@ pub(crate) fn detect_hit(
             .filter(|value| !value.trim().is_empty())
             .or_else(|| item.get("label").and_then(Value::as_str))
             .unwrap_or("未知目标");
-        let reason = item
-            .get("reason")
+        // judge_reason 是顶层一句话总结（覆盖本帧所有检出，多处都写到），
+        // 逐框 reason 只描述这一处；优先用总结，避免告警里只描述一处。
+        let reason = event
+            .get("judge_reason")
             .and_then(Value::as_str)
-            .or_else(|| event.get("judge_reason").and_then(Value::as_str))
+            .filter(|text| !text.trim().is_empty())
+            .or_else(|| item.get("reason").and_then(Value::as_str))
             .unwrap_or_default()
             .trim()
             .to_string();
@@ -669,12 +672,15 @@ impl DirectHitTracker {
                 continue;
             }
             let rank = ratio.unwrap_or(-1.0);
-            let reason = item
-                .get("reason")
-                .and_then(Value::as_str)
-                .unwrap_or(event_reason.as_str())
-                .trim()
-                .to_string();
+            let reason = if event_reason.is_empty() {
+                item.get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string()
+            } else {
+                event_reason.clone()
+            };
             let replace = candidates
                 .get(label)
                 .map(|(old_conf, old_rect, _)| {
