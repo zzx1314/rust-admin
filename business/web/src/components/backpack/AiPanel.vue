@@ -13,10 +13,7 @@ import { computed, ref, watch } from "vue";
 import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import { useCustomLabels } from "@/composables/useCustomLabels";
-import {
-  fillLabelNoteDefaults,
-  forgetLabelNote
-} from "@/composables/useAiLabelNotes";
+import { fillLabelNoteDefaults } from "@/composables/useAiLabelNotes";
 import AppIcon from "@/components/AppIcon.vue";
 
 const enabled = defineModel<boolean>("enabled", { required: true });
@@ -160,7 +157,6 @@ function toggleCustomLabel(name: string) {
 /** 删除一个自定义标签：从勾选里去掉，同时从 localStorage 历史里移除（下次不再出现） */
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
-  forgetLabelNote(name);
   labels.value = labels.value.filter(item => item !== name);
   if (name in labelNotes.value) {
     const next = { ...labelNotes.value };
@@ -401,7 +397,7 @@ function applyIfRunning() {
         <template v-if="manualEngine">
           <div class="ai-label-head ai-custom-head">
             自定义标签
-            <span class="muted">（云端 / 混合可识别模型包之外的类别；已记住在本机浏览器）</span>
+            <span class="muted">（云端 / 混合可识别模型包之外的类别；平台共享，所有操作员都能看到）</span>
             <span
               class="ai-action-info"
               title="自定义标签说明会写进云端模型提示词作为判定依据；云端返回的判断原因会随企业微信 / 工单告警展示"
@@ -428,7 +424,7 @@ function applyIfRunning() {
               <span
                 class="ai-custom-del"
                 role="button"
-                title="删除这个自定义标签（同时从本机历史里移除）"
+                title="删除这个自定义标签（全平台共享：所有操作员的候选列表都会移除；已写进动作的标签 / 说明不受影响）"
                 @click.stop.prevent="removeCustomLabel(name)"
               >
                 ×

@@ -7,6 +7,7 @@ import { alertApi, deviceApi, workOrderApi } from "@/api/ops";
 import type { Alert } from "@/api/types";
 import { ElNotification, type NotificationHandle } from "element-plus";
 import AppIcon from "@/components/AppIcon.vue";
+import { ensureAiLabelMemory } from "@/composables/useAiLabelMemory";
 import { initials, timeOnly } from "@/utils/format";
 
 const route = useRoute();
@@ -33,6 +34,8 @@ let controlTimer = 0;
 let mobileNavQuery: MediaQueryList | null = null;
 /** 滑动续期检查（令牌快到期时换新，否则每次都空转） */
 let renewTimer = 0;
+/** AI 自定义标签 / 说明共享记忆的定时刷新（服务端为准，30s 拉一次） */
+let labelMemoryTimer = 0;
 /** 多久看一次「令牌是不是快到期了」（真正换新只在剩余不足 2h 时发生） */
 const RENEW_CHECK_MS = 10 * 60 * 1000;
 
@@ -211,7 +214,10 @@ function logout() {
 
 /** 切回前台立刻检查一次：后台标签页的定时器会被浏览器节流 */
 function renewOnVisible() {
-  if (document.visibilityState === "visible") void auth.renew();
+  if (document.visibilityState === "visible") {
+    void auth.renew();
+    void ensureAiLabelMemory();
+  }
 }
 
 /** 控制源监控：本体控制权跑出平台时全局弹提示。
@@ -347,6 +353,9 @@ onMounted(async () => {
   tick();
   clockTimer = window.setInterval(tick, 1000);
   await auth.loadMe();
+  // AI 自定义标签 + 标签说明：平台共享字典（跨操作员 / 跨电脑），进控制台就拉一次
+  void ensureAiLabelMemory(true);
+  labelMemoryTimer = window.setInterval(() => void ensureAiLabelMemory(), 30_000);
   // 令牌快到期就静默换一枚新的：业务平台的 JWT 是绝对过期的（默认 24h），
   // 没有续期的话操作员干着活就会被 401 踢回登录页（每天必掉一次）。
   void auth.renew();
@@ -371,6 +380,7 @@ onBeforeUnmount(() => {
   window.clearInterval(pollTimer);
   window.clearInterval(controlTimer);
   window.clearInterval(renewTimer);
+  window.clearInterval(labelMemoryTimer);
   window.clearTimeout(warmTimer);
   window.clearTimeout(hoverTimer);
   document.removeEventListener("visibilitychange", renewOnVisible);

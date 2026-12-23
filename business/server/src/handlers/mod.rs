@@ -1,3 +1,4 @@
+pub mod ai_label_memory;
 pub mod ai_scenes;
 pub mod alerts;
 pub mod dashboard;

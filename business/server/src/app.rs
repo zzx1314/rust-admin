@@ -5,8 +5,8 @@ use crate::core::error::ApiResponse;
 use crate::device::gateway;
 use crate::device::gateway::DeviceConnections;
 use crate::handlers::{
-    ai_scenes, alerts, dashboard, devices, ingest, maps, media, notifications, parks, routes,
-    schedules, service, settings, tasks, teleop, workorders, zones,
+    ai_label_memory, ai_scenes, alerts, dashboard, devices, ingest, maps, media, notifications,
+    parks, routes, schedules, service, settings, tasks, teleop, workorders, zones,
 };
 use crate::alert::notify::Notifier;
 use crate::media::phone_audio;
@@ -105,6 +105,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/accounts", get(list_accounts))
         // 平台 AI 模型库（各设备上报的板端模型目录汇总；路线编辑器只读它，不连狗）
         .route("/ai/scenes", get(ai_scenes::list_scenes))
+        // AI 自定义标签 + 说明的平台共享记忆（跨操作员 / 跨电脑；替代浏览器 localStorage）
+        .route("/ai-label-memory", get(ai_label_memory::list_label_memory))
+        .route(
+            "/ai-label-memory/labels",
+            post(ai_label_memory::touch_label).delete(ai_label_memory::delete_label),
+        )
+        .route("/ai-label-memory/notes", post(ai_label_memory::save_notes))
         .route("/parks", get(parks::list_parks).post(parks::create_park))
         .route(
             "/parks/{id}",

@@ -96,6 +96,7 @@ import {
   fillLabelNoteDefaults,
   rememberLabelNotes
 } from "@/composables/useAiLabelNotes";
+import { ensureAiLabelMemory } from "@/composables/useAiLabelMemory";
 import {
   actionAiCameras,
   aiActionFormFromExisting,
@@ -2778,6 +2779,8 @@ function openBatchDialog(prefill?: RoutePointAction | null) {
   batchPrefill.value = null;
   const picked = prefill ?? pending?.action ?? null;
   batchKind.value = pending?.kind ?? "point";
+  // 打开弹窗时顺手刷新一次共享标签记忆（别让别的操作员刚写的说明看不到）
+  void ensureAiLabelMemory(true);
   Object.assign(batchAiForm, aiActionFormFromExisting(picked));
   if (batchAiForm.aiEngine !== "local") {
     batchAiForm.aiLabelNotes =
@@ -3413,6 +3416,7 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       thermalRegion: thermalRegionOf(existing)
     });
     // 自定义标签的说明：已写的原样保留；空的带出该标签最近一次保存的默认说明
+    void ensureAiLabelMemory(true);
     if (isAiActionKind(actionForm.type) && actionForm.aiEngine !== "local") {
       actionForm.aiLabelNotes =
         fillLabelNoteDefaults(actionForm.labels, actionForm.aiLabelNotes) ??

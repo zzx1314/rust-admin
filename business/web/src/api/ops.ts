@@ -73,6 +73,27 @@ export const aiApi = {
   scenes: () => get<AiSceneLibrary>("/ai/scenes")
 };
 
+/** AI 自定义标签 + 说明（平台共享记忆，跨操作员 / 跨电脑） */
+export interface AiLabelMemoryItem {
+  label: string;
+  note: string;
+  lastUsedAt?: string;
+  updatedAt?: string;
+}
+export const aiLabelMemoryApi = {
+  list: (options?: RequestOptions) =>
+    get<AiLabelMemoryItem[]>("/ai-label-memory", undefined, options),
+  touchLabel: (label: string, options?: RequestOptions) =>
+    post<AiLabelMemoryItem[]>("/ai-label-memory/labels", { label }, options),
+  saveNotes: (notes: Record<string, string>, options?: RequestOptions) =>
+    post<AiLabelMemoryItem[]>("/ai-label-memory/notes", { notes }, options),
+  deleteLabel: (label: string, options?: RequestOptions) =>
+    del<AiLabelMemoryItem[]>(
+      `/ai-label-memory/labels?label=${encodeURIComponent(label)}`,
+      options
+    )
+};
+
 export const parkApi = {
   list: (params?: object) => get<Park[]>("/parks", params),
   get: (id: number) => get<Park>(`/parks/${id}`),
