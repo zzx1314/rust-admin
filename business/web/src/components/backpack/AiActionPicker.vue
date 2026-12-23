@@ -159,9 +159,10 @@ watch(
     const task = list.find(item => item.task === value);
     if (!task) return;
     if (live && live.task === value && live.labels.length) {
-      labels.value = [...live.labels];
+      const nextLabels = [...live.labels];
+      labels.value = nextLabels;
       conf.value = clampConf(live.conf);
-      if (manualEngine.value) fillLabelNotes();
+      if (manualEngine.value) fillLabelNotes(undefined, nextLabels);
       return;
     }
     const known = task.labels.filter(label => !label.ignored).map(label => label.name);
@@ -169,8 +170,9 @@ watch(
     const keepCustom = manualEngine.value
       ? labels.value.filter(name => !known.includes(name))
       : [];
-    labels.value = [...known, ...keepCustom];
-    if (manualEngine.value && keepCustom.length) fillLabelNotes(keepCustom);
+    const nextLabels = [...known, ...keepCustom];
+    labels.value = nextLabels;
+    if (manualEngine.value && keepCustom.length) fillLabelNotes(keepCustom, nextLabels);
     if (task.conf >= 0.05 && task.conf <= 0.95) {
       conf.value = Math.round(task.conf * 100) / 100;
     }
@@ -182,25 +184,29 @@ watch(
  * 给已勾选但没写说明的标签补默认说明（该标签最近一次保存的说明）。
  * 已有非空说明不覆盖（用户改过的以用户为准；用户清空后本次编辑不再补回）。
  */
-function fillLabelNotes(only?: string[]) {
-  const next = fillLabelNoteDefaults(labels.value, labelNotes.value, only);
+// 注意：`defineModel` 被父组件 v-model 绑定时，给 `labels.value` 赋值只会 emit，
+// 同步再读 `labels.value` 还是旧数组（要等父组件下一轮更新）。所以这里必须把
+// 「赋值后的新数组」显式传进来，否则刚勾上的标签会被判成未勾选、带不出说明。
+function fillLabelNotes(only?: string[], currentLabels: string[] = labels.value) {
+  const next = fillLabelNoteDefaults(currentLabels, labelNotes.value, only);
   if (next) labelNotes.value = next;
 }
 
 function toggleLabel(name: string) {
   const on = labels.value.includes(name);
-  labels.value = on
+  const nextLabels = on
     ? labels.value.filter(item => item !== name)
     : [...labels.value, name];
+  labels.value = nextLabels;
   // 新勾选时带出默认说明（已有说明不动）
-  if (!on && manualEngine.value) fillLabelNotes([name]);
+  if (!on && manualEngine.value) fillLabelNotes([name], nextLabels);
 }
 
 function selectAllLabels() {
   const known = labelList.value.map(label => label.name);
   const added = known.filter(name => !labels.value.includes(name));
   labels.value = known;
-  if (manualEngine.value && added.length) fillLabelNotes(added);
+  if (manualEngine.value && added.length) fillLabelNotes(added, known);
 }
 
 function clearLabels() {
@@ -245,7 +251,7 @@ function addCustomLabel() {
   }
   labels.value = next;
   newLabel.value = "";
-  if (manualEngine.value && added.length) fillLabelNotes(added);
+  if (manualEngine.value && added.length) fillLabelNotes(added, next);
 }
 
 // 切回本地 RKNN：自定义标签板端模型包认不了，去掉只留场景自带类别；

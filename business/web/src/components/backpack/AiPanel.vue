@@ -124,25 +124,29 @@ function toggleEnabled() {
  * 给已勾选但没写说明的标签补默认说明（该标签最近一次保存的说明）。
  * 已有非空说明不覆盖（用户改过的以用户为准；用户清空后本次编辑不再补回）。
  */
-function fillLabelNotes(only?: string[]) {
-  const next = fillLabelNoteDefaults(labels.value, labelNotes.value, only);
+// 注意：`defineModel` 被父组件 v-model 绑定时，给 `labels.value` 赋值只会 emit，
+// 同步再读 `labels.value` 还是旧数组（要等父组件下一轮更新）。所以这里必须把
+// 「赋值后的新数组」显式传进来，否则刚勾上的标签会被判成未勾选、带不出说明。
+function fillLabelNotes(only?: string[], currentLabels: string[] = labels.value) {
+  const next = fillLabelNoteDefaults(currentLabels, labelNotes.value, only);
   if (next) labelNotes.value = next;
 }
 
 function toggleLabel(name: string) {
   const on = labels.value.includes(name);
-  labels.value = on
+  const nextLabels = on
     ? labels.value.filter(item => item !== name)
     : [...labels.value, name];
+  labels.value = nextLabels;
   // 新勾选时带出默认说明（已有说明不动）
-  if (!on && manualEngine.value) fillLabelNotes([name]);
+  if (!on && manualEngine.value) fillLabelNotes([name], nextLabels);
 }
 
 function selectAllLabels() {
   const all = [...labelsOfTask.value.map(label => label.name), ...customOptions.value];
   const added = all.filter(name => !labels.value.includes(name));
   labels.value = all;
-  if (manualEngine.value && added.length) fillLabelNotes(added);
+  if (manualEngine.value && added.length) fillLabelNotes(added, all);
 }
 
 function clearLabels() {
@@ -190,7 +194,7 @@ function addCustomLabel() {
   }
   labels.value = next;
   newLabel.value = "";
-  if (manualEngine.value && added.length) fillLabelNotes(added);
+  if (manualEngine.value && added.length) fillLabelNotes(added, next);
   applyIfRunning();
 }
 
@@ -200,7 +204,7 @@ function onEngineChange() {
     labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
   }
   // 切到云端 / 混合：已勾选标签带出默认说明（已有说明不动）
-  if (manualEngine.value) fillLabelNotes();
+  if (manualEngine.value) fillLabelNotes(undefined, labels.value);
   applyIfRunning();
 }
 
@@ -215,8 +219,9 @@ watch(task, () => {
   const known = labelsOfTask.value.map(label => label.name);
   const keep = labels.value.filter(name => !known.includes(name));
   if (keep.length) {
-    labels.value = [...known, ...keep];
-    fillLabelNotes(keep);
+    const nextLabels = [...known, ...keep];
+    labels.value = nextLabels;
+    fillLabelNotes(keep, nextLabels);
   }
 });
 
