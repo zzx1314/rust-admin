@@ -93,9 +93,14 @@ import {
 } from "@/utils/coords";
 import { useAiCatalog } from "@/composables/useAiCatalog";
 import {
+  fillLabelNoteDefaults,
+  rememberLabelNotes
+} from "@/composables/useAiLabelNotes";
+import {
   actionAiCameras,
   aiActionFormFromExisting,
   buildAiActionFields,
+  cleanAiLabelNotes,
   composeAiParamValues,
   createAiActionFormState,
   isAiActionKind,
@@ -2774,6 +2779,11 @@ function openBatchDialog(prefill?: RoutePointAction | null) {
   const picked = prefill ?? pending?.action ?? null;
   batchKind.value = pending?.kind ?? "point";
   Object.assign(batchAiForm, aiActionFormFromExisting(picked));
+  if (batchAiForm.aiEngine !== "local") {
+    batchAiForm.aiLabelNotes =
+      fillLabelNoteDefaults(batchAiForm.labels, batchAiForm.aiLabelNotes) ??
+      batchAiForm.aiLabelNotes;
+  }
   resetBatchPatchGroups();
   batchIncludeReturn.value = false;
   batchMatchMode.value = "all";
@@ -2979,6 +2989,14 @@ async function applyBatch() {
     });
   });
   autoSave("批量设置 AI 识别");
+  if (
+    op !== "delete" &&
+    formSnapshot.aiEngine !== "local" &&
+    (op !== "update" || groupsSnapshot.labels)
+  ) {
+    const notes = cleanAiLabelNotes(formSnapshot);
+    if (Object.keys(notes).length) rememberLabelNotes(formSnapshot.labels, notes);
+  }
   ElMessage.success(`批量设置已完成：${batchPlanText.value}`);
   batchDialog.value = false;
 }
@@ -3394,6 +3412,12 @@ function openActionDialog(kind: "point" | "leg", index: number | null = null) {
       thermalThreshold: thermalThresholdOf(existing),
       thermalRegion: thermalRegionOf(existing)
     });
+    // 自定义标签的说明：已写的原样保留；空的带出该标签最近一次保存的默认说明
+    if (isAiActionKind(actionForm.type) && actionForm.aiEngine !== "local") {
+      actionForm.aiLabelNotes =
+        fillLabelNoteDefaults(actionForm.labels, actionForm.aiLabelNotes) ??
+        actionForm.aiLabelNotes;
+    }
     actionEditIndex.value = index;
     if (actionForm.type === "AI 识别") void aiCatalog.load();
     actionDialog.value = true;
@@ -3674,6 +3698,10 @@ function saveAction() {
     target[editIndex] = action as (typeof target)[number];
   } else {
     target.push(action as (typeof target)[number]);
+  }
+  // 保存后记住说明（置顶 = 后续其它航点默认带出的那份；不改动其它已保存航点）
+  if (ai && aiFields?.aiLabelNotes) {
+    rememberLabelNotes(actionForm.labels, aiFields.aiLabelNotes);
   }
   actionDialog.value = false;
   actionEditIndex.value = null;

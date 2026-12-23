@@ -35,6 +35,10 @@ import {
 } from "@/api/backpack";
 import type { WhepPhase } from "@/lib/whep";
 import { isPrivateOrigin } from "@/utils/runtime";
+import {
+  fillLabelNoteDefaults,
+  rememberLabelNotes
+} from "@/composables/useAiLabelNotes";
 
 const status = ref<BackpackStatus | null>(null);
 const loading = ref(true);
@@ -313,6 +317,11 @@ function applyFormFrom(status0: BackpackStatus) {
   form.fps = running?.fps ?? 6;
   const labels = running?.labels;
   form.labels = labels?.length ? [...labels] : labelsOfTask(taskId).map(label => label.name);
+  // 云端 / 混合：已勾选但没写说明的标签带出默认说明（最近一次保存的；已有说明不动）
+  if (form.engine === "cloud" || form.engine === "hybrid") {
+    form.labelNotes =
+      fillLabelNoteDefaults(form.labels, form.labelNotes) ?? form.labelNotes;
+  }
 }
 
 function labelsOfTask(taskId: string) {
@@ -478,6 +487,9 @@ async function startAi() {
       actionError.value = result?.error || "启动识别失败";
       return;
     }
+    if (form.engine === "cloud" || form.engine === "hybrid") {
+      rememberLabelNotes(form.labels, form.labelNotes);
+    }
     await refreshStatus(true);
     if (overlay.value === "osd" && !status.value?.osd.ready) {
       // 保留用户的选择（板端可能只是慢一步就绪），期间自动用浏览器叠加兜底
@@ -531,6 +543,9 @@ async function applyConfig() {
     actionError.value = result.error || "应用设置失败";
   } else {
     actionError.value = "";
+    if (form.engine === "cloud" || form.engine === "hybrid") {
+      rememberLabelNotes(form.labels, form.labelNotes);
+    }
     await refreshStatus(true);
   }
 }
@@ -557,6 +572,10 @@ watch(
         ? form.labels.filter(name => !known.includes(name))
         : [];
     form.labels = [...known, ...keep];
+    if (keep.length) {
+      form.labelNotes =
+        fillLabelNoteDefaults(form.labels, form.labelNotes, keep) ?? form.labelNotes;
+    }
   }
 );
 

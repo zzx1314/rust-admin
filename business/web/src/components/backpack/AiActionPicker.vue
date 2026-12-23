@@ -15,6 +15,10 @@ import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
 import { useCustomLabels } from "@/composables/useCustomLabels";
+import {
+  fillLabelNoteDefaults,
+  forgetLabelNote
+} from "@/composables/useAiLabelNotes";
 import AppIcon from "@/components/AppIcon.vue";
 
 const scene = defineModel<string>("scene", { required: true });
@@ -160,6 +164,7 @@ watch(
     if (live && live.task === value && live.labels.length) {
       labels.value = [...live.labels];
       conf.value = clampConf(live.conf);
+      if (manualEngine.value) fillLabelNotes();
       return;
     }
     const known = task.labels.filter(label => !label.ignored).map(label => label.name);
@@ -168,6 +173,7 @@ watch(
       ? labels.value.filter(name => !known.includes(name))
       : [];
     labels.value = [...known, ...keepCustom];
+    if (manualEngine.value && keepCustom.length) fillLabelNotes(keepCustom);
     if (task.conf >= 0.05 && task.conf <= 0.95) {
       conf.value = Math.round(task.conf * 100) / 100;
     }
@@ -175,14 +181,29 @@ watch(
   { immediate: true }
 );
 
+/**
+ * 给已勾选但没写说明的标签补默认说明（该标签最近一次保存的说明）。
+ * 已有非空说明不覆盖（用户改过的以用户为准；用户清空后本次编辑不再补回）。
+ */
+function fillLabelNotes(only?: string[]) {
+  const next = fillLabelNoteDefaults(labels.value, labelNotes.value, only);
+  if (next) labelNotes.value = next;
+}
+
 function toggleLabel(name: string) {
-  labels.value = labels.value.includes(name)
+  const on = labels.value.includes(name);
+  labels.value = on
     ? labels.value.filter(item => item !== name)
     : [...labels.value, name];
+  // 新勾选时带出默认说明（已有说明不动）
+  if (!on && manualEngine.value) fillLabelNotes([name]);
 }
 
 function selectAllLabels() {
-  labels.value = labelList.value.map(label => label.name);
+  const known = labelList.value.map(label => label.name);
+  const added = known.filter(name => !labels.value.includes(name));
+  labels.value = known;
+  if (manualEngine.value && added.length) fillLabelNotes(added);
 }
 
 function clearLabels() {
@@ -196,6 +217,7 @@ function toggleCustomLabel(name: string) {
 /** 删除一个自定义标签：从勾选里去掉，同时从 localStorage 历史里移除（下次不再出现） */
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
+  forgetLabelNote(name);
   labels.value = labels.value.filter(item => item !== name);
   if (name in labelNotes.value) {
     const next = { ...labelNotes.value };
@@ -217,17 +239,26 @@ function addCustomLabel() {
     .filter(Boolean);
   if (!parts.length) return;
   const next = [...labels.value];
+  const added: string[] = [];
   for (const part of parts) {
     const value = rememberCustomLabel(part);
-    if (value && !next.includes(value)) next.push(value);
+    if (value && !next.includes(value)) {
+      next.push(value);
+      added.push(value);
+    }
   }
   labels.value = next;
   newLabel.value = "";
+  if (manualEngine.value && added.length) fillLabelNotes(added);
 }
 
-// 切回本地 RKNN：自定义标签板端模型包认不了，去掉只留场景自带类别
+// 切回本地 RKNN：自定义标签板端模型包认不了，去掉只留场景自带类别；
+// 切到云端 / 混合：已勾选的标签带出默认说明（空的才补）
 watch(engine, value => {
-  if (value === "cloud" || value === "hybrid") return;
+  if (value === "cloud" || value === "hybrid") {
+    fillLabelNotes();
+    return;
+  }
   if (!labelList.value.length) return;
   labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
 });

@@ -13,6 +13,10 @@ import { computed, ref, watch } from "vue";
 import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import { useCustomLabels } from "@/composables/useCustomLabels";
+import {
+  fillLabelNoteDefaults,
+  forgetLabelNote
+} from "@/composables/useAiLabelNotes";
 import AppIcon from "@/components/AppIcon.vue";
 
 const enabled = defineModel<boolean>("enabled", { required: true });
@@ -119,15 +123,29 @@ function toggleEnabled() {
   enabled.value = !enabled.value;
 }
 
+/**
+ * 给已勾选但没写说明的标签补默认说明（该标签最近一次保存的说明）。
+ * 已有非空说明不覆盖（用户改过的以用户为准；用户清空后本次编辑不再补回）。
+ */
+function fillLabelNotes(only?: string[]) {
+  const next = fillLabelNoteDefaults(labels.value, labelNotes.value, only);
+  if (next) labelNotes.value = next;
+}
+
 function toggleLabel(name: string) {
-  const next = labels.value.includes(name)
+  const on = labels.value.includes(name);
+  labels.value = on
     ? labels.value.filter(item => item !== name)
     : [...labels.value, name];
-  labels.value = next;
+  // 新勾选时带出默认说明（已有说明不动）
+  if (!on && manualEngine.value) fillLabelNotes([name]);
 }
 
 function selectAllLabels() {
-  labels.value = [...labelsOfTask.value.map(label => label.name), ...customOptions.value];
+  const all = [...labelsOfTask.value.map(label => label.name), ...customOptions.value];
+  const added = all.filter(name => !labels.value.includes(name));
+  labels.value = all;
+  if (manualEngine.value && added.length) fillLabelNotes(added);
 }
 
 function clearLabels() {
@@ -142,6 +160,7 @@ function toggleCustomLabel(name: string) {
 /** 删除一个自定义标签：从勾选里去掉，同时从 localStorage 历史里移除（下次不再出现） */
 function removeCustomLabel(name: string) {
   forgetCustomLabel(name);
+  forgetLabelNote(name);
   labels.value = labels.value.filter(item => item !== name);
   if (name in labelNotes.value) {
     const next = { ...labelNotes.value };
@@ -165,12 +184,17 @@ function addCustomLabel() {
     .filter(Boolean);
   if (!parts.length) return;
   const next = [...labels.value];
+  const added: string[] = [];
   for (const part of parts) {
     const value = rememberCustomLabel(part);
-    if (value && !next.includes(value)) next.push(value);
+    if (value && !next.includes(value)) {
+      next.push(value);
+      added.push(value);
+    }
   }
   labels.value = next;
   newLabel.value = "";
+  if (manualEngine.value && added.length) fillLabelNotes(added);
   applyIfRunning();
 }
 
@@ -179,6 +203,8 @@ function onEngineChange() {
   if (!manualEngine.value && labelsOfTask.value.length) {
     labels.value = labels.value.filter(name => sceneLabelNames.value.has(name));
   }
+  // 切到云端 / 混合：已勾选标签带出默认说明（已有说明不动）
+  if (manualEngine.value) fillLabelNotes();
   applyIfRunning();
 }
 
@@ -192,7 +218,15 @@ watch(task, () => {
   if (!manualEngine.value) return;
   const known = labelsOfTask.value.map(label => label.name);
   const keep = labels.value.filter(name => !known.includes(name));
-  if (keep.length) labels.value = [...known, ...keep];
+  if (keep.length) {
+    labels.value = [...known, ...keep];
+    fillLabelNotes(keep);
+  }
+});
+
+// 引擎被外部（如实时视频从运行状态回填表单）改到云端 / 混合时也带出默认说明
+watch(manualEngine, on => {
+  if (on) fillLabelNotes();
 });
 
 function clampConf(value: number) {
