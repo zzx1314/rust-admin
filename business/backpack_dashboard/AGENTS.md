@@ -198,7 +198,9 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   实时视频面板直接带顶层 `engine` / `model`。模型名空 = 板端默认 `DASHSCOPE_MODEL`。
 - 板端：`cloud_ai.py` 负责请求 / 提示词 / JSON 解析；`detect.py` 的云端槽
   `_spawn_cloud` 起独立 worker 线程（一个模型一个 worker，不占 NPU、不阻塞本地
-  RKNN 调度；每路只留最新帧，请求间隔 `DASHSCOPE_MIN_INTERVAL_SECS`）；混合模式
+  RKNN 调度）；**每路攒批多图一次请求**（`DASHSCOPE_BATCH_MAX_FRAMES` 默认 4 张、
+  `DASHSCOPE_BATCH_WINDOW_SECS` 默认 1.0s，请求间隔 `DASHSCOPE_MIN_INTERVAL_SECS`；
+  3 fps 巡检 ≈ 每 1~2s 一个请求带 3~4 张图，不再每帧一次请求）；混合模式
   本地 / 云端模型可同时在一个窗口。
 - 失败安全：缺 key / 断网 / HTTP 错误 / 非法 JSON 一律返回 `ok=True` + 空框，只记
   限流日志并在 `status.cloud` / `models[*].cloud.error` 展示；**绝不影响本地模型与

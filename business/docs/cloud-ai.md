@@ -22,7 +22,9 @@
 | `DASHSCOPE_MODEL` | `qwen3.8-omni-flash` | 板端默认模型名（支持图像输入；空 / 没选模型时用它） |
 | `DASHSCOPE_MODELS` | `qwen3.8-omni-flash,deepseek-v4.1-flash-1214` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
 | `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
-| `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；每路只保留最新帧，不排队堆旧帧 |
+| `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；间隔到了把攒下的多帧一起发 |
+| `DASHSCOPE_BATCH_MAX_FRAMES` | `4` | 一次请求最多带几张图（DashScope 多图输入；`1` = 退回每路只留最新一帧） |
+| `DASHSCOPE_BATCH_WINDOW_SECS` | `1.0` | 攒帧窗口（秒）：从这一批第一帧进缓冲起，攒满窗口或攒满最大帧数就发请求；`0` = 有帧就发 |
 | `DASHSCOPE_MAX_TOKENS` | `1024` | 模型返回 JSON 的最大 token（普通模型；判断原因不限制字数，多检出时 512 容易把 JSON 截断） |
 | `DASHSCOPE_ENABLE_THINKING` | `0`（关） | 是否让云端模型思考。请求体顶层带 `enable_thinking: false`（DashScope 非标准字段，raw JSON 直接放顶层，相当于 OpenAI SDK 的 `extra_body`）；设 `1` 打开 |
 
@@ -98,9 +100,21 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 ## 请求与解析
 
 - `POST {DASHSCOPE_API_URL}/chat/completions`，请求头 `Authorization: Bearer <key>`；
+- **多帧批量**：DashScope 一条消息支持多张图片，`cloud_ai.detect_frames()` 把一批
+  （最多 `DASHSCOPE_BATCH_MAX_FRAMES` 张）按顺序放进同一个 `content`（每张前有
+  `第 N 帧：` 文字 + `image_url`），只发一次请求；提示词要求模型按帧返回
+  `{"frames":[{"frame":1,"reason":"...","detections":[...]}, ...]}`（`frame` 从 1 起，
+  没检出的帧也要保留空 `detections`）。`detect.py` 云端 worker 按相机把连续帧攒批：
+  从这一批第一帧进缓冲起等满 `DASHSCOPE_BATCH_WINDOW_SECS` 或攒够
+  `DASHSCOPE_BATCH_MAX_FRAMES` 张，再受 `DASHSCOPE_MIN_INTERVAL_SECS` 限流发一次请求；
+  worker 把逐帧结果放进 `cloud["results"]` 队列，调度端每 tick 取一帧消费。
+  3 fps 巡检时 ≈ 1 个请求带 3~4 帧，请求数不变但处理的帧数翻倍；单帧 `detect()`
+  保留原接口（内部走 `detect_frames([jpg])`）；
 - 内容：图片 `data:image/jpeg;base64,...` + 文本提示词（列出该场景 / 动作勾选的类别英文
-  `name` 与中文 `zh`），`"modalities": ["text"]`、`"stream": true`（兼容普通 JSON）；
-- 要求模型返回严格 JSON：`{"detections":[{"label":"<name>","confidence":0.9,"box":[x1,y1,x2,y2]}]}`；
+  `name` 与中文 `zh`），`"modalities": ["text"]`（非流式，兼容普通 JSON）；
+- 单帧要求模型返回严格 JSON：`{"detections":[{"label":"<name>","confidence":0.9,"box":[x1,y1,x2,y2]}]}`；
+  多帧返回 `{"frames":[{"frame":1,...,"detections":[...]}, ...]}`（也兼容 `detections`
+  每条自带 `frame` 分组；模型仍按单帧格式回时整个结果归到最新一帧，不会错位到旧帧）；
   解析兼容 ```json 代码块、SSE 流式增量、`counts` 只给数量（生成占位框）、0~1 / 0~1000 /
   像素坐标；未知类别 / 列表外类别直接忽略；
 - 使用 JPEG SOF 解析帧尺寸，不依赖 Pillow / OpenCV。
@@ -115,8 +129,9 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   `task_events`（`AI 识别调用失败：…（云端推理 HTTP 403: Free quota exhausted (insufficient_quota)）`，
   同一窗口 / 动作 / 模型 / 同一错误只写一条），**不落告警、不建工单、不推企业微信**。
   额度用尽时以前现场只能看到「没找到目标」，现在时间线上能直接看出是云端没调成功；
-- 云端推理在独立 worker 线程里跑，不阻塞本地 RKNN 调度；同一模型一个 worker，每个相机只保留
-  最新帧，两次请求间隔 ≥ `DASHSCOPE_MIN_INTERVAL_SECS`；
+- 云端推理在独立 worker 线程里跑，不阻塞本地 RKNN 调度；同一模型一个 worker，每个相机
+  把连续帧攒批（最多 `DASHSCOPE_BATCH_MAX_FRAMES` 张，攒批窗口 `DASHSCOPE_BATCH_WINDOW_SECS`），
+  两次请求间隔 ≥ `DASHSCOPE_MIN_INTERVAL_SECS`；缓冲只保留最新 max 帧，不堆旧帧；
 - 云端槽没有本地推理进程；`engine=cloud` 时不需要板端 `yolov8_detector` 可执行文件（但仍需要
   ffmpeg 抽帧）；故障不影响其他动作的本地模型。
 
@@ -129,9 +144,9 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 - 本地结果按该动作的类别 / `conf` 过滤后：
   - **没有通过过滤的框** → 直接按「没检出」处理，**不发云端请求**；
   - **有框且最高置信度 ≥ `DASHSCOPE_HYBRID_HIGH_CONF`** → 直接采用本地结果，**不发云端请求**；
-  - **有框但最高置信度 < 阈值** → 把这一帧交给云端 worker 确认（每路只保留最新帧、受
-    `DASHSCOPE_MIN_INTERVAL_SECS` 限流）；确认结果到了以后以云端 boxes 为准上报，
-    等待期间不上报本地低分框（避免低置信度误报）；
+  - **有框但最高置信度 < 阈值** → 把这一帧交给云端 worker 确认（按相机攒批多图一次请求、
+    受 `DASHSCOPE_BATCH_WINDOW_SECS` / `DASHSCOPE_MIN_INTERVAL_SECS` 限流）；确认结果到了
+    以后以云端 boxes 为准上报，等待期间不上报本地低分框（避免低置信度误报）；
 - 云端请求失败（未配 key / 断网 / 超时）时**退回本地结果**，不会把检出吞掉，也不影响巡检；
 - 云端确认结果同样走 `_emit` / `plan_hit` / 数量核对 / 证据图 / 媒体归档，下游无需改动；
 - 状态接口 `models[*].engine = "hybrid"`，`models[*].cloud` 仍带云端调用统计 / 最后一次错误。

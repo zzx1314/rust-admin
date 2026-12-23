@@ -251,8 +251,15 @@ DASHSCOPE_MODELS = [
 # 推理模型（deepseek）思考阶段更久，默认 30s。
 DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "30"))
 # 两次云端请求的最小间隔（秒）：推理一次要 1~3s，不需要每帧都发；
-# 板端只保留每路最新帧，间隔到了拿最新帧去识别。
+# 间隔到了把攒下来的多帧一起发（多图输入，见下）。
 DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
+# 云端多帧批量：一次请求最多带几张图（DashScope 支持一条消息里放多张图片）。
+# 3 fps 巡检时攒 1s 的帧（最多 3~4 张）合成一次请求，请求数不变但处理的帧数翻几倍；
+# 设 1 = 退回「每路只留最新一帧」。
+DASHSCOPE_BATCH_MAX_FRAMES = max(1, int(os.getenv("DASHSCOPE_BATCH_MAX_FRAMES", "4")))
+# 云端多帧批量的攒帧窗口（秒）：从这一批第一帧进缓冲开始，攒够窗口（或攒够
+# `DASHSCOPE_BATCH_MAX_FRAMES` 张）就发一次请求；设 0 = 有帧就发（不等待攒帧）。
+DASHSCOPE_BATCH_WINDOW_SECS = max(0.0, float(os.getenv("DASHSCOPE_BATCH_WINDOW_SECS", "1.0")))
 # 云端模型思考模式（DashScope 的 `enable_thinking` 不是 OpenAI 标准字段，直接放在
 # 请求体顶层，相当于 OpenAI SDK 的 `extra_body`）。默认关闭：识别只要一段 JSON，
 # 思考过程只会多花 token / 拖慢响应；需要时设成 `1`。

@@ -1512,7 +1512,11 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 `qwen3.8-omni-flash` 2026-12 免费额度已用尽（HTTP 403 `insufficient_quota`）。云端引擎**不是新增模型包**：仍选同一个 `scene` 的类别目录，板端
 `cloud_ai.py` 把抓帧发云端返回 boxes，走**同一套** `_emit` / `_plan_frame` / 数量核对 /
 存证 / 媒体归档；本地与云端模型可同窗口混跑（云端独立 worker 线程，不占 NPU、不阻塞本地
-调度）。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
+调度）。**多帧批量多图一次请求**：DashScope 一条消息可放多张图，云端 worker 按相机把
+连续帧攒批（`DASHSCOPE_BATCH_MAX_FRAMES` 默认 4 张、`DASHSCOPE_BATCH_WINDOW_SECS`
+默认 1.0s，仍受 `DASHSCOPE_MIN_INTERVAL_SECS` 限流）；3 fps 巡检 ≈ 每 1~2s 一个请求带
+3~4 张图，不再每帧一次请求；`cloud_ai.detect_frames()` 按模型逐帧返回的 `frames[*].frame`
+序号拆回逐帧结果（兼容单帧格式：归到最新一帧），单帧 `detect()` 保留兼容。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
 gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP 错只记日志并返回空框，
 绝不影响本地模型与巡检。链路：`aiEngine` → `ai_start.models[*].engine` / 顶层 `engine`
 → `/api/detect/start|config`。设计、自定义标签说明（`aiLabelNotes` → `labelNotes` → 云端提示词）

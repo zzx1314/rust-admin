@@ -38,6 +38,7 @@ import queue
 import shutil
 import threading
 import subprocess
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
 import config
@@ -839,62 +840,96 @@ class DetectManager:
         return self._request_on(slot, line, timeout=timeout)
 
     def _cloud_submit(self, slot, jpg, cam, ts):
-        """把最新一帧放进云端 worker 的 pending（按相机保留最新，不排队堆帧）。"""
+        """把最新一帧放进云端 worker 的缓冲（按相机攒批，最多保留最新 max 帧）。
+
+        攒够 `DASHSCOPE_BATCH_MAX_FRAMES` 或等满 `DASHSCOPE_BATCH_WINDOW_SECS`
+        后一个请求把这几帧一起推给云端（多图输入），不再每帧一次请求。
+        `arrived` 用 monotonic 记入队时间，批量窗口从它算。
+        """
         cloud = slot.get("cloud") if slot else None
         if not cloud or not jpg:
             return
         key = cam or "cam"
+        max_frames = max(1, int(getattr(config, "DASHSCOPE_BATCH_MAX_FRAMES", 4)))
         with cloud["lock"]:
-            # 每个相机只保留最新一帧（云端慢，堆旧帧只会让结果过期）
-            cloud["pending"][key] = (bytes(jpg), ts)
+            buf = cloud["pending"].setdefault(key, [])
+            buf.append((bytes(jpg), ts, time.monotonic()))
+            if len(buf) > max_frames:
+                # 只留最新的 N 帧，堆旧帧只会让结果过期
+                del buf[:len(buf) - max_frames]
         cloud["wake"].set()
 
     def _cloud_take(self, slot):
-        """取走云端 worker 刚完成的那一帧结果（只消费一次，避免重复发 SSE）。"""
+        """取走云端 worker 刚完成的一帧结果（只消费一次，避免重复发 SSE）。"""
         cloud = slot.get("cloud") if slot else None
         if not cloud:
             return None
         with cloud["lock"]:
-            if not cloud.get("result_ready") or cloud.get("result") is None:
+            results = cloud.get("results")
+            if not results:
+                cloud["result_ready"] = False
                 return None
-            item = cloud["result"]
-            cloud["result"] = None
-            cloud["result_ready"] = False
+            item = results.popleft()
+            cloud["result_ready"] = bool(results)
             return item
 
     def _cloud_worker_loop(self, slot):
         """云端模型 worker：独立线程请求 DashScope，不阻塞本地 RKNN 调度。
 
-        每个相机只保留最新帧；两次请求间隔至少 `DASHSCOPE_MIN_INTERVAL_SECS`。
-        失败只记 `slot["cloud"]["error"]` 并返回空框（`cloud_ai.detect` 永远 ok=True），
-        本地模型 / 巡检任务不受影响。
+        每个相机把连续帧攒成一批（最多 `DASHSCOPE_BATCH_MAX_FRAMES` 张，从这一批
+        第一帧起等满 `DASHSCOPE_BATCH_WINDOW_SECS` 或攒满即发），一次请求推多张
+        图片（3 fps 巡检时 ≈ 1s 一请求带 3~4 帧，请求数不增但处理的帧数翻倍）；
+        两次请求间隔至少 `DASHSCOPE_MIN_INTERVAL_SECS`。
+        失败只记 `slot["cloud"]["error"]` 并返回空框（`cloud_ai.detect_frames`
+        永远 ok=True），本地模型 / 巡检任务不受影响。
         """
         cloud = slot["cloud"]
         stop = cloud["stop"]
         while not stop.is_set():
             with cloud["lock"]:
-                has_pending = bool(cloud["pending"])
-            if not has_pending:
+                pending = {cam: list(buf) for cam, buf in cloud["pending"].items()
+                           if buf}
+            if not pending:
                 cloud["wake"].wait(0.2)
                 cloud["wake"].clear()
                 continue
+            now = time.monotonic()
             delay = max(0.0, float(getattr(config, "DASHSCOPE_MIN_INTERVAL_SECS", 2.0)))
-            remain = cloud["last_started"] + delay - time.monotonic()
+            remain = cloud["last_started"] + delay - now
             if remain > 0:
                 if stop.wait(min(remain, 0.2)):
                     break
                 continue
+            max_frames = max(1, int(getattr(config, "DASHSCOPE_BATCH_MAX_FRAMES", 4)))
+            window = max(0.0, float(getattr(config, "DASHSCOPE_BATCH_WINDOW_SECS", 1.0)))
+            # 多路都攒着时先发最早的那一路（不让后面的路饿死）
+            cam = min(pending, key=lambda k: pending[k][0][2])
+            buf = pending[cam]
+            oldest = buf[0][2]
+            if (len(buf) < max_frames and window > 0
+                    and now - oldest < window):
+                if stop.wait(min(window - (now - oldest), 0.05)):
+                    break
+                continue
             with cloud["lock"]:
-                if not cloud["pending"]:
+                live = cloud["pending"].get(cam) or []
+                if not live:
                     continue
-                cam = next(iter(cloud["pending"]))
-                jpg, ts = cloud["pending"].pop(cam)
+                take = live[:max_frames]
+                del live[:len(take)]
+                if not live:
+                    cloud["pending"].pop(cam, None)
             cloud["last_started"] = time.monotonic()
             cloud["calls"] = int(cloud.get("calls") or 0) + 1
-            resp = cloud_ai.detect(slot.get("info") or {}, slot.get("labels"),
-                                   slot.get("conf"), jpg, task=slot.get("task") or "",
-                                   model=cloud.get("model"),
-                                   label_notes=slot.get("label_notes"))
+            jpgs = [jpg for jpg, _ts, _arrived in take]
+            try:
+                resp = cloud_ai.detect_frames(
+                    slot.get("info") or {}, slot.get("labels"), slot.get("conf"),
+                    jpgs, task=slot.get("task") or "", model=cloud.get("model"),
+                    label_notes=slot.get("label_notes"))
+            except Exception as e:
+                resp = {"ok": True, "boxes": [], "cloud": True,
+                        "cloud_error": "云端推理返回异常: %s" % e}
             if not isinstance(resp, dict):
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常"}
@@ -902,12 +937,35 @@ class DetectManager:
             resp["task"] = slot.get("task") or resp.get("task") or ""
             resp["cloud"] = True
             error = str(resp.get("cloud_error") or "")
+            sub = resp.get("frames")
+            if not isinstance(sub, list) or len(sub) != len(take):
+                # 兼容：没返回逐帧结果（旧单帧形状 / 异常）→ 每帧都用顶层结果
+                base = {k: v for k, v in resp.items() if k != "frames"}
+                sub = [dict(base) for _ in take]
+            items = []
+            for idx, ((jpg, ts, _arrived), item) in enumerate(zip(take, sub)):
+                fr = dict(item) if isinstance(item, dict) else {}
+                if fr.get("index") is None:
+                    fr["index"] = idx
+                fr["task"] = resp["task"]
+                fr["cloud"] = True
+                if resp.get("cloud_model") and not fr.get("cloud_model"):
+                    fr["cloud_model"] = resp.get("cloud_model")
+                if error:
+                    fr["cloud_error"] = error
+                if fr.get("infer_ms") is None:
+                    fr["infer_ms"] = resp.get("infer_ms")
+                items.append((fr, cam, ts, jpg))
             with cloud["lock"]:
                 cloud["error"] = error
                 cloud["last_called_at"] = time.time()
                 cloud["last_infer_ms"] = resp.get("infer_ms")
-                cloud["result"] = (resp, cam, ts, jpg)
-                cloud["result_ready"] = True
+                results = cloud["results"]
+                results.extend(items)
+                # 最多留 max_frames 帧结果（调度端按 tick 逐帧取走）
+                while len(results) > max_frames:
+                    results.popleft()
+                cloud["result_ready"] = bool(results)
             if error:
                 cloud_ai._note_error(error)
 
@@ -915,12 +973,14 @@ class DetectManager:
         """给一个槽挂上云端 worker（`cloud` = 纯云端；`hybrid` = 本地 + 云端确认）。
 
         独立线程请求 DashScope，不阻塞本地 RKNN 调度；同一个槽一个 worker，
-        每个相机只保留最新帧（`_cloud_submit`），两次请求间隔受
+        每个相机把连续帧攒批（`_cloud_submit`），两次请求间隔受
         `DASHSCOPE_MIN_INTERVAL_SECS` 限流。
         """
         cloud = {
             "model": cloud_ai.resolve_model(slot.get("cloud_model")),
             "pending": {},
+            # 已完成待取走的帧结果队列（一次批量请求会产生多帧结果）
+            "results": deque(),
             "result": None,
             "result_ready": False,
             "last_started": 0.0,
@@ -967,8 +1027,8 @@ class DetectManager:
         """同一帧喂给**这个相机可用的所有模型**，返回 [(slot, resp)]。
 
         本地模型：各进程有自己的 NPU 上下文，互不影响；用线程池让墙钟 ≈ max
-        （.236 实测 226ms → 183ms）。云端模型：只把最新帧交给 worker（独立线程），
-        这里只取它刚完成的结果，不阻塞本地识别。
+        （.236 实测 226ms → 183ms）。云端模型：把帧交给 worker 攒批（多图一次请求，
+        独立线程），这里只取它已完成的结果，不阻塞本地识别。
 
         `cam`：路线动作可以给每个模型单独配相机（`models[*].cams`）。不包含
         这一路的模型不跑。`slot["cams"]` 空 = 不限路。

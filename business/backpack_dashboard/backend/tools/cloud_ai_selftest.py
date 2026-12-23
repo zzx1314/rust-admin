@@ -136,6 +136,33 @@ def main():
     check("判断原因不限制字数（不再 120 字截断）",
           cloud_ai._one_line_reason(long_text) == long_text,
           str(len(cloud_ai._one_line_reason(long_text))))
+    dims3 = [(640, 360)] * 3
+    seq = cloud_ai.parse_frames(
+        '{"frames":[{"reason":"1帧","detections":[{"label":"trash_bin",'
+        '"box":[0,0,0.5,0.5]}]},{"frame":3,"reason":"3帧","detections":[]}]}',
+        scene_info, ["trash_bin"], dims3)
+    check("parse_frames 按 frame 序号落位 / 缺序号按位置回填",
+          len(seq) == 3 and len(seq[0][0]) == 1 and seq[0][1] == "1帧"
+          and seq[1][0] == [] and seq[2][0] == [] and seq[2][1] == "3帧",
+          str(seq))
+    grouped = cloud_ai.parse_frames(
+        '{"reason":"整体","detections":[{"frame":2,"label":"trash_bin",'
+        '"box":[0,0,1,1]}]}', scene_info, ["trash_bin"], dims3)
+    check("parse_frames 兼容 detections 自带 frame 分组",
+          len(grouped[0][0]) == 0 and len(grouped[1][0]) == 1
+          and grouped[1][1] == "整体", str(grouped))
+    last_only = cloud_ai.parse_frames(
+        '{"reason":"单帧","detections":[{"label":"trash_bin",'
+        '"box":[0,0,1,1]}]}', scene_info, ["trash_bin"], dims3)
+    check("parse_frames 单帧格式结果归到最新一帧",
+          last_only[0][0] == [] and last_only[1][0] == []
+          and len(last_only[2][0]) == 1, str(last_only))
+    prompt3 = cloud_ai.build_prompt(scene_info, ["trash_bin"], frame_count=3)
+    check("多帧提示词要求 frames 逐帧返回",
+          '"frames"' in prompt3 and "第 1 帧到第 3 帧" in prompt3
+          and "trash_bin" in prompt3, prompt3[:200])
+    check("多帧提示词不重复输出单帧格式",
+          '"reason":"本帧所有检出的整体判断原因"' not in prompt3, prompt3[:200])
 
     print("== 3. 假 DashScope 服务（非流式 JSON / 结构化输出 → boxes / 失败安全）==")
     seen_requests = []
@@ -153,13 +180,28 @@ def main():
                 "body": body,
             })
             if body.get("model") in ("qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"):
-                content = json.dumps({
-                    "reason": "画面中央可见一个垃圾桶",
-                    "detections": [{
-                        "label": "trash_bin", "confidence": 0.9,
-                        "box": [0.25, 0.25, 0.75, 0.75],
-                    }]
-                }, ensure_ascii=False)
+                parts = ((body.get("messages") or [{}])[0].get("content") or [])
+                image_count = sum(1 for p in parts
+                                  if isinstance(p, dict) and p.get("type") == "image_url")
+                if image_count > 1:
+                    content = json.dumps({
+                        "frames": [{
+                            "frame": i + 1,
+                            "reason": "第%d帧有一个垃圾桶" % (i + 1),
+                            "detections": ([] if i == image_count - 1 else [{
+                                "label": "trash_bin", "confidence": 0.9,
+                                "box": [0.25, 0.25, 0.75, 0.75],
+                            }]),
+                        } for i in range(image_count)]
+                    }, ensure_ascii=False)
+                else:
+                    content = json.dumps({
+                        "reason": "画面中央可见一个垃圾桶",
+                        "detections": [{
+                            "label": "trash_bin", "confidence": 0.9,
+                            "box": [0.25, 0.25, 0.75, 0.75],
+                        }]
+                    }, ensure_ascii=False)
                 chunk = {
                     "choices": [{
                         "message": {"role": "assistant", "content": content},
@@ -212,6 +254,37 @@ def main():
         check("图片以 data URL 传入",
               str(img_part.get("image_url", {}).get("url", "")).startswith(
                   "data:image/jpeg;base64,"), str(img_part)[:120])
+        before_multi = len(seen_requests)
+        multi = cloud_ai.detect_frames(
+            scene_info, ["trash_bin"], 0.3,
+            [_jpeg_header(1000, 500), _jpeg_header(1000, 500), _jpeg_header(1000, 500)],
+            task="trash")
+        check("多帧只发一次请求",
+              len(seen_requests) == before_multi + 1, str(len(seen_requests)))
+        req_m = seen_requests[-1] if seen_requests else {}
+        parts_m = ((req_m.get("body", {}).get("messages") or [{}])[0]
+                   .get("content") or [])
+        imgs_m = [p for p in parts_m
+                  if isinstance(p, dict) and p.get("type") == "image_url"]
+        texts_m = [p.get("text", "") for p in parts_m
+                   if isinstance(p, dict) and p.get("type") == "text"]
+        check("一次请求带 3 张图片 + 多帧提示词",
+              len(imgs_m) == 3 and any("frames" in t for t in texts_m)
+              and any("第 1 帧" in t for t in texts_m),
+              "%s / %s" % (len(imgs_m), texts_m[:2]))
+        frames_out = multi.get("frames") or []
+        check("多帧响应逐帧映射（前 2 帧各 1 框，最后 1 帧空）",
+              len(frames_out) == 3
+              and len(frames_out[0].get("boxes") or []) == 1
+              and len(frames_out[1].get("boxes") or []) == 1
+              and frames_out[2].get("boxes") == []
+              and frames_out[0].get("judge_reason") == "第1帧有一个垃圾桶"
+              and [f.get("index") for f in frames_out] == [0, 1, 2],
+              str(frames_out)[:300])
+        check("多帧响应顶层字段指向最新一帧",
+              multi.get("boxes") == []
+              and multi.get("judge_reason") == "第3帧有一个垃圾桶",
+              str(multi.get("boxes")) + " / " + str(multi.get("judge_reason")))
 
         # 指定模型（deepseek 推理模型）：请求体用选的模型，max_tokens 抬高（512 会被
         # reasoning_content 吃掉、正文为空）。
@@ -264,6 +337,10 @@ def main():
     old_frames = config.DETECT_PLAN_SAVE_FRAMES
     config.DETECT_PLAN_COUNT_SAMPLE = 1
     config.DETECT_PLAN_SAVE_FRAMES = 1
+    old_batch_window = config.DASHSCOPE_BATCH_WINDOW_SECS
+    old_batch_max = config.DASHSCOPE_BATCH_MAX_FRAMES
+    config.DASHSCOPE_BATCH_WINDOW_SECS = 0.0
+    config.DASHSCOPE_BATCH_MAX_FRAMES = 4
     fake_info = {
         "task": "trash", "name": "垃圾桶", "desc": "", "nc": 1,
         "labels": [{"id": 0, "name": "trash_bin", "zh": "垃圾桶",
@@ -285,7 +362,7 @@ def main():
     old_osd_start = detect.osd.start
     old_osd_stop = detect.osd.stop
     old_which = detect.shutil.which
-    old_cloud_detect = cloud_ai.detect
+    old_cloud_detect = cloud_ai.detect_frames
     old_save_frame = evidence.save_frame
 
     detect._find_task = lambda task: dict(fake_info, task=task)
@@ -299,7 +376,7 @@ def main():
 
     notes_seen = []
 
-    def fake_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+    def fake_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
                           label_notes=None):
         notes_seen.append(dict(label_notes or {}))
         return {"ok": True, "task": task, "cloud": True,
@@ -312,7 +389,7 @@ def main():
                            "reason": "画面右侧还有一个垃圾桶"}],
                 "frame": {"w": 1000, "h": 500}, "infer_ms": 12}
 
-    cloud_ai.detect = fake_cloud_detect
+    cloud_ai.detect_frames = fake_cloud_detect
     events = []
     m = detect.DetectManager()
     m.set_publisher(lambda msg: events.append(msg))
@@ -366,14 +443,14 @@ def main():
                   hit.get("reason") == "命中目标", str(hit.get("reason")))
 
         # 云端调用失败也必须带 cloud_error 上 SSE（客户端转 ai_error 写任务事件流）
-        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+        def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
                               label_notes=None):
             return {"ok": True, "task": task, "cloud": True,
                     "cloud_model": model or "deepseek-v4.1-flash-1214",
                     "boxes": [], "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
                     "cloud_error": "云端推理 HTTP 403: Free quota exhausted (insufficient_quota)"}
 
-        cloud_ai.detect = fail_cloud_detect
+        cloud_ai.detect_frames = fail_cloud_detect
         events.clear()
         deadline = time.time() + 3
         err_event = None
@@ -445,7 +522,7 @@ def main():
         detect.osd.start = old_osd_start
         detect.osd.stop = old_osd_stop
         detect.shutil.which = old_which
-        cloud_ai.detect = old_cloud_detect
+        cloud_ai.detect_frames = old_cloud_detect
         evidence.save_frame = old_save_frame
         detect.DetectManager._spawn_detector = old_spawn
         detect.DetectManager._check_contract = old_check
@@ -453,6 +530,8 @@ def main():
         detect.DetectManager._sched_loop = old_sched
         config.DETECT_PLAN_COUNT_SAMPLE = old_sample
         config.DETECT_PLAN_SAVE_FRAMES = old_frames
+        config.DASHSCOPE_BATCH_WINDOW_SECS = old_batch_window
+        config.DASHSCOPE_BATCH_MAX_FRAMES = old_batch_max
 
     print("== 6. 场景目录不把缓存哨兵 __cloud__ 当成模型包 ==")
     old_models_dir = detect.MODELS_DIR
@@ -488,14 +567,16 @@ def main():
           and detect._norm_engine("混合引擎") == "hybrid"
           and detect._norm_engine("cloud") == "cloud",
           "%s / %s" % (detect._norm_engine("本地+云端确认"), detect._norm_engine("cloud")))
-    old_cloud_detect2 = cloud_ai.detect
+    old_cloud_detect2 = cloud_ai.detect_frames
     old_min_interval = config.DASHSCOPE_MIN_INTERVAL_SECS
     old_high_conf = config.DASHSCOPE_HYBRID_HIGH_CONF
+    old_batch_window2 = config.DASHSCOPE_BATCH_WINDOW_SECS
     config.DASHSCOPE_MIN_INTERVAL_SECS = 0.0
     config.DASHSCOPE_HYBRID_HIGH_CONF = 0.75
+    config.DASHSCOPE_BATCH_WINDOW_SECS = 0.0
     cloud_calls = []
 
-    def fake_cloud_detect2(info, labels, conf, jpg, task="", timeout=None, model=None,
+    def fake_cloud_detect2(info, labels, conf, jpgs, task="", timeout=None, model=None,
                            label_notes=None):
         cloud_calls.append(task)
         return {"ok": True, "task": task, "cloud": True,
@@ -503,7 +584,7 @@ def main():
                            "x1": 10, "y1": 10, "x2": 200, "y2": 200}],
                 "frame": {"w": 1000, "h": 500}, "infer_ms": 15}
 
-    cloud_ai.detect = fake_cloud_detect2
+    cloud_ai.detect_frames = fake_cloud_detect2
 
     def make_hybrid(local_boxes):
         mh = detect.DetectManager()
@@ -576,14 +657,14 @@ def main():
 
         # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
         cloud_calls.clear()
-        def fail_cloud_detect(info, labels, conf, jpg, task="", timeout=None, model=None,
+        def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
                               label_notes=None):
             cloud_calls.append(task)
             return {"ok": True, "task": task, "cloud": True, "boxes": [],
                     "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
                     "cloud_error": "云端推理失败: offline"}
 
-        cloud_ai.detect = fail_cloud_detect
+        cloud_ai.detect_frames = fail_cloud_detect
         mh, slot = make_hybrid([{"label": "trash_bin", "score": 0.45,
                                  "x1": 1, "y1": 1, "x2": 50, "y2": 50}])
         mh._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
@@ -604,9 +685,10 @@ def main():
               str(out))
         stop_hybrid(slot)
     finally:
-        cloud_ai.detect = old_cloud_detect2
+        cloud_ai.detect_frames = old_cloud_detect2
         config.DASHSCOPE_MIN_INTERVAL_SECS = old_min_interval
         config.DASHSCOPE_HYBRID_HIGH_CONF = old_high_conf
+        config.DASHSCOPE_BATCH_WINDOW_SECS = old_batch_window2
 
     # == 8. 云端自定义标签（模型包目录之外的类别）==
     print("== 8. 云端自定义标签（模型包目录之外的类别）==")
@@ -653,6 +735,96 @@ def main():
     merged = detect._join_reasons(long_a, long_b)
     check("判断原因合并后不截断字数", merged == long_a + "；" + long_b,
           str(len(merged)))
+
+    print("== 10. 云端多帧批量：3 帧攒成 1 次请求（多图）==")
+    o_batch_window = config.DASHSCOPE_BATCH_WINDOW_SECS
+    o_batch_max = config.DASHSCOPE_BATCH_MAX_FRAMES
+    o_min_interval = config.DASHSCOPE_MIN_INTERVAL_SECS
+    o_detect_frames = cloud_ai.detect_frames
+    config.DASHSCOPE_BATCH_WINDOW_SECS = 0.2
+    config.DASHSCOPE_BATCH_MAX_FRAMES = 4
+    config.DASHSCOPE_MIN_INTERVAL_SECS = 0.0
+    batch_calls = []
+
+    def fake_batch_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
+                          label_notes=None):
+        batch_calls.append(len(jpgs))
+        frames = []
+        for idx in range(len(jpgs)):
+            item = {"index": idx,
+                    "boxes": ([] if idx else [{
+                        "label": "trash_bin", "score": 0.9,
+                        "x1": 10, "y1": 10, "x2": 200, "y2": 200}]),
+                    "frame": {"w": 1000, "h": 500}, "infer_ms": 30}
+            if idx == 0:
+                item["judge_reason"] = "第1帧一个垃圾桶"
+            frames.append(item)
+        return {"ok": True, "task": task, "cloud": True,
+                "cloud_model": "qwen3.8-omni-flash",
+                "boxes": frames[-1]["boxes"], "frame": {"w": 1000, "h": 500},
+                "infer_ms": 30, "frames": frames}
+
+    cloud_ai.detect_frames = fake_batch_detect
+    slot = None
+    try:
+        mb = detect.DetectManager()
+        slot = {"task": "trash", "engine": "cloud", "proc": None, "q": None,
+                "model": {}, "warnings": [], "info": fake_info,
+                "labels": ["trash_bin"], "conf": 0.3, "cams": [], "cloud": None}
+        mb._attach_cloud(slot)
+        jpg = _jpeg_header(1000, 500)
+        t0 = time.time()
+        for i in range(3):
+            mb._cloud_submit(slot, jpg, "cam0", t0 + i * 0.01)
+        deadline = time.time() + 3
+        while time.time() < deadline:
+            with slot["cloud"]["lock"]:
+                if slot["cloud"]["result_ready"]:
+                    break
+            time.sleep(0.02)
+        check("3 帧攒成 1 次请求（带 3 张图）",
+              batch_calls == [3], str(batch_calls))
+        check("批量请求次数只计一次",
+              int(slot["cloud"].get("calls") or 0) == 1,
+              str(slot["cloud"].get("calls")))
+        taken = []
+        while True:
+            item = mb._cloud_take(slot)
+            if not item:
+                break
+            taken.append(item)
+        check("批量结果的 3 帧都能按顺序取走且不重复",
+              len(taken) == 3
+              and [t[0].get("index") for t in taken] == [0, 1, 2]
+              and [t[1] for t in taken] == ["cam0"] * 3,
+              str([(t[0].get("index"), t[1]) for t in taken]))
+        check("取完 result_ready 复位（不重复消费）",
+              slot["cloud"]["result_ready"] is False
+              and mb._cloud_take(slot) is None, str(slot["cloud"]))
+        # 停掉 worker 后直测缓冲上限：只保留最新 max 帧，不堆旧帧
+        (slot["cloud"].get("stop") or threading.Event()).set()
+        (slot["cloud"].get("wake") or threading.Event()).set()
+        thread = slot["cloud"].get("thread")
+        if thread is not None:
+            thread.join(timeout=2)
+        config.DASHSCOPE_BATCH_MAX_FRAMES = 2
+        for i in range(5):
+            mb._cloud_submit(slot, jpg, "cam0", 1000.0 + i)
+        buf = slot["cloud"]["pending"].get("cam0") or []
+        check("缓冲只保留最新 max 帧（不堆旧帧）",
+              len(buf) == 2 and [round(x[1]) for x in buf] == [1003, 1004],
+              str([x[1] for x in buf]))
+    finally:
+        if slot is not None:
+            (slot["cloud"].get("stop") or threading.Event()).set()
+            (slot["cloud"].get("wake") or threading.Event()).set()
+            thread = slot["cloud"].get("thread")
+            if thread is not None:
+                thread.join(timeout=2)
+        cloud_ai.detect_frames = o_detect_frames
+        config.DASHSCOPE_BATCH_WINDOW_SECS = o_batch_window
+        config.DASHSCOPE_BATCH_MAX_FRAMES = o_batch_max
+        config.DASHSCOPE_MIN_INTERVAL_SECS = o_min_interval
 
     print()
     if failures:
