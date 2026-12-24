@@ -390,6 +390,10 @@ pub struct AiEndPayload {
     /// 数量任务靠它区分「到期没找到 = 数量不一致」和「被打断，不记账」。
     #[serde(default)]
     pub expired: bool,
+    /// 本窗口收到过云端模型调用失败（`detect.cloud_error`）：云端引擎的「没找到」
+    /// 不能当成数量 0 ≠ N / 未检出告警（故障与真的没看到要分开）。
+    #[serde(default)]
+    pub cloud_error: bool,
 }
 
 /// 客户端 → 服务端：AI 检出数量与「检查目标数量」不一致

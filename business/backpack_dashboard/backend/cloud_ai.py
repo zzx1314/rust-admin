@@ -24,6 +24,10 @@
   DASHSCOPE_MIN_INTERVAL_SECS 两次云端请求的最小间隔（秒，板端节流）
   DASHSCOPE_BATCH_MAX_FRAMES 一次请求最多带几张图（默认 4；多图输入，3 fps 攒一批复一次）
   DASHSCOPE_BATCH_WINDOW_SECS 攒帧窗口（秒，默认 1.0；从这一批第一帧进缓冲算起）
+  DASHSCOPE_DEDUP_IOU / _AREA_RATIO / _CENTER_DIST 单帧内同实例重复框严格去重
+                          （默认 IoU 0.7 + 面积比 0.6；并排真实目标不会被合并）
+  DASHSCOPE_TRACK_ANCHORS 多帧请求带上的上一批锚帧数（默认 1，count 任务用，
+                          让云端跨批保持同一目标的 track 编号）
 
 失败安全：网络 / 鉴权 / 解析失败只记日志并返回 0 个框，**不抛异常、不影响本地模型
 和巡检任务**；状态接口 `/api/detect/status` 的 `cloud` / `models[*].cloud` 会带
@@ -254,11 +258,13 @@ def _one_line_reason(raw):
     return re.sub(r"\s+", " ", raw).strip().strip("「」\"'“”")
 
 
-def build_prompt(info, labels, label_notes=None, frame_count=1):
+def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
     """把场景类别（英文 name + 中文 zh + 自定义标签说明）写进提示词，要求严格 JSON。
 
     `frame_count` > 1 时（一次请求推送多张连续帧）：要求按帧返回
-    `{"frames":[{"frame":1,"reason":...,"detections":[...]}]}`，每帧各一份结果。
+    `{"frames":[{"frame":1,"reason":...,"detections":[...]}]}`，每帧各一份结果；
+    每条检出带 `track` 整数编号（跨帧同一目标保持相同，用于整段去重计数）。
+    `anchor_count` > 0 时前几张是上一批的锚点帧（只用于 track 编号延续），也要输出。
     """
     items = _selected_labels(info, labels)
     notes = _norm_label_notes(label_notes)
@@ -276,30 +282,47 @@ def build_prompt(info, labels, label_notes=None, frame_count=1):
         count = max(1, int(frame_count))
     except (TypeError, ValueError):
         count = 1
+    try:
+        anchors = max(0, min(count - 1, int(anchor_count)))
+    except (TypeError, ValueError):
+        anchors = 0
     if count > 1:
+        anchor_note = ""
+        if anchors > 0:
+            anchor_note = (
+                "本次图片里前 %d 张是上一批的锚点帧（仅供你保持同一目标的 track 编号连续），"
+                "后面 %d 张是需要识别的当前帧；frames 数组也必须覆盖全部 %d 张图片，"
+                "板端会丢弃前 %d 条锚点结果。\n"
+                % (anchors, count - anchors, count, anchors)
+            )
         return (
             "你是视觉目标检测模型。下面会按顺序给出 %d 张连续帧图片（第 1 帧到第 %d 帧），"
             "请逐帧独立识别，不要把不同帧的检出混在一起。"
-            "请只识别下面列出的类别，不要输出列表之外的类别；"
+            % (count, count)
+            + anchor_note
+            + "请只识别下面列出的类别，不要输出列表之外的类别；"
             "类别说明是判定该标签的依据：\n"
             f"{label_block}\n\n"
             "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
             '{"frames":[{"frame":1,"reason":"第1帧所有检出的整体判断原因",'
-            '"detections":[{"label":"类别英文名","confidence":0.9,'
+            '"detections":[{"label":"类别英文名","confidence":0.9,"track":1,'
             '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"}]}]}\n'
             "要求：\n"
             "1. frames 数组必须按顺序覆盖第 1 帧到第 %d 帧（每帧一条，frame 从 1 开始）；"
-            "这一帧没有检出也要保留记录：detections 为空数组、reason 为空字符串；\n"
-            "2. label 必须使用上面给出的英文名；\n"
+            "这一帧没有检出也要保留记录：detections 为空数组、reason 为空字符串；\n" % count
+            + "2. label 必须使用上面给出的英文名；\n"
             "3. box 为归一化坐标，范围 0~1，左上角为原点 [x1,y1,x2,y2]；\n"
-            "4. 同一帧内同一类别有多个实例就输出多条，每条都要有自己的 box；\n"
-            "5. 每帧的 reason 字段必须是**一句话总结该帧所有检出**（中文）：哪几个类别、"
+            "4. 同一帧内同一类别有多个实例就输出多条，每条都要有自己的 box；"
+            "同一帧内同一实例只能输出一条框（不得重复输出），但相邻的不同目标不能合并；\n"
+            "5. 每条检出都带 track 字段（整数编号）：同一个目标在相邻帧中出现时保持相同的 "
+            "track 编号，新出现的目标用新的编号（同一帧内不同实例必须不同编号）；\n"
+            "6. 每帧的 reason 字段必须是**一句话总结该帧所有检出**（中文）：哪几个类别、"
             "每一处的位置 / 数量 / 状态都要覆盖，不能只描述其中一处；不限制字数，"
             "不要截断，把判定依据说完整；\n"
-            "6. 每条检出的 reason 字段说明**这一处**的判断原因（中文）：同一类别有多个"
+            "7. 每条检出的 reason 字段说明**这一处**的判断原因（中文）：同一类别有多个"
             "实例时，每处分别写清自己的位置和状态，不要复用同一句，也不限制字数；\n"
-            "7. 全部帧都没有发现任何目标时，每帧仍保留一条记录且 detections 为空数组。"
-        ) % (count, count, count)
+            "8. 全部帧都没有发现任何目标时，每帧仍保留一条记录且 detections 为空数组。"
+        )
     return (
         "你是视觉目标检测模型。请只识别下面列出的类别，不要输出列表之外的类别；"
         "类别说明是判定该标签的依据：\n"
@@ -488,6 +511,90 @@ def _fallback_box(index, frame_w, frame_h):
             min(float(frame_w), cx + half_w + off), min(float(frame_h), cy + half_h))
 
 
+def _rect(px_box, frame_w, frame_h):
+    """box 像素坐标 → 归一化 rect `(x1,y1,x2,y2)`；无效返回 None。"""
+    try:
+        fw = float(frame_w)
+        fh = float(frame_h)
+        x1 = float(px_box.get("x1")) / fw
+        y1 = float(px_box.get("y1")) / fh
+        x2 = float(px_box.get("x2")) / fw
+        y2 = float(px_box.get("y2")) / fh
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return max(0.0, x1), max(0.0, y1), min(1.0, x2), min(1.0, y2)
+
+
+def _rect_iou(a, b):
+    ix1, iy1 = max(a[0], b[0]), max(a[1], b[1])
+    ix2, iy2 = min(a[2], b[2]), min(a[3], b[3])
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, a[2] - a[0]) * max(0.0, a[3] - a[1])
+    area_b = max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _dedup_boxes(boxes, frame_w, frame_h):
+    """同一帧内**同一实例的重复框**去重（严格，不合并相邻真实目标）。
+
+    只抑制同 label + IoU ≥ DASHSCOPE_DEDUP_IOU + 面积比 ≥ DASHSCOPE_DEDUP_AREA_RATIO
+    （或中心距极小）的重复框；counts 生成的占位框（`synthetic`）不参与。
+    用 1:1 保留高置信框，不做链式抑制；保持原 boxes 顺序。
+    """
+    if len(boxes) < 2:
+        return boxes
+    iou_thr = float(getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7))
+    ratio_thr = float(getattr(config, "DASHSCOPE_DEDUP_AREA_RATIO", 0.6))
+    dist_thr = float(getattr(config, "DASHSCOPE_DEDUP_CENTER_DIST", 0.12))
+    rects = [_rect(b, frame_w, frame_h) for b in boxes]
+
+    def center(rect):
+        return ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
+
+    def area(rect):
+        return max(0.0, rect[2] - rect[0]) * max(0.0, rect[3] - rect[1])
+
+    def same_instance(i, j):
+        a, b = boxes[i], boxes[j]
+        if a.get("synthetic") or b.get("synthetic"):
+            return False
+        if a.get("label") != b.get("label"):
+            return False
+        ra, rb = rects[i], rects[j]
+        if ra is None or rb is None:
+            return False
+        aa, ab = area(ra), area(rb)
+        if aa <= 0 or ab <= 0:
+            return False
+        ratio = min(aa, ab) / max(aa, ab)
+        if ratio < ratio_thr:
+            return False
+        if _rect_iou(ra, rb) >= iou_thr:
+            return True
+        ca, cb = center(ra), center(rb)
+        dist = ((ca[0] - cb[0]) ** 2 + (ca[1] - cb[1]) ** 2) ** 0.5
+        # 中心几乎重叠 + 大小接近：也当同一实例（模型把框画歪/偏移了一点）
+        return dist <= dist_thr and _rect_iou(ra, rb) >= 0.4
+
+    keep = [True] * len(boxes)
+    order = sorted(range(len(boxes)),
+                   key=lambda i: float(boxes[i].get("score") or 0.0),
+                   reverse=True)
+    for pos, i in enumerate(order):
+        if not keep[i]:
+            continue
+        for j in order[pos + 1:]:
+            if keep[j] and same_instance(i, j):
+                keep[j] = False
+    return [box for idx, box in enumerate(boxes) if keep[idx]]
+
+
 def parse_result(text, info, labels, frame_w, frame_h):
     """把模型文本解析成 `(boxes, summary)`。
 
@@ -540,7 +647,7 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
             return None
         return name
 
-    def add(label, conf, coords, reason=""):
+    def add(label, conf, coords, reason="", track=None):
         name = resolve_label(label)
         if not name:
             return
@@ -551,6 +658,7 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
             score = score / 100.0
         score = max(0.0, min(1.0, score))
         scaled = _scale_box(coords, frame_w, frame_h) if coords else None
+        synthetic = scaled is None
         if scaled is None:
             scaled = _fallback_box(len(boxes), frame_w, frame_h)
         x1, y1, x2, y2 = scaled
@@ -560,9 +668,15 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
             "x1": round(x1, 1), "y1": round(y1, 1),
             "x2": round(x2, 1), "y2": round(y2, 1),
         }
+        if synthetic:
+            # counts 只有数量没坐标时的占位框：不参与重复框去重
+            box["synthetic"] = True
         note = _one_line_reason(reason) or top_reason
         if note:
             box["reason"] = note
+        t = _num(track)
+        if t is not None:
+            box["track"] = int(t)
         boxes.append(box)
 
     items = data.get("detections")
@@ -585,12 +699,18 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
                                  or item.get("bboxes"))
             reason = (item.get("reason") or item.get("explanation")
                       or item.get("why") or item.get("comment") or "")
+            track = None
+            for key in ("track", "track_id", "trackId", "instance_id",
+                        "instanceId", "id"):
+                if item.get(key) is not None:
+                    track = item.get(key)
+                    break
             count = _num(item.get("count"))
             if count is not None and count > 0 and coords is None:
                 for idx in range(min(50, int(count))):
-                    add(label, score, None, reason)
+                    add(label, score, None, reason, track=track)
             else:
-                add(label, score, coords, reason)
+                add(label, score, coords, reason, track=track)
 
     # 兼容 {"counts": {"trash_bin": 2}} / {"trash_bin": 2} 这类只给数量的返回
     counts = data.get("counts")
@@ -606,6 +726,7 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
                 continue
             for _ in range(min(50, int(count))):
                 add(label, 0.9, None)
+    boxes = _dedup_boxes(boxes, frame_w, frame_h)
     return boxes, top_reason
 
 
@@ -641,7 +762,11 @@ def parse_frames(text, info, labels, dims):
       - `detections` 每条自带 `frame` / `index` 时按帧分组（无 `frames` 包装）；
       - 模型仍按单帧格式返回时，整份结果归到**最后（最新）一帧**。
     """
-    data = _parse_json_object(text)
+    return parse_frames_data(_parse_json_object(text), info, labels, dims)
+
+
+def parse_frames_data(data, info, labels, dims):
+    """同 [`parse_frames`]，输入是已经解析好的 JSON dict（detect_frames 需要先看帧数）。"""
     n = len(dims or [])
     if n <= 0:
         return []
@@ -741,10 +866,12 @@ def _fail_response(base, dims, msg, infer_ms):
 
 
 def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                  label_notes=None):
+                  label_notes=None, anchors=None):
     """一次请求推送**多张连续帧**（DashScope 多图输入，**永远 ok=True**）。
 
     `jpgs`：按时间顺序的 JPEG 字节列表（最多 `DASHSCOPE_BATCH_MAX_FRAMES` 张）。
+    `anchors`：上一批的最后几帧（context 锚点，仅用于让模型保持 track 编号连续；
+    不参与计数、不返回结果帧）。
     返回：
       `{"ok": True, "task", "cloud": True, "cloud_model", "infer_ms",
         "frame": {"w","h"}, "boxes": [...], "judge_reason": ...（可选）,
@@ -764,15 +891,29 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
             frames.append(bytes(jpg))
         if len(frames) >= max_frames:
             break
-    if frames:
-        dims = []
-        for jpg in frames:
+    max_anchors = max(0, min(2, int(getattr(config, "DASHSCOPE_TRACK_ANCHORS", 1))))
+    anchor_frames = []
+    for jpg in anchors or []:
+        if isinstance(jpg, (bytes, bytearray)) and jpg:
+            anchor_frames.append(bytes(jpg))
+        if len(anchor_frames) >= max_anchors:
+            break
+
+    def _dims_of(items):
+        out = []
+        for jpg in items:
             w, h = jpeg_size(jpg)
             if w <= 0 or h <= 0:
                 w, h = fallback_w, fallback_h
-            dims.append((w, h))
+            out.append((w, h))
+        return out
+
+    if frames:
+        dims = _dims_of(frames)
     else:
         dims = [(fallback_w, fallback_h)]
+    anchor_dims = _dims_of(anchor_frames)
+    all_dims = anchor_dims + dims
     chosen = resolve_model(model)
     base = {
         "ok": True,
@@ -799,16 +940,39 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
     count = len(frames)
-    prompt = build_prompt(info or {}, labels, label_notes, frame_count=count)
+    anchor_count = len(anchor_frames)
+    total = anchor_count + count
+    prompt = build_prompt(info or {}, labels, label_notes, frame_count=total,
+                          anchor_count=anchor_count)
     content = []
-    if count > 1:
+    if total > 1:
+        if anchor_count > 0:
+            content.append({
+                "type": "text",
+                "text": "本次共 %d 张图片：前 %d 张是上一批的锚点帧（仅供保持 track 编号连续），"
+                        "后 %d 张是当前要识别的连续帧。请按以下图片顺序逐张识别并按要求返回 JSON。"
+                        % (total, anchor_count, count),
+            })
+        else:
+            content.append({
+                "type": "text",
+                "text": "下面按顺序给出 %d 张连续帧图片（第 1 帧到第 %d 帧），"
+                        "请逐帧识别并按要求返回 JSON。" % (count, count),
+            })
+    for idx, jpg in enumerate(anchor_frames, start=1):
         content.append({
             "type": "text",
-            "text": "下面按顺序给出 %d 张连续帧图片（第 1 帧到第 %d 帧），"
-                    "请逐帧识别并按要求返回 JSON。" % (count, count),
+            "text": "锚点帧 %d（上一批上下文，仅用于保持 track 编号）：" % idx,
+        })
+        content.append({
+            "type": "image_url",
+            "image_url": {
+                "url": "data:image/jpeg;base64,"
+                       + base64.b64encode(jpg).decode("ascii")
+            },
         })
     for idx, jpg in enumerate(frames, start=1):
-        if count > 1:
+        if total > 1:
             content.append({"type": "text", "text": "第 %d 帧：" % idx})
         content.append({
             "type": "image_url",
@@ -819,9 +983,9 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
         })
     content.append({"type": "text", "text": prompt})
     tokens = max_tokens_for(chosen)
-    if count > 1:
+    if total > 1:
         # 多帧的逐帧 JSON 更长，按帧数给输出预算留余量
-        tokens = min(16384, tokens + 512 * (count - 1))
+        tokens = min(16384, tokens + 512 * (total - 1))
     payload = {
         "model": chosen,
         "messages": [{"role": "user", "content": content}],
@@ -852,15 +1016,38 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
         with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
         content_text = _extract_content(raw)
-        if count > 1:
-            parsed = parse_frames(content_text, info or {}, labels, dims)
-            boxes_by_frame = [boxes for boxes, _summary in parsed]
-            summaries = [summary for _boxes, summary in parsed]
-        else:
+        if total <= 1:
             boxes, summary = parse_result(content_text, info or {}, labels,
                                           dims[0][0], dims[0][1])
             boxes_by_frame = [boxes]
             summaries = [summary]
+        else:
+            data = _parse_json_object(content_text)
+            raw_list = data.get("frames") if isinstance(data, dict) else None
+            use_all = True
+            if anchor_count > 0 and isinstance(raw_list, list) and raw_list:
+                ids = []
+                for item in raw_list:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_id = (item.get("frame") if item.get("frame") is not None
+                              else item.get("index"))
+                    num = _num(raw_id)
+                    if num is not None:
+                        ids.append(int(num))
+                # 模型可能只输出了当前帧（没覆锚点）：按当前帧 dims 解析
+                if len(raw_list) <= count and (not ids or max(ids) <= count):
+                    use_all = False
+            parsed = parse_frames_data(data, info or {}, labels,
+                                       all_dims if use_all else dims)
+            if use_all and anchor_count > 0:
+                if len(parsed) == len(all_dims):
+                    parsed = parsed[anchor_count:]
+                else:
+                    parsed = parsed[-count:]
+            parsed = (list(parsed) + [([], "")] * count)[:count]
+            boxes_by_frame = [boxes for boxes, _summary in parsed]
+            summaries = [summary for _boxes, summary in parsed]
         infer_ms = int(round((time.monotonic() - started) * 1000))
         out_frames = []
         for i, boxes in enumerate(boxes_by_frame):

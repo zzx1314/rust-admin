@@ -403,8 +403,10 @@ impl AiPatrol {
         self.stop_detection(start, replaced).await;
         // 每个模型各自补：挂起的检出、卡片已发但图晚到的类别
         let mut total = 0usize;
+        let mut cloud_failed = false;
         for (view, hits, leftover) in outcomes {
             total += hits;
+            cloud_failed |= leftover.cloud_failed;
             self.flush_leftover(out_tx, &view, leftover, since).await;
         }
         info!(
@@ -414,7 +416,7 @@ impl AiPatrol {
             views.len(),
             reason
         );
-        self.send_ai_end(out_tx, start, reason, total, expired)
+        self.send_ai_end(out_tx, start, reason, total, expired, cloud_failed)
             .await;
         // 槽位清理只认「还是自己 / 已经空了」。`stop_detection` 可能在板端
         // `/api/detect/stop` 上等 2~3s，这期间下一个节点的新窗口可能已经登记 ——
@@ -861,6 +863,7 @@ impl AiPatrol {
                 label_evidence,
                 frame_labels,
                 used_paths,
+                cloud_failed: !reported_errors.is_empty(),
             },
         )
     }
@@ -890,6 +893,7 @@ impl AiPatrol {
                 .map(|window| window.id != start.window_id)
                 .unwrap_or(false)
         };
+        let cloud_failed = leftover.cloud_failed;
         // 先停识别再补图：停识别会让板端 `_plan_flush` 把采样中的命中画框存证，
         // 停之前扫是白扫（那时图根本还没写）。
         self.stop_detection(start, replaced).await;
@@ -900,7 +904,8 @@ impl AiPatrol {
             start.point_index,
             start.task
         );
-        self.send_ai_end(out_tx, start, reason, hits, expired).await;
+        self.send_ai_end(out_tx, start, reason, hits, expired, cloud_failed)
+            .await;
         // 同 `close_session`：收尾期间可能已有新窗口登记，只清「还是自己 / 已经空了」的槽位。
         {
             let mut guard = self.window.lock().await;
@@ -954,6 +959,7 @@ impl AiPatrol {
             mut label_evidence,
             frame_labels,
             mut used_paths,
+            ..
         } = leftover;
         // 已经发过卡片的（`missing`）由后面按类别单独补图，所以这里补发的卡片
         // 就不再带整帧图了——否则同一窗口会在群里冒出两张一样的命中帧。
@@ -1011,6 +1017,7 @@ impl AiPatrol {
         reason: &str,
         hits: usize,
         expired: bool,
+        cloud_failed: bool,
     ) {
         send(
             out_tx,
@@ -1023,6 +1030,8 @@ impl AiPatrol {
                 "hits": hits,
                 // 窗口是否正常到期：数量任务未命中时服务端据此判「数量不一致」
                 "expired": expired,
+                // 本窗口有云端模型调用失败：服务端不得把「云端全失败」当成 0≠N
+                "cloudError": cloud_failed,
                 // 这个窗口同时识别了几个模型（平台据此逐个动作结算）
                 "models": start.models.len().max(1),
             }),

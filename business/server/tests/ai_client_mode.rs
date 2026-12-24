@@ -3097,7 +3097,8 @@ async fn seed_leg_ai_route(state: &AppState) -> String {
                 "labels": ["extinguisher"],
                 "threshold": "置信度 ≥ 0.35",
                 "checkType": "count",
-                "expectCount": 2
+                "expectCount": 2,
+                "aiEngine": "cloud"
             }]
         }]
     });
@@ -3267,6 +3268,65 @@ async fn leg_window_survives_travel_and_settles_at_the_next_point() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(state.ai_patrol.status().await["active"], false);
+}
+
+/// 云端模型调用失败的窗口：收尾不能把「一次都没调成功」当成「没找到 = 0 ≠ 2」。
+#[tokio::test]
+async fn cloud_error_window_does_not_settle_count_zero() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
+        .await
+        .expect("发送航段 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let window_id = start["payload"]["windowId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::sleep(Duration::from_millis(4_200)).await;
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-27 10:01:05",
+            "payload": {
+                "windowId": window_id,
+                "reason": "到达下一个航点",
+                "hits": 0,
+                "expired": true,
+                "cloudError": true
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let status = state.ai_patrol.status().await;
+        if !status["active"].as_bool().unwrap_or(true) {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "窗口应已收口: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let contents = alert_contents(&state).await;
+    assert!(
+        !contents
+            .iter()
+            .any(|text| text.contains("检查 2 个，实际检出 0 个")),
+        "云端调用失败不得报 0 ≠ 2: {contents:?}"
+    );
+    state.ai_patrol.stop("用例结束").await;
 }
 
 /// 航段后面紧跟一个**也配了 AI 的航点**：新窗口一建起来，上一段就必须当场结算。

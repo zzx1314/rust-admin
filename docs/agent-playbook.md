@@ -1516,7 +1516,12 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 连续帧攒批（`DASHSCOPE_BATCH_MAX_FRAMES` 默认 4 张、`DASHSCOPE_BATCH_WINDOW_SECS`
 默认 1.0s，仍受 `DASHSCOPE_MIN_INTERVAL_SECS` 限流）；3 fps 巡检 ≈ 每 1~2s 一个请求带
 3~4 张图，不再每帧一次请求；`cloud_ai.detect_frames()` 按模型逐帧返回的 `frames[*].frame`
-序号拆回逐帧结果（兼容单帧格式：归到最新一帧），单帧 `detect()` 保留兼容。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
+序号拆回逐帧结果（兼容单帧格式：归到最新一帧），单帧 `detect()` 保留兼容。**航段数量核对**
+（`scope=leg` + `count`）不再 3 帧早结算：全程累计，`unique`（默认，跳帧 track 去重，含云端
+`track` 编号 + 锚帧）或 `max` 口径，窗口收口才出结论；同时产出「模型判过的帧 + 每帧自己的框」
+带框 mp4（落 `RECORD_DIR/<plan>/leg<n>-ai-*`，走「回传录像」传平台）与 `ai_timeline.jsonl`；
+窗口内有 `cloud_error` 时 `ai_end.cloudError=true`，服务端不把云端全失败当成 0≠N。回归
+`leg_count_selftest.py` / `cloud_ai_selftest.py` / `ai_client_mode`。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
 gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP 错只记日志并返回空框，
 绝不影响本地模型与巡检。链路：`aiEngine` → `ai_start.models[*].engine` / 顶层 `engine`
 → `/api/detect/start|config`。设计、自定义标签说明（`aiLabelNotes` → `labelNotes` → 云端提示词）

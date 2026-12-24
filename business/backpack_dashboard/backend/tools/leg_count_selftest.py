@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""航段数量核对（scope=leg + check_type=count）自检。
+
+覆盖：
+- `leg_count.LegCounter`：单帧严格去重（同实例重复框只算 1、并排真实目标不合并）、
+  跨帧 track 去重（同一目标多帧只算 1 次、不同位置算新目标、模型 track 编号沿用）、
+  `unique` / `max` 两种口径；
+- `DetectManager`：航段 count **不**在第 3 帧早结算（`done` 不提前置位），窗口收口
+  `_plan_flush` 才出 `plan_hit`，`found_count` / `count_ok` 用整段结论；
+- 云端失败（`cloud_error`）整段没命中 → `plan_miss` 的 `count_alert=false`（不能报 0≠N）；
+- `ai_video.LegVideoJob`：判过的帧 + 每帧自己的框拼出带框 mp4 + 边车（`record.list_files`
+  能扫到；无 ffmpeg 时只验证计数结论不报错）。
+
+用法：
+    python3 backend/tools/leg_count_selftest.py
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BACKEND = os.path.dirname(HERE)
+sys.path.insert(0, BACKEND)
+
+import config  # noqa: E402
+import detect  # noqa: E402
+import evidence  # noqa: E402
+import leg_count  # noqa: E402
+import record  # noqa: E402
+
+HAS_FFMPEG = bool(shutil.which("ffmpeg"))
+
+
+def _box(label="trash_bin", x1=100, y1=60, x2=220, y2=200, conf=0.9, **extra):
+    box = {
+        "label": label, "zh": label, "color": "#E24B4A",
+        "conf": conf, "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+        "text": "%s 1处 %.2f" % (label, conf),
+    }
+    box.update(extra)
+    return box
+
+
+def _real_jpeg(path, color="black", size="320x240"):
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=%s:s=%s" % (color, size),
+         "-frames:v", "1", "-q:v", "5", path],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    with open(path, "rb") as handle:
+        return handle.read()
+
+
+def main():
+    failures = []
+
+    def check(name, ok, detail=""):
+        print(("  OK   " if ok else "  FAIL ") + name
+              + (("  <- " + detail) if detail and not ok else ""))
+        if not ok:
+            failures.append(name)
+
+    print("== 1. LegCounter：单帧严格去重 / 跨帧 track ==")
+    frame = {"w": 1000, "h": 500}
+    counter = leg_count.LegCounter(mode="unique", min_iou=0.25, max_dist=0.18,
+                                   max_gap=8.0)
+    # 同一目标连续 3 帧（框略动）→ unique=1, max=1, frames=3
+    for i in range(3):
+        counter.add_frame(100.0 + i * 0.33, "cam0",
+                          [_box(x1=100 + i * 2, x2=220 + i * 2),
+                           _box(x1=102 + i * 2, x2=222 + i * 2, conf=0.7)],
+                          frame=frame)
+    snap = counter.snapshot()
+    check("同帧重复框去重（同目标 2 框只算 1）",
+          snap["frames_judged"] == 3 and snap["max_total"] == 1,
+          str(snap["per_frame"]))
+    check("同一目标跨 3 帧只算 1 个（unique=1）",
+          snap["unique_total"] == 1 and snap["unique"] == {"trash_bin": 1},
+          str(snap["unique"]))
+
+    # 相邻两个真实目标（不重叠）不会被去重合并
+    counter2 = leg_count.LegCounter(mode="unique")
+    counter2.add_frame(200.0, "cam0",
+                       [_box(x1=100, x2=220), _box(x1=260, x2=380, conf=0.85)],
+                       frame=frame)
+    snap2 = counter2.snapshot()
+    check("并排两个真实目标保留 2 个（不误合并）",
+          snap2["max_total"] == 2 and snap2["unique_total"] == 2,
+          str(snap2["per_frame"]))
+
+    # 不同位置/相隔很远的第二个目标 → 新 track（unique=2）
+    counter3 = leg_count.LegCounter(mode="unique", min_iou=0.25, max_dist=0.18,
+                                    max_gap=8.0)
+    counter3.add_frame(300.0, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter3.add_frame(300.5, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter3.add_frame(301.0, "cam0", [_box(x1=650, x2=770)], frame=frame)
+    snap3 = counter3.snapshot()
+    check("远处新目标算第 2 个（同一目标跨帧不重复计）",
+          snap3["unique_total"] == 2 and snap3["max_total"] == 1,
+          "unique=%s max=%s" % (snap3["unique_total"], snap3["max_total"]))
+
+    # max 口径：同一帧最多同时看到 2 个，跨帧不合并
+    counter_m = leg_count.LegCounter(mode="max")
+    counter_m.add_frame(400.0, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter_m.add_frame(400.5, "cam0",
+                        [_box(x1=100, x2=220), _box(x1=300, x2=420)], frame=frame)
+    counter_m.add_frame(401.0, "cam0", [_box(x1=500, x2=620)], frame=frame)
+    snap_m = counter_m.snapshot()
+    check("max 口径 = 全程单帧最大同时数",
+          snap_m["mode"] == "max" and snap_m["found"] == 2
+          and snap_m["max_total"] == 2, str(snap_m["found"]))
+
+    # 模型自己的 (batch, track) 编号：位移较大也强制归同一 track
+    counter_t = leg_count.LegCounter(mode="unique", min_iou=0.9, max_dist=0.01)
+    counter_t.add_frame(500.0, "cam0", [_box(x1=100, x2=220, track=7)],
+                        frame=frame, batch=3)
+    counter_t.add_frame(500.5, "cam0", [_box(x1=420, x2=540, track=7)],
+                        frame=frame, batch=3)
+    snap_t = counter_t.snapshot()
+    check("同一 batch 的相同 track 编号强制同一目标",
+          snap_t["unique_total"] == 1, str(snap_t["unique"]))
+
+    print("== 2. DetectManager 航段 count：全程累计、不早结算 ==")
+    root = tempfile.mkdtemp(prefix="leg_count_selftest_")
+    old = {
+        "jobs": config.DETECT_JOBS_DIR,
+        "frames": config.DETECT_FRAME_DIR,
+        "media": config.MEDIA_DATA_DIR,
+        "record": config.RECORD_DIR,
+        "video": config.DETECT_LEG_VIDEO_ENABLED,
+        "mode": config.DETECT_LEG_COUNT_MODE,
+        "fps": config.DETECT_LEG_VIDEO_FPS,
+        "max_frames": config.DETECT_LEG_VIDEO_MAX_FRAMES,
+    }
+    config.DETECT_JOBS_DIR = os.path.join(root, "detect_jobs")
+    config.DETECT_FRAME_DIR = os.path.join(root, "frames")
+    config.MEDIA_DATA_DIR = os.path.join(root, "media-data", "picture")
+    config.RECORD_DIR = os.path.join(root, "record")
+    config.DETECT_LEG_VIDEO_ENABLED = HAS_FFMPEG
+    config.DETECT_LEG_COUNT_MODE = "unique"
+    config.DETECT_LEG_VIDEO_FPS = 1.0
+    config.DETECT_LEG_VIDEO_MAX_FRAMES = 20
+    detect.FRAME_DIR = config.DETECT_FRAME_DIR
+    os.makedirs(config.DETECT_FRAME_DIR, exist_ok=True)
+    os.makedirs(config.MEDIA_DATA_DIR, exist_ok=True)
+    os.makedirs(config.RECORD_DIR, exist_ok=True)
+    jpg_path = os.path.join(root, "frame.jpg")
+    jpg = _real_jpeg(jpg_path) if HAS_FFMPEG else b"\xff\xd8stub\xff\xd9"
+
+    manager = detect.DetectManager()
+    events = []
+    manager.set_publisher(events.append)
+    manager.cfg.update({"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
+                        "cams": ["cam0"], "fps": 3})
+    try:
+        fp = {"w": 320, "h": 240}
+        manager.set_plan("LEG-COUNT-1", 0, 2, "count", models=[{
+            "task": "trash", "labels": ["trash_bin"], "conf": 0.3,
+            "checkType": "count", "expectCount": 2,
+        }], scope="leg")
+        plan = next(iter(manager.plans.values()))
+        check("航段数量计划初始化了整段计数器",
+              plan.get("leg_count") is not None
+              and plan["leg_count"].get("counter") is not None)
+
+        def feed(ts, boxes, resp=None, cam="cam0"):
+            counts = {}
+            for b in boxes:
+                counts[b["label"]] = counts.get(b["label"], 0) + 1
+            manager._leg_count_record(plan, cam, jpg, boxes, counts, fp, ts, resp)
+            if boxes:
+                manager._plan_frame(cam, jpg, boxes, counts, fp, task="trash",
+                                    ts=ts)
+
+        # 前 3 帧同一个目标（旧逻辑会在第 3 帧出 plan_hit 并 done）
+        for i in range(3):
+            feed(1000.0 + i * 0.33, [_box(x1=40, y1=60, x2=140, y2=180)])
+        check("连采 3 帧同一目标：航段不提前 done / 不出 plan_hit",
+              not plan.get("done")
+              and not any(e.get("type") == "plan_hit" for e in events),
+              str(plan.get("done")))
+        # 第 4 帧出现第二个目标（位置远）；中间夹一个空帧
+        feed(1001.5, [], resp={"cloud_error": ""})
+        feed(1002.0, [_box(x1=40, y1=60, x2=140, y2=180),
+                      _box(x1=190, y1=60, x2=290, y2=180, conf=0.85)])
+        manager._plan_flush("到达下一个航点")
+        hit = next((e for e in events if e.get("type") == "plan_hit"), None)
+        check("窗口收口才出 plan_hit", hit is not None, str(events[-3:]))
+        if hit:
+            check("航段数量结论用整段唯一目标数（2 个 == expect 2）",
+                  hit.get("found_count") == 2 and hit.get("count_ok") is True
+                  and hit.get("count_alert") is False,
+                  "found=%s ok=%s" % (hit.get("found_count"), hit.get("count_ok")))
+            lc_res = hit.get("leg_count") or {}
+            check("result 带整段计数明细（mode/unique/max/frames_judged）",
+                  lc_res.get("mode") == "unique"
+                  and lc_res.get("unique_total") == 2
+                  and lc_res.get("max_total") == 2
+                  and lc_res.get("frames_judged") == 5,
+                  str(lc_res)[:180])
+            timeline = hit.get("evidence_timeline")
+            check("时间线 JSONL 落盘（每帧一行）",
+                  bool(timeline) and os.path.isfile(timeline)
+                  and len(open(timeline, encoding="utf-8").read().strip().splitlines()) == 5,
+                  str(timeline))
+            video = hit.get("evidence_video")
+            if HAS_FFMPEG:
+                deadline = time.time() + 20
+                while time.time() < deadline and not (video and os.path.isfile(video)):
+                    time.sleep(0.1)
+                check("带框标记视频生成（mp4 + 边车）",
+                      bool(video) and os.path.isfile(video)
+                      and os.path.isfile(video + ".json")
+                      and os.path.getsize(video) > 1024,
+                      str(video))
+                if video and os.path.isfile(video + ".json"):
+                    meta = json.load(open(video + ".json", encoding="utf-8"))
+                    check("标记视频边车：scope=leg + kind=ai_mark + 数量结论",
+                          meta.get("scope") == "leg" and meta.get("kind") == "ai_mark"
+                          and meta.get("foundCount") == 2
+                          and meta.get("countOk") is True
+                          and "AI标记" in str(meta.get("pointName") or ""),
+                          str(meta)[:260])
+                    listed = record.list_files("LEG-COUNT-1")
+                    check("标记视频进入回传录像清单（走现有回传链路）",
+                          any(item.get("name", "").endswith(os.path.basename(video))
+                              for item in listed),
+                          str([item.get("name") for item in listed]))
+            else:
+                check("无 ffmpeg 时视频跳过、不影响数量结论", hit is not None)
+
+        # 云端失败：整段无命中 → plan_miss 不能报 count_alert（不能算 0 ≠ N）
+        manager.set_plan("LEG-COUNT-ERR", 1, 2, "count", models=[{
+            "task": "trash", "labels": ["trash_bin"], "conf": 0.3,
+            "checkType": "count", "expectCount": 2,
+        }], scope="leg")
+        err_plan = next(iter(manager.plans.values()))
+        manager._leg_count_log_error(err_plan, "云端推理 HTTP 403: quota")
+        before = len(events)
+        manager._plan_flush("到达下一个航点")
+        miss = next((e for e in events[before:] if e.get("type") == "plan_miss"), None)
+        check("云端失败零命中：plan_miss 标 cloud_error 且 count_alert=false",
+              miss is not None and miss.get("count_alert") is False
+              and bool(miss.get("cloud_error")),
+              str(miss)[:260])
+    finally:
+        config.DETECT_JOBS_DIR = old["jobs"]
+        config.DETECT_FRAME_DIR = old["frames"]
+        config.MEDIA_DATA_DIR = old["media"]
+        config.RECORD_DIR = old["record"]
+        config.DETECT_LEG_VIDEO_ENABLED = old["video"]
+        config.DETECT_LEG_COUNT_MODE = old["mode"]
+        config.DETECT_LEG_VIDEO_FPS = old["fps"]
+        config.DETECT_LEG_VIDEO_MAX_FRAMES = old["max_frames"]
+        detect.FRAME_DIR = config.DETECT_FRAME_DIR
+
+    print()
+    if failures:
+        print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))
+        return 1
+    print("ALL OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,322 @@
+"""航段数量核对的「带框标记视频」（模型判过的帧序列 → mp4）。
+
+为什么不是实时烧框录屏：云端大模型一个请求要 1~5 s，如果拿实时 OSD 边识别边烧框，
+框会晚好几秒画在已经走远的画面上（框和计数对不上，反而误导复核）。这里改用：
+
+1. 窗口期间把**模型真正判过的帧**（命中与空帧都算）按 `DETECT_LEG_VIDEO_FPS` 抽帧
+   写到临时目录（保留原始 JPEG 与这一帧自己的 boxes，含板端内部 track id）；
+2. 窗口收口后由后台线程逐帧调用 `evidence.save_frame` 画框（中文标签沿用同一套
+   cjk 字库，标签里带 track 编号），再用**一次** ffmpeg 拼成 mp4（`-r 5` + concat
+   时长，看出行进的快慢，体积小）；
+3. mp4 落到 `RECORD_DIR/<planId>/leg<n>-ai-<cam>-<时间戳>-000.mp4` + 同名 `.json`
+   边车（字段与 `record.py` 的边车一致，另带 `kind: "ai_mark"` 与数量结论），沿用
+   客户端「回传录像」链路自动回传平台任务录像，无需改客户端/平台。
+
+失败安全：ffmpeg 不可用 / 画框 / 编码失败只记日志并清理临时帧，**绝不影响 AI 识别
+与巡检任务**；没有可用帧时直接返回 `None`。
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+
+import config
+import evidence
+
+_SAFE_NAME = re.compile(r"^[0-9A-Za-z_\-\u4e00-\u9fff]+$")
+_CAM_SAFE = re.compile(r"[^0-9A-Za-z_\-]+")
+
+
+def _log(msg):
+    print("[ai_video] %s" % msg, flush=True)
+
+
+def _safe_plan(plan_id):
+    return evidence._safe_job_id(plan_id)
+
+
+def _fmt(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+class LegVideoJob:
+    """一段航段 count 窗口的标记视频收集器（一个计划一份）。"""
+
+    def __init__(self, plan_id, point_index, point_name="", task="",
+                 root=None, fps=None, max_frames=None):
+        self.plan_id = _safe_plan(plan_id)
+        self.point_index = int(point_index) if point_index is not None else -1
+        self.point_name = str(point_name or "")
+        self.task = str(task or "")
+        self.root = root or config.RECORD_DIR
+        self.fps = float(fps if fps is not None else config.DETECT_LEG_VIDEO_FPS)
+        self.max_frames = max(2, int(max_frames if max_frames is not None
+                                     else config.DETECT_LEG_VIDEO_MAX_FRAMES))
+        self.interval = (1.0 / self.fps) if self.fps > 0 else 0.0
+        self.frames = []
+        self.camera = ""
+        self.closed = False
+        self._dir = None
+        self._seq = 0
+        self._lock = threading.Lock()
+        self.started_wall = time.time()
+        self.output_path = None
+        self.sidecar_path = None
+
+    # ---------- 收集 ----------
+    def _workdir(self):
+        if self._dir is None:
+            base = evidence.plan_dir(self.plan_id, self.point_index)
+            os.makedirs(base, exist_ok=True)
+            self._dir = tempfile.mkdtemp(prefix=".ai_frames_", dir=base)
+        return self._dir
+
+    def _drop_frames(self, drop_indexes):
+        drop = set(drop_indexes)
+        for idx in drop:
+            path = self.frames[idx].get("path")
+            if path:
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+        self.frames = [f for i, f in enumerate(self.frames) if i not in drop]
+
+    def _rebalance(self):
+        """超过 max_frames：隔一帧丢一帧并把抽帧间隔翻倍（均匀降采样，保留全程覆盖）。"""
+        if len(self.frames) < self.max_frames:
+            return
+        self._drop_frames({i for i in range(len(self.frames)) if i % 2 == 1})
+        self.interval = max(self.interval * 2.0, 0.2)
+
+    def add_frame(self, ts, cam, jpg, boxes, frame=None, counts=None):
+        """收到一帧模型结果：按 fps 门限与帧数上限抽帧落盘（不改动调用方数据）。"""
+        if self.closed or not jpg or not isinstance(jpg, (bytes, bytearray)):
+            return False
+        try:
+            ts = float(ts)
+        except (TypeError, ValueError):
+            ts = time.time()
+        with self._lock:
+            if self.closed:
+                return False
+            if self.frames and ts <= self.frames[-1]["ts"] + 0.001:
+                # 时间倒退 / 重复帧：不重复收
+                return False
+            if self.frames and self.interval > 0 and not boxes:
+                # 空帧按抽帧间隔降密；**有检出的帧都保留**（数量结论的证据不能丢）
+                if ts - self.frames[-1]["ts"] < self.interval * 0.9:
+                    return False
+            self._rebalance()
+            frame = frame or {}
+            try:
+                w = int(frame.get("w") or config.CAPTURE_WIDTH)
+                h = int(frame.get("h") or config.CAPTURE_HEIGHT)
+            except (TypeError, ValueError):
+                w, h = config.CAPTURE_WIDTH, config.CAPTURE_HEIGHT
+            clean_boxes = []
+            for box in (boxes or [])[:50]:
+                if not isinstance(box, dict):
+                    continue
+                item = {
+                    "label": box.get("label"),
+                    "zh": box.get("zh"),
+                    "color": box.get("color"),
+                    "conf": box.get("conf", box.get("score")),
+                    "x1": box.get("x1"), "y1": box.get("y1"),
+                    "x2": box.get("x2"), "y2": box.get("y2"),
+                }
+                text = str(box.get("text") or box.get("zh") or box.get("label") or "?")
+                track = box.get("track")
+                if track is not None:
+                    text = "#%s %s" % (track, text)
+                item["text"] = text[:32]
+                clean_boxes.append(item)
+            self._seq += 1
+            path = os.path.join(self._workdir(), "f%06d.jpg" % self._seq)
+            with open(path, "wb") as handle:
+                handle.write(bytes(jpg))
+            self.frames.append({
+                "ts": ts, "cam": cam or "", "path": path, "boxes": clean_boxes,
+                "w": w, "h": h, "counts": dict(counts or {}),
+            })
+            if not self.camera and cam:
+                self.camera = str(cam)
+            return True
+
+    def frame_count(self):
+        with self._lock:
+            return len(self.frames)
+
+    def prepare(self):
+        """先分配（占好）输出路径，让 plan_hit / result.json 能提前引用；线程里再出片。"""
+        with self._lock:
+            if self.closed:
+                return self.output_path
+            if self.output_path:
+                return self.output_path
+            out_mp4, _cam = self._output_names()
+            self.output_path = out_mp4
+            self.sidecar_path = out_mp4 + ".json"
+            return out_mp4
+
+    # ---------- 收尾出片 ----------
+    def _output_names(self):
+        plan_dir = os.path.join(self.root, self.plan_id)
+        os.makedirs(plan_dir, exist_ok=True)
+        cam = _CAM_SAFE.sub("_", self.camera or "ai")[:24] or "ai"
+        stamp = time.strftime("%Y%m%d-%H%M%S", time.localtime(self.started_wall))
+        kind = "leg%d" % max(0, self.point_index) if self.point_index is not None else "leg"
+        base = "%s-ai-%s-%s-000" % (kind, cam, stamp)
+        suffix = 0
+        while os.path.exists(os.path.join(plan_dir, base + ".mp4")) or \
+                os.path.exists(os.path.join(plan_dir, base + ".mp4.json")):
+            suffix += 1
+            base = "%s-ai-%s-%s-%d-000" % (kind, cam, stamp, suffix)
+            if suffix > 50:
+                break
+        return os.path.join(plan_dir, base + ".mp4"), cam
+
+    def _point_label(self):
+        if self.point_name:
+            return self.point_name
+        idx = max(0, self.point_index)
+        return "航段 %d→%d" % (idx + 1, idx + 2)
+
+    def finish(self, extra=None):
+        """画框 + 拼 mp4 + 写边车。可放后台线程调用；任何失败只记日志返回 None。"""
+        with self._lock:
+            if self.closed:
+                return None
+            self.closed = True
+            frames = list(self.frames)
+            workdir = self._dir
+            out_mp4 = self.output_path
+            if not out_mp4:
+                out_mp4, _cam = self._output_names()
+                self.output_path = out_mp4
+                self.sidecar_path = out_mp4 + ".json"
+        if not frames:
+            self._cleanup_dir(workdir)
+            return None
+        if not shutil.which("ffmpeg"):
+            _log("ffmpeg 不可用，跳过标记视频（plan=%s）" % self.plan_id)
+            self._cleanup_dir(workdir)
+            return None
+        cam = _CAM_SAFE.sub("_", self.camera or "ai")[:24] or "ai"
+        try:
+            # 1) 逐帧画框（已在本线程，后台线程调用时不影响识别调度）
+            annotated = []
+            for idx, meta in enumerate(frames):
+                out_path = os.path.join(workdir, "a%06d.jpg" % idx)
+                try:
+                    evidence.save_frame(meta["path"], meta["boxes"],
+                                        meta["w"], meta["h"], out_path)
+                except Exception as e:
+                    _log("画框失败（第 %d 帧）: %s" % (idx + 1, e))
+                if not os.path.exists(out_path):
+                    try:
+                        shutil.copyfile(meta["path"], out_path)
+                    except OSError:
+                        continue
+                annotated.append((out_path, meta))
+            if not annotated:
+                _log("没有可用帧，跳过标记视频（plan=%s）" % self.plan_id)
+                return None
+            # 2) concat 清单（每帧按真实抓帧间隔给时长，封顶 10s）
+            list_path = os.path.join(workdir, "list.txt")
+            total_dur = 0.0
+            with open(list_path, "w", encoding="utf-8") as handle:
+                for idx, (path, meta) in enumerate(annotated):
+                    if idx + 1 < len(annotated):
+                        gap = annotated[idx + 1][1]["ts"] - meta["ts"]
+                        dur = min(10.0, max(0.1, float(gap)))
+                    else:
+                        dur = 1.0
+                    total_dur += dur
+                    safe = path.replace("'", "'\\''")
+                    handle.write("file '%s'\n" % safe)
+                    handle.write("duration %.3f\n" % dur)
+                safe = annotated[-1][0].replace("'", "'\\''")
+                handle.write("file '%s'\n" % safe)
+            tmp_mp4 = out_mp4 + ".part.mp4"
+            cmd = [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-f", "concat", "-safe", "0", "-i", list_path,
+                "-vf", ("scale=640:360:force_original_aspect_ratio=decrease,"
+                        "pad=640:360:(ow-iw)/2:(oh-ih)/2,format=yuv420p"),
+                "-r", "5", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
+                "-movflags", "+faststart", "-use_editlist", "0", tmp_mp4,
+            ]
+            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                  stderr=subprocess.PIPE, timeout=180)
+            if proc.returncode != 0 or not os.path.isfile(tmp_mp4) or \
+                    os.path.getsize(tmp_mp4) <= 1024:
+                tail = (proc.stderr or b"").decode("utf-8", "replace")[-200:]
+                _log("拼 mp4 失败（plan=%s rc=%s）: %s"
+                     % (self.plan_id, proc.returncode, tail))
+                try:
+                    os.remove(tmp_mp4)
+                except OSError:
+                    pass
+                return None
+            os.replace(tmp_mp4, out_mp4)
+            # 3) 边车（字段与 record.py 一致 + AI 数量结论摘要）
+            first_ts = frames[0]["ts"]
+            last_ts = frames[-1]["ts"]
+            meta = {
+                "planId": self.plan_id,
+                "scope": "leg",
+                "pointIndex": self.point_index,
+                "pointName": (self._point_label() + " · AI标记")[:60],
+                "camera": cam,
+                "startedAt": _fmt(first_ts),
+                "endedAt": _fmt(last_ts),
+                "durationSec": round(max(total_dur, last_ts - first_ts), 1),
+                "size": os.path.getsize(out_mp4),
+                "recordedOn": "backpack",
+                "reason": "AI 识别数量核对标记视频（模型判过的帧 + 每帧自己的框）",
+                "kind": "ai_mark",
+                "task": self.task,
+                "framesKept": len(annotated),
+                "framesJudged": int((extra or {}).get("framesJudged") or len(annotated)),
+            }
+            for key, value in (extra or {}).items():
+                if key not in meta:
+                    meta[key] = value
+            tmp_json = self.sidecar_path + ".tmp"
+            with open(tmp_json, "w", encoding="utf-8") as handle:
+                json.dump(meta, handle, ensure_ascii=False)
+            os.replace(tmp_json, self.sidecar_path)
+            _log("标记视频已生成 plan=%s 文件=%s 帧=%d 时长=%.1fs"
+                 % (self.plan_id, os.path.basename(out_mp4), len(annotated), total_dur))
+            return {
+                "path": out_mp4,
+                "sidecar": self.sidecar_path,
+                "frames": len(annotated),
+                "durationSec": round(total_dur, 1),
+            }
+        except Exception as e:
+            _log("生成标记视频失败（plan=%s）: %s" % (self.plan_id, e))
+            try:
+                if os.path.exists(out_mp4 + ".part.mp4"):
+                    os.remove(out_mp4 + ".part.mp4")
+            except OSError:
+                pass
+            return None
+        finally:
+            self._cleanup_dir(workdir)
+
+    @staticmethod
+    def _cleanup_dir(path):
+        if path:
+            shutil.rmtree(path, ignore_errors=True)

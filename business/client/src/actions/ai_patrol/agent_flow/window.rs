@@ -292,6 +292,14 @@ async fn cloud_error_is_forwarded_to_the_platform_once() {
         messages.iter().all(|(kind, _)| kind != "ai_alert"),
         "调用失败不是数量告警: {messages:?}"
     );
+    let end = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_end")
+        .expect("应上报 ai_end");
+    assert_eq!(
+        end.1["cloudError"], true,
+        "云端调用失败要随 ai_end 告知平台，避免被当成 0 ≠ N: {end:?}"
+    );
 }
 
 /// 平台选的云端模型（`aiCloudModel` → `ai_start.models[*].model`）必须原样落到板端

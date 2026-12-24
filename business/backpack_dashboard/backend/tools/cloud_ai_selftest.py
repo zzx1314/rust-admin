@@ -163,6 +163,26 @@ def main():
           and "trash_bin" in prompt3, prompt3[:200])
     check("多帧提示词不重复输出单帧格式",
           '"reason":"本帧所有检出的整体判断原因"' not in prompt3, prompt3[:200])
+    dup = cloud_ai.parse_detections(
+        '{"detections":[{"label":"trash_bin","confidence":0.9,"box":[0.2,0.2,0.5,0.5]},'
+        '{"label":"trash_bin","confidence":0.8,"box":[0.21,0.21,0.51,0.51]}]}',
+        scene_info, ["trash_bin"], 1000, 500)
+    check("同一实例重复框严格去重（只算 1 个）", len(dup) == 1, str(dup))
+    adjacent = cloud_ai.parse_detections(
+        '{"detections":[{"label":"trash_bin","confidence":0.9,"box":[0.1,0.2,0.4,0.8]},'
+        '{"label":"trash_bin","confidence":0.88,"box":[0.45,0.2,0.75,0.8]}]}',
+        scene_info, ["trash_bin"], 1000, 500)
+    check("相邻两个真实目标不被去重合并", len(adjacent) == 2, str(adjacent))
+    tracked = cloud_ai.parse_detections(
+        '{"detections":[{"label":"trash_bin","confidence":0.9,"track":7,'
+        '"box":[0.2,0.2,0.5,0.5]}]}',
+        scene_info, ["trash_bin"], 1000, 500)
+    check("detections 带 track 编号被保留",
+          bool(tracked) and tracked[0].get("track") == 7, str(tracked))
+    placeholders = cloud_ai.parse_detections(
+        '{"counts":{"trash_bin":3}}', scene_info, ["trash_bin"], 1000, 500)
+    check("counts 占位框不被去重误合并", len(placeholders) == 3,
+          str(placeholders))
 
     print("== 3. 假 DashScope 服务（非流式 JSON / 结构化输出 → boxes / 失败安全）==")
     seen_requests = []
@@ -285,6 +305,28 @@ def main():
               multi.get("boxes") == []
               and multi.get("judge_reason") == "第3帧有一个垃圾桶",
               str(multi.get("boxes")) + " / " + str(multi.get("judge_reason")))
+        # 锚点帧：前 1 张是上一批最后一帧，只用于让云端保持 track 连续；
+        # 返回的 frames 只包含当前要识别的 2 帧（丢弃锚点结果）
+        anchored = cloud_ai.detect_frames(
+            scene_info, ["trash_bin"], 0.3,
+            [_jpeg_header(1000, 500), _jpeg_header(1000, 500)],
+            task="trash", anchors=[_jpeg_header(1000, 500)])
+        req_a = seen_requests[-1] if seen_requests else {}
+        parts_a = ((req_a.get("body", {}).get("messages") or [{}])[0]
+                   .get("content") or [])
+        imgs_a = [p for p in parts_a
+                  if isinstance(p, dict) and p.get("type") == "image_url"]
+        texts_a = [p.get("text", "") for p in parts_a
+                   if isinstance(p, dict) and p.get("type") == "text"]
+        frames_a = anchored.get("frames") or []
+        check("锚帧随请求发送（3 图：1 锚点 + 2 当前帧）",
+              len(imgs_a) == 3 and any("锚点帧" in t for t in texts_a),
+              "%s / %s" % (len(imgs_a), texts_a[:2]))
+        check("锚点结果被丢弃，只返回当前 2 帧",
+              len(frames_a) == 2
+              and len(frames_a[0].get("boxes") or []) == 1
+              and frames_a[1].get("boxes") == [],
+              str(frames_a)[:260])
 
         # 指定模型（deepseek 推理模型）：请求体用选的模型，max_tokens 抬高（512 会被
         # reasoning_content 吃掉、正文为空）。
@@ -377,7 +419,7 @@ def main():
     notes_seen = []
 
     def fake_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                          label_notes=None):
+                          label_notes=None, anchors=None):
         notes_seen.append(dict(label_notes or {}))
         return {"ok": True, "task": task, "cloud": True,
                 "judge_reason": "画面左侧和右侧各有一个垃圾桶，共 2 个",
@@ -444,7 +486,7 @@ def main():
 
         # 云端调用失败也必须带 cloud_error 上 SSE（客户端转 ai_error 写任务事件流）
         def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                              label_notes=None):
+                              label_notes=None, anchors=None):
             return {"ok": True, "task": task, "cloud": True,
                     "cloud_model": model or "deepseek-v4.1-flash-1214",
                     "boxes": [], "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -577,7 +619,7 @@ def main():
     cloud_calls = []
 
     def fake_cloud_detect2(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                           label_notes=None):
+                           label_notes=None, anchors=None):
         cloud_calls.append(task)
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
@@ -658,7 +700,7 @@ def main():
         # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
         cloud_calls.clear()
         def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                              label_notes=None):
+                              label_notes=None, anchors=None):
             cloud_calls.append(task)
             return {"ok": True, "task": task, "cloud": True, "boxes": [],
                     "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -747,7 +789,7 @@ def main():
     batch_calls = []
 
     def fake_batch_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                          label_notes=None):
+                          label_notes=None, anchors=None):
         batch_calls.append(len(jpgs))
         frames = []
         for idx in range(len(jpgs)):

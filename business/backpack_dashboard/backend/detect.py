@@ -43,6 +43,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import config
 import cloud_ai   # 云端视觉大模型引擎（AI 识别 engine=cloud）
+import leg_count   # 航段数量核对：整段跨帧去重 / track 计数
+import ai_video    # 航段数量的带框标记视频
 import osd
 import evidence   # 任务存证：命中帧画框 JPG + result.json
 import relay   # 只读 dogcam relay 状态，供前端一次轮询判断「狗前置是否有源」
@@ -453,6 +455,25 @@ def _track_label_best(st, cam, record):
             "cam": cam,
             "ts": record.get("ts"),
         }
+
+
+def _compact_timeline_boxes(boxes):
+    """航段时间线 JSONL 里的框：只留定位 / 类别 / 置信度 / track。"""
+    out = []
+    for box in boxes or []:
+        if not isinstance(box, dict):
+            continue
+        item = {}
+        for key in ("label", "conf", "x1", "y1", "x2", "y2", "track"):
+            value = box.get(key)
+            if value is None and key == "conf":
+                value = box.get("score")
+            if value is not None:
+                item[key] = value
+        if box.get("synthetic"):
+            item["synthetic"] = True
+        out.append(item)
+    return out
 
 
 def _norm_scope(value):
@@ -921,15 +942,23 @@ class DetectManager:
                     cloud["pending"].pop(cam, None)
             cloud["last_started"] = time.monotonic()
             cloud["calls"] = int(cloud.get("calls") or 0) + 1
+            batch_seq = int(cloud.get("batch_seq") or 0) + 1
+            cloud["batch_seq"] = batch_seq
+            anchors = []
+            if (slot.get("check_type") == "count"
+                    and int(getattr(config, "DASHSCOPE_TRACK_ANCHORS", 1)) > 0
+                    and cloud.get("last_frame")):
+                anchors = [cloud["last_frame"]]
             jpgs = [jpg for jpg, _ts, _arrived in take]
             try:
                 resp = cloud_ai.detect_frames(
                     slot.get("info") or {}, slot.get("labels"), slot.get("conf"),
                     jpgs, task=slot.get("task") or "", model=cloud.get("model"),
-                    label_notes=slot.get("label_notes"))
+                    label_notes=slot.get("label_notes"), anchors=anchors)
             except Exception as e:
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常: %s" % e}
+            cloud["last_frame"] = take[-1][0]
             if not isinstance(resp, dict):
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常"}
@@ -949,6 +978,7 @@ class DetectManager:
                     fr["index"] = idx
                 fr["task"] = resp["task"]
                 fr["cloud"] = True
+                fr["_batch"] = batch_seq
                 if resp.get("cloud_model") and not fr.get("cloud_model"):
                     fr["cloud_model"] = resp.get("cloud_model")
                 if error:
@@ -987,6 +1017,9 @@ class DetectManager:
             "last_called_at": 0.0,
             "last_infer_ms": None,
             "calls": 0,
+            # 多帧批量的锚帧与批次序号（count 任务用：锚帧让云端保持 track 编号连续）
+            "last_frame": None,
+            "batch_seq": 0,
             "error": "",
             "stop": threading.Event(),
             "wake": threading.Event(),
@@ -1461,6 +1494,17 @@ class DetectManager:
                     bucket["frame"] = bucket["frame"] or frame
                     if first_boxes is None:
                         first_boxes = (boxes, counts, resp)
+                    # 航段数量核对（scope=leg + count）：每帧（含空帧 / 云端失败）都进
+                    # 整段计数器 + 时间线 + 标记视频；云端失败只记错误，不当作「0 个」。
+                    with self._lock:
+                        plan_obj = self.plans.get(det["task"])
+                    if plan_obj is not None and plan_obj.get("leg_count") is not None:
+                        if resp.get("cloud_error"):
+                            self._leg_count_log_error(plan_obj, resp.get("cloud_error"))
+                        else:
+                            self._leg_count_record(
+                                plan_obj, res_cam, res_jpg, boxes, counts,
+                                frame, res_ts, resp)
                     # 航点计划模式：命中即采样存证 + 按「检查目标数量」核对（每个模型
                     # 各有一份计划，见 `_plan_frame` 的 `task`）。`res_ts` = 抓帧时刻，
                     # 证据文件名用它（写盘时间不再冒充画面时刻）。
@@ -1718,10 +1762,191 @@ class DetectManager:
                 "evidence_paths": {},
                 "t_start": time.monotonic(),
             }
+            if mode == CHECK_COUNT and plan_scope == "leg":
+                # 航段数量核对：整段持续累计（不早结算）+ 带框标记视频
+                lc_state = {
+                    "counter": leg_count.LegCounter(
+                        mode=getattr(config, "DETECT_LEG_COUNT_MODE", "unique"),
+                        min_iou=getattr(config, "DETECT_LEG_TRACK_MIN_IOU", 0.25),
+                        max_dist=getattr(config, "DETECT_LEG_TRACK_MAX_DIST", 0.18),
+                        max_gap=getattr(config, "DETECT_LEG_TRACK_MAX_GAP_SECS", 8.0),
+                        dedup_iou=getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7),
+                        dedup_ratio=getattr(config, "DASHSCOPE_DEDUP_AREA_RATIO", 0.6),
+                    ),
+                    "video": None,
+                    "timeline_path": None,
+                    "timeline_lock": threading.Lock(),
+                    "seen": set(),
+                    "cloud_failed": False,
+                    "cloud_error": "",
+                    "started_at": time.time(),
+                    "video_spawned": False,
+                }
+                if bool(getattr(config, "DETECT_LEG_VIDEO_ENABLED", True)):
+                    try:
+                        lc_state["video"] = ai_video.LegVideoJob(
+                            plan_id=plans[task]["id"],
+                            point_index=plans[task].get("point_index"),
+                            task=task)
+                    except Exception as e:
+                        print("[detect] 航段标记视频初始化失败（不影响识别）: %s" % e,
+                              flush=True)
+                plans[task]["leg_count"] = lc_state
         with self._lock:
             self.plans = plans
             self.plan = next(iter(plans.values()), None)
         return self.plan
+
+    # ---------- 航段数量核对（scope=leg + check_type=count）----------
+    def _leg_count_log_error(self, plan, error):
+        """云端调用失败记到航段计划：窗口收口不得把“云端全失败”当成 0≠N。"""
+        if not plan:
+            return
+        lc = plan.get("leg_count")
+        if lc is None:
+            return
+        msg = str(error or "").strip()
+        with self._lock:
+            lc["cloud_failed"] = True
+            if msg and not lc.get("cloud_error"):
+                lc["cloud_error"] = msg
+
+    def _leg_count_record(self, plan, cam, jpg, boxes, counts, frame, ts, resp=None):
+        """把一帧模型判定结果喂给航段计数器 + 时间线 JSONL + 标记视频（失败不影响识别）。"""
+        lc = plan.get("leg_count")
+        if lc is None:
+            return
+        try:
+            key = (str(cam or ""), round(float(ts or 0.0), 3))
+        except (TypeError, ValueError):
+            key = None
+        with self._lock:
+            seen = lc.setdefault("seen", set())
+            if key is not None:
+                if key in seen:
+                    return
+                seen.add(key)
+            counter = lc.get("counter")
+        if counter is None:
+            return
+        try:
+            result = counter.add_frame(
+                ts, cam, boxes, frame=frame,
+                batch=(resp or {}).get("_batch"))
+        except Exception as e:
+            print("[detect] 航段计数失败（不影响识别）: %s" % e, flush=True)
+            return
+        try:
+            tlock = lc.get("timeline_lock")
+            if tlock is None:
+                tlock = threading.Lock()
+                lc["timeline_lock"] = tlock
+            with tlock:
+                path = lc.get("timeline_path")
+                if not path:
+                    stamp = int(float(lc.get("started_at") or time.time()))
+                    path = os.path.join(
+                        evidence.plan_dir(plan.get("id"), plan.get("point_index")),
+                        "ai_timeline_%d.jsonl" % stamp)
+                    lc["timeline_path"] = path
+                os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+                line = {
+                    "ts": ts, "cam": cam, "task": plan.get("task"),
+                    "total": result.get("total"),
+                    "counts": result.get("counts"),
+                    "boxes": _compact_timeline_boxes(result.get("boxes")),
+                    "batch": (resp or {}).get("_batch"),
+                }
+                with open(path, "a", encoding="utf-8") as handle:
+                    handle.write(json.dumps(line, ensure_ascii=False) + "\n")
+        except Exception as e:
+            print("[detect] 航段时间线写入失败（不影响识别）: %s" % e, flush=True)
+        job = lc.get("video")
+        if job is not None and jpg:
+            try:
+                job.add_frame(ts, cam, jpg, result.get("boxes") or [],
+                              frame=frame, counts=result.get("counts"))
+            except Exception as e:
+                print("[detect] 航段标记视频收帧失败（不影响识别）: %s" % e, flush=True)
+
+    def _spawn_leg_video(self, plan, extra):
+        """后台线程拼「带框标记视频」；先 prepare 出路径让 plan_hit / result.json 能引用。"""
+        lc = plan.get("leg_count")
+        if lc is None:
+            return None
+        with self._lock:
+            if lc.get("video_spawned"):
+                return lc.get("video_path")
+            job = lc.get("video")
+        if job is None:
+            return None
+        try:
+            if job.frame_count() <= 0:
+                return None
+            path = job.prepare()
+        except Exception as e:
+            print("[detect] 航段标记视频路径准备失败（不影响结论）: %s" % e, flush=True)
+            return None
+        with self._lock:
+            lc["video_spawned"] = True
+            lc["video_path"] = path
+        try:
+            threading.Thread(target=job.finish, args=(dict(extra or {}),),
+                             name="ai-video-%s" % (plan.get("task") or ""),
+                             daemon=True).start()
+        except Exception as e:
+            print("[detect] 航段标记视频线程启动失败（不影响结论）: %s" % e, flush=True)
+            with self._lock:
+                lc["video_spawned"] = False
+                lc["video_path"] = None
+            return None
+        return path
+
+    def _drain_cloud_plans(self):
+        """窗口收口前把云端 worker 已完成但未被调度 tick 取走的结果也算进来。"""
+        if getattr(self, "_in_drain_cloud", False):
+            return
+        self._in_drain_cloud = True
+        try:
+            with self._lock:
+                slots = [s for s in self._procs
+                         if (s.get("engine") or "local") == "cloud" and s.get("cloud")]
+            for slot in slots:
+                while True:
+                    item = self._cloud_take(slot)
+                    if not item:
+                        break
+                    resp, res_cam, res_ts, res_jpg = item
+                    resp = dict(resp)
+                    resp["_cam"] = res_cam
+                    resp["_ts"] = res_ts
+                    resp["_jpg"] = res_jpg
+                    task = slot.get("task") or ""
+                    with self._lock:
+                        plan = self.plans.get(task)
+                    if resp.get("cloud_error"):
+                        if plan is not None:
+                            self._leg_count_log_error(plan, resp.get("cloud_error"))
+                        continue
+                    try:
+                        boxes, counts = self._emit(res_cam, slot, resp, res_ts)
+                    except Exception as e:
+                        print("[detect] 收口清云端结果失败: %s" % e, flush=True)
+                        continue
+                    if plan is not None and plan.get("leg_count") is not None:
+                        self._leg_count_record(
+                            plan, res_cam, res_jpg, boxes, counts,
+                            resp.get("frame") or {}, res_ts, resp)
+                    if boxes and plan is not None:
+                        try:
+                            self._plan_frame(
+                                res_cam, res_jpg, boxes, counts,
+                                resp.get("frame") or {}, task=task, ts=res_ts,
+                                judge_reason=resp.get("judge_reason") or "")
+                        except Exception as e:
+                            print("[detect] 收口处理计划命中失败: %s" % e, flush=True)
+        finally:
+            self._in_drain_cloud = False
 
     def _evidence_key(self, plan, label):
         """证据图在 `evidence_by_label` / 文件名里的键。
@@ -1783,7 +2008,38 @@ class DetectManager:
                 "judge_reason": str(judge_reason or "").strip(),
             }
             label_items = _track_label_evidence(plan, record)
-            if not plan["done"]:
+            if plan.get("leg_count") is not None:
+                # 航段数量：**整段持续采样**，不在这里 done / 不发 plan_hit；
+                # 结论统一等到窗口收口 `_plan_flush` 用 LegCounter.snapshot() 算。
+                st = plan["sampling"]
+                if st is None:
+                    st = {
+                        "cam": cam,
+                        "left": 0,
+                        "frames": [record],
+                        "best_total": total,
+                        "best_counts": dict(counts or {}),
+                        "best_boxes": boxes,
+                        "best_jpg": jpg,
+                        "best_frame": dict(frame or {}),
+                        "best_cam": cam,
+                        "best_ts": ts,
+                        "best_judge_reason": record.get("judge_reason") or "",
+                        "best_by_label": {},
+                    }
+                    plan["sampling"] = st
+                    _track_label_best(st, cam, record)
+                else:
+                    st["frames"].append(record)
+                    del st["frames"][:-save_frames]
+                    _track_label_best(st, cam, record)
+                    if total >= st["best_total"]:
+                        st.update(best_total=total, best_counts=dict(counts or {}),
+                                  best_boxes=boxes, best_jpg=jpg,
+                                  best_frame=dict(frame or {}),
+                                  best_cam=cam, best_ts=ts,
+                                  best_judge_reason=record.get("judge_reason") or "")
+            elif not plan["done"]:
                 st = plan["sampling"]
                 if st is None:
                     st = {
@@ -1869,6 +2125,11 @@ class DetectManager:
         """
         finals = []
         misses = []
+        # 先把云端 worker 已完成但未被调度 tick 取走的结果算进计划（不过期丢帧）
+        try:
+            self._drain_cloud_plans()
+        except Exception as e:
+            print("[detect] 收口清云端结果失败（不影响结论）: %s" % e, flush=True)
         with self._lock:
             plans = list(self.plans.values()) or ([self.plan] if self.plan else [])
             for plan in plans:
@@ -1950,7 +2211,19 @@ class DetectManager:
         """
         expect = plan.get("expect_count")
         count_mode = plan.get("check_type") == CHECK_COUNT
-        warned = bool(count_mode and expect is not None)
+        lc = plan.get("leg_count")
+        leg_snapshot = None
+        if lc is not None and count_mode:
+            counter = lc.get("counter")
+            if counter is not None:
+                try:
+                    leg_snapshot = counter.snapshot()
+                except Exception:
+                    leg_snapshot = None
+        cloud_failed = bool((lc or {}).get("cloud_failed"))
+        # 云端调用失败导致整段无命中：不能当「数量 0」报数量不一致（直接模式靠这个
+        # 字段拦截；客户端代调还看 ai_end.cloudError，两边都堵）。
+        warned = bool(count_mode and expect is not None and not cloud_failed)
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
         result = {
             "type": "plan_miss",
@@ -1974,6 +2247,33 @@ class DetectManager:
             "dir": out_dir,
             "evidence": None,
         }
+        if lc is not None:
+            if cloud_failed:
+                result["cloud_error"] = (lc.get("cloud_error") or "云端调用失败")
+            if lc.get("timeline_path"):
+                result["evidence_timeline"] = lc.get("timeline_path")
+            if leg_snapshot is not None:
+                result["leg_count"] = {
+                    "mode": leg_snapshot.get("mode"),
+                    "frames_judged": leg_snapshot.get("frames_judged"),
+                    "unique": leg_snapshot.get("unique"),
+                    "unique_total": leg_snapshot.get("unique_total"),
+                    "max": leg_snapshot.get("max"),
+                    "max_total": leg_snapshot.get("max_total"),
+                    "tracks": leg_snapshot.get("tracks"),
+                    "per_frame": leg_snapshot.get("per_frame"),
+                }
+            video_path = self._spawn_leg_video(plan, {
+                "framesJudged": (leg_snapshot or {}).get("frames_judged") or 0,
+                "foundCount": 0,
+                "expectCount": expect,
+                "countOk": (False if warned else None),
+                "countMode": (leg_snapshot or {}).get("mode"),
+                "uniqueTracks": 0,
+            })
+            if video_path:
+                result["evidence_video"] = video_path
+                result["evidence_video_status"] = "rendering"
         try:
             result["result_json"] = self._write_plan_result(plan, result)
         except Exception as e:
@@ -2016,6 +2316,19 @@ class DetectManager:
         found_count = int(st.get("best_total") or 0)
         count_mode = plan.get("check_type") == CHECK_COUNT
         expect = plan.get("expect_count") if count_mode else None
+        # 航段数量核对：结论用整段累计（unique track 数或全程单帧最大值），不是前 3 帧
+        lc = plan.get("leg_count")
+        leg_snapshot = None
+        if lc is not None and plan.get("check_type") == CHECK_COUNT:
+            counter = lc.get("counter")
+            if counter is not None:
+                try:
+                    leg_snapshot = counter.snapshot()
+                except Exception as e:
+                    print("[detect] 航段计数快照失败（回落采样结论）: %s" % e, flush=True)
+        if leg_snapshot is not None:
+            counts = dict(leg_snapshot.get("counts") or counts)
+            found_count = int(leg_snapshot.get("found") or 0)
         count_ok = None if expect is None else (found_count == expect)
         frame = st.get("best_frame") or {}
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
@@ -2109,6 +2422,35 @@ class DetectManager:
             "evidence_by_label": label_evidence,
             "label_evidence_meta": label_meta,
         }
+        if leg_snapshot is not None:
+            result["leg_count"] = {
+                "mode": leg_snapshot.get("mode"),
+                "frames_judged": leg_snapshot.get("frames_judged"),
+                "unique": leg_snapshot.get("unique"),
+                "unique_total": leg_snapshot.get("unique_total"),
+                "max": leg_snapshot.get("max"),
+                "max_total": leg_snapshot.get("max_total"),
+                "tracks": leg_snapshot.get("tracks"),
+                "per_frame": leg_snapshot.get("per_frame"),
+            }
+            lc_live = plan.get("leg_count") or {}
+            if lc_live.get("cloud_failed"):
+                result["cloud_error"] = (lc_live.get("cloud_error")
+                                         or "云端调用失败")
+            if lc_live.get("timeline_path"):
+                result["evidence_timeline"] = lc_live.get("timeline_path")
+            video_path = self._spawn_leg_video(plan, {
+                "framesJudged": leg_snapshot.get("frames_judged"),
+                "foundCount": found_count,
+                "expectCount": expect,
+                "countOk": count_ok,
+                "countMode": leg_snapshot.get("mode"),
+                "uniqueTracks": leg_snapshot.get("unique_total"),
+                "framesTotal": leg_snapshot.get("frames_judged"),
+            })
+            if video_path:
+                result["evidence_video"] = video_path
+                result["evidence_video_status"] = "rendering"
         # 媒体归档：本次固定保存的 N 帧写进 MEDIA_DATA_DIR/<plan>/pt<n>/，
         # 中台下发「同步媒体」后由设备客户端逐张回传并删除。这一步失败不影响
         # 企业微信证据图那条主链路（只是媒体资源里少几张）。
@@ -2293,6 +2635,11 @@ class DetectManager:
                 "x1": b.get("x1"), "y1": b.get("y1"),
                 "x2": b.get("x2"), "y2": b.get("y2"),
             }
+            if b.get("track") is not None:
+                # 云端多帧给的 track 编号（同一目标连续帧编号一致）；航段计数用
+                box["track"] = b.get("track")
+            if b.get("synthetic"):
+                box["synthetic"] = True
             reason = str(b.get("reason") or "").strip()
             if reason:
                 # 判断原因不限制字数（多处实例都要写全），这里不再截断

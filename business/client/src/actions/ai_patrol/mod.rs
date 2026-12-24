@@ -859,6 +859,9 @@ pub(crate) struct Leftover {
     /// 本窗口已经随告警发过的证据图路径：航段窗口同类再次告警时不能把上一张
     /// 旧图再贴一遍（板端落新图后路径会变，见 `event_label_paths`）。
     used_paths: HashSet<String>,
+    /// 本窗口是否收到过云端模型调用失败（`cloud_error`）。收尾 `ai_end` 带上它，
+    /// 平台就不会把「云端全失败」当成「没找到 = 数量 0 ≠ N」。
+    cloud_failed: bool,
 }
 
 /// 某一类的某张证据图是不是已经随告警 / 补图发过（键 = 类别 + 路径）。

@@ -331,6 +331,9 @@ pub(crate) struct Hit {
 pub(crate) struct WindowSink {
     hits: Arc<Mutex<Vec<Hit>>>,
     alerted: Arc<AtomicBool>,
+    /// 本窗口收到过云端调用失败（`detect.cloud_error`）：云端 / 混合引擎收尾不能
+    /// 结算「看满没找到」（那是没调成功，不是数量 0 ≠ N）。
+    cloud_failed: Arc<AtomicBool>,
 }
 
 pub struct AiPatrol {

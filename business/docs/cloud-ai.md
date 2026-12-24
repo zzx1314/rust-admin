@@ -135,6 +135,44 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
 - 云端槽没有本地推理进程；`engine=cloud` 时不需要板端 `yolov8_detector` 可执行文件（但仍需要
   ffmpeg 抽帧）；故障不影响其他动作的本地模型。
 
+## 航段数量核对（`scope=leg` + `check_type=count`，2026-12 起）
+
+航段不能用「3 帧采样取最大」当整段结论，也不能拿单张静态图当凭据：
+
+- **整段累计不早结算**：`detect.py` 对 `scope=leg` 的 count 计划不提前置 `done`，
+  窗口收口（到达下一个航点 / 终态 / 取消）才用 `leg_count.LegCounter.snapshot()` 出
+  `plan_hit` / `plan_miss`；收口前会把云端 worker 已完成但未被调度 tick 取走的结果
+  `drain` 算进来。
+- **单帧先去重**：`cloud_ai._dedup_boxes` 仅抑制同一实例的重复框（同 label + IoU ≥
+  `DASHSCOPE_DEDUP_IOU` + 面积比 ≥ `DASHSCOPE_DEDUP_AREA_RATIO`），并排/堆叠的真实
+  目标不合并；`counts` 占位框（`synthetic`）不去重。
+- **跨帧口径**（`DETECT_LEG_COUNT_MODE`）：
+  - `unique`（默认）= 整段不同目标数：同 label + 时间窗 ≤ `DETECT_LEG_TRACK_MAX_GAP_SECS`
+    + 面积比接近 +（IoU ≥ `DETECT_LEG_TRACK_MIN_IOU` 或中心距 ≤ `DETECT_LEG_TRACK_MAX_DIST`）
+    归同一 track；多帧请求提示词要求每条检出带 `track` 整数编号（同目标跨帧相同），
+    count 任务的批量请求还会带上上一批最后一帧作**锚帧**（`DASHSCOPE_TRACK_ANCHORS`
+    默认 1）让模型跨批保持编号；同一 `(batch, track)` 强制归同一目标。
+  - `max` = 全程单帧最大同时可见数（不跨帧合并）。
+  - 多类别动作的 `found_count` 仍是各 label 合计（count 任务建议只勾一个类别）。
+- **带框标记视频**（`ai_video.py`，默认开）：窗口期间保留模型真正判过的帧（有检出的帧
+  全留，空帧按 `DETECT_LEG_VIDEO_FPS` 降密，上限 `DETECT_LEG_VIDEO_MAX_FRAMES`，超出均匀
+  降采样），收口后台线程逐帧画框（标签带 `#track`）并拼 mp4（640x360 h264），落
+  `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4` + 边车（`kind=ai_mark`、`scope=leg`、
+  `pointName` 带「AI标记」、`foundCount/countOk/countMode`），由现有「回传录像」上传到
+  平台任务录像；`plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
+  `ai_timeline_<ts>.jsonl`）与 `leg_count` 明细（`unique/max/per_frame/tracks`）。
+  **不做实时烧框**：云端结果 1~5s 才回，实烧会把框画到已经走远的画面上；现在每帧只画
+  它自己的框，视频与判定帧一一对应。
+- **云端失败不报 0 ≠ N**：窗口内出现过 `cloud_error` 时，整段零命中的 `plan_miss`
+  `count_alert=false` 并带 `cloud_error`；客户端随 `ai_end.cloudError=true` 上报，服务端
+  对 `cloud/hybrid` 动作跳过 `settle_no_hit`（客户端代调与直连两条路都堵）。
+
+配置：`DETECT_LEG_COUNT_MODE`、`DETECT_LEG_TRACK_MIN_IOU` / `_MAX_DIST` / `_MAX_GAP_SECS`、
+`DETECT_LEG_VIDEO_ENABLED` / `_FPS` / `_MAX_FRAMES`、`DASHSCOPE_DEDUP_IOU` /
+`_AREA_RATIO` / `_CENTER_DIST`、`DASHSCOPE_TRACK_ANCHORS`。
+回归：`leg_count_selftest.py`、`cloud_ai_selftest.py`、`plan_count_selftest.py`、
+client `ai_patrol`、server `ai_client_mode` / `ai_patrol`。
+
 ## 混合引擎（`hybrid`）
 
 路线动作 / 实时视频面板的「推理引擎」新增「本地优先 + 云端确认（混合）」：

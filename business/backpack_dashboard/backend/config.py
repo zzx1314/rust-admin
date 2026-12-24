@@ -216,6 +216,25 @@ DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
 # DETECT_LEG_MIN_BOX_RATIO 为历史字段（保留兼容，已不参与近距过滤）。
 DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
 DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "10"))
+# ---- 航段数量核对（scope=leg + check_type=count，2026-12 起）----
+# 航段不能拿「命中 3 帧」当整段结论：整段持续统计、窗口收口才结算，并录一段
+# 「模型判过的帧 + 每帧自己的框」标记视频当证据。
+# `DETECT_LEG_COUNT_MODE`：
+#   unique（默认）= 整段**不同目标数**（跨帧去重成 track，同一目标多帧只算1个）；
+#   max            = 全程「同一帧最多同时看到几个」（每帧严格去重后取最大，不跨帧合并）。
+DETECT_LEG_COUNT_MODE = os.getenv("DETECT_LEG_COUNT_MODE", "unique").strip().lower()
+# 跨帧 track 关联阀值（unique 模式）：同 label、时间间隔≤max_gap、面积比在
+# [0.3, 3.3] 内，且 IoU≥min_iou 或 中心距≤max_dist（归一化 0~1）才归同一个目标。
+# 宁严勿宽：不能把并排两个真实目标合成一个（会少算）。
+DETECT_LEG_TRACK_MIN_IOU = float(os.getenv("DETECT_LEG_TRACK_MIN_IOU", "0.25"))
+DETECT_LEG_TRACK_MAX_DIST = float(os.getenv("DETECT_LEG_TRACK_MAX_DIST", "0.18"))
+DETECT_LEG_TRACK_MAX_GAP_SECS = float(os.getenv("DETECT_LEG_TRACK_MAX_GAP_SECS", "8.0"))
+# 航段 count 的「带框标记视频」："模型判过的帧序列"（每帧就是该帧自己的框，不做实时
+# 烧框所以不会延迟错位）；窗口收口后由后台线程拼 mp4，落到 RECORD_DIR/<plan>/leg<n>-ai-*.mp4，
+# 沿用现有「回传录像」链路自动上传到平台任务录像。
+DETECT_LEG_VIDEO_ENABLED = os.getenv("DETECT_LEG_VIDEO_ENABLED", "1") != "0"
+DETECT_LEG_VIDEO_FPS = float(os.getenv("DETECT_LEG_VIDEO_FPS", "1.0"))          # 最多保留多少帧/秒
+DETECT_LEG_VIDEO_MAX_FRAMES = max(2, int(os.getenv("DETECT_LEG_VIDEO_MAX_FRAMES", "120")))
 
 # ---- 云端视觉大模型（AI 识别引擎 `engine=cloud`，阿里云 DashScope）----
 # 每个「AI 识别」动作 / 实时视频面板可以选推理引擎：`local`（板端 RKNN）或
@@ -274,6 +293,14 @@ DASHSCOPE_REASONING_MIN_TOKENS = int(os.getenv("DASHSCOPE_REASONING_MIN_TOKENS",
 # 混合引擎（`engine=hybrid`）：先用本地 RKNN 跑，命中但最高置信度低于该阈值时
 # 才把帧发云端确认；没检出或本地置信度 >= 该阈值都不请求云端（省流量 / 省延迟）。
 DASHSCOPE_HYBRID_HIGH_CONF = float(os.getenv("DASHSCOPE_HYBRID_HIGH_CONF", "0.75"))
+# 云端单帧重复框严格去重（同一实例模型输出多个几乎重叠的框时只算一个）：
+# 同 label + IoU≥阈值 + 面积比≥ratio 才合并；真实相邻目标（IoU 较低）不会被合并。
+DASHSCOPE_DEDUP_IOU = float(os.getenv("DASHSCOPE_DEDUP_IOU", "0.7"))
+DASHSCOPE_DEDUP_AREA_RATIO = float(os.getenv("DASHSCOPE_DEDUP_AREA_RATIO", "0.6"))
+DASHSCOPE_DEDUP_CENTER_DIST = float(os.getenv("DASHSCOPE_DEDUP_CENTER_DIST", "0.12"))
+# 多帧批量「锚帧」：count（数量核对）任务每次请求带上上一批的最后 0~2 帧作 context，
+# 让云端模型把同一目标跨批次保持同一 track 编号（不参与计数，只靠 track 保持连续）。
+DASHSCOPE_TRACK_ANCHORS = max(0, min(2, int(os.getenv("DASHSCOPE_TRACK_ANCHORS", "1"))))
 
 # ---- 航点存证归档目录（中台「同步媒体」从这里取图）----
 # 中台「参数配置 → 板端媒体目录」会随 ai_start 下发（`media_dir`）覆盖它；

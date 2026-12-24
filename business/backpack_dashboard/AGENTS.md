@@ -210,6 +210,54 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
 `python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见
 `business/docs/cloud-ai.md`。
 
+## 航段数量核对（`scope=leg` + `check_type=count`，2026-12 起）
+
+航段上不能用「命中 3 帧就取最大」当整段结论（那等于前 1 秒说了算），也不能拿
+单张静态图当凭据。现在的口径：
+
+- **全程累计、不早结算**：`detect.py` 在 `scope=leg` + `check_type=count` 时不把
+  `plan["done"]` 提前置位，`_plan_flush`（到下一个航点 / 终态 / 取消）才用整段结果
+  出 `plan_hit` / `plan_miss`；云端已完成但未取走的批量结果会在收口前 `drain` 算进来。
+- **单帧严格去重**：`cloud_ai._dedup_boxes`（同 label + IoU≥`DASHSCOPE_DEDUP_IOU`
+  + 面积比≥`DASHSCOPE_DEDUP_AREA_RATIO`）+ `leg_count.LegCounter` 同口径只去掉
+  「同一实例重复框」；并排/堆叠的真实目标不合并（宁可不合也不漏算）；`counts` 占位框
+  （`synthetic`）不参与去重。
+- **跨帧口径**（`DETECT_LEG_COUNT_MODE`）：
+  - `unique`（默认）：整段**不同目标数**。`leg_count.LegCounter` 按同 label + 时间窗
+    （`DETECT_LEG_TRACK_MAX_GAP_SECS`）+ 面积比接近 +（IoU≥`DETECT_LEG_TRACK_MIN_IOU`
+    或中心距≤`DETECT_LEG_TRACK_MAX_DIST`）把帧间框关成 track，同一目标多帧只算 1 次；
+    云端多图一次请求给的 `(batch, track)` 同编号强制归同一 track（下一批带上一批最后
+    1 帧作锚帧 `DASHSCOPE_TRACK_ANCHORS`）；
+  - `max`：不跨帧合并，`found_count` = 全程同一帧最多同时看到几个。
+  - 多类别动作仍是总目标数（`found_count` = 各 label 合计），建议 count 任务只勾一个类别。
+- **带框标记视频**（`ai_video.py`，`DETECT_LEG_VIDEO_ENABLED=1` 默认开）：窗口期间
+  把模型**真正判过的帧**（有检出的帧都留，空帧按 `DETECT_LEG_VIDEO_FPS` 降密；超
+  `DETECT_LEG_VIDEO_MAX_FRAMES` 时空帧均匀降采样）写到临时目录，收口后台线程逐帧
+  用 `evidence.save_frame` 画框（标签带 `#track`）并拼成 mp4（`scale=640:360`、
+  `libx264`、`-r 5` + 真实抓帧时长），落 `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4`
+  + 同名 `.json` 边车（`scope=leg`、`kind=ai_mark`、`foundCount/countOk/countMode`，
+  `pointName` 带「AI标记」）。**不实时烧框**（云端结果延迟 1~5s，会框位错帧），
+  而是每帧画它自己的框。视频走现有 `record.py list_files` → 客户端「回传录像」→
+  平台任务录像，无需改客户端/平台；`plan_hit/result.json` 带 `evidence_video` /
+  `evidence_timeline`（`ai_timeline_<ts>.jsonl` 每帧一行）+ `leg_count` 明细
+  （`mode/unique/max/frames_judged/tracks/per_frame`）。
+- **云端失败不报 0 ≠ N**：窗口里只要出现过 `cloud_error`，整段零命中时
+  `plan_miss` 的 `count_alert=false` 且带 `cloud_error`；客户端把「本窗口收到过
+  cloud_error」随 `ai_end.cloudError=true` 上报，服务端（客户端代调 `on_client_end`
+  与直连 `consume_events`/`WindowSink`）对 `cloud/hybrid` 动作跳过 `settle_no_hit`，
+  不把「云端没调成功」当成数量 0。
+- 失败安全：视频/时间线/画框/ffmpeg 任何一步失败只记日志，**不影响数量结论与巡检**。
+
+配置（`config.py`，环境变量可覆盖）：`DETECT_LEG_COUNT_MODE`（`unique`/`max`）、
+`DETECT_LEG_TRACK_MIN_IOU`/`DETECT_LEG_TRACK_MAX_DIST`/`DETECT_LEG_TRACK_MAX_GAP_SECS`、
+`DETECT_LEG_VIDEO_ENABLED`/`DETECT_LEG_VIDEO_FPS`/`DETECT_LEG_VIDEO_MAX_FRAMES`、
+`DASHSCOPE_DEDUP_IOU`/`DASHSCOPE_DEDUP_AREA_RATIO`/`DASHSCOPE_TRACK_ANCHORS`。
+
+回归：`python3 backend/tools/leg_count_selftest.py`（计数/不早结算/视频/云失败）、
+`cloud_ai_selftest.py`（去重 / track / 锚帧）、`plan_count_selftest.py`、
+`cd business/client && cargo test --bin robodog-device-client ai_patrol`、
+`cd business/server && cargo test --test ai_client_mode` / `--test ai_patrol`。
+
 ## 同时识别多个模型（`detect.py` 的 `models`，2026-12-10 起）
 
 一个航点可以配多个「AI 识别」动作：板端**一个模型一个推理进程**（`self._procs` 列表），

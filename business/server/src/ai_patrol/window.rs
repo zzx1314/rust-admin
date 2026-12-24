@@ -312,9 +312,11 @@ pub(crate) async fn run_window(
 
     // 3) 收事件（到期或被打断就收尾）
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.secs);
+    let cloud_failed = Arc::new(AtomicBool::new(false));
     let sink = WindowSink {
         hits: hits.clone(),
         alerted: alerted.clone(),
+        cloud_failed: cloud_failed.clone(),
     };
     let expired = consume_events(&state, &base, &config, threshold, &stop, &sink, deadline).await;
     // 结算本轮结论：数量任务算「数量不一致」，exist + alertOn=missing 算「未检出」；
@@ -323,7 +325,12 @@ pub(crate) async fn run_window(
     // （否则这类告警永远报不出来，见 [`watched_enough`]）。
     let hit_seen_now = hits.lock().await.len();
     let hit_seen = hit_seen_now > 0;
-    let enough = expired || watched_enough(&config, started.elapsed());
+    // 云端调用失败（本窗口收到过 `cloud_error`）的云端 / 混合引擎：不能把「没调成功」
+    // 当成「没找到 = 0 ≠ N / 未检出」。本地引擎照常结算。
+    let cloud_unreliable = cloud_failed.load(Ordering::Relaxed)
+        && matches!(config.engine.as_str(), "cloud" | "hybrid");
+    let enough = (expired || watched_enough(&config, started.elapsed()))
+        && !cloud_unreliable;
     settle_no_hit(
         &state,
         &config,
@@ -429,6 +436,7 @@ pub(crate) async fn consume_events(
                                 .map(str::trim)
                                 .filter(|text| !text.is_empty())
                             {
+                                sink.cloud_failed.store(true, Ordering::Relaxed);
                                 let engine = event
                                     .get("engine")
                                     .and_then(Value::as_str)
