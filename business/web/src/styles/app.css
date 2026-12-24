@@ -297,6 +297,69 @@
   justify-content: center;
 }
 
+/*
+ * 字段多的弹窗（航点动作 / 批量 AI 识别 …）：
+ * 头 / 尾固定、主体自己滚 —— 内容再长也不会把整张弹窗顶出视口（移动端见 mobile.css）。
+ * Element Plus 默认 margin-top: 15vh，所以可用高度按 85vh 扣掉一点呼吸位。
+ */
+@media (min-width: 641px) {
+  .el-dialog.dialog-scroll {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(85vh - 32px);
+  }
+
+  .el-dialog.dialog-scroll .el-dialog__header,
+  .el-dialog.dialog-scroll .el-dialog__footer {
+    flex: none;
+  }
+
+  .el-dialog.dialog-scroll .el-dialog__body {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+}
+
+/* 紧凑表单：收紧行距与标签间距，尽量一屏放完、少滚动 */
+.dialog-compact .el-dialog__body {
+  padding-top: 14px;
+}
+
+.dialog-compact .form-grid {
+  gap: 10px 14px;
+}
+
+.dialog-compact .field > label {
+  margin-bottom: 4px;
+}
+
+/* 勾选 / 单选类标签是独立控件行，不能带下间距（否则一列勾选框对不齐） */
+.dialog-compact .field > label.chk {
+  margin-bottom: 0;
+}
+
+/* 标签与控件同一行（执行参数摘要这类只有一行的字段）：省一整行高度 */
+.field.field-inline {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  min-width: 0;
+}
+
+.field.field-inline > label {
+  margin-bottom: 0;
+  padding-bottom: 8px;
+  flex: none;
+  white-space: nowrap;
+}
+
+.field.field-inline > *:last-child {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
 .el-overlay {
   backdrop-filter: blur(2px);
 }

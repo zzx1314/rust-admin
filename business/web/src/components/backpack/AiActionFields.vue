@@ -1,10 +1,13 @@
 <script setup lang="ts">
 /**
  * 「AI 识别」动作的公共参数区（航点 / 航段共用）：
- * 告警阈值摘要、识别相机多选、检测类型 / 数量 / 告警条件 / 正常回执，以及航段采集间隔。
+ * 识别相机多选、检测类型 / 数量 / 告警条件 / 正常回执，以及航段采集间隔。
  *
  * 场景 / 类别 / 置信度 / 引擎 / 云端模型仍由 `AiActionPicker.vue` 负责（与「实时视频」共用）。
  * 单点动作对话框与「批量设置 AI 识别」都用这里，字段口径只维护一份。
+ *
+ * 告警阈值（置信度 ≥ 0.xx）不再单独摆一个只读输入框：正上方的「置信度阈值」滑杆
+ * 与执行参数摘要已经是同一个数，字段多一行就要多滚一次（2026-12 优化）。
  */
 import { ElMessage } from "element-plus";
 import AppIcon from "@/components/AppIcon.vue";
@@ -39,15 +42,6 @@ function onAiCameraChange(value: string, event: Event) {
 </script>
 
 <template>
-  <div class="field">
-    <label>告警阈值</label>
-    <input
-      class="input mono"
-      :value="`置信度 ≥ ${(Number(form.aiConf) || 0.35).toFixed(2)}`"
-      readonly
-      title="由上方「置信度阈值」滑杆决定"
-    />
-  </div>
   <div class="field" style="grid-column: 1 / -1">
     <label>
       识别相机
@@ -156,7 +150,7 @@ function onAiCameraChange(value: string, event: Event) {
     </label>
   </div>
   <!-- 未触发告警也通知：两种任务通用，只推企微回执，不落告警、不建工单 -->
-  <div class="field" style="grid-column: 1 / -1">
+  <div class="field">
     <label
       class="chk"
       title="本轮未达到告警条件时，也发一条企业微信群回执（不落告警、不建工单）；数量任务即「数量一致也通知」"

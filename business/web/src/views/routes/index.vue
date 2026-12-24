@@ -5400,7 +5400,12 @@ onBeforeUnmount(() => {
       </template>
     </el-dialog>
 
-    <el-dialog v-model="batchDialog" title="批量设置 AI 识别" width="680px">
+    <el-dialog
+      v-model="batchDialog"
+      title="批量设置 AI 识别"
+      width="680px"
+      class="dialog-scroll dialog-compact"
+    >
       <div class="batch-head">
         <span>已选 {{ batchSelected.length }} 个航点</span>
         <label>
@@ -5561,14 +5566,58 @@ onBeforeUnmount(() => {
             ? '添加航点动作'
             : '添加行进任务'
       "
-      width="560px"
+      width="760px"
+      class="dialog-scroll dialog-compact"
     >
       <div class="form-grid">
-        <div class="field" style="grid-column: 1 / -1">
+        <div class="field">
           <label>动作类型 <em>*</em></label>
           <select v-model="actionForm.type" class="select" @change="syncActionDefaults">
             <option v-for="type in actionOptions(actionKind)" :key="type">{{ type }}</option>
           </select>
+        </div>
+
+        <!--
+          执行参数 = 配置结果的摘要，只读（与写进动作 `param` 的同一份文案），摆在动作类型旁边。
+          唯一的例外：AI 识别读不到模型目录时，后端只能按 `param` 里的关键词兜底，
+          那时候需要能填（选到场景后会被场景 + 类别覆盖）。
+        -->
+        <div
+          v-if="!isSpeakAction"
+          class="field"
+          :class="{ 'field-inline': !(isAiAction && !aiParamAuto) }"
+          :style="isAiAction && !aiParamAuto ? { gridColumn: '1 / -1' } : undefined"
+        >
+          <template v-if="isAiAction && !aiParamAuto">
+            <label>
+              执行参数
+              <span class="muted">（读不到模型目录时才用：填模型场景关键词，如「烟火 / 人员」）</span>
+            </label>
+            <input v-model="actionForm.param" class="input" placeholder="烟火检测 · 火焰 / 烟雾" />
+          </template>
+          <template v-else>
+            <label>执行参数 <span class="muted">（只读，自动生成）</span></label>
+            <div
+              class="param-readonly"
+              :title="`${actionParamPreview || '—'}（只读：要改请改表单里对应的项，如场景 / 拍照 / 时长 / 灯光）`"
+              style="
+                display: flex;
+                align-items: center;
+                min-height: 32px;
+                padding: 5px 12px;
+                font-size: 12.5px;
+                color: var(--text-2);
+                background: #f7f9fc;
+                border: 1px dashed var(--line);
+                border-radius: var(--r-sm);
+                white-space: nowrap;
+                overflow: hidden;
+                text-overflow: ellipsis;
+              "
+            >
+              {{ actionParamPreview || "—" }}
+            </div>
+          </template>
         </div>
 
         <!-- AI 识别：场景 + 类别 + 阈值直接复用「实时视频」的 AI 模型目录 -->
@@ -5592,47 +5641,10 @@ onBeforeUnmount(() => {
 
         <!--
           AI 识别（航点 / 航段共用）：场景 / 类别 / 置信度在上面那个选择器里，
-          这里只放「两类任务」与阈值摘要。时机不同：
+          这里只放「识别相机 + 两类任务」。时机不同：
           航点 = 到点开窗、离开航点关；航段 = 起步开窗、到达下一个航点关。
         -->
         <AiActionFields v-if="isAiAction" :form="actionForm" :kind="actionKind" />
-        <div v-if="!isSpeakAction" class="field" style="grid-column: 1 / -1">
-          <!--
-            执行参数 = 配置结果的摘要，只读（与写进动作 `param` 的同一份文案）。
-            唯一的例外：AI 识别读不到模型目录时，后端只能按 `param` 里的关键词兜底，
-            那时候需要能填（选到场景后会被场景 + 类别覆盖）。
-          -->
-          <template v-if="isAiAction && !aiParamAuto">
-            <label>
-              执行参数
-              <span class="muted">（读不到模型目录时才用：填模型场景关键词，如「烟火 / 人员」）</span>
-            </label>
-            <input v-model="actionForm.param" class="input" placeholder="烟火检测 · 火焰 / 烟雾" />
-          </template>
-          <template v-else>
-            <label>
-              执行参数
-              <span class="muted">（只读，由所配参数自动生成）</span>
-            </label>
-            <div
-              class="param-readonly"
-              title="执行参数是配置结果的摘要：要改请改表单里对应的项（场景 / 拍照 / 时长 / 灯光 …）"
-              style="
-                display: flex;
-                align-items: center;
-                min-height: 34px;
-                padding: 6px 12px;
-                font-size: 13px;
-                color: var(--text-2);
-                background: #f7f9fc;
-                border: 1px dashed var(--line);
-                border-radius: var(--r-sm);
-              "
-            >
-              {{ actionParamPreview || "—" }}
-            </div>
-          </template>
-        </div>
         <template v-if="actionKind === 'point'">
           <div v-if="!isAiAction && showThresholdField" class="field">
             <label>告警阈值</label>

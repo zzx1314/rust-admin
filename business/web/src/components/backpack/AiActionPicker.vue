@@ -293,7 +293,7 @@ function clampConf(value: number) {
     </p>
 
     <template v-if="tasks.length">
-      <div class="field">
+      <div class="field ai-action-engine">
         <label for="route-ai-engine" class="ai-action-scene-head">
           推理引擎
           <span class="ai-action-info" :title="engineHint" aria-label="推理引擎说明">
@@ -336,7 +336,7 @@ function clampConf(value: number) {
         </p>
       </div>
 
-      <div class="field">
+      <div class="field ai-action-scene">
         <label for="route-ai-scene" class="ai-action-scene-head">
           识别场景（模型包）
           <span class="ai-action-info" :title="sourceHint" aria-label="模型目录说明">
@@ -356,7 +356,7 @@ function clampConf(value: number) {
         </p>
       </div>
 
-      <div v-if="!missing" class="field">
+      <div v-if="!missing" class="field ai-action-labels-field">
         <label class="ai-action-head">
           识别类别
           <span class="muted">（不勾 = 该场景全部类别）</span>
@@ -448,7 +448,7 @@ function clampConf(value: number) {
         </template>
       </div>
 
-      <div v-if="!missing" class="field">
+      <div v-if="!missing" class="field ai-action-conf">
         <label for="route-ai-conf">置信度阈值</label>
         <div class="ai-action-inline">
           <input
@@ -468,10 +468,32 @@ function clampConf(value: number) {
 </template>
 
 <style scoped>
+/*
+ * 两列网格：推理引擎 / 识别场景并排，类别与置信度占满一行。
+ * 动作弹框里字段多，竖着堆会顶出视口（2026-12 优化：少滚动）。
+ */
 .ai-action {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 10px 14px;
+  align-items: start;
+}
+
+.ai-action > * {
+  min-width: 0;
+}
+
+/* 提示条 / 类别 / 置信度 横跨整行 */
+.ai-action > .ai-action-note,
+.ai-action > .ai-action-labels-field,
+.ai-action > .ai-action-conf {
+  grid-column: 1 / -1;
+}
+
+@media (max-width: 640px) {
+  .ai-action {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .ai-action-note {
@@ -565,7 +587,7 @@ function clampConf(value: number) {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  max-height: 118px;
+  max-height: 96px;
   overflow-y: auto;
   padding-right: 2px;
 }
@@ -657,6 +679,24 @@ function clampConf(value: number) {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+/* 置信度：标签与滑杆同一行，省掉一整行标签高度 */
+.ai-action-conf {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ai-action-conf > label {
+  margin-bottom: 0;
+  flex: none;
+  white-space: nowrap;
+}
+
+.ai-action-conf > .ai-action-inline {
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
 .ai-action-inline input[type="range"] {
