@@ -473,7 +473,7 @@ button{cursor:pointer}
 /* 三列工作区：左「路线模板」/ 中「地图」/ 右「属性配置」。
    笔记本上两列都占地方，所以两列都可收（`.rail` / `.no-prop`）——画布锁 800:460
    比例，宽度多给的 222px 会 1:1 换成高度（540 → 762 px ≈ 画布 310 → 438 px）。 */
-.route-layout{--rail-w:246px;--prop-w:332px;--tl-bar:56px;display:grid;grid-template-columns:var(--rail-w) minmax(0,1fr) var(--prop-w);gap:16px;align-items:start}
+.route-layout{--rail-w:246px;--prop-w:332px;display:grid;grid-template-columns:var(--rail-w) minmax(0,1fr) var(--prop-w);gap:16px;align-items:start}
 .route-layout.rail{--rail-w:58px}
 .route-layout.no-prop{grid-template-columns:var(--rail-w) minmax(0,1fr)}
 .route-layout.no-prop>.rt-col-prop{display:none}
@@ -517,9 +517,7 @@ button{cursor:pointer}
 .rt-list-panel,.rt-prop-panel{
   position:sticky;top:150px;               /* 顶栏 64 + 吸附的概要栏 ≈ 64 + 间距 */
   display:flex;flex-direction:column;min-height:0;
-  /* 底部再让出 --tl-bar（执行时序收起态那一行 + 间距）：它是 sticky 贴底的，
-     不让位就会把侧栏最下面那几十像素（属性面板的按钮）压住 */
-  max-height:calc(100vh - 166px - var(--tl-bar));
+  max-height:calc(100vh - 166px);
 }
 /* 收起后的左栏：只留「展开 / 新建 / 当前路线名」三样，其它全让给地图 */
 .rt-rail{position:sticky;top:150px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:9px 0}
@@ -651,11 +649,15 @@ button{cursor:pointer}
 .rt-card-toggle:hover{background:#f1f7fc;color:var(--brand)}
 .rt-card-toggle .ic{width:13px;height:13px}
 .rs-save-hint{font-size:10.5px;color:var(--muted);white-space:nowrap}
-/* 执行时序卡：在中间列最下面（地图下方），默认收起成一行摘要并 sticky 贴视口底部 ——
-   否则在 1440×900 上要滚到底才看得见它（见 index.vue 的 timelineOpen 注释）。
-   展开时向上展开，盖住的是页面下方内容，点标题栏 / 箭头即可收起。
-   `--tl-bar`（在 .route-layout 上）是侧栏 max-height 让出的高度。 */
-.rt-tl-card{position:sticky;bottom:12px;z-index:18;box-shadow:0 -2px 16px rgba(15,23,42,.1),var(--shadow)}
+/* 中间列「停靠」：列本身限高到视口（sticky 在概要栏下），执行时序卡就待在列底正常流里 ——
+   以前它在地图下面、默认展开，在笔记本上要滚到底才看得见；上一版改成 sticky 贴视口底部，
+   结果是浮在地图上压住画布底栏（缩放 / 图例），不好看。现在整个列固定在视口内，
+   画布不够高时只有地图卡片内部滚动（svg 仍是 width:100% + height:auto，坐标换算不动）。 */
+.rt-col-main{position:sticky;top:150px;display:flex;flex-direction:column;gap:14px;max-height:calc(100vh - 166px);scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
+.rt-col-main > .rp:first-child{display:flex;flex-direction:column;min-height:0;overflow-y:auto;overscroll-behavior:contain}
+/* 工具条 / 画布 / 底栏都不许被压缩：画布是 height:auto（高由宽乘出来），压下去只会被裁掉 */
+.rt-col-main > .rp:first-child > *{flex:none}
+.rt-tl-card{flex:none}
 .rt-tl-head{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .rt-tl-head b{flex:none;white-space:nowrap}
 .rt-tl-head:hover b{color:var(--brand)}
@@ -760,7 +762,7 @@ button{cursor:pointer}
 /* 再窄就放不下「指标 + 编辑基础信息」同一行了：让它们各占一行，别把概要栏顶成三层 */
 @media(max-width:1080px){.rs-side{width:100%;justify-content:space-between}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.route-layout{--tl-bar:0px;grid-template-columns:1fr}.rt-tl-card{position:static;bottom:auto;box-shadow:var(--shadow)}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
+@media(max-width:900px){.route-layout{grid-template-columns:1fr}.rt-col-main{position:static;max-height:none}.rt-col-main > .rp:first-child{overflow-y:visible}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}
 /* 实时刷新提示（任务看板 / 详情弹窗）：任务进度由设备 5s 上报，页面同步轮询 */
 .live-hint{display:inline-flex;align-items:center;gap:6px;font-size:11px}

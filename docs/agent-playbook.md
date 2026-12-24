@@ -436,12 +436,17 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 `.route-layout`，`index.vue` 的 `listRail` / `propCollapsed` / `timelineOpen`）：
 左「路线模板」在 <1700px 默认收成 58px 图标轨（`.rail`）、右「属性配置」可一键收起（`.no-prop`）、
 执行时序可折叠，三项都落 localStorage。
-**执行时序（`.rt-tl-card`）默认收起 + sticky 贴视口底部**：它在中间列最下面（地图下方），
+**执行时序（`.rt-tl-card`）默认收起，中间列「停靠」到视口高度**：它在中间列最下面（地图下方），
 在 1440×900 上默认展开时要滚到底才看得见；现在收起态只有一行标题栏（`N 步` 胶囊），
-`position:sticky; bottom:12px` 贴底，点标题栏（`.rt-tl-head`）/ 箭头展开，
-`enterBatchMode()` 会自动展开（批量勾选在时序里）。桌面端两个侧栏的 `max-height`
-要减 `--tl-bar`（56px，≤900px 归 0），否则贴底那一行会压住属性面板底部按钮；
-≤900px 时序卡回到 `position:static`（移动端设计稿里它本来就是页面最下面那张卡）。
+点标题栏（`.rt-tl-head`）/ 箭头展开，`enterBatchMode()` 会自动展开（批量勾选在时序里）。
+让它「不用滚也看得见」靠的是 **`.rt-col-main` 自己 sticky + `max-height:calc(100vh - 166px)`**
+（flex 列 + `gap:14px`），时序卡就在列底正常流里；画布不够高时只有地图卡片内部滚动
+（`> .rp:first-child{overflow-y:auto}`，且 `> *{flex:none}`：工具条/画布/底栏绝不能被压缩，
+压下去只会被 `.rt-canvas{overflow:hidden}` 裁掉）。⚠️ **别再改成 sticky 贴视口底部**：
+试过 `position:sticky; bottom:12px`，结果是那张卡浮在地图上压住画布底栏（缩放/图例），
+现场反馈「不美观」；也别把 svg 改成 `max-height:100%` 去硬塞高度 —— 元素盒会被拉成
+非 800:460，viewBox 内部 letterbox，`index.vue` 按 `rect.width/height` 的坐标换算就偏了。
+≤900px 列回到 `position:static; max-height:none`（移动端设计稿里它本来就是页面最下面那张卡）。
 ⚠️ 别再往中间列加常驻横条：① 指标只剩概要栏一处
 （原来地图下面那条 5 格 `.rt-metrics` 已删，把它加回去就是拿 58px 画布换重复信息）；
 ② 缩放 / 图例也不再浮在画布角落（右上 / 右下正是航点最容易落的位置），都在底栏
