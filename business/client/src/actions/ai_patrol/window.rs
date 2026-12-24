@@ -56,7 +56,7 @@ impl AiPatrol {
                 view.models_parallel = true;
             }
         }
-        if multi && !parallel {
+        if multi && !parallel && start.scope != AiScope::Leg {
             warn!(
                 "航点 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
                  本次 {} 个模型按切片依次跑（每个约 {}s）；升级板端 backpack-agent 可同时识别",
@@ -66,30 +66,43 @@ impl AiPatrol {
         }
 
         // 航段窗口（`start.scope == Leg`）：起步即开始算（狗已经在走这一段，没有「转身」
-        // 阶段），不需要预热 / 等停稳，直接带计划开起来。航段只跑一个模型（见
-        // `AiPatrol::leg_started`），所以这条路径保持单模型。
+        // 阶段），不需要预热 / 等停稳，直接带计划开起来。
+        //
+        // 一个航段可以配多个「AI 识别」动作（新平台把整段的模型放进同一个窗口）：
+        // - 板端能同时识别（`multi_model`）：一次 `start` 起全部模型，每个模型一条 SSE
+        //   各读各的，窗口收口（到达下一个航点 / 任务结束 / 到期）时逐模型结算；
+        // - 老板端单模型：**只跑第一个**，并在 `ai_end.models` 里如实回报「跑了 1 个」
+        //   （顺序切片在航段上不可行：窗口寿命 = 走完这一段的时间，`secs` 只是 30 min
+        //   兜底，没有可均分的时长）。平台据此不结算没跑的动作 + 写任务时间线。
         if start.scope == AiScope::Leg {
-            let view = views[0].clone();
-            let plan = Self::session_body(&view, std::slice::from_ref(&view), true);
-            match self.post_detect(&view, &view.action, &plan).await {
+            let ran_views: &[AiStart] = if multi && !parallel { &views[..1] } else { &views };
+            if multi && !parallel {
+                warn!(
+                    "航段 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
+                     本航段 {} 个模型只跑第 1 个（{}）；升级板端 backpack-agent 可同时识别",
+                    views.len(),
+                    ran_views[0].task
+                );
+            }
+            let primary = &ran_views[0];
+            let plan = Self::session_body(primary, ran_views, true);
+            match self.post_detect(primary, &primary.action, &plan).await {
                 Ok(_) => info!(
-                    "航段 AI 识别开始：场景={} 类别={} 阈值={:.2} 相机={} 窗口上限={}s（到达下一个航点停）",
-                    view.task,
-                    if view.labels.is_empty() {
-                        "全部".to_string()
-                    } else {
-                        view.labels.join("/")
-                    },
-                    view.conf,
-                    if view.cams.is_empty() {
-                        "板端默认".to_string()
-                    } else {
-                        view.cams.join("/")
-                    },
-                    view.secs
+                    "航段 AI 识别开始：{} 个模型（{}），窗口上限={}s（到达下一个航点停）",
+                    ran_views.len(),
+                    ran_views
+                        .iter()
+                        .map(|view| if view.labels.is_empty() {
+                            view.task.clone()
+                        } else {
+                            format!("{}({})", view.task, view.labels.join("/"))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" + "),
+                    primary.secs
                 ),
                 Err(error) => {
-                    warn!("航段 AI 识别：启动失败（场景 {}）: {error}", view.task);
+                    warn!("航段 AI 识别：启动失败（场景 {}）: {error}", primary.task);
                     // 启动就失败：窗口没真正开起来，别让「未命中」被算成数量不一致
                     let _ = self
                         .finish(
@@ -106,22 +119,47 @@ impl AiPatrol {
                 }
             }
             let since = SystemTime::now() - EVIDENCE_MTIME_SLACK;
-            let (hits, stopped_early, leftover) = self
-                .consume(&out_tx, &view, &cancel, &cancelled, since)
-                .await;
+            let mut outcomes: Vec<ModelOutcome> = Vec::new();
+            let mut stopped_early = false;
+            if ran_views.len() > 1 {
+                let mut handles = Vec::new();
+                for view in ran_views {
+                    let this = self.clone();
+                    let out = out_tx.clone();
+                    let cancel = cancel.clone();
+                    let cancelled = cancelled.clone();
+                    let view = view.clone();
+                    handles.push(tokio::spawn(async move {
+                        this.consume(&out, &view, &cancel, &cancelled, since).await
+                    }));
+                }
+                for view in ran_views.iter() {
+                    let Ok((hits, stopped, leftover)) = handles.remove(0).await else {
+                        continue;
+                    };
+                    stopped_early |= stopped;
+                    outcomes.push((view.clone(), hits, leftover));
+                }
+            } else {
+                let (hits, stopped, leftover) = self
+                    .consume(&out_tx, primary, &cancel, &cancelled, since)
+                    .await;
+                stopped_early = stopped;
+                outcomes.push((primary.clone(), hits, leftover));
+            }
             let reason = if stopped_early {
                 "到达下一个航点 / 任务结束".to_string()
             } else {
-                format!("窗口到期（{}s）", view.secs)
+                format!("窗口到期（{}s）", primary.secs)
             };
             let _ = self
-                .finish(
+                .close_session(
                     &out_tx,
                     &start,
+                    ran_views,
+                    outcomes,
                     &reason,
-                    hits,
                     !stopped_early,
-                    leftover,
                     since,
                 )
                 .await;
@@ -330,6 +368,13 @@ impl AiPatrol {
                 if !view.label_notes.is_empty() {
                     item["labelNotes"] = json!(view.label_notes);
                 }
+                // 航段窗口：每个动作自己的近距方位 / 采集间隔（同段两个模型可以
+                // 各配各的；板端 `_plan_set` 按模型取，缺了才用窗口级那份）。
+                if start.scope == AiScope::Leg {
+                    item["legMinBoxRatio"] = json!(view.leg_min_box_ratio);
+                    item["legNearZone"] = json!(view.leg_near_zone);
+                    item["legAlertInterval"] = json!(view.leg_alert_interval_secs);
+                }
                 item
             })
             .collect();
@@ -417,7 +462,7 @@ impl AiPatrol {
             views.len(),
             reason
         );
-        self.send_ai_end(out_tx, start, reason, total, expired, cloud_failed)
+        self.send_ai_end(out_tx, start, reason, total, expired, cloud_failed, views.len())
             .await;
         // 槽位清理只认「还是自己 / 已经空了」。`stop_detection` 可能在板端
         // `/api/detect/stop` 上等 2~3s，这期间下一个节点的新窗口可能已经登记 ——
@@ -905,7 +950,7 @@ impl AiPatrol {
             start.point_index,
             start.task
         );
-        self.send_ai_end(out_tx, start, reason, hits, expired, cloud_failed)
+        self.send_ai_end(out_tx, start, reason, hits, expired, cloud_failed, 1)
             .await;
         // 同 `close_session`：收尾期间可能已有新窗口登记，只清「还是自己 / 已经空了」的槽位。
         {
@@ -1011,6 +1056,11 @@ impl AiPatrol {
     }
 
     /// 上报 `ai_end`（一个窗口一条；`hits` 是全部模型加起来的上报类别数）。
+    ///
+    /// `models_ran` = 这个窗口**实际跑了几个模型**（并行 / 切片跑完全部 = 全部数量；
+    /// 老板端在航段上只跑第 1 个 = 1）。平台据此逐个动作结算，**没跑的动作不能**
+    /// 被结算成「未检出 / 数量不一致」。
+    #[allow(clippy::too_many_arguments)]
     async fn send_ai_end(
         &self,
         out_tx: &mpsc::Sender<WsMessage>,
@@ -1019,6 +1069,7 @@ impl AiPatrol {
         hits: usize,
         expired: bool,
         cloud_failed: bool,
+        models_ran: usize,
     ) {
         send(
             out_tx,
@@ -1033,8 +1084,8 @@ impl AiPatrol {
                 "expired": expired,
                 // 本窗口有云端模型调用失败：服务端不得把「云端全失败」当成 0≠N
                 "cloudError": cloud_failed,
-                // 这个窗口同时识别了几个模型（平台据此逐个动作结算）
-                "models": start.models.len().max(1),
+                // 这个窗口实际跑了几个模型（平台据此逐个动作结算）
+                "models": models_ran.max(1),
             }),
         )
         .await;

@@ -237,3 +237,193 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
     assert_eq!(body["legNearZone"], "bottom");
     assert_eq!(body["legAlertInterval"], 10);
 }
+
+/// 航段配多个「AI 识别」动作 + 新板端（`multi_model=true`）：一次 `start` 把整段的
+/// 模型都起起来（同一帧同时识别），每个模型的检出带自己的 `actionIndex`，
+/// 窗口收口只报一条 `ai_end`（`models` = 实际跑了几个）。
+#[tokio::test]
+async fn leg_with_several_ai_actions_runs_them_together_on_a_parallel_board() {
+    let events = concat!(
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"firextinguisher\",",
+        "\"boxes\":[{\"label\":\"extinguisher\",\"zh\":\"灭火器\",\"conf\":0.92}]}\n\n",
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"fire\",",
+        "\"boxes\":[{\"label\":\"flame\",\"zh\":\"火焰\",\"conf\":0.88}]}\n\n"
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent =
+        spawn_agent_with_status(calls.clone(), events.to_string(), None, None, MULTI_STATUS).await;
+    let mut patrol = AiPatrol::new(agent, true);
+    patrol.set_settle_grace(Duration::ZERO);
+    let ai = Arc::new(patrol);
+    let (tx, mut rx) = mpsc::channel(32);
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-1-20",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "pointName": "航段 2→3",
+        "planId": "TK-1",
+        "checkType": "count",
+        "expectCount": 1,
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 2,
+        "wasRunning": false,
+        "models": [
+            {"task": "firextinguisher", "labels": ["extinguisher"], "conf": 0.35,
+             "checkType": "count", "expectCount": 1, "actionIndex": 0,
+             "legNearZone": "bottom", "legAlertInterval": 10},
+            {"task": "fire", "labels": ["flame"], "conf": 0.4,
+             "checkType": "exist", "actionIndex": 1,
+             "legNearZone": "left", "legAlertInterval": 30}
+        ],
+    }))
+    .expect("构造航段多模型开窗指令失败");
+    assert_eq!(start.model_views().len(), 2, "两个模型各一个视图");
+    assert_eq!(start.model_views()[1].leg_near_zone, "left");
+    assert_eq!(start.model_views()[1].leg_alert_interval_secs, 30);
+
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+
+    // 一次 start 把两个模型都起起来（带计划 + 每个模型自己的航段策略）
+    let bodies = calls.lock().await.clone();
+    let starts: Vec<Value> = bodies
+        .iter()
+        .filter(|(kind, _)| kind == "start")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(starts.len(), 1, "航段并行只起一次: {starts:?}");
+    let models = starts[0]["models"].as_array().expect("start 要带 models");
+    assert_eq!(models.len(), 2, "{starts:?}");
+    assert_eq!(models[0]["task"], "firextinguisher");
+    assert_eq!(models[1]["task"], "fire");
+    assert_eq!(models[1]["legNearZone"], "left", "{starts:?}");
+    assert_eq!(models[1]["legAlertInterval"], 30, "{starts:?}");
+    assert_eq!(starts[0]["scope"], "leg");
+    assert_eq!(starts[0]["plan_id"], "TK-1", "航段直接带计划开起来");
+    assert!(
+        !bodies.iter().any(|(kind, _)| kind == "config"),
+        "航段不预热 / 不二次 config: {bodies:?}"
+    );
+
+    // 两个模型的检出各自带 actionIndex
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(detects.len(), 2, "两个模型各上报一条检出: {messages:?}");
+    let mut actions: Vec<i64> = detects
+        .iter()
+        .map(|payload| payload["actionIndex"].as_i64().unwrap_or(-1))
+        .collect();
+    actions.sort_unstable();
+    assert_eq!(actions, vec![0, 1], "{detects:?}");
+
+    // 整个窗口只有一条 ai_end，models = 实际跑了 2 个；板端只停一次
+    let ends: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_end")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert_eq!(ends.len(), 1, "{messages:?}");
+    assert_eq!(ends[0]["models"], 2, "{ends:?}");
+    assert_eq!(
+        calls
+            .lock()
+            .await
+            .iter()
+            .filter(|(kind, _)| kind == "stop")
+            .count(),
+        1,
+        "一个会话只停一次识别"
+    );
+}
+
+/// 航段配多个「AI 识别」动作 + 老板端（`/api/detect/status` 没有 `multi_model`）：
+/// 段级窗口没有可均分的停留时长，只跑第一个模型，并在 `ai_end.models` 里如实回报 1
+/// （平台据此不结算没跑的动作 + 写任务时间线）。
+#[tokio::test]
+async fn old_board_leg_runs_only_the_first_model_and_reports_models_ran() {
+    let events = concat!(
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"firextinguisher\",",
+        "\"boxes\":[{\"label\":\"extinguisher\",\"zh\":\"灭火器\",\"conf\":0.92}]}\n\n",
+        "data: {\"type\":\"detect\",\"cam\":\"dogcam\",\"task\":\"fire\",",
+        "\"boxes\":[{\"label\":\"flame\",\"zh\":\"火焰\",\"conf\":0.88}]}\n\n"
+    );
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent = spawn_agent_with_status(calls.clone(), events.to_string(), None, None, STATUS).await;
+    let mut patrol = AiPatrol::new(agent, true);
+    patrol.set_settle_grace(Duration::ZERO);
+    let ai = Arc::new(patrol);
+    let (tx, mut rx) = mpsc::channel(32);
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-1-21",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "pointName": "航段 2→3",
+        "planId": "TK-1",
+        "checkType": "count",
+        "expectCount": 1,
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 2,
+        "wasRunning": false,
+        "models": [
+            {"task": "firextinguisher", "labels": ["extinguisher"], "conf": 0.35,
+             "checkType": "count", "expectCount": 1, "actionIndex": 0},
+            {"task": "fire", "labels": ["flame"], "conf": 0.4,
+             "checkType": "exist", "actionIndex": 1}
+        ],
+    }))
+    .expect("构造航段多模型开窗指令失败");
+
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
+
+    let bodies = calls.lock().await.clone();
+    let starts: Vec<Value> = bodies
+        .iter()
+        .filter(|(kind, _)| kind == "start")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(starts.len(), 1, "{starts:?}");
+    let models = starts[0]["models"].as_array().expect("start 要带 models");
+    assert_eq!(models.len(), 1, "老板端航段只跑第一个模型: {starts:?}");
+    assert_eq!(models[0]["task"], "firextinguisher");
+    assert!(
+        !bodies.iter().any(|(kind, _)| kind == "config"),
+        "航段不做切片降级（不 config 换模型）: {bodies:?}"
+    );
+
+    let detects: Vec<&Value> = messages
+        .iter()
+        .filter(|(kind, _)| kind == "ai_detect")
+        .map(|(_, payload)| payload)
+        .collect();
+    assert!(
+        detects
+            .iter()
+            .all(|payload| payload["actionIndex"].as_i64().unwrap_or(0) == 0),
+        "没跑第二个模型，不能有 actionIndex=1 的检出: {detects:?}"
+    );
+    let end = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_end")
+        .map(|(_, payload)| payload)
+        .expect("应有 ai_end");
+    assert_eq!(
+        end["models"], 1,
+        "ai_end 要如实回报实际只跑了 1 个模型: {end}"
+    );
+}

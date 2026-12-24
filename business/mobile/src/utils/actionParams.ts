@@ -478,14 +478,6 @@ export function validateActionForm(form: ActionForm, ctx: ActionValidateContext)
       return `模型包「${scene}」不在平台 AI 模型库里（可能已删除或改名），请重新选择识别场景`;
     }
   }
-  if (ai && ctx.kind === "leg") {
-    const others = ctx.existingActions.filter(
-      (item, index) => index !== ctx.editIndex && isAiActionType(item.type)
-    );
-    if (others.length) {
-      return "一个航段只能配一个「AI 识别」动作，要同时识别多个目标请把类别合到同一个模型里";
-    }
-  }
   if (isRecordActionType(form.type) && ctx.kind === "point") {
     const pointRecord = clampSeconds(form.recordSeconds, 3, 300, 15);
     const dwell = Math.max(0, Number(ctx.dwell) || 0);

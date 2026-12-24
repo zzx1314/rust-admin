@@ -346,7 +346,7 @@ impl AiPatrol {
             .as_ref()
             .map(PointRow::ai_action_count)
             .filter(|count| *count > 0);
-        let total = route_actions
+        let configured = route_actions
             .or_else(|| {
                 payload
                     .ai_actions
@@ -355,17 +355,20 @@ impl AiPatrol {
             })
             .unwrap_or(1)
             .clamp(1, MAX_AI_ACTIONS_PER_NODE);
-        // 航段只跑**第一个**动作：段级窗口的终点是「到达下一个航点」，后面的动作
-        // 没有自己的时间窗（编辑器保存时也拦住第二���）。这里再兜一刀，避免老数据 /
-        // 手改路由数据把多个模型塞进一条航段。
-        let total = if scope == SCOPE_LEG { 1 } else { total };
+        // 航段（`scope=leg`）：段级窗口只有「走完这一段」这一条时间线（起步开、到达下一个
+        // 航点关），**没有可均分的停留时长**——老板端（单模型）没法像航点那样顺序切片，
+        // 所以只能跑第一个模型；新板端（`multi_model`）一个窗口同时跑全部模型。
+        // 板端能力位由客户端随 `ai_point.agentMultiModel` 上报（未知 = 老客户端 = 只能单模型）。
+        let board_parallel = payload.agent_multi_model.unwrap_or(false);
+        let leg_single_only = scope == SCOPE_LEG && configured > 1 && !board_parallel;
+        let total = if leg_single_only { 1 } else { configured };
         // 客户端从第几个动作开始（老客户端 = 0）。它只影响「日志里说的是哪个动作」：
         // 平台总是把**整点**的动作都开出去（同时识别），不再一个动作一窗。
         let start_index = payload
             .action_index
             .unwrap_or(0)
             .clamp(0, MAX_AI_ACTIONS_PER_NODE as i64 - 1) as usize;
-        let start_index = if scope == SCOPE_LEG { 0 } else { start_index };
+        let start_index = start_index.min(total - 1);
 
         // 用哪几路：动作 `aiCameras`（多选）/ 老字段 `aiCamera` 优先（客户端从路线数据
         // 里带上来），两级都没有就 **不指定**相机。不能拿 `agentCam`（板端 `default_cam`）
@@ -479,6 +482,46 @@ impl AiPatrol {
                 payload.point_index
             );
             return;
+        }
+        // 航段配了多个「AI 识别」但板端只支持单模型（老板端 / 老客户端）：只跑第 1 个，
+        // 其余动作必须写进任务时间线——否则现场看到的是「配了不生效」（与模型包缺失
+        // 同一个道理：静默跳过比报错更难查）。
+        if leg_single_only {
+            let skipped: Vec<String> = (1..configured)
+                .map(|index| {
+                    let action = route.as_ref().and_then(|point| point.ai_action_at(index));
+                    let name = action
+                        .as_ref()
+                        .map(|action| {
+                            action
+                                .scene
+                                .clone()
+                                .filter(|text| !text.trim().is_empty())
+                                .unwrap_or_else(|| action.hint.clone())
+                        })
+                        .unwrap_or_default();
+                    if name.trim().is_empty() {
+                        format!("第 {} 个动作", index + 1)
+                    } else {
+                        format!("第 {} 个「{}」", index + 1, name.trim())
+                    }
+                })
+                .collect();
+            if !skipped.is_empty() {
+                let cfg = &actions[0].cfg;
+                let content = format!(
+                    "AI 识别未执行：{}配了 {} 个「AI 识别」动作，板端不支持同时识别多个模型\
+                     （`/api/detect/status` 没有 `multi_model`），只跑了第 1 个；未执行：{}；\
+                     请升级背包 Agent 或把类别合到一个模型里",
+                    place_label(cfg),
+                    configured,
+                    skipped.join("、"),
+                );
+                info!("任务 {} {content}", payload.task_code);
+                if let Err(error) = insert_task_event(&state.db, cfg, &now(), &content).await {
+                    warn!("航点 AI 识别：写任务事件失败: {error}");
+                }
+            }
         }
 
         // 老字段（`task` / `labels` / `conf` / `checkType` …）取**主动作解析后**的值：
@@ -835,7 +878,20 @@ impl AiPatrol {
         // 检出判断（没报过就按「看满没找到」走，去重键带动作序号不会互相顶掉）。
         let enough = payload.expired || watched_enough(&window.primary().cfg, window.watched());
         let multi = window.actions.len() > 1;
+        // 本窗口**实际跑了几个模型**（老客户端不发 `models` = 1：只跑了第一个）。
+        // 平台下发了多个模型但客户端 / 板端只跑了一个时，没跑的动作不能结算成
+        // 「未检出 / 数量不一致」（那是凭空告警），只写一条任务时间线留痕。
+        let ran = payload
+            .models
+            .map(|count| count.max(1) as usize)
+            .unwrap_or(1)
+            .min(window.actions.len());
+        let mut skipped: Vec<usize> = Vec::new();
         for (index, action) in window.actions.iter().enumerate() {
+            if index >= ran {
+                skipped.push(index);
+                continue;
+            }
             // 老客户端（单动作）只报总检出数 `payload.hits`；多模型时每个动作各算各的
             // ——不能拿窗口总检出数去顶主动作，否则「另一个模型看到了」会把主动作的
             // 「数量不一致」吞掉。
@@ -866,13 +922,33 @@ impl AiPatrol {
             )
             .await;
         }
+        if !skipped.is_empty() {
+            let names: Vec<String> = skipped
+                .iter()
+                .map(|index| format!("第 {} 个动作", index + 1))
+                .collect();
+            let cfg = window.primary().cfg.clone();
+            let content = format!(
+                "AI 识别未执行：{}配了 {} 个「AI 识别」动作，本窗口只跑了前 {} 个\
+                 （老客户端 / 板端不支持同时识别）；未执行：{}；结论未计入告警",
+                place_label(&cfg),
+                window.actions.len(),
+                ran,
+                names.join("、"),
+            );
+            info!("任务 {} {content}", window.task_code);
+            if let Err(error) = insert_task_event(&state.db, &cfg, &at, &content).await {
+                warn!("AI 识别：写任务事件失败: {error}");
+            }
+        }
         info!(
-            "航点 AI 识别结束（客户端回报）：任务 {} 航点 {}「{}」{}，上报 {hits} 类目标（{} 个模型）",
+            "航点 AI 识别结束（客户端回报）：任务 {} 航点 {}「{}」{}，上报 {hits} 类目标（{} 个模型，实际跑了 {} 个）",
             window.task_code,
             window.point_index,
             window.point_name,
             payload.reason,
-            window.actions.len()
+            window.actions.len(),
+            ran
         );
         let content = format!(
             "AI 识别窗口结束：{}（上报 {hits} 类目标，客户端回报 {}）",

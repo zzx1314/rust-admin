@@ -609,6 +609,18 @@ impl AiPatrol {
         let Some(action) = leg.find_ai_action() else {
             return;
         };
+        // 直连模式（`ROBODOG_BACKPACK_URL` 配了、服务端自己调 Agent）只跑第一个模型：
+        // 多模型并行要客户端那套「一个窗口带 `models[]` + 每模型一条事件流」，
+        // 生产环境是客户端代调（`ai_patrol::client::on_client_point`）。
+        let actions = leg.ai_action_count();
+        if actions > 1 {
+            warn!(
+                "航段 AI 识别（服务端直连）：任务 {} 航段「{}」配了 {actions} 个 AI 动作，\
+                 直连模式只跑第一个；要多模型同时识别请把 `point_ai` 切到客户端代调 \
+                 （auto + 不配 ROBODOG_BACKPACK_URL）",
+                payload.task_code, leg.name
+            );
+        }
         self.open_server_window(
             state,
             device_code,

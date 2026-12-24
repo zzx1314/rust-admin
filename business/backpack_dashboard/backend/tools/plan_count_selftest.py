@@ -365,6 +365,30 @@ def main():
               set(paths) == {"extinguisher"}
               and os.path.isfile(paths.get("extinguisher", "")), str(paths))
 
+    # ---- 多模型航段：每个动作自己的航段策略（models[*].legNearZone / legAlertInterval）----
+    # 同一段两个模型可以各配各的近距方位 / 采集间隔；`models[*]` 没带才用窗口级那份。
+    manager.set_plan(
+        "SELFTEST-LEG-MULTI", 0, None, "exist", scope="leg",
+        leg_alert_interval=10, leg_near_zone="bottom",
+        models=[
+            {"task": "model_a", "labels": ["extinguisher"], "conf": 0.3,
+             "checkType": "exist", "actionIndex": 0,
+             "legNearZone": "left", "legAlertInterval": 0},
+            {"task": "model_b", "labels": ["trash_bin"], "conf": 0.3,
+             "checkType": "exist", "actionIndex": 1},
+        ])
+    plans = dict(manager.plans or {})
+    check("多模型航段：两个模型各一份计划", set(plans) == {"model_a", "model_b"},
+          str(sorted(plans)))
+    check("多模型航段：第 1 个模型用自己的近距方位 / 采集间隔",
+          plans.get("model_a", {}).get("leg_near_zone") == "left"
+          and plans.get("model_a", {}).get("leg_alert_interval") == 0,
+          str(plans.get("model_a")))
+    check("多模型航段：没带策略的模型回落到窗口级那份",
+          plans.get("model_b", {}).get("leg_near_zone") == "bottom"
+          and plans.get("model_b", {}).get("leg_alert_interval") == 10,
+          str(plans.get("model_b")))
+
     # ---- 任务类型 2：数量不一致 ----
     manager.set_plan("SELFTEST-PLAN", 2, 5, "count")
     hit = _sample(manager, "cam0", 3, events)

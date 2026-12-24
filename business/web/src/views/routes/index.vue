@@ -2450,7 +2450,7 @@ function timelineSteps() {
 /* ---------------- 批量设置 AI 识别 ----------------
  * 入口在执行时序：多选航点（支持 Shift 连选 / 全选 / 清空），弹窗里用同一份 AI 配置表单
  * 批量新增 / 修改 / 替换 / 删除。只改 `draft.data`（一次 snapshot + 一次 autoSave），
- * 不改后端下发协议；航段每段只能有 1 个 AI 识别动作的约束在计划里按航段单算。
+ * 不改后端下发协议；航点 / 航段都支持多个 AI 识别动作。
  */
 const batchMode = ref(false);
 const batchSelected = ref<number[]>([]);
@@ -2610,7 +2610,6 @@ interface BatchTargetPlan {
   removeIndexes: number[];
   skip: boolean;
   conflict: boolean;
-  legBlocked: boolean;
   duplicate: boolean;
 }
 
@@ -2621,7 +2620,6 @@ function emptyBatchTargetPlan(): BatchTargetPlan {
     removeIndexes: [],
     skip: false,
     conflict: false,
-    legBlocked: false,
     duplicate: false
   };
 }
@@ -2688,10 +2686,7 @@ function batchSceneLabel(scene: string) {
 }
 
 /** 单个目标（一个航点 / 一段航段）的批量计划：预览与实际应用共用同一份判定 */
-function planBatchForActions(
-  actions: RoutePointAction[],
-  targetKind: "point" | "leg"
-): BatchTargetPlan {
+function planBatchForActions(actions: RoutePointAction[]): BatchTargetPlan {
   const plan = emptyBatchTargetPlan();
   const aiIndexes: number[] = [];
   actions.forEach((action, index) => {
@@ -2711,11 +2706,6 @@ function planBatchForActions(
       if (newScene && aiIndexes.some(index => (actions[index].scene ?? "").trim() === newScene)) {
         plan.skip = true;
         plan.duplicate = true;
-        return plan;
-      }
-      if (targetKind === "leg" && aiIndexes.length > 0) {
-        plan.skip = true;
-        plan.legBlocked = true;
         return plan;
       }
       plan.addAction = true;
@@ -2759,16 +2749,14 @@ const batchPlan = computed(() => {
   let remove = 0;
   let skip = 0;
   let conflicts = 0;
-  let legBlocked = 0;
   let duplicateSkip = 0;
   targets.forEach(target => {
-    const plan = planBatchForActions(target.actions, target.kind);
+    const plan = planBatchForActions(target.actions);
     if (plan.addAction) add += 1;
     if (plan.updateIndexes.length) update += plan.updateIndexes.length;
     if (plan.removeIndexes.length) remove += plan.removeIndexes.length;
     if (plan.skip) skip += 1;
     if (plan.conflict) conflicts += 1;
-    if (plan.legBlocked) legBlocked += 1;
     if (plan.duplicate) duplicateSkip += 1;
     if (plan.addAction || plan.updateIndexes.length || plan.removeIndexes.length) {
       affected += 1;
@@ -2782,7 +2770,6 @@ const batchPlan = computed(() => {
     remove,
     skip,
     conflicts,
-    legBlocked,
     duplicateSkip
   };
 });
@@ -2814,11 +2801,6 @@ const batchPlanWarnings = computed(() => {
   if (plan.conflicts) {
     out.push(
       `${plan.conflicts} 个目标含多个 AI 识别动作：按「全部 AI 动作」且勾选「模型场景」会把多个模型改成同一个，已跳过；请改为按「指定模型场景」匹配，或取消勾选「模型场景」只改其它字段`
-    );
-  }
-  if (plan.legBlocked) {
-    out.push(
-      `${plan.legBlocked} 个航段已有 AI 识别动作，追加模式已跳过（航段每段只能配 1 个 AI 识别动作，可改用「修改 / 替换」）`
     );
   }
   if (plan.duplicateSkip) {
@@ -3043,7 +3025,7 @@ async function applyBatch() {
   const targets = batchTargets();
   const plans = targets.map(target => ({
     target,
-    plan: planBatchForActions(target.actions, target.kind)
+    plan: planBatchForActions(target.actions)
   }));
   const affected = plans.filter(
     item =>
@@ -3727,21 +3709,9 @@ function saveAction() {
     ElMessage.error("「补光」动作至少要勾一盏灯（补光灯 / LED 灯带）");
     return;
   }
-  // AI 识别：一个**航点**可以配多个（板端一个模型一个推理进程，同一帧同时识别）；
-  // 一个**航段**只能配一个 —— 段级窗口的终点是「到达下一个航点」，第二个模型
-  // 没有自己的时间窗，板端只会跑第一个（现场会以为「配了不生效」）。
-  if (isAiAction.value && actionKind.value === "leg") {
-    const others = (selectedLeg.value?.actions ?? []).filter(
-      (item, index) => index !== actionEditIndex.value && isAiActionKind(item.type)
-    );
-    if (others.length) {
-      ElMessage.error(
-        "一个航段只能配一个「AI 识别」动作（板端单模型，一段只能跟一个模型）；" +
-          "要同时识别几个目标，请把类别合到同一个模型里"
-      );
-      return;
-    }
-  }
+  // AI 识别：航点 / 航段都可以配多个（新板端一个模型一个推理进程、同一帧同时识别）。
+  // 航段的段级窗口跟着「这一路」走，老板端（单模型）只会跑第一个并在任务时间线里
+  // 留痕，所以这里不再拦第二个动作。
   // 语音播报：内容必须能过板端 TTS 的白名单（越界字被板端丢掉就成了半句话）
   const speak = isSpeakAction.value;
   const speakText = speak ? normalizeSpeakText(actionForm.speakText) : null;
@@ -5535,7 +5505,7 @@ onBeforeUnmount(() => {
             操作方式
             <span
               class="rt-info"
-              title="「修改」只改已有 AI 动作（可只改勾选字段）；「补缺」只给没有 AI 动作的目标添加；「追加」保留其它模型、同场景已存在则跳过（航点可多模型，航段每段只能 1 个）；「替换」先删掉目标上全部 AI 动作再加这一套；「删除」按匹配范围移除。"
+              title="「修改」只改已有 AI 动作（可只改勾选字段）；「补缺」只给没有 AI 动作的目标添加；「追加」保留其它模型、同场景已存在则跳过（航点 / 航段都可以配多个模型）；「替换」先删掉目标上全部 AI 动作再加这一套；「删除」按匹配范围移除。"
             >
               <AppIcon name="info" :size="13" />
             </span>

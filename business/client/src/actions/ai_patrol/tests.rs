@@ -587,9 +587,10 @@ fn several_ai_actions_on_one_point_are_all_parsed_in_order() {
     assert_eq!(ai_point_at(&points, 0).map(|p| p.ordinal), Some(0));
 }
 
-/// 航段也解析出全部动作（日志 / 校验看得到配了几个），但客户端只跑第一个。
+/// 航段也解析出全部动作（按 `ordinal` 排序）：新平台一个窗口同时跑整段的模型，
+/// 老板端只跑第一个（见 `agent_flow::leg` 的用例）。
 #[test]
-fn several_ai_actions_on_one_leg_are_parsed_but_only_the_first_runs() {
+fn several_ai_actions_on_one_leg_are_parsed_in_order() {
     let route = json!({
         "points": [{"name": "P1"}, {"name": "P2"}],
         "legs": [{"actions": [

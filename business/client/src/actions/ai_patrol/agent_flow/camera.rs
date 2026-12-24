@@ -93,6 +93,9 @@ async fn ai_models_carry_their_own_cameras() {
             alert_when_missing: false,
             notify_when_count_ok: false,
             cams: vec!["cam1".to_string()],
+            leg_min_box_ratio: None,
+            leg_near_zone: None,
+            leg_alert_interval_secs: None,
         },
         AiModel {
             action_index: 1,
@@ -107,6 +110,9 @@ async fn ai_models_carry_their_own_cameras() {
             alert_when_missing: false,
             notify_when_count_ok: false,
             cams: vec!["cam2".to_string()],
+            leg_min_box_ratio: None,
+            leg_near_zone: None,
+            leg_alert_interval_secs: None,
         },
     ];
     ai.start(&tx, payload).await;

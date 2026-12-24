@@ -260,8 +260,9 @@ pub fn parse_ai_legs(route_data: &Value) -> Vec<AiPoint> {
         if node.yields_to_start_leg(|index| out.iter().any(|leg| leg.index == index)) {
             continue;
         }
-        // 航段解析出全部动作（日志 / 校验要看得到配了几个），但**只有第一个会执行**：
-        // 段级窗口跟着「这一路」走，到达下一个航点才收口，后面的动作没有时间窗。
+        // 航段解析出全部动作（按路线 `actions[]` 顺序）：新平台会把整段的全部模型放进
+        // 同一个窗口（`ai_start.models`，板端一个模型一个进程同时识别）；老板端 / 老平台
+        // 只跑第一个（平台按 `ai_point.agentMultiModel` 判断并写任务时间线留痕）。
         for (ordinal, action) in actions.into_iter().enumerate() {
             out.push(ai_point_from_action(
                 node.index,
@@ -539,6 +540,14 @@ pub struct AiModel {
     /// 非空时板端只跑这几路 —— 同一航点两个动作「右前识别 / 右后识别」各看各的，
     /// 不再把两个模型都摧到主动作那几路上（2026-12-14 现场 P9）。
     pub cams: Vec<String>,
+    /// 这个动作自己的航段策略（`models[*].legNearZone` / `legAlertInterval` /
+    /// `legMinBoxRatio`，路线动作 `aiLegNearZone` 等）。
+    ///
+    /// 航段上一个窗口可以同时跑多个模型，每个动作可以配不同的近距方位 / 采集间隔：
+    /// 平台下发了就用它，没发（老平台）保持窗口级那份。
+    pub leg_min_box_ratio: Option<f64>,
+    pub leg_near_zone: Option<String>,
+    pub leg_alert_interval_secs: Option<u64>,
 }
 
 /// 平台下发的开窗指令（`ai_start`）
@@ -755,6 +764,19 @@ impl AiStart {
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
                                 cams: parse_ai_cameras(item.get("cams"), item.get("cam")),
+                                leg_min_box_ratio: item
+                                    .get("legMinBoxRatio")
+                                    .and_then(Value::as_f64)
+                                    .filter(|ratio| ratio.is_finite())
+                                    .map(|ratio| ratio.clamp(0.0, 0.95)),
+                                leg_near_zone: item
+                                    .get("legNearZone")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_string),
+                                leg_alert_interval_secs: item
+                                    .get("legAlertInterval")
+                                    .and_then(Value::as_u64)
+                                    .map(|secs| secs.min(3600)),
                             })
                         })
                         .collect()
@@ -806,6 +828,17 @@ impl AiStart {
                 // 老平台没有 `models[*].cams` 时保持窗口的主相机（改动前行为）。
                 if !model.cams.is_empty() {
                     view.cams = model.cams.clone();
+                }
+                // 每个动作自己的航段策略（近距方位 / 采集间隔）：平台给了就用它，
+                // 老平台没给时保持窗口级那份。
+                if let Some(ratio) = model.leg_min_box_ratio {
+                    view.leg_min_box_ratio = ratio;
+                }
+                if let Some(zone) = model.leg_near_zone.as_deref() {
+                    view.leg_near_zone = normalize_leg_near_zone(Some(zone));
+                }
+                if let Some(secs) = model.leg_alert_interval_secs {
+                    view.leg_alert_interval_secs = secs;
                 }
                 // 单模型视图：`models` 只留自己（下游拼 `/api/detect` 的载荷时用）
                 view.models = vec![model.clone()];
@@ -1208,9 +1241,9 @@ impl AiPatrol {
     /// 与航段录像 / 播报 / 灯光同一个时机：**到点不开**（那时狗还在跑这个航点的作业，
     /// 窗口会白白消耗到点后的停留）；到达下一个航点 / 任务终态 / 取消时由主循环收口。
     ///
-    /// 航段只跑**第一个** AI 动作：段级窗口跟着「这一路」走，到达下一个航点才收口，
-    /// 后面的动作没有各自的时间窗。编辑器已拦住「航段配多个 AI 识别」（见 `saveAction`），
-    /// 这里是老数据 / 手改路由数据的兜底：只跑第一条并逐条 WARN。
+    /// 一段可以配多个「AI 识别」动作：新平台把整段的模型放进同一个窗口
+    /// （`ai_start.models`，板端同时识别）；老板端单模型只跑第一个（见 `window::run_window`
+    /// 的航段分支与 `ai_end.models`）。这里只负责按起点下标登记这一段的动作队列。
     pub async fn leg_started(
         self: &Arc<Self>,
         out_tx: &mpsc::Sender<WsMessage>,
@@ -1221,10 +1254,12 @@ impl AiPatrol {
             legs.iter().all(|leg| leg.scope == AiScope::Leg),
             "航段 AI 动作的 scope 必须是 Leg"
         );
+        // 一段配了几个 AI 动作：新平台一个窗口同时跑全部模型（板端 `multi_model`）；
+        // 老板端 / 老平台只跑第一个（见 `window::run_window` 的航段分支与
+        // `server::ai_patrol::client` 里 `leg_single_only` 的时间线留痕）。
         if legs.len() > 1 {
-            warn!(
-                "航段 AI 识别：任务 {task_code} 航段 {}「{}」配了 {} 个 AI 动作，\
-                 只执行第一个（板端单模型，一段只能跟一个模型；要都跑请把类别合到一个模型里）",
+            debug!(
+                "航段 AI 识别：任务 {task_code} 航段 {}「{}」配了 {} 个 AI 动作",
                 legs[0].index,
                 legs[0].name,
                 legs.len()
@@ -1380,7 +1415,8 @@ impl AiPatrol {
             .and_then(|value| value.get("running"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        // 顺便学「板端能不能同时识别多个模型」（决定 `ai_start.models` 是并行还是切片降级）
+        // 顺便学「板端能不能同时识别多个模型」（决定 `ai_start.models` 是并行还是切片降级，
+        // 以及航段能不能配多个 AI 动作：平台靠 `agentMultiModel` 判断并写时间线留痕）
         if let Some(parallel) = status
             .as_ref()
             .and_then(|value| value.get("multi_model"))
@@ -1388,6 +1424,8 @@ impl AiPatrol {
         {
             *self.parallel.lock().await = Some(parallel);
         }
+        // 未知（老板端没有 `multi_model`）一律按「不能」上报，与 `is_parallel` 同一口径。
+        let board_parallel = self.is_parallel().await;
         // 板端**当前在跑**的那几路：`cams` 才是真的（`default_cam` 只是配置默认值，
         // 操作员可能在「实时视频」里手动换过）。只用于日志 / 上报信息，平台不会再拿它
         // 覆盖路线动作里配的 `aiCameras`。
@@ -1454,6 +1492,10 @@ impl AiPatrol {
                 "notifyWhenCountOk": point.notify_when_count_ok,
                 "tasks": tasks,
                 "agentRunning": running,
+                // 板端能不能同时识别多个模型（`/api/detect/status.multi_model`，未知 = false）：
+                // 航段（`scope=leg`）没有可均分的停留时长，老板端单模型只能跑第一个，
+                // 平台据此决定下发几个模型并给跳过的动作写任务时间线。
+                "agentMultiModel": board_parallel,
                 "agentCam": cam,
                 // 路线动作配的识别相机（`aiCameras` 多选）：平台以路线数据为准，
                 // 这里带上便于平台读不到路线时也能用上（老平台只认 `aiCamera` 单路，

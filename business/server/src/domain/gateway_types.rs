@@ -261,6 +261,15 @@ pub struct AiPointPayload {
     /// `ai_camera`（见 [`Self::ai_cameras`]）。
     #[serde(default)]
     pub agent_cam: Option<String>,
+    /// 板端能不能**同时识别多个模型**（`/api/detect/status` 的 `multi_model`）。
+    ///
+    /// 航段（`scope=leg`）段级窗口只有「走完这一段」这一条时间线，老板端单模型
+    /// 没法顺序切片 —— 配了多个「AI 识别」动作时只能跑第一个。新板端（`true`）
+    /// 一个窗口同时跑全部模型。**未知（老客户端不发）= 只能单模型**（与客户端
+    /// `is_parallel` 的「未知一律按不能」同一口径），平台据此只下发第一个模型并
+    /// 把跳过的动作写进任务时间线。
+    #[serde(default)]
+    pub agent_multi_model: Option<bool>,
     /// 动作 `aiCamera`：这个航点 / 航段用哪一路识别（`dogcam` / `cam0`~`cam3`）。
     ///
     /// **空 = 不指定**：平台不下发 `cams`，板端就用自己当前那一路（操作员在「实时视频」
@@ -397,6 +406,13 @@ pub struct AiEndPayload {
     /// 不能当成数量 0 ≠ N / 未检出告警（故障与真的没看到要分开）。
     #[serde(default)]
     pub cloud_error: bool,
+    /// 这个窗口**实际跑了几个模型**（客户端如实回报；老客户端不发 = 1）。
+    ///
+    /// 平台下发的窗口可能带多个模型（`ai_start.models`），但老客户端只跑第一个、
+    /// 老板端在航段上也只能跑第一个 —— 没跑的动作**不能**结算成「未检出 / 数量
+    /// 不一致」（否则就是凭空告警）。
+    #[serde(default)]
+    pub models: Option<i64>,
 }
 
 /// 客户端 → 服务端：AI 检出数量与「检查目标数量」不一致

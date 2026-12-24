@@ -53,6 +53,23 @@
 **新客户端 + 老板端**：`/api/detect/status` 没有 `multi_model` → 同一个窗口里按切片
 依次跑，每个切片 `config` 换成自己的模型（一次只跑一个）。
 
+## 2.1 航段（`scope=leg`）上的多个 AI 动作
+
+航段窗口的终点是「到达下一个航点」，**窗口寿命 = 走完这一段的时间**（`secs` 只是
+30 min 兜底），没有可均分的停留时长 —— 所以**不能**像航点那样在老板端做顺序切片。
+
+- 新板端（`multi_model=true`）：一次 `start` 带整段全部 `models[]`，同一帧同时识别，
+  到达下一个航点 / 任务结束 / 到期时逐模型结算（与航点并行路径同一套）。
+- 老板端 / 老客户端（`multi_model` 缺失或 `false`）：**只跑第一个**。平台在
+  `ai_point.agentMultiModel` 看到能力位后只下发第 1 个模型，其余动作写一条
+  `task_events`（「AI 识别未执行：…板端不支持同时识别…」），不静默跳过。
+- `ai_end.models` = **实际跑了几个模型**（老客户端不发 = 1）；平台只结算
+  `index < models` 的动作，没跑的动作不结算成「未检出 / 数量不一致」。
+- 每个动作自己的航段策略（`models[*].legNearZone` / `legAlertInterval` /
+  `legMinBoxRatio`，路线动作 `aiLegNearZone` 等）随 `models[]` 下发，板端
+  `_plan_set` 按模型取、缺了才用窗口级那份。
+- 服务端直连模式（`point_ai=server`）仍只跑第一个（没有客户端那套多模型事件流）。
+
 ## 3. 停留时长（`hold_at_point` / 巡检路径点等待任务）
 
 | 板端 | 停留 | 说明 |
@@ -75,6 +92,8 @@
 | 方向 | 字段 | 含义 |
 | --- | --- | --- |
 | 客户端 → 平台 | `ai_point.actionIndex` / `aiActions` | 从第几个动作开始 / 这个节点一共几个 |
+| 客户端 → 平台 | `ai_point.agentMultiModel` | 板端能不能同时识别（`/api/detect/status.multi_model`，未知 = `false`；航段据此决定下发几个模型） |
+| 客户端 → 平台 | `ai_end.models` | 本窗口**实际跑了几个**模型（老客户端不发 = 1；平台只结算跑过的动作） |
 | 平台 → 客户端 | `ai_start.models[]` | 同时识别的模型（`task` / `labels` / `conf` / `checkType` / `expectCount` / `actionIndex`） |
 | 客户端 → 板端 | `/api/detect/start|config` 的 `models[]` | 同上 + 计划参数（`plan_id` / `point_index`） |
 | 板端 → 客户端 | `detect.task` / `plan_hit.task` / `plan_miss.task` | 哪个模型的事件 |

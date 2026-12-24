@@ -1753,6 +1753,14 @@ class DetectManager:
             if count_missing:
                 print("[detect] 计划 %s 的模型 %s 是数量任务但没填检查目标数量，按存在性判定"
                       % (pid[:80], task), flush=True)
+            # 航段策略（近距方位 / 采集间隔）：同一段可以同时跑多个模型，每个动作
+            # 可以配自己的；`models[*]` 没带才用窗口级那份（老平台 / 单模型）。
+            spec_interval = _spec_value(spec, "leg_alert_interval", "legAlertInterval", None)
+            spec_ratio = _spec_value(spec, "leg_min_box_ratio", "legMinBoxRatio", None)
+            spec_zone = _spec_value(spec, "leg_near_zone", "legNearZone", None)
+            item_interval = leg_interval if spec_interval is None else _leg_interval(spec_interval)
+            item_ratio = leg_ratio if spec_ratio is None else _leg_min_ratio(spec_ratio)
+            item_zone = leg_zone if spec_zone is None else _leg_near_zone(spec_zone)
             plans[task] = {
                 "id": pid[:80],
                 "task": task,
@@ -1775,9 +1783,9 @@ class DetectManager:
                 "capture_enabled": capture,
                 # 航段窗口的证据更新策略（同客户端 HitTracker：所选方位 1/3 近距 + 采集间隔）
                 "scope": plan_scope,
-                "leg_alert_interval": leg_interval,
-                "leg_min_box_ratio": leg_ratio,
-                "leg_near_zone": leg_zone,
+                "leg_alert_interval": item_interval,
+                "leg_min_box_ratio": item_ratio,
+                "leg_near_zone": item_zone,
                 "leg_evidence_state": {},
                 "sampling": None,
                 "done": False,

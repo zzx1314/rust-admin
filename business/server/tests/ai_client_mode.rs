@@ -3135,27 +3135,72 @@ async fn seed_leg_ai_route(state: &AppState) -> String {
 
 /// 客户端在**起步**（离开起点航点）时上报的航段开窗请求
 fn ai_point_leg(task_code: &str) -> Value {
+    ai_point_leg_with(task_code, None)
+}
+
+/// 同上，带板端能力位（`agentMultiModel`：`/api/detect/status.multi_model`，未知 = 不发）
+fn ai_point_leg_with(task_code: &str, agent_multi_model: Option<bool>) -> Value {
+    let mut payload = json!({
+        "taskCode": task_code,
+        "scope": "leg",
+        "pointIndex": 0,
+        "pointName": "航段 1→2",
+        // 段级窗口没有停留时长
+        "dwell": 0,
+        "hint": "通道占用 · 全部类别",
+        "scene": "firextinguisher",
+        "labels": ["extinguisher"],
+        "threshold": "置信度 ≥ 0.35",
+        // 客户端报的是「存在性」，路线里配的是「数量 2」：以路线为准
+        "checkType": "exist",
+        "tasks": serde_json::from_str::<Value>(TASKS).unwrap(),
+        "agentRunning": false,
+        "agentCam": "dogcam"
+    });
+    if let Some(parallel) = agent_multi_model {
+        payload["agentMultiModel"] = json!(parallel);
+    }
     json!({
         "msgType": "ai_point",
         "ts": "2026-11-27 10:00:01",
-        "payload": {
-            "taskCode": task_code,
-            "scope": "leg",
-            "pointIndex": 0,
-            "pointName": "航段 1→2",
-            // 段级窗口没有停留时长
-            "dwell": 0,
-            "hint": "通道占用 · 全部类别",
-            "scene": "firextinguisher",
-            "labels": ["extinguisher"],
-            "threshold": "置信度 ≥ 0.35",
-            // 客户端报的是「存在性」，路线里配的是「数量 2」：以路线为准
-            "checkType": "exist",
-            "tasks": serde_json::from_str::<Value>(TASKS).unwrap(),
-            "agentRunning": false,
-            "agentCam": "dogcam"
-        }
+        "payload": payload
     })
+}
+
+/// 在路线第 0 条航段（`legs[0]`，从 P1 出发）上追加第二个「AI 识别」动作（场景 `fire`）。
+async fn add_leg_ai_action(state: &AppState, task_code: &str) {
+    let route_data: String = sqlx::query_scalar(
+        "SELECT r.route_data FROM routes r JOIN tasks t ON t.route_id = r.id
+         WHERE t.task_code = ?1",
+    )
+    .bind(task_code)
+    .fetch_one(&state.db)
+    .await
+    .expect("查路线失败");
+    let mut data: Value = serde_json::from_str(&route_data).expect("route_data 非法");
+    let actions = data["legs"][0]["actions"]
+        .as_array_mut()
+        .expect("航段要有 actions");
+    actions.push(json!({
+        "type": "AI 识别",
+        "param": "model_1209_overflow · 火焰",
+        "scene": "fire",
+        "labels": ["flame"],
+        "threshold": "置信度 ≥ 0.40",
+        "checkType": "exist",
+        "alertOn": "missing",
+        "aiLegNearZone": "left",
+        "aiLegAlertInterval": 30,
+    }));
+    sqlx::query(
+        "UPDATE routes SET route_data = ?1
+         WHERE id = (SELECT route_id FROM tasks WHERE task_code = ?2)",
+    )
+    .bind(data.to_string())
+    .bind(task_code)
+    .execute(&state.db)
+    .await
+    .expect("更新路线失败");
 }
 
 /// 航段 AI 识别：起步开窗 → 行进中**不许**被「已离开航点」关掉 → 到达下一个航点才收口，
@@ -3532,7 +3577,7 @@ async fn several_ai_actions_at_one_point_share_one_window() {
         json!({
             "msgType": "ai_end",
             "ts": "2026-12-10 09:35:26",
-            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 1, "expired": true }
+            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 1, "expired": true, "models": 2 }
         })
         .to_string(),
     ))
@@ -3566,7 +3611,7 @@ async fn several_ai_actions_at_one_point_share_one_window() {
         json!({
             "msgType": "ai_end",
             "ts": "2026-12-10 09:36:00",
-            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 0, "expired": true }
+            "payload": { "windowId": window_id, "reason": "窗口到期（18s）", "hits": 0, "expired": true, "models": 2 }
         })
         .to_string(),
     ))
@@ -3970,4 +4015,217 @@ async fn cloud_judge_reason_reaches_count_alert() {
         body.contains("判断原因：画面中只看到 1 个灭火器，其余被货物遮挡"),
         "企业微信卡片要带判断原因: {body}"
     );
+}
+
+/// 航段配多个「AI 识别」动作 + 新板端（`multi_model=true`）：平台一个窗口下发全部
+/// 模型（`ai_start.models`），每个动作各归各的结论（数量核对 / 未检出），
+/// 去重键带 `leg:` 与 `a2:` 不互相顶掉。
+#[tokio::test]
+async fn several_ai_actions_on_a_leg_share_one_window_when_the_board_supports_it() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    add_leg_ai_action(&state, &task_code).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(
+        ai_point_leg_with(&task_code, Some(true)).to_string(),
+    ))
+    .await
+    .expect("发送航段 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let start = &start["payload"];
+    let models = start["models"].as_array().expect("ai_start 必须带 models");
+    assert_eq!(models.len(), 2, "航段两个动作 = 两个模型同时识别: {start}");
+    assert_eq!(models[0]["task"], "firextinguisher");
+    assert_eq!(models[0]["checkType"], "count");
+    assert_eq!(models[0]["expectCount"], 2);
+    assert_eq!(models[1]["task"], "fire", "{start}");
+    assert_eq!(models[1]["labels"], json!(["flame"]));
+    assert_eq!(models[1]["checkType"], "exist");
+    assert_eq!(models[1]["alertOn"], "missing");
+    // 每个动作自己的航段策略：第 2 个配了左方 + 30s，第 1 个还是默认
+    assert_eq!(models[1]["legNearZone"], "left", "{start}");
+    assert_eq!(models[1]["legAlertInterval"], 30, "{start}");
+    assert_eq!(models[0]["legNearZone"], "bottom", "{start}");
+    assert_eq!(models[0]["legAlertInterval"], 10, "{start}");
+    assert_eq!(start["scope"], "leg");
+    assert_eq!(start["secs"], 1800, "航段窗口仍是 30 分钟兜底");
+    let status = state.ai_patrol.status().await;
+    assert_eq!(status["actions"], 2, "{status}");
+    let window_id = start["windowId"].as_str().unwrap().to_string();
+
+    // 窗口收口（到达下一个航点 / 任务结束）：两个动作都没检出 → 各算各的
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-27 10:01:00",
+            "payload": {
+                "windowId": window_id,
+                "reason": "到达下一个航点 / 任务结束",
+                "hits": 0,
+                "expired": true,
+                "models": 2
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    let mut keys: Vec<String> = Vec::new();
+    for _ in 0..40 {
+        keys = alert_keys(&state).await;
+        if keys.len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        keys.iter().any(|key| key.ends_with(":leg:count")),
+        "第 1 个动作（数量 2）没检出要报数量不一致: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|key| key.ends_with(":leg:a2:missing")),
+        "第 2 个动作（未检出告警）要有自己的 leg + 动作序号去重键: {keys:?}"
+    );
+    state.ai_patrol.stop("用例结束").await;
+}
+
+/// 航段配多个「AI 识别」动作 + 老板端（`multi_model` 缺失 / false）：只跑第一个，
+/// 跳过的动作写任务时间线（现场不能「配了不生效」），而且**不能**结算成未检出。
+#[tokio::test]
+async fn leg_with_several_ai_actions_on_an_old_board_runs_only_the_first_and_records_the_rest() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    add_leg_ai_action(&state, &task_code).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    // 老板端：能力位 false（老客户端不发这个字段，口径一样 = 只能单模型）
+    ws.send(Message::Text(
+        ai_point_leg_with(&task_code, Some(false)).to_string(),
+    ))
+    .await
+    .expect("发送航段 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let start = &start["payload"];
+    let models = start["models"].as_array().expect("ai_start 必须带 models");
+    assert_eq!(models.len(), 1, "老板端航段只下发第 1 个模型: {start}");
+    assert_eq!(models[0]["task"], "firextinguisher");
+    let status = state.ai_patrol.status().await;
+    assert_eq!(status["actions"], 1, "只开了一个动作的窗口: {status}");
+
+    let events = event_descriptions(&state).await;
+    assert!(
+        events
+            .iter()
+            .any(|text| text.contains("AI 识别未执行") && text.contains("fire")),
+        "跳过的第 2 个动作要写任务时间线: {events:?}"
+    );
+
+    let window_id = start["windowId"].as_str().unwrap().to_string();
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-11-27 10:01:00",
+            "payload": {
+                "windowId": window_id,
+                "reason": "到达下一个航点 / 任务结束",
+                "hits": 0,
+                "expired": true,
+                "models": 1
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    let mut keys: Vec<String> = Vec::new();
+    for _ in 0..40 {
+        keys = alert_keys(&state).await;
+        if keys.iter().any(|key| key.ends_with(":leg:count")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        keys.iter().any(|key| key.ends_with(":leg:count")),
+        "跑了的第 1 个动作照旧结算: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|key| key.contains(":a2:")),
+        "没跑的第 2 个动作不能被结算成未检出: {keys:?}"
+    );
+    state.ai_patrol.stop("用例结束").await;
+}
+
+/// `ai_end.models` = 实际跑了几个模型：平台下发了多个模型但客户端只跑了一个
+/// （老客户端 / 老板端）时，没跑的动作不能结算成「未检出 / 数量不一致」。
+#[tokio::test]
+async fn ai_end_models_skips_settling_actions_that_never_ran() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("count"),
+        Some(1),
+    )
+    .await;
+    add_second_ai_action(&state, &task_code).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(
+        ai_point_for_action(&task_code, 0, 2, 10).to_string(),
+    ))
+    .await
+    .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    assert_eq!(
+        start["payload"]["models"].as_array().map(|items| items.len()),
+        Some(2),
+        "航点窗口照旧下发两个模型: {start}"
+    );
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
+
+    // 老客户端：只跑了第一个（models = 1）
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-12-10 09:40:00",
+            "payload": {
+                "windowId": window_id,
+                "reason": "窗口到期（18s）",
+                "hits": 0,
+                "expired": true,
+                "models": 1
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    let mut keys: Vec<String> = Vec::new();
+    for _ in 0..40 {
+        keys = alert_keys(&state).await;
+        if keys.iter().any(|key| key.ends_with(":count")) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        keys.iter().any(|key| key.ends_with(":count")),
+        "跑了的第 1 个动作（数量 1）照旧结算: {keys:?}"
+    );
+    assert!(
+        !keys.iter().any(|key| key.ends_with(":missing")),
+        "没跑的第 2 个动作不能被结算成「未检出」: {keys:?}"
+    );
+    let events = event_descriptions(&state).await;
+    assert!(
+        events.iter().any(|text| text.contains("AI 识别未执行")),
+        "没跑的动作要留痕: {events:?}"
+    );
+    state.ai_patrol.stop("用例结束").await;
 }
