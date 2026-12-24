@@ -3921,11 +3921,49 @@ watch(
   }
 );
 
+/* 中间列的最大高度（px）：列本身 sticky 到视口高度，执行时序卡就停在列底、不用滚。
+ * 不能写成纯 CSS 的 `calc(100vh - 166px)` —— 那是侧栏用的数（它们 sticky 在 150px），
+ * 而中间列的**自然位置**在 PageHeader + 概要栏之下（1440×900 实测 245px），
+ * 按 150 算出来的高度会把列底（时序卡）顶到视口外 79px —— 现场看到的就是「还得往下滑」。
+ * 这里按实际位置量；页面滚动时列仍 sticky 在 150px（概要栏下面），不会钻到栏后面。 */
+const layoutRef = ref<HTMLElement>();
+const colMaxH = ref(0);
+const colMaxStyle = computed(() =>
+  colMaxH.value ? ({ "--rt-col-max": `${colMaxH.value}px` } as Record<string, string>) : {}
+);
+let summaryObserver: ResizeObserver | null = null;
+
+function syncColMaxH() {
+  const el = layoutRef.value;
+  if (!el) return;
+  // .route-layout 自己不是 sticky，所以「top + scrollY」就是它的固定文档位置
+  const top = el.getBoundingClientRect().top + window.scrollY;
+  colMaxH.value = Math.max(260, Math.round(window.innerHeight - top - 16));
+}
+
+watch(
+  layoutRef,
+  el => {
+    summaryObserver?.disconnect();
+    summaryObserver = null;
+    if (!el) return;
+    syncColMaxH();
+    if (typeof ResizeObserver === "undefined") return;
+    // 概要栏换行 / 页头变高都会改中间列的起点，得重量（它自己也变了才重算，不会自激）
+    const summary = el.parentElement?.querySelector(".route-summary");
+    if (!summary) return;
+    summaryObserver = new ResizeObserver(() => syncColMaxH());
+    summaryObserver.observe(summary);
+  },
+  { flush: "post" }
+);
+
 onMounted(() => {
   const routeId = Number(vueRoute.query.routeId);
   if (routeId) currentId.value = routeId;
   const zoneId = Number(vueRoute.query.zoneId);
   load(zoneId || undefined);
+  window.addEventListener("resize", syncColMaxH);
   window.addEventListener("keydown", onNudgeKey);
   window.addEventListener("keydown", onLegNavKey);
   skeletonTimer = window.setTimeout(() => {
@@ -3936,6 +3974,9 @@ onMounted(() => {
 onBeforeUnmount(() => {
   toolbarObserver?.disconnect();
   toolbarObserver = null;
+  summaryObserver?.disconnect();
+  summaryObserver = null;
+  window.removeEventListener("resize", syncColMaxH);
   window.clearInterval(simTimer);
   window.clearTimeout(skeletonTimer);
   window.clearTimeout(nudgeTimer);
@@ -4059,7 +4100,12 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="route-layout" :class="{ rail: listRail, 'no-prop': propCollapsed }">
+    <div
+      ref="layoutRef"
+      class="route-layout"
+      :class="{ rail: listRail, 'no-prop': propCollapsed }"
+      :style="colMaxStyle"
+    >
       <div class="rt-col-list">
         <!-- 路线模板：搜索 + 「新建」按钮固定在面板上下，中间那条列表自己滚动
              （列表一长整页都被撑高，下面的地图和时间线要被顶出去很远）。

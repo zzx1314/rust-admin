@@ -517,7 +517,9 @@ button{cursor:pointer}
 .rt-list-panel,.rt-prop-panel{
   position:sticky;top:150px;               /* 顶栏 64 + 吸附的概要栏 ≈ 64 + 间距 */
   display:flex;flex-direction:column;min-height:0;
-  max-height:calc(100vh - 166px);
+  /* 跟中间列同一个上限（--rt-col-max 由 index.vue::syncColMaxH 量出来）：三个列都落在视口内，
+     整页不用滚；写死 100vh - 166px 会让侧栏底（属性面板的按钮）在滚动前就掉到视口外 125px */
+  max-height:var(--rt-col-max,calc(100vh - 166px));
 }
 /* 收起后的左栏：只留「展开 / 新建 / 当前路线名」三样，其它全让给地图 */
 .rt-rail{position:sticky;top:150px;display:flex;flex-direction:column;align-items:center;gap:8px;padding:9px 0}
@@ -653,10 +655,14 @@ button{cursor:pointer}
    以前它在地图下面、默认展开，在笔记本上要滚到底才看得见；上一版改成 sticky 贴视口底部，
    结果是浮在地图上压住画布底栏（缩放 / 图例），不好看。现在整个列固定在视口内，
    画布不够高时只有地图卡片内部滚动（svg 仍是 width:100% + height:auto，坐标换算不动）。 */
-.rt-col-main{position:sticky;top:150px;display:flex;flex-direction:column;gap:14px;max-height:calc(100vh - 166px);scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
+.rt-col-main{position:sticky;top:150px;display:flex;flex-direction:column;gap:14px;max-height:var(--rt-col-max,calc(100vh - 166px));scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
 .rt-col-main > .rp:first-child{display:flex;flex-direction:column;min-height:0;overflow-y:auto;overscroll-behavior:contain}
 /* 工具条 / 画布 / 底栏都不许被压缩：画布是 height:auto（高由宽乘出来），压下去只会被裁掉 */
 .rt-col-main > .rp:first-child > *{flex:none}
+/* 地图卡片内部滚动时，工具条与底栏（缩放 / 图例 / 底图状态）钉在卡片上下边：
+   视口短时画布要滚，但这两个控件不能跟着滚走 */
+.rt-col-main > .rp:first-child > .rt-toolbar{position:sticky;top:0;z-index:6;background:#fff}
+.rt-col-main > .rp:first-child > .rt-canvas-foot{position:sticky;bottom:0;z-index:6}
 .rt-tl-card{flex:none}
 .rt-tl-head{display:flex;align-items:center;gap:8px;flex:1;min-width:0;padding:0;border:0;background:none;color:inherit;font:inherit;text-align:left;cursor:pointer}
 .rt-tl-head b{flex:none;white-space:nowrap}
@@ -762,7 +768,7 @@ button{cursor:pointer}
 /* 再窄就放不下「指标 + 编辑基础信息」同一行了：让它们各占一行，别把概要栏顶成三层 */
 @media(max-width:1080px){.rs-side{width:100%;justify-content:space-between}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.route-layout{grid-template-columns:1fr}.rt-col-main{position:static;max-height:none}.rt-col-main > .rp:first-child{overflow-y:visible}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
+@media(max-width:900px){.route-layout{grid-template-columns:1fr}.rt-col-main{position:static;max-height:none}.rt-col-main > .rp:first-child{overflow-y:visible}.rt-col-main > .rp:first-child > .rt-toolbar,.rt-col-main > .rp:first-child > .rt-canvas-foot{position:static}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}
 /* 实时刷新提示（任务看板 / 详情弹窗）：任务进度由设备 5s 上报，页面同步轮询 */
 .live-hint{display:inline-flex;align-items:center;gap:6px;font-size:11px}

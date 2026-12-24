@@ -439,10 +439,16 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 **执行时序（`.rt-tl-card`）默认收起，中间列「停靠」到视口高度**：它在中间列最下面（地图下方），
 在 1440×900 上默认展开时要滚到底才看得见；现在收起态只有一行标题栏（`N 步` 胶囊），
 点标题栏（`.rt-tl-head`）/ 箭头展开，`enterBatchMode()` 会自动展开（批量勾选在时序里）。
-让它「不用滚也看得见」靠的是 **`.rt-col-main` 自己 sticky + `max-height:calc(100vh - 166px)`**
+让它「不用滚也看得见」靠的是 **`.rt-col-main` 自己 sticky + `max-height:var(--rt-col-max)`**
 （flex 列 + `gap:14px`），时序卡就在列底正常流里；画布不够高时只有地图卡片内部滚动
 （`> .rp:first-child{overflow-y:auto}`，且 `> *{flex:none}`：工具条/画布/底栏绝不能被压缩，
-压下去只会被 `.rt-canvas{overflow:hidden}` 裁掉）。⚠️ **别再改成 sticky 贴视口底部**：
+压下去只会被 `.rt-canvas{overflow:hidden}` 裁掉）。⚠️ **`--rt-col-max` 必须由
+`index.vue::syncColMaxH()` 量出来**（`innerHeight - 列顶 - 16`，窗口 resize / 概要栏换行都重量），
+侧栏两个 panel 也用同一个值：中间列的**自然位置是 245px**（PageHeader + 概要栏之下），
+照侧栏那个 `100vh - 166px`（按 150 算）会多出 79px —— 列底（时序卡）就又被顶到视口外，
+现场看到的就是「刷新了还得往下滑」。地图卡片内部滚动时 `.rt-toolbar` / `.rt-canvas-foot`
+钉在卡片上下边（`position:sticky`，≤900px 回 static），不然视口一短缩放 / 图例就滚没了。
+⚠️ **别再改成 sticky 贴视口底部**：
 试过 `position:sticky; bottom:12px`，结果是那张卡浮在地图上压住画布底栏（缩放/图例），
 现场反馈「不美观」；也别把 svg 改成 `max-height:100%` 去硬塞高度 —— 元素盒会被拉成
 非 800:460，viewBox 内部 letterbox，`index.vue` 按 `rect.width/height` 的坐标换算就偏了。
