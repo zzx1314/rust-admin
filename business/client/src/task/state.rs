@@ -2185,10 +2185,11 @@ mod pose_snapshot_tests {
         let mut state = robot();
         assert_eq!(state.heartbeat().heading, None, "还没收到可信 1401");
         state.on_status_snapshot(true, "boot-1", 100, None);
+        let half_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
         state.apply_pose(&json!({
             "pose": {
                 "position": { "x": 2.0, "y": 3.0, "z": 0.0 },
-                "orientation": { "x": 0.0, "y": 0.0, "z": -0.70710678, "w": 0.70710678 }
+                "orientation": { "x": 0.0, "y": 0.0, "z": -half_sqrt2, "w": half_sqrt2 }
             }
         }));
         assert_eq!(state.heartbeat().heading, Some(270.0), "-90° 应归一化成 270°");
