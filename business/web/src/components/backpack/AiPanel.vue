@@ -14,6 +14,7 @@ import { CLOUD_MODEL_HINT, DEFAULT_CLOUD_MODELS } from "@/api/backpack";
 import type { BackpackCloudInfo, BackpackDetectStatus, BackpackTask } from "@/api/backpack";
 import { useCustomLabels } from "@/composables/useCustomLabels";
 import { fillLabelNoteDefaults } from "@/composables/useAiLabelNotes";
+import { vAutogrow } from "@/lib/autogrow";
 import AppIcon from "@/components/AppIcon.vue";
 
 const enabled = defineModel<boolean>("enabled", { required: true });
@@ -458,9 +459,11 @@ function applyIfRunning() {
             >
               <span class="ai-custom-note-name">{{ name }} 说明</span>
               <textarea
+                v-autogrow
                 class="textarea ai-custom-note-input"
                 maxlength="500"
-                placeholder="补充说明（云端判定依据，选填，最多 500 字）"
+                rows="1"
+                placeholder="补充说明（选填，最多 500 字）"
                 :value="labelNotes[name] ?? ''"
                 :disabled="aiDisabled"
                 @change="setLabelNote(name, ($event.target as HTMLTextAreaElement).value)"
@@ -928,17 +931,19 @@ function applyIfRunning() {
 }
 
 .ai-custom-note-row .ai-custom-note-name {
-  padding-top: 7px;
+  padding-top: 8px;
 }
 
 .ai-custom-note-input {
   width: 100%;
-  height: 76px;
-  min-height: 76px;
+  height: 34px;
+  min-height: 34px;
   box-sizing: border-box;
-  padding: 8px 10px;
+  padding: 7px 10px;
   font-size: 12px;
   line-height: 1.5;
+  resize: none;
+  overflow-y: hidden;
 }
 
 .ai-custom-note-name {

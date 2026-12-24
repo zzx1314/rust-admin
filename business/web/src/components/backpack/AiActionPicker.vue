@@ -16,6 +16,7 @@ import type { BackpackCloudInfo, BackpackTask } from "@/api/backpack";
 import type { LiveAiSelection } from "@/composables/useAiCatalog";
 import { useCustomLabels } from "@/composables/useCustomLabels";
 import { fillLabelNoteDefaults } from "@/composables/useAiLabelNotes";
+import { vAutogrow } from "@/lib/autogrow";
 import AppIcon from "@/components/AppIcon.vue";
 
 const scene = defineModel<string>("scene", { required: true });
@@ -436,9 +437,11 @@ function clampConf(value: number) {
             >
               <span class="ai-action-note-name">{{ name }} 说明</span>
               <textarea
+                v-autogrow
                 class="textarea ai-action-note-input"
                 maxlength="500"
-                placeholder="补充说明（云端判定依据，选填，最多 500 字）"
+                rows="1"
+                placeholder="补充说明（选填，最多 500 字）"
                 :value="labelNotes[name] ?? ''"
                 @input="setLabelNote(name, ($event.target as HTMLTextAreaElement).value)"
               />
@@ -735,17 +738,19 @@ function clampConf(value: number) {
 }
 
 .ai-action-note-row .ai-action-note-name {
-  padding-top: 7px;
+  padding-top: 8px;
 }
 
 .ai-action-note-input {
   width: 100%;
-  height: 76px;
-  min-height: 76px;
+  height: 34px;
+  min-height: 34px;
   box-sizing: border-box;
-  padding: 8px 10px;
+  padding: 7px 10px;
   font-size: 12px;
   line-height: 1.5;
+  resize: none;
+  overflow-y: hidden;
 }
 
 .ai-action-note-name {
