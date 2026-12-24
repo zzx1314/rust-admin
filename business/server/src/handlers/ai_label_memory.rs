@@ -28,7 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 /// 表里最多留这么多条（自定义标签候选列表只展示最近 50 条，说明默认值跟着标签走）。
 const MAX_ROWS: i64 = 200;
 const LABEL_MAX_CHARS: usize = 64;
-const NOTE_MAX_CHARS: usize = 120;
+const NOTE_MAX_CHARS: usize = 500;
 
 #[derive(Debug, Serialize, sqlx::FromRow)]
 #[serde(rename_all = "camelCase")]

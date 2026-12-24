@@ -457,14 +457,13 @@ function applyIfRunning() {
               class="ai-custom-note-row"
             >
               <span class="ai-custom-note-name">{{ name }} 说明</span>
-              <input
-                class="input"
-                type="text"
-                maxlength="120"
-                placeholder="补充说明（云端判定依据，选填）"
+              <textarea
+                class="textarea ai-custom-note-input"
+                maxlength="500"
+                placeholder="补充说明（云端判定依据，选填，最多 500 字）"
                 :value="labelNotes[name] ?? ''"
                 :disabled="aiDisabled"
-                @change="setLabelNote(name, ($event.target as HTMLInputElement).value)"
+                @change="setLabelNote(name, ($event.target as HTMLTextAreaElement).value)"
               />
             </label>
           </div>
@@ -922,10 +921,24 @@ function applyIfRunning() {
 .ai-custom-note-row {
   display: grid;
   grid-template-columns: minmax(72px, 28%) 1fr;
-  align-items: center;
+  align-items: start;
   gap: 8px;
   font-size: 11.5px;
   color: var(--muted);
+}
+
+.ai-custom-note-row .ai-custom-note-name {
+  padding-top: 7px;
+}
+
+.ai-custom-note-input {
+  width: 100%;
+  height: 76px;
+  min-height: 76px;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  font-size: 12px;
+  line-height: 1.5;
 }
 
 .ai-custom-note-name {

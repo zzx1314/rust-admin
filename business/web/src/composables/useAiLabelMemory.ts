@@ -24,7 +24,7 @@ const CACHE_KEY = "robodog_ai_label_memory";
 const LEGACY_LABELS_KEY = "robodog_ai_custom_labels";
 const LEGACY_NOTES_KEY = "robodog_ai_label_notes";
 const LABEL_MAX_CHARS = 64;
-const NOTE_MAX_CHARS = 120;
+const NOTE_MAX_CHARS = 500;
 const MAX_ROWS = 200;
 /** 自定义标签候选列表展示上限（与旧版本一致） */
 const CUSTOM_LABELS_MAX = 50;
