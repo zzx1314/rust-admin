@@ -47,6 +47,8 @@ pub(crate) struct AiAction {
     pub(crate) ai_cameras: Vec<String>,
     /// 历史字段（`aiLegMinBoxRatio`）：保留解析兼容，已不参与近距过滤
     pub(crate) leg_min_box_ratio: f64,
+    /// 航段近距离判定方位（`aiLegNearZone`，默认 `bottom` = 画面下方 1/3）
+    pub(crate) leg_near_zone: String,
     /// 航段同类别采集 / 上报间隔秒数（`aiLegAlertInterval`，默认 10）
     pub(crate) leg_alert_interval_secs: u64,
     /// 动作 `aiEngine`：推理引擎 `local`（板端 RKNN，默认）/ `cloud`（云端视觉大模型）/
@@ -127,6 +129,7 @@ impl PointRow {
             // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
             ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
             leg_min_box_ratio: parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
+            leg_near_zone: parse_leg_near_zone(action.get("aiLegNearZone")),
             leg_alert_interval_secs: parse_leg_alert_interval(action.get("aiLegAlertInterval")),
             ai_engine: normalize_engine(
                 action

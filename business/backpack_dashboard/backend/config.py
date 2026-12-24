@@ -211,10 +211,12 @@ DETECT_JOBS_DIR = os.getenv("DETECT_JOBS_DIR", os.path.join(_HERE, "detect_jobs"
 # 数量核对取「命中后连续 N 帧里各类别的最大值」：单帧遮挡/运动模糊少框时
 # 直接比对会误报告警。1 = 只用命中的那一帧。
 DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
-# 航段 AI 识别证据策略（与客户端 / 平台同一口径）：只给「画面下方 1/3」内的
-# 近距离命中落新证据图，同类别按采集间隔（默认 10s）更新；只影响航段窗口（scope=leg）。
+# 航段 AI 识别证据策略（与客户端 / 平台同一口径）：只给所选方位（默认画面下方）
+# 1/3 内的近距离命中落新证据图，同类别按采集间隔（默认 10s）更新；只影响航段窗口
+# （scope=leg）。`DETECT_LEG_NEAR_ZONE` 支持 bottom / top / left / right，缺省 bottom。
 # DETECT_LEG_MIN_BOX_RATIO 为历史字段（保留兼容，已不参与近距过滤）。
 DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
+DETECT_LEG_NEAR_ZONE = os.getenv("DETECT_LEG_NEAR_ZONE", "bottom")
 DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "10"))
 # ---- 航段数量核对（scope=leg + check_type=count，2026-12 起）----
 # 航段不能拿「命中 3 帧」当整段结论：整段持续统计、窗口收口才结算，并录一段

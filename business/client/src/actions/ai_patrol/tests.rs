@@ -729,6 +729,92 @@ fn leg_hits_only_report_close_new_targets_after_the_interval() {
     assert_eq!(third.len(), 1, "间隔过后要能再报: {third:?}");
 }
 
+/// 航段近距离方位可选：上 / 下 / 左 / 右各自只看对应 1/3 区域；默认下方 1/3。
+#[test]
+fn leg_hits_respect_near_zone_directions() {
+    let frame = |ts: f64, x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect",
+            "cam": "dogcam",
+            "ts": ts,
+            "frame_w": 1000.0,
+            "frame_h": 1000.0,
+            "boxes": [{
+                "label": "trash_bin", "conf": 0.9,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2
+            }]
+        })
+    };
+    let start = |zone: Option<&str>| {
+        let mut value = json!({
+            "windowId": "AIW-NEAR",
+            "scope": "leg",
+            "task": "trash",
+            "taskCode": "TK-1",
+            "pointIndex": 1,
+            "planId": "TK-1",
+            "checkType": "exist",
+            "legAlertInterval": 0,
+            "secs": 1800,
+        });
+        if let Some(zone) = zone {
+            value["legNearZone"] = json!(zone);
+        }
+        AiStart::from_value(&value).expect("构造航段开窗指令失败")
+    };
+
+    // 上方 1/3：顶边 y1 <= 1/3 报，其余不报
+    let mut top = HitTracker::new(&start(Some("top")));
+    assert_eq!(
+        top.take(&frame(1.0, 100.0, 50.0, 300.0, 250.0), 0.35).len(),
+        1
+    );
+    assert!(
+        top.take(&frame(2.0, 100.0, 500.0, 300.0, 900.0), 0.35)
+            .is_empty()
+    );
+
+    // 左方 1/3：左边 x1 <= 1/3 报，其余不报
+    let mut left = HitTracker::new(&start(Some("left")));
+    assert_eq!(
+        left.take(&frame(1.0, 50.0, 100.0, 250.0, 300.0), 0.35)
+            .len(),
+        1
+    );
+    assert!(
+        left.take(&frame(2.0, 600.0, 100.0, 900.0, 300.0), 0.35)
+            .is_empty()
+    );
+
+    // 右方 1/3：右边 x2 >= 2/3 报，其余不报
+    let mut right = HitTracker::new(&start(Some("right")));
+    assert_eq!(
+        right
+            .take(&frame(1.0, 700.0, 100.0, 950.0, 300.0), 0.35)
+            .len(),
+        1
+    );
+    assert!(
+        right
+            .take(&frame(2.0, 100.0, 100.0, 500.0, 300.0), 0.35)
+            .is_empty()
+    );
+
+    // 缺省 = 下方 1/3：底边 y2 >= 2/3 报，上方 2/3 不报
+    let mut bottom = HitTracker::new(&start(None));
+    assert_eq!(
+        bottom
+            .take(&frame(1.0, 100.0, 700.0, 350.0, 950.0), 0.35)
+            .len(),
+        1
+    );
+    assert!(
+        bottom
+            .take(&frame(2.0, 100.0, 100.0, 350.0, 400.0), 0.35)
+            .is_empty()
+    );
+}
+
 #[test]
 fn leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry() {
     // 老板端事件只有 label/conf（无坐标 / 帧尺寸）：不知道远近，不能误杀；
@@ -762,15 +848,18 @@ fn leg_policy_fields_reach_ai_start_from_the_platform() {
         "windowId": "AIW-1-0-5",
         "task": "trash",
         "legMinBoxRatio": 0.05,
+        "legNearZone": "right",
         "legAlertInterval": 30,
     }))
     .expect("构造开窗指令失败");
     assert!((start.leg_min_box_ratio - 0.05).abs() < 1e-9);
+    assert_eq!(start.leg_near_zone, "right");
     assert_eq!(start.leg_alert_interval_secs, 30);
-    // 老平台不带这两个字段：间隔用默认 10s（近距离固定看画面下方 1/3）
+    // 老平台不带这些字段：间隔用默认 10s，近距离默认看画面下方 1/3
     let legacy =
         AiStart::from_value(&json!({"windowId": "AIW-1-0-6"})).expect("构造老平台开窗指令失败");
     assert!((legacy.leg_min_box_ratio - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9);
+    assert_eq!(legacy.leg_near_zone, "bottom");
     assert_eq!(legacy.leg_alert_interval_secs, 10);
     assert_eq!(
         legacy.leg_alert_interval_secs,

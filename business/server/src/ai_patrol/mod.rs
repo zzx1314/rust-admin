@@ -685,6 +685,7 @@ impl AiPatrol {
             notify_when_ok: action.notify_when_ok,
             cams: action.ai_cameras.clone(),
             leg_min_box_ratio: action.leg_min_box_ratio,
+            leg_near_zone: action.leg_near_zone.clone(),
             leg_alert_interval_secs: action.leg_alert_interval_secs,
             engine: action.ai_engine.clone(),
             cloud_model: action.ai_cloud_model.clone(),

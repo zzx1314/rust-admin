@@ -79,9 +79,13 @@ const STALE_PLAN_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// SSE 单条缓冲上限：Agent 事件每条几十字节，超过说明流里没有 `\n\n`，丢弃重来
 const SSE_BUF_LIMIT: usize = 64 * 1024;
-/// 航段 AI 识别「近距离」判定：画框底边落在画面下方 1/3（`y2 >= 画面高度 × 2/3`）才算近。
-/// 远处目标（画框还在画面上方 2/3）不上报，狗走近、目标进入下方 1/3 后再报。
+/// 航段 AI 识别「近距离」判定：画框近侧边进入所选方位的 1/3 才算近。
+/// 默认方位是画面下方 1/3（`y2 >= 画面高度 × 2/3`，历史行为）；支持上/下/左/右。
 pub(crate) const LEG_NEAR_BOTTOM_FRACTION: f64 = 2.0 / 3.0;
+/// 画面 1/3 分界线（上方 / 左方近距区域的边界）。
+pub(crate) const LEG_NEAR_EDGE_FRACTION: f64 = 1.0 / 3.0;
+/// 航段近距离判定默认方位：画面下方 1/3。
+pub(crate) const DEFAULT_LEG_NEAR_ZONE: &str = "bottom";
 /// 历史字段 `aiLegMinBoxRatio` 的缺省值（只保留 API 兼容，已不参与近距离过滤）。
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
 /// 航段 AI 识别采集频率（秒）：同一类别默认每 10 秒采集 / 上报一次。
@@ -448,6 +452,23 @@ pub(crate) fn normalize_engine(action: &Value) -> String {
     }
 }
 
+/// 航段近距离判定方位归一化：`bottom`（默认）/ `top` / `left` / `right`。
+/// 接受中文别名（上/下/左/右等），未知值一律回落 `bottom`（老平台行为不变）。
+pub(crate) fn normalize_leg_near_zone(value: Option<&str>) -> String {
+    let text = value
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "top" | "up" | "上方" | "上" => "top",
+        "left" | "左方" | "左" | "左侧" => "left",
+        "right" | "右方" | "右" | "右侧" => "right",
+        "bottom" | "down" | "下方" | "下" | "底部" => "bottom",
+        _ => DEFAULT_LEG_NEAR_ZONE,
+    }
+    .to_string()
+}
+
 /// 云端模型名：路线动作 `aiCloudModel`（新字段）/ `cloudModel` / `model` 都认。
 /// 空 / 非字符串 → `None`（板端用自己的默认模型）。
 pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
@@ -572,9 +593,10 @@ pub struct AiStart {
     pub was_running: bool,
     /// 这个窗口里要**同时**识别的模型（新平台下发；老平台没有 = 用上面的单模型字段）
     pub models: Vec<AiModel>,
-    /// 历史字段 `aiLegMinBoxRatio`：保留解析 / 下发兼容，**已不参与近距离过滤**
-    /// （近距离改为「画框底边落在画面下方 1/3」）。
+    /// 历史字段 `aiLegMinBoxRatio`：保留解析 / 下发兼容，**已不参与近距离过滤**。
     pub leg_min_box_ratio: f64,
+    /// 航段近距离判定方位（`legNearZone`，默认 `bottom` = 画面下方 1/3）。
+    pub leg_near_zone: String,
     /// 航段同类别采集 / 上报的间隔（秒，默认 10）。0 = 不按时间抑制。
     pub leg_alert_interval_secs: u64,
     /// 这个窗口属于节点上的第几个「AI 识别」动作（老平台 / 单模型 = 0）。
@@ -744,6 +766,9 @@ impl AiStart {
                 .filter(|ratio| ratio.is_finite())
                 .map(|ratio| ratio.clamp(0.0, 0.95))
                 .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
+            leg_near_zone: normalize_leg_near_zone(
+                value.get("legNearZone").and_then(Value::as_str),
+            ),
             leg_alert_interval_secs: value
                 .get("legAlertInterval")
                 .and_then(Value::as_u64)
@@ -2078,6 +2103,20 @@ impl NormRect {
     fn area(self) -> f64 {
         ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
     }
+
+    /// 画框是否进入所选方位的 1/3 近距区域。
+    fn in_near_zone(self, zone: &str) -> bool {
+        match zone {
+            // 上方：顶边进入画面上方 1/3
+            "top" => self.y1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
+            // 左方：左边进入画面左方 1/3
+            "left" => self.x1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
+            // 右方：右边进入画面右方 1/3
+            "right" => self.x2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
+            // 下方（默认）：底边进入画面下方 1/3
+            _ => self.y2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
+        }
+    }
 }
 
 /// 从板端 `detect` 事件的框里取归一化矩形：坐标 / 帧尺寸缺失时返回 `None`
@@ -2114,11 +2153,12 @@ struct LegLabelState {
     last_alert_at: f64,
 }
 
-/// 检出跟踪：航点窗口沿用「整窗同类别只报一次」；航段窗口按「画面下方 1/3 为近距」
+/// 检出跟踪：航点窗口沿用「整窗同类别只报一次」；航段窗口按「所选方位 1/3 为近距」
 /// + 采集间隔（默认 10s）去重。
 pub(crate) struct HitTracker {
     scope: AiScope,
     interval_secs: f64,
+    near_zone: String,
     seen: HashSet<String>,
     leg: HashMap<String, LegLabelState>,
 }
@@ -2128,6 +2168,7 @@ impl HitTracker {
         Self {
             scope: start.scope,
             interval_secs: start.leg_alert_interval_secs as f64,
+            near_zone: normalize_leg_near_zone(Some(&start.leg_near_zone)),
             seen: HashSet::new(),
             leg: HashMap::new(),
         }
@@ -2187,9 +2228,9 @@ impl HitTracker {
             }
             let rect = norm_rect(event, item);
             let ratio = rect.map(NormRect::area);
-            // 只报近距离：画框底边要进入画面下方 1/3；坐标/尺寸缺失时不知道远近，放行
+            // 只报近距离：画框要进入所选方位（默认下方）的 1/3；坐标/尺寸缺失时不知道远近，放行
             if let Some(rect) = rect
-                && rect.y2 + 1e-9 < LEG_NEAR_BOTTOM_FRACTION
+                && !rect.in_near_zone(&self.near_zone)
             {
                 continue;
             }

@@ -230,9 +230,10 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
     let r1 = detects[1]["boxRatio"].as_f64().expect("检出要带框占比");
     assert!((r0 - 0.0625).abs() < 1e-9, "{detects:?}");
     assert!((r1 - 0.09).abs() < 1e-9, "{detects:?}");
-    // 板端带计划 + 航段策略参数（scope / legAlertInterval）
+    // 板端带计划 + 航段策略参数（scope / legNearZone / legAlertInterval）
     let recorded = calls.lock().await.clone();
     let body = &recorded.iter().find(|(kind, _)| kind == "start").unwrap().1;
     assert_eq!(body["scope"], "leg");
+    assert_eq!(body["legNearZone"], "bottom");
     assert_eq!(body["legAlertInterval"], 10);
 }

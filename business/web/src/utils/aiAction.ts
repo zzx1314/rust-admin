@@ -4,8 +4,8 @@
  * 路线编辑器单点动作对话框（`saveAction`）与「批量设置 AI 识别」共用这一份口径，
  * 避免两处各写一套字段拼装；字段含义见 `api/types.ts::RoutePointAction`。
  */
-import type { AiAlertOn, AiCheckType, RoutePointAction } from "@/api/types";
-import { AI_CAMERA_MAX, AI_CAMERAS } from "@/utils/constants";
+import type { AiAlertOn, AiCheckType, AiLegNearZone, RoutePointAction } from "@/api/types";
+import { AI_CAMERA_MAX, AI_CAMERAS, normalizeLegNearZone } from "@/utils/constants";
 
 export interface AiActionFormState {
   /** 背包模型场景（Agent 的 `task`） */
@@ -21,6 +21,8 @@ export interface AiActionFormState {
   notifyWhenOk: boolean;
   aiCameras: string[];
   aiLegAlertInterval: number;
+  /** 航段近距离判定方位（diagram 上方/下方/左方/右方 1/3），缺省 `bottom` */
+  aiLegNearZone: AiLegNearZone;
 }
 
 export interface AiPatchGroups {
@@ -31,6 +33,7 @@ export interface AiPatchGroups {
   task: boolean;
   notify: boolean;
   legInterval: boolean;
+  legNear: boolean;
 }
 
 export type AiComposeParam = (
@@ -52,7 +55,8 @@ export function createAiActionFormState(): AiActionFormState {
     alertOn: "present",
     notifyWhenOk: false,
     aiCameras: [],
-    aiLegAlertInterval: 10
+    aiLegAlertInterval: 10,
+    aiLegNearZone: "bottom"
   };
 }
 
@@ -118,7 +122,8 @@ export function aiActionFormFromExisting(
     aiLegAlertInterval: Math.max(
       0,
       Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 10)))
-    )
+    ),
+    aiLegNearZone: normalizeLegNearZone(existing.aiLegNearZone)
   };
 }
 
@@ -186,6 +191,7 @@ export function buildAiActionFields(
       0,
       Math.min(3600, Math.round(Number(form.aiLegAlertInterval) || 0))
     );
+    fields.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
   }
   if (countTask) {
     fields.expectCount = expectCount;
@@ -273,6 +279,9 @@ export function mergeAiAction(
       0,
       Math.min(3600, Math.round(Number(form.aiLegAlertInterval) || 0))
     );
+  }
+  if (kind === "leg" && groups.legNear) {
+    out.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
   }
 
   // 归一化「数量任务 / 存在性任务」互斥字段与老别名，保证最终动作自洽。

@@ -569,12 +569,14 @@ async def detect_start(request: Request):
         # 一个航点 / 航段配了几个「AI 识别」模型就传几个：每个模型一个推理进程，
         # 同一帧同时识别（不传 = 老的单模型行为）
         b.get("models"),
-        # 航段 AI 证据策略（scope=leg 才生效）：画面下方 1/3 近距 + 采集间隔
+        # 航段 AI 证据策略（scope=leg 才生效）：所选方位 1/3 近距 + 采集间隔
         b.get("scope"), b.get("legAlertInterval"), b.get("legMinBoxRatio"),
         # 推理引擎：local（板端 RKNN）/ cloud（云端视觉大模型，按场景类别推理验证）；
         # `model` = 云端模型名（空 = 板端默认 DASHSCOPE_MODEL）；
         # `labelNotes` = 自定义标签说明（云端 / 混合引擎写进提示词）
-        b.get("engine"), b.get("model"), b.get("labelNotes"))
+        b.get("engine"), b.get("model"), b.get("labelNotes"),
+        # 航段近距离判定方位（bottom/top/left/right，缺省 bottom = 画面下方 1/3）
+        b.get("legNearZone"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -595,7 +597,7 @@ async def detect_plan(request: Request):
         b.get("check_type"),
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
-        b.get("legMinBoxRatio"))
+        b.get("legMinBoxRatio"), b.get("legNearZone"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -660,7 +662,7 @@ async def detect_config(request: Request):
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
         b.get("legMinBoxRatio"), b.get("engine"), b.get("model"),
-        b.get("labelNotes"))
+        b.get("labelNotes"), b.get("legNearZone"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

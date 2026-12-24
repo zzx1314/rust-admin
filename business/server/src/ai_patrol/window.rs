@@ -128,8 +128,10 @@ pub(crate) struct WindowConfig {
     /// 空 = 没配：**不下发 `cams`**，板端用它自己当前那几路（`DETECT_CAMS`，或
     /// 操作员在「实时视频」手动切的）。见 [`resolve_cameras`]。
     pub(crate) cams: Vec<String>,
-    /// 历史字段（`aiLegMinBoxRatio`，保留兼容）：近距离已固定按画面下方 1/3 判定
+    /// 历史字段（`aiLegMinBoxRatio`，保留兼容）：已不参与近距离过滤
     pub(crate) leg_min_box_ratio: f64,
+    /// 航段近距离判定方位（`bottom` 默认 / `top` / `left` / `right`）
+    pub(crate) leg_near_zone: String,
     /// 航段同类别采集 / 上报间隔（秒，默认 10）
     pub(crate) leg_alert_interval_secs: u64,
     /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
@@ -269,6 +271,11 @@ pub(crate) async fn run_window(
         "check_type": config.check_type,
         "expect_count": config.expect_count,
         "capture_enabled": capture_enabled,
+        // 航段识别策略（只对 scope=leg 生效）：近距方位 + 采集间隔（与客户端代调 / 板端同口径）
+        "scope": config.scope,
+        "legMinBoxRatio": config.leg_min_box_ratio,
+        "legAlertInterval": config.leg_alert_interval_secs,
+        "legNearZone": config.leg_near_zone,
     });
     if let Some(model) = &config.cloud_model {
         // 云端模型名（路线动作 `aiCloudModel`；空 = 板端默认 `DASHSCOPE_MODEL`）

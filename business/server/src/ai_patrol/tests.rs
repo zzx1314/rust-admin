@@ -200,6 +200,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         notify_when_ok: notify,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -710,6 +711,7 @@ fn dedup_keys_keep_the_actions_apart() {
         notify_when_ok: false,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -767,6 +769,7 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         notify_when_ok: false,
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -845,6 +848,94 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
     );
 }
 
+/// 航段近距离方位可选：上 / 下 / 左 / 右各自只看对应 1/3 区域，其余方向不报。
+#[test]
+fn direct_leg_tracker_applies_near_zone_directions() {
+    let base = WindowConfig {
+        device_code: "D1".to_string(),
+        device_id: None,
+        park_id: None,
+        task_code: "TK-1".to_string(),
+        task_name: "巡检".to_string(),
+        point_index: 1,
+        point_name: "航段 2→3".to_string(),
+        scope: SCOPE_LEG,
+        hint: String::new(),
+        scene: None,
+        labels: vec![],
+        threshold_text: String::new(),
+        expect_count: None,
+        check_type: "exist".to_string(),
+        alert_on: ALERT_ON_PRESENT.to_string(),
+        notify_when_ok: false,
+        cams: Vec::new(),
+        leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_alert_interval_secs: 0,
+        engine: "local".to_string(),
+        cloud_model: None,
+        label_notes: std::collections::BTreeMap::new(),
+        secs: 1800,
+        dwell: 0,
+        action_index: 0,
+        actions: 1,
+    };
+    let frame = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect", "cam": "cam3", "cam_title": "左后", "ts": 1.0,
+            "frame_w": 1000.0, "frame_h": 1000.0,
+            "boxes": [{"zh": "垃圾桶", "conf": 0.9,
+                        "x1": x1, "y1": y1, "x2": x2, "y2": y2}]
+        })
+    };
+
+    // 上方 1/3：顶边 y1 <= 1/3 报，其余不报
+    let mut cfg = base.clone();
+    cfg.leg_near_zone = "top".to_string();
+    let mut top = DirectHitTracker::new(&cfg);
+    assert_eq!(top.take(&frame(100.0, 50.0, 300.0, 250.0), 0.35).len(), 1);
+    assert!(
+        top.take(&frame(100.0, 500.0, 300.0, 900.0), 0.35)
+            .is_empty()
+    );
+
+    // 左方 1/3：左边 x1 <= 1/3 报，其余不报
+    let mut cfg = base.clone();
+    cfg.leg_near_zone = "left".to_string();
+    let mut left = DirectHitTracker::new(&cfg);
+    assert_eq!(left.take(&frame(50.0, 100.0, 250.0, 300.0), 0.35).len(), 1);
+    assert!(
+        left.take(&frame(600.0, 100.0, 900.0, 300.0), 0.35)
+            .is_empty()
+    );
+
+    // 右方 1/3：右边 x2 >= 2/3 报，其余不报
+    let mut cfg = base.clone();
+    cfg.leg_near_zone = "right".to_string();
+    let mut right = DirectHitTracker::new(&cfg);
+    assert_eq!(
+        right.take(&frame(700.0, 100.0, 950.0, 300.0), 0.35).len(),
+        1
+    );
+    assert!(
+        right
+            .take(&frame(100.0, 100.0, 500.0, 300.0), 0.35)
+            .is_empty()
+    );
+
+    // 下方（默认）：底边 y2 >= 2/3 报，上方 2/3 不报
+    let mut bottom = DirectHitTracker::new(&base);
+    assert_eq!(
+        bottom.take(&frame(100.0, 700.0, 350.0, 950.0), 0.35).len(),
+        1
+    );
+    assert!(
+        bottom
+            .take(&frame(100.0, 100.0, 350.0, 400.0), 0.35)
+            .is_empty()
+    );
+}
+
 #[test]
 fn ai_engine_parses_and_defaults_to_local() {
     assert_eq!(normalize_engine(Some("cloud")), "cloud");
@@ -919,4 +1010,14 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
     assert_eq!(parse_leg_alert_interval(Some(&json!("30"))), 30);
     assert_eq!(parse_leg_alert_interval(Some(&json!(99999))), 3600);
     assert_eq!(parse_leg_alert_interval(Some(&json!(0))), 0);
+    // 航段近距离判定方位：缺省 / 未知回落下方 1/3，四种方位 + 中文别名
+    assert_eq!(parse_leg_near_zone(None), "bottom");
+    assert_eq!(parse_leg_near_zone(Some(&json!("unknown"))), "bottom");
+    assert_eq!(parse_leg_near_zone(Some(&json!("top"))), "top");
+    assert_eq!(parse_leg_near_zone(Some(&json!("left"))), "left");
+    assert_eq!(parse_leg_near_zone(Some(&json!("right"))), "right");
+    assert_eq!(parse_leg_near_zone(Some(&json!("下方"))), "bottom");
+    assert_eq!(parse_leg_near_zone(Some(&json!("上方"))), "top");
+    assert_eq!(parse_leg_near_zone(Some(&json!("左方"))), "left");
+    assert_eq!(parse_leg_near_zone(Some(&json!("右方"))), "right");
 }

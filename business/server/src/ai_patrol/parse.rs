@@ -134,12 +134,40 @@ pub(crate) fn parse_expect_count(value: Option<&Value>) -> Option<i64> {
     Some(number.min(999))
 }
 
-/// 航段「近距离」判定：画框底边落在画面下方 1/3（`y2 >= 画面高度 × 2/3`）才算近。
+/// 航段「近距离」判定默认方位：画面下方 1/3（历史行为）。
+pub(crate) const DEFAULT_LEG_NEAR_ZONE: &str = "bottom";
+/// 航段「近距离」判定：画框近侧边进入画面该方位的 1/3 才算近。
+/// 下方 / 右方看 `2/3` 分界线（如默认下方：`y2 >= 画面高度 × 2/3`），
+/// 上方 / 左方看 `1/3` 分界线（如上方：`y1 <= 画面高度 × 1/3`）。
 pub(crate) const LEG_NEAR_BOTTOM_FRACTION: f64 = 2.0 / 3.0;
+/// 上方 / 左方近距区域的边界（1/3）。
+pub(crate) const LEG_NEAR_EDGE_FRACTION: f64 = 1.0 / 3.0;
 /// 历史字段 `aiLegMinBoxRatio` 的缺省值（保留 API 兼容，已不参与近距离过滤）。
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
 /// 航段同类别采集 / 上报默认间隔（秒）
 pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 10;
+
+/// 航段近距离判定方位归一化：`bottom`（默认）/ `top` / `left` / `right`。
+/// 接受中文别名（上/下/左/右等），未知值一律回落 `bottom`（老路线行为不变）。
+pub(crate) fn normalize_leg_near_zone(value: Option<&str>) -> String {
+    let text = value
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match text.as_str() {
+        "top" | "up" | "上方" | "上" => "top",
+        "left" | "左方" | "左" | "左侧" => "left",
+        "right" | "右方" | "右" | "右侧" => "right",
+        "bottom" | "down" | "下方" | "下" | "底部" => "bottom",
+        _ => DEFAULT_LEG_NEAR_ZONE,
+    }
+    .to_string()
+}
+
+/// 解析动作字段 `aiLegNearZone`（缺省 / 非法用默认 `bottom`）。
+pub(crate) fn parse_leg_near_zone(value: Option<&Value>) -> String {
+    normalize_leg_near_zone(value.and_then(Value::as_str))
+}
 
 /// 解析航段近距阈值（`aiLegMinBoxRatio`，0~0.95），缺省 / 非法用默认 2%。
 /// 该字段只为兼容老前端 / 老路线数据保留，当前近距离按画面下方 1/3 判定。
@@ -532,9 +560,18 @@ impl NormRect {
     fn area(self) -> f64 {
         ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
     }
-    /// 画框底边是否进入画面下方 1/3。
-    fn in_near_zone(self) -> bool {
-        self.y2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION
+    /// 画框是否进入所选方位的 1/3 近距区域。
+    fn in_near_zone(self, zone: &str) -> bool {
+        match zone {
+            // 上方：顶边进入画面上方 1/3
+            "top" => self.y1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
+            // 左方：左边进入画面左方 1/3
+            "left" => self.x1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
+            // 右方：右边进入画面右方 1/3
+            "right" => self.x2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
+            // 下方（默认）：底边进入画面下方 1/3
+            _ => self.y2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
+        }
     }
 }
 
@@ -584,10 +621,11 @@ struct LegLabelState {
 }
 
 /// 直连模式的窗口检出跟踪：航点窗口仍是「同类别整窗只报一次」，航段窗口按
-/// 「画面下方 1/3 为近距 + 采集间隔（默认 10s）」去重（与客户端代调模式同一套口径）。
+/// 「所选方位 1/3 为近距 + 采集间隔（默认 10s）」去重（与客户端代调模式同一套口径）。
 pub(crate) struct DirectHitTracker {
     leg: bool,
     interval_secs: f64,
+    near_zone: String,
     seen: HashSet<String>,
     leg_seen: std::collections::HashMap<String, LegLabelState>,
 }
@@ -597,6 +635,7 @@ impl DirectHitTracker {
         Self {
             leg: config.scope == SCOPE_LEG,
             interval_secs: config.leg_alert_interval_secs as f64,
+            near_zone: normalize_leg_near_zone(Some(&config.leg_near_zone)),
             seen: HashSet::new(),
             leg_seen: std::collections::HashMap::new(),
         }
@@ -665,9 +704,9 @@ impl DirectHitTracker {
             };
             let rect = norm_rect(event, item);
             let ratio = rect.map(NormRect::area);
-            // 只报近距离：画框底边要进入画面下方 1/3；坐标/尺寸缺失时放行
+            // 只报近距离：画框要进入所选方位（默认下方）的 1/3；坐标/尺寸缺失时放行
             if let Some(rect) = rect
-                && !rect.in_near_zone()
+                && !rect.in_near_zone(&self.near_zone)
             {
                 continue;
             }

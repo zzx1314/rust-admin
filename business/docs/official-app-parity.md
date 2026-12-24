@@ -557,7 +557,7 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 - **客户端「离开航点」只收航点窗口**（`AiPatrol::leave_point`）：5009 每 500ms 一帧，
   用 `stop()` 会把刚开的航段窗口掐掉、还会清掉「已请求」让同一段被反复上报。
 
-#### 5.7.1 航段识别的「画面下方 1/3 近距 + 采集间隔」去重（2026-12 起）
+#### 5.7.1 航段识别的「1/3 近距方位 + 采集间隔」去重（2026-12 起）
 
 存在性巡检（如道路垃圾）在航段前半段远远看到就告警一次、整段同类别又只报一次，
 真正走近了反而没有后续消息。现在**只对航段窗口**（`scope=leg`）启用新策略，航点窗口
@@ -566,15 +566,20 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 | 动作字段 | 默认 | 含义 |
 | --- | --- | --- |
 | `aiLegAlertInterval` | `10` | 同类别采集 / 上报的间隔（秒）；`0` = 不按时间抑制 |
-| `aiLegMinBoxRatio` | （历史字段） | 已不参与过滤，保留解析兼容；近距离固定按画面下方 1/3 判定 |
+| `aiLegNearZone` | `bottom` | 近距离判定方位：`bottom` / `top` / `left` / `right`（该方位的 1/3 区域） |
+| `aiLegMinBoxRatio` | （历史字段） | 已不参与过滤，保留解析兼容 |
 
 规则（客户端 `ai_patrol::HitTracker`、服务端直连 `DirectHitTracker`、板端证据更新
 `detect.py::_leg_evidence_allowed` 同一套口径）：
 
-- 近距离判定：画框底边进入画面下方 1/3（`y2 >= frame_h × 2/3`）才算近，画面上方 2/3
-  的远处目标不报。画框几何取板端 `detect` 事件的 `x1/y1/x2/y2` 与 `frame_w/frame_h`；
-  老板端事件没坐标时**不按远近误杀**（只做间隔去重）。时间用事件 `ts`（抓帧时刻），
-  不用处理墙钟。
+- 近距离判定：画框进入 `aiLegNearZone` 所选方位的 1/3 才算近，其余区域不报。
+  默认下方：底边进入画面下方 1/3（`y2 >= frame_h × 2/3`，历史行为）；
+  上方：顶边进入画面上方 1/3（`y1 <= frame_h × 1/3`）；
+  左方：左边进入画面左方 1/3（`x1 <= frame_w × 1/3`）；
+  右方：右边进入画面右方 1/3（`x2 >= frame_w × 2/3`）。
+  画框几何取板端 `detect` 事件的 `x1/y1/x2/y2` 与 `frame_w/frame_h`；
+  老板端事件没坐标时**不按远近误杀**（只做间隔去重）；老路线缺 `aiLegNearZone` 默认按下方 1/3。
+  时间用事件 `ts`（抓帧时刻），不用处理墙钟。
 - 同类别按采集间隔（默认 10s）上报 / 落新证据图；间隔内不重复，满间隔再采集。
 - 同类别重复 `ai_detect` 在航段窗口不再被服务端丢弃（航点窗口仍丢弃）。通知侧航段
   告警的推送去重键带上告警号，避免和上一分钟那条合并。
@@ -583,9 +588,11 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
   旧图贴到新告警上；`plan_hit` 仍只在整帧结论时发一次。
 
 **回归**：`client ai_patrol::tests::leg_hits_only_report_close_new_targets_after_the_interval` /
+`leg_hits_respect_near_zone_directions` /
 `leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry`、
 `agent_flow::leg::leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets`、
-`server ai_patrol::tests::direct_leg_tracker_applies_near_box_and_interval_dedupe`、
+`server ai_patrol::tests::direct_leg_tracker_applies_near_box_and_interval_dedupe` /
+`direct_leg_tracker_applies_near_zone_directions`、
 `tests/ai_client_mode.rs::leg_detects_allow_same_label_again_after_the_client_gate`、
 `python3 business/backpack_dashboard/backend/tools/plan_count_selftest.py`（航段近距策略一节）。
 

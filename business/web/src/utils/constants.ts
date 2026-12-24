@@ -205,6 +205,27 @@ export const AI_CAMERAS = [
 /** 一次最多同时用几路识别（与业务平台 `MAX_AI_CAMERAS` / 板端允许列表一致） */
 export const AI_CAMERA_MAX = AI_CAMERAS.length;
 
+/**
+ * 航段「AI 识别」近距离判定方位（动作字段 `aiLegNearZone`，默认 `bottom`）。
+ *
+ * 画框进入对应方位的 1/3 才算近距离目标：下方 / 上方看底边 / 顶边跨过 2/3 / 1/3 线，
+ * 左方 / 右方看左边 / 右边跨过 1/3 / 2/3 线。与客户端、服务端、板端同一口径。
+ */
+export const LEG_NEAR_ZONES = [
+  { value: "bottom", label: "下方 1/3" },
+  { value: "top", label: "上方 1/3" },
+  { value: "left", label: "左方 1/3" },
+  { value: "right", label: "右方 1/3" }
+] as const;
+
+/** 航段近距离判定方位归一化：未知 / 缺省一律回落 `bottom`（历史行为） */
+export function normalizeLegNearZone(value?: string | null): "bottom" | "top" | "left" | "right" {
+  const text = String(value ?? "").trim().toLowerCase();
+  return LEG_NEAR_ZONES.some(item => item.value === text)
+    ? (text as "bottom" | "top" | "left" | "right")
+    : "bottom";
+}
+
 /** 动作卡片上显示相机名（旧字段 `aiCamera`；空时返回空串，不占一行） */
 export function aiCameraLabel(value?: string | null) {
   const camera = String(value ?? "").trim();

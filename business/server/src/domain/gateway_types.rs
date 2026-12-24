@@ -276,9 +276,12 @@ pub struct AiPointPayload {
     /// 空 = 不指定（同 [`Self::ai_camera`]），不拿板端 `agent_cam` 顶上。
     #[serde(default)]
     pub ai_cameras: Vec<String>,
-    /// 动作 `aiLegMinBoxRatio`：历史字段（保留兼容，已不参与过滤；近距按画面下方 1/3）
+    /// 动作 `aiLegMinBoxRatio`：历史字段（保留兼容，已不参与过滤）
     #[serde(default)]
     pub leg_min_box_ratio: Option<f64>,
+    /// 动作 `aiLegNearZone`：航段近距离判定方位（bottom/top/left/right，默认 bottom）
+    #[serde(default)]
+    pub leg_near_zone: Option<String>,
     /// 动作 `aiLegAlertInterval`：航段同类别采集 / 上报间隔（秒，默认 10）
     #[serde(default)]
     pub leg_alert_interval: Option<u64>,

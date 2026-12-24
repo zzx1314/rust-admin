@@ -35,6 +35,7 @@ import {
 import {
   AI_CAMERAS,
   DEFAULT_CLOUD_MODELS,
+  LEG_NEAR_ZONES,
   PHOTO_CAMERAS,
   PHOTO_MAX_FRAMES,
   RECORD_CAMERAS,
@@ -1978,6 +1979,29 @@ onMounted(() => {
               {{ camera.label }}
             </label>
           </div>
+        </div>
+        <div v-if="actionKind === 'leg'" class="field">
+          <label>
+            近距离判定
+            <span
+              style="
+                display: inline-flex;
+                align-items: center;
+                margin-left: 4px;
+                color: var(--muted);
+                cursor: help;
+                vertical-align: -2px;
+              "
+              title="画框进入所选方位的 1/3 才算近距离目标；默认下方 1/3（历史行为）"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+          <select v-model="actionForm.aiLegNearZone">
+            <option v-for="zone in LEG_NEAR_ZONES" :key="zone.value" :value="zone.value">
+              {{ zone.label }}
+            </option>
+          </select>
         </div>
         <div v-if="actionKind === 'leg'" class="field">
           <label>采集间隔（秒）</label>

@@ -243,6 +243,8 @@ export interface RoutePointAction {
   aiLabelNotes?: Record<string, string>;
   aiCameras?: string[];
   aiCamera?: string;
+  /** 航段 AI 识别近距离判定方位（bottom / top / left / right，默认 bottom） */
+  aiLegNearZone?: "bottom" | "top" | "left" | "right";
   aiLegAlertInterval?: number;
   [key: string]: unknown;
 }

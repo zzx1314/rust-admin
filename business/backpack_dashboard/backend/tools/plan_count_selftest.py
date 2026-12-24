@@ -344,6 +344,27 @@ def main():
           and os.path.isfile(near_next.get("extinguisher", "")),
           str(near_next))
 
+    # ---- 航段近距方位可选：上 / 下 / 左 / 右各看对应 1/3 区域 ----
+    # 帧尺寸 640x360（`_run_boxes`）：1/3 ≈ 213px / 120px，2/3 ≈ 427px / 240px。
+    for zone, far_box, near_box in (
+        ("top", big_box(100, 250, 300, 350), big_box(100, 10, 300, 110)),
+        ("bottom", big_box(100, 10, 300, 90), big_box(100, 250, 300, 350)),
+        ("left", big_box(300, 100, 500, 250), big_box(10, 100, 180, 250)),
+        ("right", big_box(100, 100, 300, 250), big_box(450, 100, 620, 250)),
+    ):
+        manager.set_plan("SELFTEST-LEG-ZONE-" + zone.upper(), 0, None, "exist",
+                         scope="leg", leg_alert_interval=0, leg_near_zone=zone)
+        _run_boxes(manager, "dogcam", [far_box], {"extinguisher": 1},
+                   ts=1700000110.0)
+        paths = dict((manager.plan or {}).get("evidence_paths") or {})
+        check("航段近距方位 %s：区域外不落图" % zone, not paths, str(paths))
+        _run_boxes(manager, "dogcam", [near_box], {"extinguisher": 1},
+                   ts=1700000111.0)
+        paths = dict((manager.plan or {}).get("evidence_paths") or {})
+        check("航段近距方位 %s：区域内落图" % zone,
+              set(paths) == {"extinguisher"}
+              and os.path.isfile(paths.get("extinguisher", "")), str(paths))
+
     # ---- 任务类型 2：数量不一致 ----
     manager.set_plan("SELFTEST-PLAN", 2, 5, "count")
     hit = _sample(manager, "cam0", 3, events)

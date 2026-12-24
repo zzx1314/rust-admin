@@ -6,6 +6,7 @@ import { parkApi, mapApi, routeApi, zoneApi, deviceApi } from "@/api/ops";
 import type {
   AiAlertOn,
   AiCheckType,
+  AiLegNearZone,
   Device,
   MapMarker,
   MapRaster,
@@ -322,8 +323,13 @@ const actionForm = reactive({
    */
   aiCameras: [] as string[],
   /**
+   * 「AI 识别」（仅航段）：近距离判定方位（默认下方 1/3）。
+   * 画框进入所选方位的 1/3 才算近距离目标；同一类别按采集间隔上报。
+   */
+  aiLegNearZone: "bottom" as AiLegNearZone,
+  /**
    * 「AI 识别」（仅航段）：采集 / 上报间隔（秒，默认 10）。
-   * 近距离固定判「画框底边进入画面下方 1/3」；同一类别按这个间隔采集上报。
+   * 同一类别的近距离目标按这个间隔采集上报。
    */
   aiLegAlertInterval: 10,
   /**
@@ -2436,7 +2442,8 @@ const batchPatchGroups = reactive<AiPatchGroups>({
   cameras: true,
   task: true,
   notify: true,
-  legInterval: true
+  legInterval: true,
+  legNear: true
 });
 const batchPrefill = ref<{ kind: "point" | "leg"; action: RoutePointAction } | null>(null);
 const skipDialog = ref(false);
@@ -2481,12 +2488,17 @@ const BATCH_PATCH_GROUP_OPTIONS: {
     key: "legInterval",
     label: "航段采集间隔",
     hint: "仅航段动作：同一类别近距离目标的采集 / 上报间隔（秒）"
+  },
+  {
+    key: "legNear",
+    label: "航段近距离判定",
+    hint: "仅航段动作：近距离判定方位（上方 / 下方 / 左方 / 右方的 1/3，默认下方 1/3）"
   }
 ];
 
 const batchPatchGroupOptions = computed(() =>
   BATCH_PATCH_GROUP_OPTIONS.filter(
-    item => item.key !== "legInterval" || batchKind.value === "leg"
+    item => (item.key !== "legInterval" && item.key !== "legNear") || batchKind.value === "leg"
   )
 );
 
@@ -2845,7 +2857,8 @@ function resetBatchPatchGroups() {
     cameras: true,
     task: true,
     notify: true,
-    legInterval: true
+    legInterval: true,
+    legNear: true
   });
 }
 

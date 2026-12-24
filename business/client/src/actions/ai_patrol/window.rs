@@ -345,9 +345,10 @@ impl AiPatrol {
             "conf": primary.conf,
             "fps": start.fps,
             "models": models,
-            // 窗口挂在哪：板端只在航段窗口启用「画面下方 1/3 近距 + 采集间隔」证据策略
+            // 窗口挂在哪：板端只在航段窗口启用「所选方位 1/3 近距 + 采集间隔」证据策略
             "scope": start.scope.as_str(),
             "legMinBoxRatio": start.leg_min_box_ratio,
+            "legNearZone": start.leg_near_zone,
             "legAlertInterval": start.leg_alert_interval_secs,
         });
         if let Some(model) = &primary.cloud_model {

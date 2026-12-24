@@ -457,9 +457,19 @@ export interface RoutePointAction {
   aiCamera?: string;
   /**
    * 「AI 识别」专用（仅**航段**）：历史近距面积占比字段（保留兼容，已不参与过滤）。
-   * 近距离现在固定按「画框底边进入画面下方 1/3」判定。
+   * 近距离改由 `aiLegNearZone` 判定方位（默认画面下方 1/3）。
    */
   aiLegMinBoxRatio?: number;
+  /**
+   * 「AI 识别」专用（仅**航段**）：近距离判定方位（默认 `bottom`）。
+   *
+   * 画框进入所选方位的 1/3 才算近距离目标：
+   * - `bottom`：底边进入画面下方 1/3（`y2 >= 高度 × 2/3`，历史默认）；
+   * - `top`：顶边进入画面上方 1/3（`y1 <= 高度 × 1/3`）；
+   * - `left`：左边进入画面左方 1/3（`x1 <= 宽度 × 1/3`）；
+   * - `right`：右边进入画面右方 1/3（`x2 >= 宽度 × 2/3`）。
+   */
+  aiLegNearZone?: AiLegNearZone;
   /**
    * 「AI 识别」专用（仅**航段**）：采集 / 上报间隔（秒，默认 `10`）。
    * 同一类别的近距离目标按这个间隔采集上报（`0` = 不按时间抑制）。
@@ -630,6 +640,8 @@ export type AiCheckType = "exist" | "count";
 
 /** 存在性任务（`checkType=exist`）的告警条件：检出告警 / 未检出告警 */
 export type AiAlertOn = "present" | "missing";
+/** 航段「AI 识别」近距离判定方位（`aiLegNearZone`）：画面 上/下/左/右 的 1/3 区域 */
+export type AiLegNearZone = "bottom" | "top" | "left" | "right";
 
 export interface RoutePoint {
   name: string;

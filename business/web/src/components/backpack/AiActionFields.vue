@@ -8,7 +8,7 @@
  */
 import { ElMessage } from "element-plus";
 import AppIcon from "@/components/AppIcon.vue";
-import { AI_CAMERA_MAX, AI_CAMERAS } from "@/utils/constants";
+import { AI_CAMERA_MAX, AI_CAMERAS, LEG_NEAR_ZONES } from "@/utils/constants";
 import type { AiActionFormState } from "@/utils/aiAction";
 
 const props = defineProps<{
@@ -87,10 +87,22 @@ function onAiCameraChange(value: string, event: Event) {
     <div class="field">
       <label>
         近距离判定
-        <span class="rt-info" title="画框底边进入画面下方 1/3 才算近距离目标">
+        <span
+          class="rt-info"
+          title="画框进入所选方位的 1/3 才算近距离目标：下方 / 上方看底边 / 顶边，左方 / 右方看左边 / 右边；默认下方 1/3（历史行为）"
+        >
           <AppIcon name="info" :size="13" />
         </span>
       </label>
+      <select
+        v-model="form.aiLegNearZone"
+        class="select"
+        title="近距离判定方位：画框进入该方位的 1/3 才会采集 / 上报"
+      >
+        <option v-for="zone in LEG_NEAR_ZONES" :key="zone.value" :value="zone.value">
+          {{ zone.label }}
+        </option>
+      </select>
     </div>
   </template>
   <div class="field">
