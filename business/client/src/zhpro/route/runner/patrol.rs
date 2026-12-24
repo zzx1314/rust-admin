@@ -129,7 +129,7 @@ impl RouteRunner {
         // 2 个点的全部预算，狗差 1 秒跑完也会被判「超时」。
         let round_points = total.saturating_sub(offset).max(1);
         let budget =
-            Duration::from_secs(patrol_timeout_secs(&points, speed_vx(plan), round_points));
+            Duration::from_secs(patrol_timeout_secs(&points, plan.patrol_speed(), round_points));
         info!(
             "巡检超时预算: {}s（本轮 {round_points} 个航点，总里程 {:.0} m，估速 {PATROL_EST_SPEED} m/s）",
             budget.as_secs(),

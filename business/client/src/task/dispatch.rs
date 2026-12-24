@@ -104,70 +104,102 @@ pub fn parse_flight_plan(payload: &Value, map_root: &str) -> Option<FlightPlan> 
     }
 
     let binding = parse_map_binding(payload);
-    let waypoints: Vec<Waypoint> = points
-        .iter()
-        .filter_map(|point| {
-            // 标记 `skip=true` 的航点不下发（平台下发前已剔除；这里再兜一层，
-            // 别的调用方直接把带 skip 的 routeData 送进客户端时同样不写进本体路径）
-            if point.get("skip").and_then(Value::as_bool).unwrap_or(false) {
-                return None;
-            }
+    // 标记 `skip=true` 的航点不下发（平台下发前已剔除；这里再兜一层，
+    // 别的调用方直接把带 skip 的 routeData 送进客户端时同样不写进本体路径）。
+    // `legs[i]` 是「从 P_i 出发」那一段：源航点被跳过就一起删掉，
+    // 与服务端 `domain::waypoint::strip_skipped_points` 同口径。
+    let mut kept_flags = Vec::with_capacity(points.len());
+    let mut waypoints: Vec<Waypoint> = Vec::with_capacity(points.len());
+    for point in points {
+        let mut kept = !point.get("skip").and_then(Value::as_bool).unwrap_or(false);
+        if kept {
             let name = point
                 .get("name")
                 .and_then(Value::as_str)
                 .unwrap_or("航点")
                 .to_string();
-            let x = point.get("x").and_then(Value::as_f64)?;
-            let y = point.get("y").and_then(Value::as_f64)?;
-            let actions = point
-                .get("actions")
-                .and_then(Value::as_array)
-                .map(|items| {
-                    items
-                        .iter()
-                        .map(|action| WaypointAction {
-                            action_type: action
-                                .get("type")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            param: action
-                                .get("param")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            trigger: action
-                                .get("trigger")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            threshold: action
-                                .get("threshold")
-                                .and_then(Value::as_str)
-                                .unwrap_or_default()
-                                .to_string(),
-                            retry: action.get("retry").and_then(Value::as_i64).unwrap_or(1),
-                            record_seconds: action
-                                .get("recordSeconds")
-                                .and_then(Value::as_u64)
-                                .map(|value| value as u32),
+            let x = point.get("x").and_then(Value::as_f64);
+            let y = point.get("y").and_then(Value::as_f64);
+            match (x, y) {
+                (Some(x), Some(y)) => {
+                    let actions = point
+                        .get("actions")
+                        .and_then(Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .map(|action| WaypointAction {
+                                    action_type: action
+                                        .get("type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    param: action
+                                        .get("param")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    trigger: action
+                                        .get("trigger")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    threshold: action
+                                        .get("threshold")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                    retry: action.get("retry").and_then(Value::as_i64).unwrap_or(1),
+                                    record_seconds: action
+                                        .get("recordSeconds")
+                                        .and_then(Value::as_u64)
+                                        .map(|value| value as u32),
+                                })
+                                .collect()
                         })
-                        .collect()
-                })
-                .unwrap_or_default();
-            Some(Waypoint {
-                name,
-                x,
-                y,
-                dwell: point.get("dwell").and_then(Value::as_i64).unwrap_or(0),
-                heading: point.get("heading").and_then(Value::as_f64).unwrap_or(0.0),
-                actions,
-            })
-        })
-        .collect();
+                        .unwrap_or_default();
+                    waypoints.push(Waypoint {
+                        name,
+                        x,
+                        y,
+                        dwell: point.get("dwell").and_then(Value::as_i64).unwrap_or(0),
+                        heading: point.get("heading").and_then(Value::as_f64).unwrap_or(0.0),
+                        actions,
+                    });
+                }
+                _ => kept = false,
+            }
+        }
+        kept_flags.push(kept);
+    }
     if waypoints.is_empty() {
         return None;
     }
+
+    // 航段速度（`legs[i].speed` 对齐「从 P_i 出发」的那一段）与返航段速度：
+    // 配了就以航段速度为准（导航模式按段下发 5000 的 `speed_limit.vx`），
+    // 没配 / <=0 才退回下面的全局 `speedLimit`（路线默认速度）。
+    let leg_speeds: Vec<Option<f64>> = route_data
+        .get("legs")
+        .and_then(Value::as_array)
+        .map(|legs| {
+            legs.iter()
+                .enumerate()
+                .filter(|(index, _)| kept_flags.get(*index).copied().unwrap_or(true))
+                .map(|(_, leg)| {
+                    leg.get("speed")
+                        .and_then(Value::as_f64)
+                        .filter(|speed| *speed > 0.0)
+                })
+                .take(waypoints.len().saturating_sub(1))
+                .collect()
+        })
+        .unwrap_or_default();
+    let return_leg_speed = route_data
+        .get("returnLeg")
+        .and_then(|leg| leg.get("speed"))
+        .and_then(Value::as_f64)
+        .filter(|speed| *speed > 0.0);
 
     let loop_mode = route_data
         .get("loop")
@@ -206,6 +238,8 @@ pub fn parse_flight_plan(payload: &Value, map_root: &str) -> Option<FlightPlan> 
         waypoints,
         loop_mode,
         speed_limit: speed,
+        leg_speeds,
+        return_leg_speed,
         avoid_level,
         end_task: end_task.as_str().to_string(),
         end_task_explicit,
@@ -322,6 +356,37 @@ mod tests {
         // 全部跳过 = 没有可跑航点
         value["routeData"]["points"][0]["skip"] = json!(true);
         assert!(parse_flight_plan(&value, "/m").is_none());
+    }
+
+    /// 航段速度（`legs[i].speed`）优先于全局 `speedLimit`；跳过的点连同它出发的那段一起删。
+    #[test]
+    fn leg_speeds_take_priority_over_global_speed_limit() {
+        let mut value = payload();
+        value["speedLimit"] = json!(1.2);
+        value["routeData"]["points"] = json!([
+            { "name": "P1", "x": 0.0, "y": 0.0 },
+            { "name": "P2", "x": 1.0, "y": 0.0 },
+            { "name": "P3", "x": 2.0, "y": 0.0 }
+        ]);
+        value["routeData"]["legs"] = json!([
+            { "speed": 0.6 },
+            { "speed": 0.8 }
+        ]);
+        value["routeData"]["returnLeg"] = json!({ "speed": 0.5 });
+
+        let plan = parse_flight_plan(&value, "/m").expect("plan");
+        assert!((plan.speed_limit - 1.2).abs() < 1e-9, "全局兜底速度还是 speedLimit");
+        assert_eq!(plan.leg_speeds, vec![Some(0.6), Some(0.8)]);
+        assert_eq!(plan.return_leg_speed, Some(0.5));
+        assert!((plan.arrival_speed(1) - 0.6).abs() < 1e-9, "到达 P2 用 legs[0]");
+        assert!((plan.arrival_speed(2) - 0.8).abs() < 1e-9, "到达 P3 用 legs[1]");
+        assert!((plan.return_speed() - 0.5).abs() < 1e-9);
+
+        // P2 标记跳过：P2 出发的那一段（legs[1]）一起删掉，剩下 legs[0] 对 P1→P3
+        value["routeData"]["points"][1]["skip"] = json!(true);
+        let plan = parse_flight_plan(&value, "/m").expect("plan");
+        assert_eq!(plan.waypoints.len(), 2);
+        assert_eq!(plan.leg_speeds, vec![Some(0.6)]);
     }
 
     #[test]

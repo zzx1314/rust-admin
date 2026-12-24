@@ -1338,6 +1338,15 @@ AI 识别 / 播报 / 测温 / 拍照 / 录像**一次都没跑**，现场只能�
 厂商没有 `kind=4` 文档，字段是从官方 App 报文反推的，导航形态出问题时一行配置切回来）。
 默认值 2026-12-02 起从 `patrol` 改成 `navigation`（现场 `.246` 早就手工切过去了，代码默认要跟上）；
 改回去只动配置、不用换二进制。
+**速度优先级：航段速度 > 路线默认速度（`speedLimit`）**：路线编辑器每段的 `speed`
+（`routeData.legs[i].speed` = P_i→P_{i+1} 那一段，`returnLeg.speed` = 返航段）配了就按它跑，
+没配 / <=0 才退回 `speedLimit`（= `routes.default_speed`）。导航模式一条 `5000 kind=2` 只能带一个
+`speed_limit`，所以 `plan_segments` 在**到达速度变化处**也切段，段速 = 到达本段首个目标的那一段
+（`FlightPlan::arrival_speed`），返程段用 `return_speed()`，段预算按同一个速度算；巡检形态
+（`kind=4`）整任务只有一个速度，取已配航段里最慢的那段（`patrol_speed()`，不超速）。平台估算
+时长（`domain::geo::route_metrics`）同口径按段计。回归 `route::tests::leg_speed_overrides_global_speed_limit` /
+`navigation_segments_break_at_speed_changes`、`task::dispatch::tests::leg_speeds_take_priority_over_global_speed_limit`、
+`server domain::geo::tests::duration_uses_leg_speeds_over_default_speed`。
 ⚠️ **导航模式按段下发，段内 `detail_index` 不是路线下标**：runner 在每段 `5000` 前把
 `ActiveTask.nav_mode / nav_offset / nav_total / nav_final_segment` 写给 5009 pump，pump 用
 `ActiveTask::route_index` 换算回原始下标再查 AI / 灯光 / 录像 / 播报 / 拍照 / 测温的动作表；

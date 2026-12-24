@@ -32,16 +32,42 @@ pub fn route_metrics(data: &Value, default_speed: f64) -> RouteMetrics {
     // `points[].x/y` 是地图坐标系下的米（见 `crate::domain::coords`），直接做平面求和，
     // 不再乘任何「像素→米」的经验系数：旧口径的 `× 1.2` 与地图分辨率无关，
     // 会让里程和续航估算跟着画布缩放走。
+    //
+    // 速度与客户端同一口径：**航段速度优先**（`legs[i].speed` 是 P_i → P_{i+1} 那段，
+    // 返程段用 `returnLeg.speed`），没配 / 非法值才退回默认速度。
+    let default_speed = if default_speed > 0.1 {
+        default_speed
+    } else {
+        1.2
+    };
+    let leg_speed = |index: usize| -> f64 {
+        legs.get(index)
+            .and_then(|leg| leg.get("speed"))
+            .and_then(Value::as_f64)
+            .filter(|speed| *speed > 0.1)
+            .unwrap_or(default_speed)
+    };
+    let return_speed = data
+        .get("returnLeg")
+        .and_then(|leg| leg.get("speed"))
+        .and_then(Value::as_f64)
+        .filter(|speed| *speed > 0.1)
+        .unwrap_or(default_speed);
     let mut meters = 0.0_f64;
-    for pair in points.windows(2) {
-        meters += (number(&pair[1], "x") - number(&pair[0], "x"))
+    let mut travel_s = 0.0_f64;
+    for (index, pair) in points.windows(2).enumerate() {
+        let distance = (number(&pair[1], "x") - number(&pair[0], "x"))
             .hypot(number(&pair[1], "y") - number(&pair[0], "y"));
+        meters += distance;
+        travel_s += distance / leg_speed(index);
     }
     if loop_mode == "闭环" && points.len() > 2 {
         let first = &points[0];
         let last = &points[points.len() - 1];
-        meters +=
-            (number(last, "x") - number(first, "x")).hypot(number(last, "y") - number(first, "y"));
+        let distance = (number(last, "x") - number(first, "x"))
+            .hypot(number(last, "y") - number(first, "y"));
+        meters += distance;
+        travel_s += distance / return_speed;
     }
 
     let dwell_s: i64 = points
@@ -73,12 +99,7 @@ pub fn route_metrics(data: &Value, default_speed: f64) -> RouteMetrics {
         action_count += actions.len() as i64;
     }
 
-    let speed = if default_speed > 0.1 {
-        default_speed
-    } else {
-        1.2
-    };
-    let move_s = (meters / speed).ceil() as i64;
+    let move_s = travel_s.ceil() as i64;
     let duration_s = move_s + dwell_s + action_count * 3;
     let battery_pct = ((meters / 1000.0) * 8.0 + action_count as f64 * 0.4)
         .round()
@@ -271,6 +292,27 @@ mod tests {
         });
         let metrics = route_metrics(&data, 1.0);
         assert!((metrics.distance_m - 341.4).abs() < 0.2);
+    }
+
+    /// 航段速度优先：时长估算按每段自己的速度算（返程段用 `returnLeg.speed`）。
+    #[test]
+    fn duration_uses_leg_speeds_over_default_speed() {
+        let data = json!({
+            "loop": "闭环",
+            "points": [
+                {"x": 0, "y": 0},
+                {"x": 60, "y": 0},
+                {"x": 60, "y": 30}
+            ],
+            // P1→P2 慢（0.5 m/s → 120s），P2→P3 快（1.5 m/s → 20s），
+            // 返程段（0.5 m/s，约 67.08 m → 135s）；默认 1.2 不参与
+            "legs": [{"speed": 0.5}, {"speed": 1.5}],
+            "returnLeg": {"speed": 0.5}
+        });
+        let metrics = route_metrics(&data, 1.2);
+        // 120 + 20 + ceil(67.082/0.5=134.16)=135 = 275
+        assert_eq!(metrics.duration_s, 275);
+        assert!((metrics.distance_m - 157.1).abs() < 0.2);
     }
 
     #[test]

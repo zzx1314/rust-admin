@@ -149,6 +149,8 @@ fn plan(loop_mode: &str) -> FlightPlan {
         waypoints: vec![point("A", 0.0), point("B", 1.0), point("C", 2.0)],
         loop_mode: loop_mode.to_string(),
         speed_limit: 1.2,
+        leg_speeds: Vec::new(),
+        return_leg_speed: None,
         avoid_level: 40,
         end_task: "返回充电".to_string(),
         end_task_explicit: false,
@@ -1960,7 +1962,8 @@ fn navigation_segments_break_at_work_points() {
         point("D", 3.0),
     ];
     // 全都只有纯导航 → 一条任务跑完
-    assert_eq!(plan_segments(&points), vec![0..4]);
+    let same = [1.2, 1.2, 1.2, 1.2];
+    assert_eq!(plan_segments(&points, &same), vec![0..4]);
 
     // B 停留 / C 拍照 → 切成 A-B（B 停作业）、C、D 三段
     points[1].dwell = 5;
@@ -1968,7 +1971,53 @@ fn navigation_segments_break_at_work_points() {
         action_type: "可见光拍照".to_string(),
         ..Default::default()
     });
-    assert_eq!(plan_segments(&points), vec![0..2, 2..3, 3..4]);
+    assert_eq!(plan_segments(&points, &same), vec![0..2, 2..3, 3..4]);
+}
+
+/// 航段速度优先：到达速度不一样就在速度边界切段（一段 5000 只有一个 speed_limit）。
+#[test]
+fn navigation_segments_break_at_speed_changes() {
+    let points = vec![
+        point("A", 0.0),
+        point("B", 1.0),
+        point("C", 2.0),
+        point("D", 3.0),
+    ];
+    // A(1.2) B(1.2) C(0.6) D(0.6) → 切在 B→C 之间：A-B 一段、C-D 一段
+    let speeds = [1.2, 1.2, 0.6, 0.6];
+    assert_eq!(plan_segments(&points, &speeds), vec![0..2, 2..4]);
+    // 到达速度逐点不同 → 一点一段
+    let speeds = [1.2, 0.6, 0.8, 1.0];
+    assert_eq!(plan_segments(&points, &speeds), vec![0..1, 1..2, 2..3, 3..4]);
+}
+
+/// 航段速度优先于全局 `speedLimit`（`legs[i].speed` 配了就按它跑）。
+#[test]
+fn leg_speed_overrides_global_speed_limit() {
+    let mut p = plan("往返");
+    p.speed_limit = 1.2;
+    p.leg_speeds = vec![Some(0.6), Some(0.8)];
+    p.return_leg_speed = Some(0.5);
+    assert_eq!(p.leg_speed(0), 0.6);
+    assert_eq!(p.leg_speed(1), 0.8);
+    // 没配的航段 / 起点前那一段退回全局兜底
+    assert_eq!(p.leg_speed(2), 1.2);
+    assert_eq!(p.arrival_speed(0), 1.2);
+    assert_eq!(p.arrival_speed(1), 0.6, "到达 P2 走的是 legs[0]");
+    assert_eq!(p.arrival_speed(2), 0.8, "到达 P3 走的是 legs[1]");
+    assert_eq!(p.return_speed(), 0.5);
+    // 巡检只有整任务一个速度：取最慢那段，不能拿默认速度顶上去超速
+    assert_eq!(p.patrol_speed(), 0.5);
+
+    // 航段速度缺省 / <=0 才用全局兜底
+    let mut p = plan("往返");
+    p.speed_limit = 1.5;
+    p.leg_speeds = vec![None, Some(0.0), Some(0.7)];
+    assert_eq!(p.leg_speed(0), 1.5);
+    assert_eq!(p.leg_speed(1), 1.5);
+    assert_eq!(p.leg_speed(2), 0.7);
+    assert_eq!(p.return_speed(), 1.5);
+    assert_eq!(p.patrol_speed(), 0.7);
 }
 
 /// 导航载荷严格按协议 §2.5.1.4：`kind=2` + 有序 `goals` + `map_type/goal_type` 一致。
@@ -1980,7 +2029,7 @@ fn navigation_payload_matches_protocol() {
     // 服务端可能透传 0（SDK 的 kGrid）：导航协议只认 1/3，必须归一化
     p.map_type = 0;
     let points = p.waypoints.clone();
-    let data = navigation_task_payload(&p, &points, false);
+    let data = navigation_task_payload(&p, &points, false, p.default_speed());
 
     assert_eq!(data["kind"], TaskKind::Navigation.code());
     assert_eq!(data["record"], false);
@@ -1999,7 +2048,7 @@ fn navigation_payload_matches_protocol() {
     // 路网地图 → 3/3；有围栏才带 fence_path
     p.map_type = 3;
     p.fence_path = Some("/ota/alg_data/map/fence.geojson".to_string());
-    let data = navigation_task_payload(&p, &points, true);
+    let data = navigation_task_payload(&p, &points, true, p.default_speed());
     assert_eq!(data["params"]["map_type"], 3);
     assert_eq!(data["params"]["goal_type"], 3);
     assert_eq!(data["params"]["need_locate"], true);

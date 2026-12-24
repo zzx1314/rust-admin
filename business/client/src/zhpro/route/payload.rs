@@ -43,7 +43,8 @@ pub(crate) fn patrol_task_payload(
             "map_type": patrol_map_type(plan),
             "end_task": patrol_end_task(plan),
             "min_recharge_battery": min_recharge_battery,
-            "speed_limit": { "vx": speed_vx(plan), "vy": 0.0, "vz": YAW_LIMIT },
+            // 巡检只有一个整任务 `speed_limit`（路径文件里没航段速度）：有航段速度就取最慢那段
+            "speed_limit": { "vx": speed_vx(plan.patrol_speed()), "vy": 0.0, "vz": YAW_LIMIT },
             "path_id": path_id
         }
     })
@@ -65,6 +66,7 @@ pub(crate) fn navigation_task_payload(
     plan: &FlightPlan,
     points: &[Waypoint],
     need_locate: bool,
+    speed: f64,
 ) -> Value {
     let map_type = if plan.map_type == 3 { 3 } else { 1 };
     let goals: Vec<Pose> = points.iter().map(Waypoint::pose).collect();
@@ -85,7 +87,7 @@ pub(crate) fn navigation_task_payload(
         "map_type": map_type,
         "goal_type": map_type,
         "goals": goals,
-        "speed_limit": { "vx": speed_vx(plan), "vy": 0.0, "vz": YAW_LIMIT },
+        "speed_limit": { "vx": speed_vx(speed), "vy": 0.0, "vz": YAW_LIMIT },
         "goal_tolerance": {
             "x": NAV_GOAL_TOLERANCE,
             "y": NAV_GOAL_TOLERANCE,
@@ -237,9 +239,9 @@ pub(super) fn local_timestamp() -> String {
 }
 
 /// 航线没配速度时给一个可跑的值（0 会让本体拒任务）
-pub(super) fn speed_vx(plan: &FlightPlan) -> f64 {
-    if plan.speed_limit > 0.0 {
-        plan.speed_limit
+pub(super) fn speed_vx(speed: f64) -> f64 {
+    if speed > 0.0 {
+        speed
     } else {
         DEFAULT_SPEED_LIMIT
     }

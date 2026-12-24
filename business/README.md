@@ -1694,7 +1694,7 @@ service_token = "change-me"
 | `map.mapId` | `routes.map_version_id` → 回退 `parks.map_version_id` | 冻结版本优先 |
 | `map.mapPath` | 由 `mapId` 派生（`@` → `_`） | 本体侧目录名 |
 | `map.mapType` | `map_versions.road_count > 0 ? 3 : 1` | 有路网段用 `3`（Route），否则 `1`（2D 栅格）；客户端还会用 `4013 map_route_exist` 再核对一次 |
-| `speedLimit` | `routes.default_speed` | m/s |
+| `speedLimit` | `routes.default_speed` | m/s；**兜底**：配了航段速度（`legs[i].speed` / `returnLeg.speed`）时以航段速度为准 |
 | `avoidLevel` | 固定 `40`（全避障） | 10 关闭 / 20 仅急停 / 30 感知 / 40 全避障 |
 | `endTask` | `tasks.end_task` → 回退 `executeMode` 推断 | `return_to_charge` / `return_to_start` / `none`；老客端只认这个字段 |
 | `endTaskMode` | `tasks.end_task`（**仅显式配置时才带**） | 同上取值，包括显式 `none`；新客端用它区分「显式原地」与「跟随路线」 |

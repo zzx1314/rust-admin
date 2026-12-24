@@ -128,7 +128,12 @@ impl RouteRunner {
         }
         self.apply_avoid_level(plan.avoid_level).await;
 
-        let segments = plan_segments(&points);
+        // 每一段 `5000 kind=2` 只能带一个 `speed_limit`：按「到达每个航点的航段速度」切段，
+        // 配了航段速度就用航段速度，没配才用全局兜底（`arrival_speed`）。
+        let goal_speeds: Vec<f64> = (0..points.len())
+            .map(|local| plan.arrival_speed(offset + local))
+            .collect();
+        let segments = plan_segments(&points, &goal_speeds);
         // 结束后是不是要回起点（显式「返回起点」或闭环兜底）。
         // ⚠️ 不管要不要返程，**路线各段的终态都不是业务终态**：段尾航点还要按
         // dwell / recordSeconds 停住做作业（AI / 拍照 / 录像 / 播报 / 灯光 / 测温），
@@ -910,9 +915,16 @@ impl RouteRunner {
         total: usize,
         return_trip: bool,
     ) -> Result<(), String> {
-        let data = navigation_task_payload(plan, points, false);
+        // 本段速度：航段速度优先（到达本段第一个目标的那一段），返程段用 `returnLeg` 速度；
+        // 都没配才用全局兜底 `speed_limit`。切段时已保证段内各目标到达速度一致。
+        let speed = if return_trip {
+            plan.return_speed()
+        } else {
+            plan.arrival_speed(absolute_start)
+        };
+        let data = navigation_task_payload(plan, points, false, speed);
         debug!(
-            "5000 kind=2 载荷（第 {} 点起 {} 个目标，路线共 {total} 个）: {data}",
+            "5000 kind=2 载荷（第 {} 点起 {} 个目标，路线共 {total} 个，speed_limit.vx={speed}）: {data}",
             absolute_start + 1,
             points.len()
         );
@@ -920,7 +932,7 @@ impl RouteRunner {
         let budget = Duration::from_secs(patrol_timeout_secs_from(
             entry,
             points,
-            speed_vx(plan),
+            speed,
             round_points,
         ));
         debug!(

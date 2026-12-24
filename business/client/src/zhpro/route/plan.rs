@@ -161,12 +161,21 @@ pub(crate) fn segment_entry<'a>(
 ///
 /// 与已删除的旧实现（`58538330^`）同一套规则：常见「每点都停留 / 拍照」的巡检
 /// 航线上，切出来仍是「一点一段」；纯导航点不会每点白起一条任务、白等一次 13897。
-pub(crate) fn plan_segments(points: &[Waypoint]) -> Vec<std::ops::Range<usize>> {
+///
+/// `goal_speeds[i]` 是「到达 `points[i]` 那一段」的速度（见 [`FlightPlan::arrival_speed`]）。
+/// 一条 `5000 kind=2` 只有一个 `speed_limit`，所以到达速度不一样时也要在这里切开，
+/// 否则后面那段会顶着前一段的速度跑（航段速度形同虚设）。
+pub(crate) fn plan_segments(
+    points: &[Waypoint],
+    goal_speeds: &[f64],
+) -> Vec<std::ops::Range<usize>> {
+    let speed_at = |index: usize| goal_speeds.get(index).copied().unwrap_or_default();
     let mut segments = Vec::new();
     let mut start = 0_usize;
     for (index, point) in points.iter().enumerate() {
         let last = index + 1 == points.len();
-        if point.has_on_point_work() || last {
+        let speed_changes = !last && (speed_at(index + 1) - speed_at(start)).abs() > 1e-9;
+        if point.has_on_point_work() || last || speed_changes {
             segments.push(start..index + 1);
             start = index + 1;
         }
@@ -231,9 +240,19 @@ pub struct FlightPlan {
     /// 循环模式：闭环 / 往返（闭环额外回到首点）
     #[serde(default)]
     pub loop_mode: String,
-    /// 全局速度上限 m/s
+    /// 全局速度上限 m/s（= 服务端下发的 `speedLimit`，来源路线默认速度）
+    ///
+    /// **兜底用**：配了航段速度（`leg_speeds` / `return_leg_speed`）时以航段速度为准。
     #[serde(default = "default_speed")]
     pub speed_limit: f64,
+    /// 航段速度（对齐 `routeData.legs`：`leg_speeds[i]` = P_i → P_{i+1} 那一段）。
+    ///
+    /// 优先级高于 `speed_limit`：配了（> 0）就用航段速度，没配才退回全局兜底。
+    #[serde(default)]
+    pub leg_speeds: Vec<Option<f64>>,
+    /// 返航段速度（`routeData.returnLeg`：最后一点 → 起点）；缺省退回全局兜底
+    #[serde(default)]
+    pub return_leg_speed: Option<f64>,
     /// 避障等级 10/20/30/40
     #[serde(default = "default_avoid")]
     pub avoid_level: u32,
@@ -274,6 +293,60 @@ pub(super) fn default_avoid() -> u32 {
 }
 
 impl FlightPlan {
+    /// 全局兜底速度：`speed_limit`（0 / 非法值给一个能跑的默认值，0 会让本体拒任务）
+    pub fn default_speed(&self) -> f64 {
+        if self.speed_limit > 0.0 {
+            self.speed_limit
+        } else {
+            default_speed()
+        }
+    }
+
+    /// 第 `index` 段（P_index → P_{index+1}）的速度：**航段速度优先**，没配才用全局兜底
+    pub fn leg_speed(&self, index: usize) -> f64 {
+        self.leg_speeds
+            .get(index)
+            .and_then(|speed| *speed)
+            .filter(|speed| *speed > 0.0)
+            .unwrap_or_else(|| self.default_speed())
+    }
+
+    /// 到达原始下标 `point_index` 那一段（P_{point_index-1} → P_point_index）的速度。
+    ///
+    /// 起点（下标 0）前面没有航段（起步位姿 → P1 不是路线的一段），用全局兜底速度。
+    /// 导航模式按它切段 / 下发 `5000 kind=2` 的 `speed_limit.vx`。
+    pub fn arrival_speed(&self, point_index: usize) -> f64 {
+        match point_index.checked_sub(1) {
+            Some(leg) => self.leg_speed(leg),
+            None => self.default_speed(),
+        }
+    }
+
+    /// 返航段（`returnLeg`）速度：配了用配的，没配用全局兜底
+    pub fn return_speed(&self) -> f64 {
+        self.return_leg_speed
+            .filter(|speed| *speed > 0.0)
+            .unwrap_or_else(|| self.default_speed())
+    }
+
+    /// 巡检形态（`5000 kind=4`）只有整条任务一个 `speed_limit`：有航段速度就取最慢的一段
+    /// （不能拿默认速度顶上去超速跑），一段都没配才用全局兜底
+    pub fn patrol_speed(&self) -> f64 {
+        let slowest = self
+            .leg_speeds
+            .iter()
+            .flatten()
+            .chain(self.return_leg_speed.iter())
+            .copied()
+            .filter(|speed| *speed > 0.0)
+            .fold(f64::INFINITY, f64::min);
+        if slowest.is_finite() {
+            slowest
+        } else {
+            self.default_speed()
+        }
+    }
+
     pub fn end_task(&self) -> EndTask {
         EndTask::parse(Some(self.end_task.as_str()))
     }
