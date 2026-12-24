@@ -25,6 +25,7 @@ import AppIcon from "@/components/AppIcon.vue";
 import StatusBadge from "@/components/StatusBadge.vue";
 import RouteBaseMap from "@/components/RouteBaseMap.vue";
 import MapChip from "@/components/MapChip.vue";
+import FoldSection from "@/components/FoldSection.vue";
 import AiActionPicker from "@/components/backpack/AiActionPicker.vue";
 import AiActionFields from "@/components/backpack/AiActionFields.vue";
 
@@ -1074,6 +1075,29 @@ const legSlotCount = computed(() => {
 
 const pointActions = computed(() => selectedPoint.value?.actions ?? []);
 const legActions = computed(() => selectedLeg.value?.actions ?? []);
+
+/** 属性面板分区折叠状态：本机记忆，刷新/切点保持操作员习惯 */
+const POINT_FOLD_STORE = "robodog.route.pointSectionsOpen";
+const pointFoldOpen = reactive(readPointFoldOpen());
+
+function readPointFoldOpen(): { prop: boolean; action: boolean } {
+  try {
+    const raw = localStorage.getItem(POINT_FOLD_STORE);
+    if (raw) return { prop: true, action: true, ...JSON.parse(raw) };
+  } catch {
+    /* 忽略坏数据 / 存储不可用 */
+  }
+  return { prop: true, action: true };
+}
+
+function setPointFoldOpen(key: "prop" | "action", open: boolean) {
+  pointFoldOpen[key] = open;
+  try {
+    localStorage.setItem(POINT_FOLD_STORE, JSON.stringify(pointFoldOpen));
+  } catch {
+    /* 只影响下次进页面 */
+  }
+}
 
 const simDog = computed(() => {
   const points = draft.value?.data.points ?? [];
@@ -4922,235 +4946,254 @@ onBeforeUnmount(() => {
           <div class="rt-prop">
             <template v-if="activeTab === 'point'">
               <template v-if="selectedPoint">
-                <div class="rt-sec-title">
-                  <span>航点 P{{ selIdx + 1 }} · 导航参数</span><AppIcon name="waypoint" />
-                </div>
-                <button
-                  v-if="selIdx < legSlotCount"
-                  type="button"
-                  class="rt-mini-btn"
-                  style="margin-bottom: 10px"
-                  :title="
-                    selIdx === draft.data.legs.length
-                      ? '选中本点之后的闭环返航段'
-                      : `选中本点之后的航段 S${selIdx + 1}（P${selIdx + 1} → P${selIdx + 2}）`
-                  "
-                  @click="selectLeg(selIdx)"
+                <FoldSection
+                  :open="pointFoldOpen.prop"
+                  :title="`航点 P${selIdx + 1} · 导航参数`"
+                  icon="waypoint"
+                  @update:open="setPointFoldOpen('prop', $event)"
                 >
-                  <AppIcon name="route" />
-                  {{ selIdx === draft.data.legs.length ? "选中闭环返航段" : `选中此点之后的航段 S${selIdx + 1} ›` }}
-                </button>
-                <div class="rt-field">
-                  <label>航点名称</label>
-                  <input v-model="selectedPoint.name" class="input" />
-                </div>
-                <div class="rt-field">
-                  <label>航点坐标</label>
-                  <input v-model.number="selectedPoint.x" class="input mono" type="number" step="0.05" />
-                  <input v-model.number="selectedPoint.y" class="input mono" type="number" step="0.05" />
-                </div>
-                <div class="rt-field">
-                  <label>坐标系</label>
-                  <span class="muted" style="font-size: 11px">
-                    {{ mapFrame.schematic ? "示意坐标（无真实地图包，不可下发）" : `地图米 · ${mapFrame.resolution} m/px` }}
-                  </span>
-                </div>
-                <div class="rt-field">
-                  <label>
-                    跳过航点
-                    <span
-                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
-                      title="勾选后，任务下发时这个航点（连同到点动作与它出发的航段任务）会被剔除，前一个航点直接前往下一个航点；编辑器里仍保留它，方便临时停用 / 启用。与「异常策略：跳过继续」不同，那是运行期失败后的兜底。"
-                      aria-label="跳过该航点说明"
-                    >
-                      <AppIcon name="info" :size="13" />
-                    </span>
-                  </label>
-                  <label class="chk" title="勾选后任务下发时不下发这个航点">
-                    <input v-model="selectedPoint.skip" type="checkbox" />
-                    不下发这个航点
-                  </label>
-                </div>
-                <div class="rt-field">
-                  <label>
-                    停留时长
-                    <span
-                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
-                      title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s；配了航点录像时必须 ≥ 录像时长，否则保存会被拦截"
-                      aria-label="停留时长说明"
-                    >
-                      <AppIcon name="info" :size="13" />
-                    </span>
-                  </label>
-                  <input
-                    v-model.number="selectedPoint.dwell"
-                    class="input"
-                    type="number"
-                    min="0"
-                    step="2"
-                  />
-                  <span class="muted" style="font-size: 11px">s（2 s 粒度）</span>
-                </div>
-                <div
-                  v-if="selectedPointHoldConflict"
-                  class="rt-hint bad"
-                  style="margin: 2px 0 0"
-                >
-                  本点有 {{ selectedPointHoldConflict.record }}s 航点录像，停留时长需
-                  ≥ {{ selectedPointHoldConflict.record }}s（否则保存会被拦截）
-                </div>
-                <div class="rt-field">
-                  <label>到点朝向</label>
-                  <select
-                    class="input"
-                    :value="headingModeOf(selectedPoint)"
-                    @change="
-                      setHeadingMode(
-                        ($event.target as HTMLSelectElement).value === 'auto' ? 'auto' : 'manual'
-                      )
+                  <button
+                    v-if="selIdx < legSlotCount"
+                    type="button"
+                    class="rt-mini-btn"
+                    style="margin-bottom: 10px"
+                    :title="
+                      selIdx === draft.data.legs.length
+                        ? '选中本点之后的闭环返航段'
+                        : `选中本点之后的航段 S${selIdx + 1}（P${selIdx + 1} → P${selIdx + 2}）`
                     "
+                    @click="selectLeg(selIdx)"
                   >
-                    <option value="auto">自动（朝向下一个航点）</option>
-                    <option value="manual">手动指定角度</option>
-                  </select>
-                </div>
-                <div v-if="headingModeOf(selectedPoint) === 'auto'" class="rt-field">
-                  <label>生效偏航角</label>
-                  <span class="mono">{{ selectedHeading }}°</span>
-                  <span class="muted" style="font-size: 11px">
-                    {{
-                      selIdx === draft.data.points.length - 1 && draft.data.loop !== "闭环"
-                        ? "最后一个航点：保持进站方向"
-                        : "朝向下一个航点，随航点位置自动变"
-                    }}
-                  </span>
-                </div>
-                <div v-else class="rt-field">
-                  <label>
-                    机身偏航角
-                    <span
-                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
-                      title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向（建图出发时的朝向）；下发为本体路径点的 orientation 四元数。整条路线改回自动朝向可用画布工具栏「全部自动朝向」。"
-                      aria-label="机身偏航角说明"
-                    >
-                      <AppIcon name="info" :size="13" />
+                    <AppIcon name="route" />
+                    {{ selIdx === draft.data.legs.length ? "选中闭环返航段" : `选中此点之后的航段 S${selIdx + 1} ›` }}
+                  </button>
+                  <div class="rt-field">
+                    <label>航点名称</label>
+                    <input v-model="selectedPoint.name" class="input" />
+                  </div>
+                  <div class="rt-field">
+                    <label>航点坐标</label>
+                    <input v-model.number="selectedPoint.x" class="input mono" type="number" step="0.05" />
+                    <input v-model.number="selectedPoint.y" class="input mono" type="number" step="0.05" />
+                  </div>
+                  <div class="rt-field">
+                    <label>坐标系</label>
+                    <span class="muted" style="font-size: 11px">
+                      {{ mapFrame.schematic ? "示意坐标（无真实地图包，不可下发）" : `地图米 · ${mapFrame.resolution} m/px` }}
                     </span>
-                  </label>
-                  <input
-                    v-model.number="selectedPoint.heading"
-                    class="input"
-                    type="number"
-                    min="0"
-                    max="360"
-                  />
-                  <span class="muted" style="font-size: 11px">° 到点转头</span>
-                </div>
-                <div class="rt-field">
-                  <label>
-                    异常策略
-                    <span
-                      style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
-                      :title="failPolicyTitle"
-                      aria-label="异常策略说明"
-                    >
-                      <AppIcon name="info" :size="13" />
-                    </span>
-                  </label>
-                  <select
-                    class="input"
-                    :value="selectedFailPolicy.mode"
-                    @change="setFailMode(($event.target as HTMLSelectElement).value as FailMode)"
+                  </div>
+                  <div class="rt-field">
+                    <label>
+                      跳过航点
+                      <span
+                        style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                        title="勾选后，任务下发时这个航点（连同到点动作与它出发的航段任务）会被剔除，前一个航点直接前往下一个航点；编辑器里仍保留它，方便临时停用 / 启用。与「异常策略：跳过继续」不同，那是运行期失败后的兜底。"
+                        aria-label="跳过该航点说明"
+                      >
+                        <AppIcon name="info" :size="13" />
+                      </span>
+                    </label>
+                    <label class="chk" title="勾选后任务下发时不下发这个航点">
+                      <input v-model="selectedPoint.skip" type="checkbox" />
+                      不下发这个航点
+                    </label>
+                  </div>
+                  <div class="rt-field">
+                    <label>
+                      停留时长
+                      <span
+                        style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                        title="到点停留秒数。本体「等待」动作固定 2 s，平台按 2 s 粒度重复下发（6 s → 3 次等待），单点上限 300 s；配了航点录像时必须 ≥ 录像时长，否则保存会被拦截"
+                        aria-label="停留时长说明"
+                      >
+                        <AppIcon name="info" :size="13" />
+                      </span>
+                    </label>
+                    <input
+                      v-model.number="selectedPoint.dwell"
+                      class="input"
+                      type="number"
+                      min="0"
+                      step="2"
+                    />
+                    <span class="muted" style="font-size: 11px">s（2 s 粒度）</span>
+                  </div>
+                  <div
+                    v-if="selectedPointHoldConflict"
+                    class="rt-hint bad"
+                    style="margin: 2px 0 0"
                   >
-                    <option v-for="item in FAIL_POLICY_OPTIONS" :key="item.value" :value="item.value">
-                      {{ item.label }}
-                    </option>
-                  </select>
-                </div>
-                <div v-if="selectedFailPolicy.mode === 'retry'" class="rt-field">
-                  <label>重试次数</label>
-                  <input
-                    class="input"
-                    type="number"
-                    min="1"
-                    :max="FAIL_MAX_RETRIES"
-                    :value="selectedFailPolicy.retries"
-                    title="这个航点最多重跑几次（含前往它的那一段）；用完了按「终止任务」处理"
-                    @change="setFailRetries(($event.target as HTMLInputElement).value)"
-                  />
-                  <span class="muted" style="font-size: 11px">次（1~{{ FAIL_MAX_RETRIES }}）</span>
-                </div>
-                <div class="rt-sec-title">
-                  <span>该点执行动作（{{ pointActions.length }}）</span><AppIcon name="task" />
-                </div>
-                <div v-for="(action, index) in pointActions" :key="`pa-${index}`" class="act-card">
-                  <div class="act-top">
-                    <span class="act-ico" :class="actionMeta(action.type).tone">
-                      <AppIcon :name="actionMeta(action.type).icon" />
+                    本点有 {{ selectedPointHoldConflict.record }}s 航点录像，停留时长需
+                    ≥ {{ selectedPointHoldConflict.record }}s（否则保存会被拦截）
+                  </div>
+                  <div class="rt-field">
+                    <label>到点朝向</label>
+                    <select
+                      class="input"
+                      :value="headingModeOf(selectedPoint)"
+                      @change="
+                        setHeadingMode(
+                          ($event.target as HTMLSelectElement).value === 'auto' ? 'auto' : 'manual'
+                        )
+                      "
+                    >
+                      <option value="auto">自动（朝向下一个航点）</option>
+                      <option value="manual">手动指定角度</option>
+                    </select>
+                  </div>
+                  <div v-if="headingModeOf(selectedPoint) === 'auto'" class="rt-field">
+                    <label>生效偏航角</label>
+                    <span class="mono">{{ selectedHeading }}°</span>
+                    <span class="muted" style="font-size: 11px">
+                      {{
+                        selIdx === draft.data.points.length - 1 && draft.data.loop !== "闭环"
+                          ? "最后一个航点：保持进站方向"
+                          : "朝向下一个航点，随航点位置自动变"
+                      }}
                     </span>
-                    <b>{{ action.type }}</b>
-                    <button
-                      v-if="isAiActionOf(action)"
-                      class="btn sm ghost icon"
-                      title="批量应用：把这套 AI 配置带入批量设置（在执行时序多选目标航点后应用）"
-                      @click="openBatchFromAction('point', action)"
-                    >
-                      <AppIcon name="layers" />
-                    </button>
-                    <button
-                      class="btn sm ghost icon"
-                      title="修改"
-                      @click="openActionDialog('point', index)"
-                    >
-                      <AppIcon name="edit" />
-                    </button>
-                    <button class="btn sm ghost icon" title="删除" @click="removeAction('point', index)">
-                      <AppIcon name="trash" />
-                    </button>
                   </div>
-                  <div class="act-kv">
-                    <div>参数：<b>{{ action.param || "—" }}</b></div>
-                    <div>
-                      触发：<b>{{ action.trigger || "到达即执行" }}</b> · 阈值：<b>{{ action.threshold || "—" }}</b>
-                    </div>
-                    <div>失败：<b>重试 {{ action.retry || 1 }} 次</b></div>
-                    <div v-if="isAiActionOf(action)">
-                      检测类型：<b>{{ actionCheckTypeLabel(action) }}</b>
-                    </div>
-                    <div v-if="staleSceneOf(action)" style="color: #b45309">
-                      模型包：<b>{{ staleSceneOf(action) }}</b>（板端已不存在，本动作不会执行）
-                    </div>
-                    <div v-if="actionAiCameraLabel(action)">
-                      识别相机：<b>{{ actionAiCameraLabel(action) }}</b>
-                    </div>
-                    <div v-if="actionLightLabel(action)">
-                      灯光：<b>{{ actionLightLabel(action) }}</b>
-                    </div>
-                    <div v-if="isRecordActionOf(action)">
-                      录像：<b>{{ actionRecordLabel(action, "point") }}</b>
-                    </div>
-                    <div v-if="actionSpeakLabel(action)">
-                      语音：<b>{{ actionSpeakLabel(action) }}</b>
-                    </div>
-                    <div v-if="actionPhotoLabel(action)">
-                      拍照：<b>{{ actionPhotoLabel(action) }}</b>
-                    </div>
+                  <div v-else class="rt-field">
+                    <label>
+                      机身偏航角
+                      <span
+                        style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                        title="到点后机身转头对准的偏航角（度），0° = 地图 +X 方向（建图出发时的朝向）；下发为本体路径点的 orientation 四元数。整条路线改回自动朝向可用画布工具栏「全部自动朝向」。"
+                        aria-label="机身偏航角说明"
+                      >
+                        <AppIcon name="info" :size="13" />
+                      </span>
+                    </label>
+                    <input
+                      v-model.number="selectedPoint.heading"
+                      class="input"
+                      type="number"
+                      min="0"
+                      max="360"
+                    />
+                    <span class="muted" style="font-size: 11px">° 到点转头</span>
                   </div>
-                </div>
-                <div v-if="!pointActions.length" class="empty-box" style="padding: 16px 0">
-                  尚未配置动作
-                </div>
-                <button class="act-add" @click="openActionDialog('point')">
-                  <AppIcon name="plus" />添加航点动作
-                </button>
-                <button
-                  v-if="selIdx > 0 && (draft.data.points[selIdx - 1]?.actions.length ?? 0) > 0"
-                  class="act-add"
-                  style="margin-top: 8px; border-style: solid"
-                  title="把上一个航点的航点动作（AI 识别 / 拍照 / 语音播报 / 补光 / 红外测温）整份复制到本点"
-                  @click="copyPreviousPointActions"
+                  <div class="rt-field">
+                    <label>
+                      异常策略
+                      <span
+                        style="display: inline-flex; align-items: center; margin-left: 4px; color: var(--muted); cursor: help; vertical-align: -2px"
+                        :title="failPolicyTitle"
+                        aria-label="异常策略说明"
+                      >
+                        <AppIcon name="info" :size="13" />
+                      </span>
+                    </label>
+                    <select
+                      class="input"
+                      :value="selectedFailPolicy.mode"
+                      @change="setFailMode(($event.target as HTMLSelectElement).value as FailMode)"
+                    >
+                      <option v-for="item in FAIL_POLICY_OPTIONS" :key="item.value" :value="item.value">
+                        {{ item.label }}
+                      </option>
+                    </select>
+                  </div>
+                  <div v-if="selectedFailPolicy.mode === 'retry'" class="rt-field">
+                    <label>重试次数</label>
+                    <input
+                      class="input"
+                      type="number"
+                      min="1"
+                      :max="FAIL_MAX_RETRIES"
+                      :value="selectedFailPolicy.retries"
+                      title="这个航点最多重跑几次（含前往它的那一段）；用完了按「终止任务」处理"
+                      @change="setFailRetries(($event.target as HTMLInputElement).value)"
+                    />
+                    <span class="muted" style="font-size: 11px">次（1~{{ FAIL_MAX_RETRIES }}）</span>
+                  </div>
+                </FoldSection>
+
+                <FoldSection
+                  :open="pointFoldOpen.action"
+                  :title="`该点执行动作（${pointActions.length}）`"
+                  icon="task"
+                  @update:open="setPointFoldOpen('action', $event)"
                 >
-                  <AppIcon name="file" />复制上一点任务（{{ draft.data.points[selIdx - 1].actions.length }} 项）
-                </button>
+                  <template #actions>
+                    <button
+                      type="button"
+                      class="rt-mini-btn"
+                      title="添加航点动作"
+                      @click="openActionDialog('point')"
+                    >
+                      <AppIcon name="plus" />添加
+                    </button>
+                  </template>
+                  <div v-for="(action, index) in pointActions" :key="`pa-${index}`" class="act-card">
+                    <div class="act-top">
+                      <span class="act-ico" :class="actionMeta(action.type).tone">
+                        <AppIcon :name="actionMeta(action.type).icon" />
+                      </span>
+                      <b>{{ action.type }}</b>
+                      <button
+                        v-if="isAiActionOf(action)"
+                        class="btn sm ghost icon"
+                        title="批量应用：把这套 AI 配置带入批量设置（在执行时序多选目标航点后应用）"
+                        @click="openBatchFromAction('point', action)"
+                      >
+                        <AppIcon name="layers" />
+                      </button>
+                      <button
+                        class="btn sm ghost icon"
+                        title="修改"
+                        @click="openActionDialog('point', index)"
+                      >
+                        <AppIcon name="edit" />
+                      </button>
+                      <button class="btn sm ghost icon" title="删除" @click="removeAction('point', index)">
+                        <AppIcon name="trash" />
+                      </button>
+                    </div>
+                    <div class="act-kv">
+                      <div>参数：<b>{{ action.param || "—" }}</b></div>
+                      <div>
+                        触发：<b>{{ action.trigger || "到达即执行" }}</b> · 阈值：<b>{{ action.threshold || "—" }}</b>
+                      </div>
+                      <div>失败：<b>重试 {{ action.retry || 1 }} 次</b></div>
+                      <div v-if="isAiActionOf(action)">
+                        检测类型：<b>{{ actionCheckTypeLabel(action) }}</b>
+                      </div>
+                      <div v-if="staleSceneOf(action)" style="color: #b45309">
+                        模型包：<b>{{ staleSceneOf(action) }}</b>（板端已不存在，本动作不会执行）
+                      </div>
+                      <div v-if="actionAiCameraLabel(action)">
+                        识别相机：<b>{{ actionAiCameraLabel(action) }}</b>
+                      </div>
+                      <div v-if="actionLightLabel(action)">
+                        灯光：<b>{{ actionLightLabel(action) }}</b>
+                      </div>
+                      <div v-if="isRecordActionOf(action)">
+                        录像：<b>{{ actionRecordLabel(action, "point") }}</b>
+                      </div>
+                      <div v-if="actionSpeakLabel(action)">
+                        语音：<b>{{ actionSpeakLabel(action) }}</b>
+                      </div>
+                      <div v-if="actionPhotoLabel(action)">
+                        拍照：<b>{{ actionPhotoLabel(action) }}</b>
+                      </div>
+                    </div>
+                  </div>
+                  <div v-if="!pointActions.length" class="empty-box" style="padding: 16px 0">
+                    尚未配置动作
+                  </div>
+                  <button class="act-add" @click="openActionDialog('point')">
+                    <AppIcon name="plus" />添加航点动作
+                  </button>
+                  <button
+                    v-if="selIdx > 0 && (draft.data.points[selIdx - 1]?.actions.length ?? 0) > 0"
+                    class="act-add"
+                    style="margin-top: 8px; border-style: solid"
+                    title="把上一个航点的航点动作（AI 识别 / 拍照 / 语音播报 / 补光 / 红外测温）整份复制到本点"
+                    @click="copyPreviousPointActions"
+                  >
+                    <AppIcon name="file" />复制上一点任务（{{ draft.data.points[selIdx - 1].actions.length }} 项）
+                  </button>
+                </FoldSection>
               </template>
               <div v-else class="empty-box">请在画布中点选一个航点</div>
             </template>
