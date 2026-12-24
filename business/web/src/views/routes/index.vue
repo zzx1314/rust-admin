@@ -171,7 +171,9 @@ let autoSaveSuppressed = false;
  * 中间地图列的高度被 800:460 的画布比例按住 —— 「少一列就高一截」，所以左右两块都能收：
  * - 左「路线模板」：选一次路线要干半天活，宽屏以下默认收成 58px 图标轨；
  * - 右「属性配置」：只在地图上点航点 / 航段时用，默认展开、一键收起；
- * - 「执行时序」：与右侧属性面板信息重叠，默认展开、可折叠。
+ * - 「执行时序」：与右侧属性面板信息重叠，默认**收起**成一行摘要并贴视口底部
+ *   （sticky，见 prototype.css `.rt-tl-card`）：它在地图下面，默认展开时在 1440×900 上
+ *   要滚到底才看得见；收起态只占一行，点标题栏 / 箭头展开，批量选择会自动展开。
  * 三项都只影响本机显示：默认值按屏宽给，之后记住操作员自己的选择。
  */
 const RAIL_STORE = "robodog.route.listRail";
@@ -236,7 +238,7 @@ async function syncToolbarDensity(force = false) {
   }
 }
 const propCollapsed = ref(readLayoutFlag(PROP_STORE, false));
-const timelineOpen = ref(readLayoutFlag(TIMELINE_STORE, true));
+const timelineOpen = ref(readLayoutFlag(TIMELINE_STORE, false));
 
 function toggleRail(collapse: boolean) {
   listRail.value = collapse;
@@ -2514,6 +2516,8 @@ function enterBatchMode() {
     return;
   }
   batchMode.value = true;
+  // 批量入口在执行时序里（勾选 / 全选 / 批量设置 AI）：收起态下必须自动展开，否则操作员找不到勾选框
+  if (!timelineOpen.value) toggleTimeline();
   const start =
     selType.value === "point" && selIdx.value < points.length ? selIdx.value : 0;
   batchSelected.value = [start];
@@ -4671,12 +4675,24 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="rp" style="margin-top: 14px">
+        <div class="rp rt-tl-card" style="margin-top: 14px">
           <div class="rp-head">
-            <b><AppIcon name="activity" />执行时序</b>
-            <span v-if="!batchMode" class="card-sub">
-              到达航点 → 执行点动作 → 行进段持续任务 → 下一航点
-            </span>
+            <!-- 标题栏整块可点：收起态只露这一行，点它展开（箭头按钮同样可切） -->
+            <button
+              type="button"
+              class="rt-tl-head"
+              :aria-expanded="timelineOpen"
+              :title="timelineOpen ? '收起执行时序' : '展开执行时序'"
+              @click="toggleTimeline"
+            >
+              <b><AppIcon name="activity" />执行时序</b>
+              <span v-if="timelineOpen && !batchMode" class="card-sub">
+                到达航点 → 执行点动作 → 行进段持续任务 → 下一航点
+              </span>
+              <span v-else-if="!timelineOpen" class="rt-tl-count">
+                {{ timelineSteps().length }} 步
+              </span>
+            </button>
             <div class="rp-head-actions rt-batch-actions">
               <template v-if="batchMode">
                 <span class="rt-batch-count">已选 {{ batchSelected.length }}</span>
