@@ -449,8 +449,10 @@ warn）。⛔ 别改成「宁可留着」：0 帧的 mp4 比没有更坑人，�
 **执行时序（`.rt-tl-card`）默认收起，中间列「停靠」到视口高度**：它在中间列最下面（地图下方），
 在 1440×900 上默认展开时要滚到底才看得见；现在收起态只有一行标题栏（`N 步` 胶囊），
 点标题栏（`.rt-tl-head`）/ 箭头展开，`enterBatchMode()` 会自动展开（批量勾选在时序里）。
-让它「不用滚也看得见」靠的是 **`.rt-col-main` 自己 sticky + `max-height:var(--rt-col-max)`**
-（flex 列 + `gap:14px`），时序卡就在列底正常流里；**地图卡不产生滚动条、上下元素位置不动**：
+让它「不用滚也看得见」靠的是 **`.rt-col-main` 自己 sticky + `height:var(--rt-col-max)`（必须写死 height，不能只写 max-height：
+否则 flex 容器按固有高度算，绝对定位脱流的 svg 高度为 0，地图画布直接塌成 0px 看不见）**
+（flex 列 + `gap:14px`），时序卡就在列底正常流里（展开体 `.rt-timeline` 限高 `min(36vh,320px)` 内部滚动，
+别把地图卡挤没）；**地图卡不产生滚动条、上下元素位置不动**：
 地图卡 `flex:1 1 auto; min-height:0; overflow:hidden`，工具条 / 底栏 `flex:none` 钉在原位，
 中间 `.rt-canvas`（`flex:1; min-height:0`）吃剩余高度，`svg` 绝对定位铺满（`height:100%`，
 靠 viewBox `meet` 等比缩放，宽度富余时左右留白 letterbox，不要改成裁切或拉伸）。

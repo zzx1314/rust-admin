@@ -657,7 +657,7 @@ button{cursor:pointer}
    以前它在地图下面、默认展开，在笔记本上要滚到底才看得见；上一版改成 sticky 贴视口底部，
    结果是浮在地图上压住画布底栏（缩放 / 图例），不好看。现在整个列固定在视口内，
    地图卡吃掉剩余高度、svg 等比缩放进剩余槽位，不再产生卡片内滚动条。 */
-.rt-col-main{position:sticky;top:150px;display:flex;flex-direction:column;gap:14px;max-height:var(--rt-col-max,calc(100vh - 166px));scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
+.rt-col-main{position:sticky;top:150px;display:flex;flex-direction:column;gap:14px;height:var(--rt-col-max,calc(100vh - 166px));max-height:var(--rt-col-max,calc(100vh - 166px));scrollbar-width:thin;scrollbar-color:#cbd5e1 transparent}
 /* 地图卡吃满「时序卡之外」的全部剩余高度，自身不滚动：工具条 / 底栏 flex:none 钉在原位，
    中间 .rt-canvas（flex:1; min-height:0）拿多少高地图就按原比例缩到多少高（左右留白不裁切）。 */
 .rt-col-main > .rp:first-child{flex:1 1 auto;display:flex;flex-direction:column;min-height:0;overflow:hidden;overscroll-behavior:contain}
@@ -669,7 +669,7 @@ button{cursor:pointer}
 .rt-tl-head:focus-visible{outline:2px solid var(--brand);outline-offset:4px;border-radius:6px}
 .rt-tl-head .card-sub{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .rt-tl-count{flex:none;font-size:10.5px;font-weight:600;color:var(--brand);background:var(--brand-soft);border:1px solid #cfe4f5;border-radius:999px;padding:2px 8px;white-space:nowrap}
-.rt-timeline{display:flex;overflow-x:auto;padding:14px 16px 16px}
+.rt-timeline{display:flex;overflow-x:auto;max-height:min(36vh,320px);overflow-y:auto;padding:14px 16px 16px}
 .rt-step{flex:1;min-width:112px;position:relative;padding-right:12px}
 .rt-step::after{content:"";position:absolute;right:2px;top:11px;width:14px;height:1.5px;background:#cbd5e1}
 .rt-step:last-child::after{display:none}
@@ -767,7 +767,7 @@ button{cursor:pointer}
 /* 再窄就放不下「指标 + 编辑基础信息」同一行了：让它们各占一行，别把概要栏顶成三层 */
 @media(max-width:1080px){.rs-side{width:100%;justify-content:space-between}}
 @media(max-width:1280px){.kpis{grid-template-columns:repeat(2,1fr)}.row-2,.row-2b{grid-template-columns:1fr}.g3{grid-template-columns:repeat(2,1fr)}.kanban{grid-template-columns:repeat(2,1fr)}}
-@media(max-width:900px){.route-layout{grid-template-columns:1fr}.rt-col-main{position:static;max-height:none}.rt-col-main > .rp:first-child{flex:none;overflow:visible}.rt-col-main .rt-canvas{flex:none}.rt-col-main > .rp:first-child > .rt-canvas > svg{position:static;height:auto}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
+@media(max-width:900px){.route-layout{grid-template-columns:1fr}.rt-col-main{position:static;height:auto;max-height:none}.rt-col-main > .rp:first-child{flex:none;overflow:visible}.rt-col-main .rt-canvas{flex:none}.rt-col-main > .rp:first-child > .rt-canvas > svg{position:static;height:auto}.route-skeleton-grid{grid-template-columns:1fr}.route-skeleton-card{height:220px!important}.route-skeleton-card:nth-child(2){display:none}.rt-prop-panel{grid-column:auto}.rt-list-panel{position:static;max-height:none}.route-summary{top:64px}.rs-side{width:100%;justify-content:space-between}.sidebar-host{width:74px!important}.sidebar{width:74px!important}.sidebar .hide-c,.sidebar .brand-text,.sidebar .nav-group-title,.sidebar .sb-status{display:none}.sidebar .nav-item{justify-content:center;padding:11px 0}.sidebar .brand{justify-content:center;padding:0}.tb-search{display:none}.tb-time{display:none}.content{padding:18px 16px 36px}.topbar{padding:0 16px}}
 @media(max-width:640px){.kpis,.g3,.kanban,.form-grid{grid-template-columns:1fr}.page-title{font-size:18px}.toolbar .search{width:100%}.tb-user .u-name,.tb-user .u-role{display:none}.metric-grid{grid-template-columns:1fr 1fr}}
 /* 实时刷新提示（任务看板 / 详情弹窗）：任务进度由设备 5s 上报，页面同步轮询 */
 .live-hint{display:inline-flex;align-items:center;gap:6px;font-size:11px}
