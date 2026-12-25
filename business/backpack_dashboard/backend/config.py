@@ -324,6 +324,15 @@ DASHSCOPE_DEDUP_CENTER_DIST = float(os.getenv("DASHSCOPE_DEDUP_CENTER_DIST", "0.
 # 多帧批量「锚帧」：count（数量核对）任务每次请求带上上一批的最后 0~2 帧作 context，
 # 让云端模型把同一目标跨批次保持同一 track 编号（不参与计数，只靠 track 保持连续）。
 DASHSCOPE_TRACK_ANCHORS = max(0, min(2, int(os.getenv("DASHSCOPE_TRACK_ANCHORS", "1"))))
+# 云端识别请求日志：每次请求写一行 JSON（原始回复截断 + 逐帧框/判断原因 + 耗时 + 错误），
+# 供现场排查「模型到底回了什么 / 是没检出还是没调通」；按大小轮转，保留一份 `.1` 备份。
+# 失败安全：写日志失败绝不影响识别；不会记录 API Key。
+DASHSCOPE_LOG_FILE = os.getenv(
+    "DASHSCOPE_LOG_FILE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "cloud_ai_log.jsonl"),
+)
+DASHSCOPE_LOG_MAX_BYTES = int(os.getenv("DASHSCOPE_LOG_MAX_BYTES", str(8 * 1024 * 1024)))
+DASHSCOPE_LOG_RAW_CHARS = int(os.getenv("DASHSCOPE_LOG_RAW_CHARS", "2000"))
 
 # ---- 航点存证归档目录（中台「同步媒体」从这里取图）----
 # 中台「参数配置 → 板端媒体目录」会随 ai_start 下发（`media_dir`）覆盖它；

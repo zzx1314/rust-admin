@@ -37,6 +37,7 @@ import base64
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -44,6 +45,7 @@ import urllib.request
 import config
 
 _LAST_LOG = {"msg": "", "at": 0.0}
+_LOG_LOCK = threading.Lock()
 
 
 def api_key():
@@ -142,6 +144,91 @@ def _note_error(msg):
     _LAST_LOG["msg"] = msg
     _LAST_LOG["at"] = now
     print("[cloud_ai] %s" % msg, flush=True)
+
+
+def log_event(record):
+    """把一条排查记录追加到 `DASHSCOPE_LOG_FILE`（jsonl，按大小轮转一份 `.1`）。
+
+    失败安全：写日志失败绝不影响识别（吞掉异常）。绝不记录 API Key。
+    """
+    path = str(getattr(config, "DASHSCOPE_LOG_FILE", "") or "").strip()
+    if not path:
+        return
+    try:
+        line = json.dumps(record, ensure_ascii=False)
+        with _LOG_LOCK:
+            limit = int(getattr(config, "DASHSCOPE_LOG_MAX_BYTES", 8 * 1024 * 1024) or 0)
+            try:
+                if limit > 0 and os.path.getsize(path) >= limit:
+                    os.replace(path, path + ".1")
+            except OSError:
+                pass
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception:
+        pass
+
+
+def _raw_excerpt(text):
+    limit = max(0, int(getattr(config, "DASHSCOPE_LOG_RAW_CHARS", 2000) or 0))
+    text = str(text or "")
+    if limit and len(text) > limit:
+        return text[:limit] + "…(截断 %d 字)" % (len(text) - limit)
+    return text
+
+
+def _box_summary(boxes):
+    out = []
+    for box in boxes or []:
+        if not isinstance(box, dict):
+            continue
+        item = {"label": box.get("label"), "score": box.get("score")}
+        reason = str(box.get("reason") or "").strip()
+        if reason:
+            item["reason"] = reason[:200]
+        out.append(item)
+    return out
+
+
+def _log_request(task, cam, model, count, started, ok, resp=None, raw="",
+                 error=""):
+    """每次云端请求写一行（原始回复 + 逐帧框 + 耗时 + 错误）。
+
+    为什么必须落盘：成功但 0 框时板端不发 `detect` 事件、不写 `detect_events.jsonl`，
+    现场只看到「未检出」，分不清是模型真的没看到、返回被过滤掉，还是请求根本没成。
+    """
+    resp = resp if isinstance(resp, dict) else {}
+    frames = resp.get("frames") if isinstance(resp.get("frames"), list) else None
+    if frames:
+        frames_summary = [
+            {
+                "index": item.get("index"),
+                "boxes": _box_summary(item.get("boxes")),
+                "judge_reason": str(item.get("judge_reason") or "")[:300],
+            }
+            for item in frames if isinstance(item, dict)
+        ]
+    else:
+        frames_summary = [{
+            "index": 0,
+            "boxes": _box_summary(resp.get("boxes")),
+            "judge_reason": str(resp.get("judge_reason") or "")[:300],
+        }]
+    log_event({
+        "ts": time.time(),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "kind": "cloud_request",
+        "task": str(task or ""),
+        "cam": str(cam or ""),
+        "model": str(model or default_model()),
+        "frames": int(count or 0),
+        "ok": bool(ok),
+        "latency_ms": int(round((time.monotonic() - started) * 1000)),
+        "error": str(error or resp.get("cloud_error") or ""),
+        "judge_reason": str(resp.get("judge_reason") or "")[:500],
+        "frames_summary": frames_summary,
+        "raw": _raw_excerpt(raw),
+    })
 
 
 def jpeg_size(data):
@@ -935,7 +1022,7 @@ def _fail_response(base, dims, msg, infer_ms):
 
 
 def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                  label_notes=None, anchors=None):
+                  label_notes=None, anchors=None, cam=""):
     """一次请求推送**多张连续帧**（DashScope 多图输入，**永远 ok=True**）。
 
     `jpgs`：按时间顺序的 JPEG 字节列表（最多 `DASHSCOPE_BATCH_MAX_FRAMES` 张）。
@@ -996,15 +1083,18 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
     if not key:
         msg = "未配置 DASHSCOPE_API_KEY（云端推理引擎不可用）"
         _note_error(msg)
+        _log_request(task, cam, chosen, len(frames), started, False, base, error=msg)
         return _fail_response(base, dims, msg, 0)
     if not frames:
         msg = "抓帧为空，跳过云端推理"
         _note_error(msg)
+        _log_request(task, cam, chosen, 0, started, False, base, error=msg)
         return _fail_response(base, dims, msg, 0)
     url = str(getattr(config, "DASHSCOPE_API_URL", "") or "").rstrip("/")
     if not url:
         msg = "未配置 DASHSCOPE_API_URL（云端推理引擎不可用）"
         _note_error(msg)
+        _log_request(task, cam, chosen, len(frames), started, False, base, error=msg)
         return _fail_response(base, dims, msg, 0)
     if not url.endswith("/chat/completions"):
         url += "/chat/completions"
@@ -1137,6 +1227,7 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
                    infer_ms=infer_ms, frames=out_frames)
         if last.get("judge_reason"):
             out["judge_reason"] = last["judge_reason"]
+        _log_request(task, cam, chosen, count, started, True, out, raw=content_text)
         return out
     except urllib.error.HTTPError as e:
         detail = ""
@@ -1151,17 +1242,20 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
         msg = "云端推理 HTTP %s%s%s" % (
             e.code, (": " + detail) if detail else "", hint)
         _note_error(msg)
+        _log_request(task, cam, chosen, len(frames), started, False, base,
+                     raw=detail, error=msg)
         return _fail_response(base, dims, msg,
                               int(round((time.monotonic() - started) * 1000)))
     except Exception as e:
         msg = "云端推理失败: %s" % e
         _note_error(msg)
+        _log_request(task, cam, chosen, len(frames), started, False, base, error=msg)
         return _fail_response(base, dims, msg,
                               int(round((time.monotonic() - started) * 1000)))
 
 
 def detect(info, labels, conf, jpg, task="", timeout=None, model=None,
-           label_notes=None):
+           label_notes=None, cam=""):
     """调用云端模型识别**一帧**（单帧兼容入口，内部走 `detect_frames`）。
 
     `model`：这次用哪个模型（路线动作 `aiCloudModel` / 实时视频面板选的 `model`）；
@@ -1171,4 +1265,4 @@ def detect(info, labels, conf, jpg, task="", timeout=None, model=None,
     逐框 `reason` 随框带回（`boxes[*].reason`），平台告警写「判断原因」。
     """
     return detect_frames(info, labels, conf, [jpg], task=task, timeout=timeout,
-                         model=model, label_notes=label_notes)
+                         model=model, label_notes=label_notes, cam=cam)

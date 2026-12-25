@@ -451,7 +451,9 @@ def _firelane_gate_boxes(boxes, overlap=None):
 
     - `Person`（行人路过）与 `FirelaneArea` 自身不算障碍物；
     - 重叠率分母用**障碍物框面积**（一个车大部分压在通道外、只有一点压线也不算占用）；
-    - 没检出 FirelaneArea 时返回空（不知道通道在哪，不能把通道旁边的车当占用）；
+    - **没检出 FirelaneArea 时原样放行**（不知道通道在哪，不能把画面里的车 / 违停全清空：
+      2026-12-25 现场航段 2→3 模型只回了 4 个 Car、没回 FirelaneArea，门禁把整帧框全丢了，
+      平台就成了「未检出车辆」）；
     - `synthetic` 无坐标占位框不参与几何判定。
     """
     if overlap is None:
@@ -459,7 +461,7 @@ def _firelane_gate_boxes(boxes, overlap=None):
     zones = [b for b in boxes
              if b.get("label") == "FirelaneArea" and not b.get("synthetic")]
     if not zones:
-        return []
+        return list(boxes)
     out = []
     for b in boxes:
         label = b.get("label")
@@ -1088,7 +1090,7 @@ class DetectManager:
                 resp = cloud_ai.detect_frames(
                     slot.get("info") or {}, slot.get("labels"), slot.get("conf"),
                     jpgs, task=slot.get("task") or "", model=cloud.get("model"),
-                    label_notes=slot.get("label_notes"), anchors=anchors)
+                    label_notes=slot.get("label_notes"), anchors=anchors, cam=cam)
             except Exception as e:
                 resp = {"ok": True, "boxes": [], "cloud": True,
                         "cloud_error": "云端推理返回异常: %s" % e}
@@ -1645,10 +1647,10 @@ class DetectManager:
                     # 整段计数器 + 时间线 + 标记视频；云端失败只记错误，不当作「0 个」。
                     with self._lock:
                         plan_obj = self.plans.get(det["task"])
-                    if plan_obj is not None and plan_obj.get("leg_count") is not None:
+                    if plan_obj is not None:
                         if resp.get("cloud_error"):
-                            self._leg_count_log_error(plan_obj, resp.get("cloud_error"))
-                        else:
+                            self._plan_note_cloud_error(plan_obj, resp.get("cloud_error"))
+                        elif plan_obj.get("leg_count") is not None:
                             self._leg_count_record(
                                 plan_obj, res_cam, res_jpg, boxes, counts,
                                 frame, res_ts, resp)
@@ -1921,6 +1923,10 @@ class DetectManager:
                 # 类别 → `labels/<类别>_<时间戳>.jpg`：随每帧 `detect` 事件的
                 # `evidence_by_label` 下发，客户端按类别取图（多模型时 key 带 task 前缀）
                 "evidence_paths": {},
+                # 云端调用失败（所有计划都记，不只数量任务）：收口不能把「没调成功」
+                # 当成「没找到 / 未检出」。
+                "cloud_failed": False,
+                "cloud_error": "",
                 "t_start": time.monotonic(),
             }
             if mode == CHECK_COUNT and plan_scope == "leg":
@@ -1959,18 +1965,24 @@ class DetectManager:
         return self.plan
 
     # ---------- 航段数量核对（scope=leg + check_type=count）----------
-    def _leg_count_log_error(self, plan, error):
-        """云端调用失败记到航段计划：窗口收口不得把“云端全失败”当成 0≠N。"""
+    def _plan_note_cloud_error(self, plan, error):
+        """云端调用失败记到计划（存在性 / 数量都记）：收口不能把“没调成功”当成“没找到”。"""
         if not plan:
-            return
-        lc = plan.get("leg_count")
-        if lc is None:
             return
         msg = str(error or "").strip()
         with self._lock:
-            lc["cloud_failed"] = True
-            if msg and not lc.get("cloud_error"):
-                lc["cloud_error"] = msg
+            plan["cloud_failed"] = True
+            if msg and not plan.get("cloud_error"):
+                plan["cloud_error"] = msg
+            lc = plan.get("leg_count")
+            if lc is not None:
+                lc["cloud_failed"] = True
+                if msg and not lc.get("cloud_error"):
+                    lc["cloud_error"] = msg
+
+    def _leg_count_log_error(self, plan, error):
+        """兼容旧调用名：云端失败现在所有计划都记（见 `_plan_note_cloud_error`）。"""
+        self._plan_note_cloud_error(plan, error)
 
     def _leg_count_record(self, plan, cam, jpg, boxes, counts, frame, ts, resp=None):
         """把一帧模型判定结果喂给航段计数器 + 时间线 JSONL + 标记视频（失败不影响识别）。"""
@@ -2087,7 +2099,13 @@ class DetectManager:
                         plan = self.plans.get(task)
                     if resp.get("cloud_error"):
                         if plan is not None:
-                            self._leg_count_log_error(plan, resp.get("cloud_error"))
+                            self._plan_note_cloud_error(plan, resp.get("cloud_error"))
+                        # 云端失败也要发一条 detect 事件（带 cloud_error）：以前这里直接
+                        # continue，存在性窗口只看到「未检出」，分不清是没目标还是没调通。
+                        try:
+                            self._emit(res_cam, slot, resp, res_ts)
+                        except Exception as e:
+                            print("[detect] 收口上报云端失败事件失败: %s" % e, flush=True)
                         continue
                     try:
                         boxes, counts = self._emit(res_cam, slot, resp, res_ts)
@@ -2413,9 +2431,9 @@ class DetectManager:
                     leg_snapshot = counter.snapshot()
                 except Exception:
                     leg_snapshot = None
-        cloud_failed = bool((lc or {}).get("cloud_failed"))
-        # 云端调用失败导致整段无命中：不能当「数量 0」报数量不一致（直接模式靠这个
-        # 字段拦截；客户端代调还看 ai_end.cloudError，两边都堵）。
+        cloud_failed = bool(plan.get("cloud_failed") or (lc or {}).get("cloud_failed"))
+        # 云端调用失败导致无命中：不能当「数量 0」报数量不一致，也不能只报「未检出」
+        # （直接模式靠这个字段拦截；客户端代调还看 ai_end.cloudError，两边都堵）。
         warned = bool(count_mode and expect is not None and not cloud_failed)
         out_dir = evidence.plan_dir(plan["id"], plan.get("point_index"))
         result = {
@@ -2440,9 +2458,11 @@ class DetectManager:
             "dir": out_dir,
             "evidence": None,
         }
+        if cloud_failed:
+            result["cloud_error"] = (plan.get("cloud_error")
+                                     or (lc or {}).get("cloud_error")
+                                     or "云端调用失败")
         if lc is not None:
-            if cloud_failed:
-                result["cloud_error"] = (lc.get("cloud_error") or "云端调用失败")
             if lc.get("timeline_path"):
                 result["evidence_timeline"] = lc.get("timeline_path")
             if leg_snapshot is not None:
@@ -2853,14 +2873,35 @@ class DetectManager:
             boxes.append(box)
         boxes = _dedup_canonical_boxes(
             boxes, float(getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7)))
+        raw_boxes = list(boxes)
+        gate_dropped = 0
         # 消防通道占用：只有障碍物压进通道区域才算占用（旁边停车不误报）；
         # 用户只勾 FirelaneArea 区域本身时不套占用门禁。
         if (is_firelane and bool(getattr(config, "DETECT_FIRELANE_GATE", True))
                 and (canonical_enabled is None
                      or (canonical_enabled - {"FirelaneArea"}))):
-            boxes = _firelane_gate_boxes(boxes)[:int(config.DETECT_MAX_BOXES)]
+            gated = _firelane_gate_boxes(boxes)
+            gate_dropped = max(0, len(boxes) - len(gated))
+            boxes = gated[:int(config.DETECT_MAX_BOXES)]
         else:
             boxes = boxes[:int(config.DETECT_MAX_BOXES)]
+        if raw_boxes and (not boxes or gate_dropped):
+            # 模型有框但被过滤光 / 被门禁丢了：留一条日志，事后能分清是「模型没检出」
+            # 还是「检出了被过滤掉」（原始回复在同一次请求的 cloud_request 日志里）。
+            cloud_ai.log_event({
+                "ts": time.time(),
+                "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "kind": "detect_filter",
+                "task": task,
+                "cam": cam,
+                "engine": slot.get("engine") or "local",
+                "raw_boxes": len(raw_boxes),
+                "kept_boxes": len(boxes),
+                "gate_dropped": gate_dropped,
+                "raw_labels": [b.get("label") for b in raw_boxes][:20],
+                "kept_labels": [b.get("label") for b in boxes][:20],
+                "cloud_error": str(resp.get("cloud_error") or ""),
+            })
 
         # ---- 同类计数 + 统一标签文字（版本 2.2）----
         # 数量 = 当前这一帧「通过类别/阈值过滤且实际画出」的同类框数。

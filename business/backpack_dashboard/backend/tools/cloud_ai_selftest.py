@@ -419,7 +419,7 @@ def main():
     notes_seen = []
 
     def fake_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                          label_notes=None, anchors=None):
+                          label_notes=None, anchors=None, cam=""):
         notes_seen.append(dict(label_notes or {}))
         return {"ok": True, "task": task, "cloud": True,
                 "judge_reason": "画面左侧和右侧各有一个垃圾桶，共 2 个",
@@ -486,7 +486,7 @@ def main():
 
         # 云端调用失败也必须带 cloud_error 上 SSE（客户端转 ai_error 写任务事件流）
         def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                              label_notes=None, anchors=None):
+                              label_notes=None, anchors=None, cam=""):
             return {"ok": True, "task": task, "cloud": True,
                     "cloud_model": model or "deepseek-v4.1-flash-1214",
                     "boxes": [], "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -619,7 +619,7 @@ def main():
     cloud_calls = []
 
     def fake_cloud_detect2(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                           label_notes=None, anchors=None):
+                           label_notes=None, anchors=None, cam=""):
         cloud_calls.append(task)
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.93,
@@ -700,7 +700,7 @@ def main():
         # 4) 云端失败 → 退回本地结果（不能让断网把识别清零）
         cloud_calls.clear()
         def fail_cloud_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                              label_notes=None, anchors=None):
+                              label_notes=None, anchors=None, cam=""):
             cloud_calls.append(task)
             return {"ok": True, "task": task, "cloud": True, "boxes": [],
                     "frame": {"w": 1000, "h": 500}, "infer_ms": 1,
@@ -789,7 +789,7 @@ def main():
     batch_calls = []
 
     def fake_batch_detect(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                          label_notes=None, anchors=None):
+                          label_notes=None, anchors=None, cam=""):
         batch_calls.append(len(jpgs))
         frames = []
         for idx in range(len(jpgs)):
@@ -955,6 +955,9 @@ def main():
     slot_fl = {"task": "fire-lane", "engine": "cloud", "info": fl_info,
                "labels": None, "conf": 0.25}
     em.cfg["task"] = "fire-lane"
+    log_dir0 = tempfile.mkdtemp(prefix="cloud_ai_log_")
+    old_log_file0 = getattr(config, "DASHSCOPE_LOG_FILE", "")
+    config.DASHSCOPE_LOG_FILE = os.path.join(log_dir0, "cloud_ai_log.jsonl")
     # 场景A：Car 在 FirelaneArea 外（旁边停车）→ 不报占用；Person 在通道里 → 行人不算占用
     _, c1 = em._emit("cam0", slot_fl, {"boxes": [
         {"label": "FirelaneArea", "score": 0.9, "x1": 0, "y1": 0, "x2": 200, "y2": 200},
@@ -976,6 +979,62 @@ def main():
     ], "frame": {"w": 1000, "h": 1000}}, time.time())
     check("消防通道门禁：车辆明显压入通道（重叠 100% ≥ 10%）判占用且只报 Car",
           c3 == {"Car": 1}, str(c3))
+    # 场景C（2026-12-25 现场航段 2→3）：模型只回了 Car、没回 FirelaneArea
+    # → 不能把整帧框清空（以前 `_firelane_gate_boxes` 没区域就 return []）
+    _, c4 = em._emit("cam0", slot_fl, {"boxes": [
+        {"label": "Car", "score": 0.95, "x1": 100, "y1": 100, "x2": 300, "y2": 300},
+    ], "frame": {"w": 1000, "h": 1000}}, time.time())
+    check("消防通道门禁：模型没回 FirelaneArea 时原样放行（不再把车全清空）",
+          c4 == {"Car": 1}, str(c4))
+    filter_lines = []
+    with open(config.DASHSCOPE_LOG_FILE, encoding="utf-8") as fh:
+        filter_lines = [json.loads(x) for x in fh if x.strip()]
+    flt = next((x for x in filter_lines if x.get("kind") == "detect_filter"), {})
+    check("过滤日志：门禁丢框时落盘（原始/保留数量 + 标签）",
+          flt.get("raw_boxes", 0) >= 2 and flt.get("gate_dropped", 0) >= 1
+          and "Car" in (flt.get("raw_labels") or []),
+          str(flt)[:200])
+
+    # 云端请求日志：每次请求一行 jsonl（原始回复截断 + 逐帧框 + 耗时 + 错误）
+    class LogHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            content = json.dumps({"detections": [{
+                "label": "fire", "confidence": 0.92,
+                "box": [0.1, 0.1, 0.3, 0.3], "reason": "画面左下角有火焰"}]})
+            raw = json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    lserver, lport = _serve(LogHandler)
+    old_url3 = config.DASHSCOPE_API_URL
+    old_key4 = config.DASHSCOPE_API_KEY
+    try:
+        config.DASHSCOPE_API_URL = "http://127.0.0.1:%d/v1" % lport
+        config.DASHSCOPE_API_KEY = "sk-log-test"
+        cloud_ai.detect(fire_info, ["fire"], 0.3, _jpeg_header(), task="fire", cam="cam1")
+        with open(config.DASHSCOPE_LOG_FILE, encoding="utf-8") as fh:
+            lines = [json.loads(x) for x in fh if x.strip()]
+        rec = next((x for x in lines if x.get("kind") == "cloud_request"), {})
+        check("云端请求日志：落盘含原始回复 + 逐帧框 + 任务/相机/模型",
+              rec.get("task") == "fire" and rec.get("cam") == "cam1"
+              and rec.get("ok") is True and "detections" in str(rec.get("raw") or "")
+              and rec.get("frames_summary")
+              and rec["frames_summary"][0]["boxes"][0]["label"] == "fire",
+              str(rec)[:300])
+    finally:
+        lserver.shutdown()
+        lserver.server_close()
+        config.DASHSCOPE_API_URL = old_url3
+        config.DASHSCOPE_API_KEY = old_key4
+        config.DASHSCOPE_LOG_FILE = old_log_file0
 
     # 云端数量任务多帧中位数采样：1、1、9 个 → 结论取 1（不是 max=9）
     plan_m = {"task": "trash", "engine": "cloud", "check_type": "count"}
@@ -1001,7 +1060,7 @@ def main():
     recall_calls = []
 
     def fake_recall_cloud(info, labels, conf, jpgs, task="", timeout=None, model=None,
-                          label_notes=None, anchors=None):
+                          label_notes=None, anchors=None, cam=""):
         recall_calls.append(1)
         return {"ok": True, "task": task, "cloud": True,
                 "boxes": [{"label": "trash_bin", "score": 0.91,

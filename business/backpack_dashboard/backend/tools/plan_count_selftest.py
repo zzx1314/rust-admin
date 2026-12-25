@@ -607,6 +607,17 @@ def main():
               hit.get("evidence") and os.path.isfile(hit.get("evidence")),
               str(hit.get("evidence")))
 
+    # ---- 云端调用失败：存在性窗口也不能只报「未检出」（cloud_error 要带出来）----
+    manager.set_plan("SELFTEST-CLOUD-ERR", 0, None, "exist")
+    plan_err = manager.plans.get("firextinguisher")
+    manager._plan_note_cloud_error(plan_err, "云端推理失败: The read operation timed out")
+    manager._plan_flush("窗口结束")
+    miss_err = miss_of(0)
+    check("存在性：云端失败时 plan_miss 带 cloud_error（不是单纯的未检出）",
+          miss_err is not None
+          and "timed out" in str(miss_err.get("cloud_error") or ""),
+          str(miss_err)[:200])
+
     listed = manager.list_jobs()["count"]
     check("list_jobs 递归列出计划结果", listed >= 4, str(listed))
 
