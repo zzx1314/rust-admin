@@ -115,7 +115,9 @@ fn push_filters(
         .as_deref()
         .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND w.status = ").push_bind(status.to_string());
+        builder
+            .push(" AND w.status = ")
+            .push_bind(status.to_string());
     }
     if let Some(priority) = query
         .priority

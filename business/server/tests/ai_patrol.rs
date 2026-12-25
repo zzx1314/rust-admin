@@ -832,11 +832,12 @@ async fn missing_scene_in_server_mode_never_starts_detect() {
         !log.iter().any(|item| item == "start" || item == "config"),
         "不该拿别的模型顶替着启动识别: {log:?}"
     );
-    let events: Vec<String> =
-        sqlx::query_scalar("SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id")
-            .fetch_all(&state.db)
-            .await
-            .expect("查任务事件失败");
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .expect("查任务事件失败");
     assert!(
         events
             .iter()
@@ -879,11 +880,12 @@ async fn cloud_error_in_server_mode_is_written_to_the_task_events() {
         .await;
     tokio::time::sleep(Duration::from_millis(700)).await;
 
-    let events: Vec<String> =
-        sqlx::query_scalar("SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id")
-            .fetch_all(&state.db)
-            .await
-            .expect("查任务事件失败");
+    let events: Vec<String> = sqlx::query_scalar(
+        "SELECT description FROM task_events WHERE event_type = 'ai' ORDER BY id",
+    )
+    .fetch_all(&state.db)
+    .await
+    .expect("查任务事件失败");
     let errors: Vec<&String> = events
         .iter()
         .filter(|text| text.contains("AI 识别调用失败"))

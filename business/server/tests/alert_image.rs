@@ -15,8 +15,8 @@ mod common;
 use common::*;
 
 use robodog_ops_server::alert::alert_flow;
-use robodog_ops_server::app::AppState;
 use robodog_ops_server::alert::notify::{self, Notice};
+use robodog_ops_server::app::AppState;
 use tokio::sync::mpsc;
 
 /// 最小 JPEG（只看文件头 `FF D8 FF`）：md5 = cbde0fdf7fab6fefd9fe12fec4967cf9

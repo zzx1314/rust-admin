@@ -274,7 +274,10 @@ mod tests {
             session_query(None, Some("token=abc&device=RD-001")),
             "?token=abc"
         );
-        assert_eq!(session_query(Some("RD-001"), Some("token=abc")), "?token=abc&device=RD-001");
+        assert_eq!(
+            session_query(Some("RD-001"), Some("token=abc")),
+            "?token=abc&device=RD-001"
+        );
         assert_eq!(session_query(Some("RD-001"), None), "?device=RD-001");
         assert_eq!(session_query(None, Some("stream=x")), "");
         assert_eq!(session_query(None, None), "");

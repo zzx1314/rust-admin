@@ -483,10 +483,7 @@ async fn default_device_entry_only_shows_up_while_it_still_exists() {
         .video_hub
         .publisher_attach("bp:0202222672400230:cam0", 1)
         .await;
-    assert_eq!(
-        list_of(state_b).await,
-        vec!["0202222672400230".to_string()]
-    );
+    assert_eq!(list_of(state_b).await, vec!["0202222672400230".to_string()]);
 }
 
 /// 「现场直连」的板端 mediamtx 地址是**部署级固定值**，不按设备配。
@@ -499,12 +496,7 @@ async fn named_device_uses_the_fixed_deployment_webrtc_base() {
     let dir = _tmp_dir.dir.clone();
     let temp = TempDb { dir: dir.clone() };
     // 部署级：浏览器可达的 Agent 地址 → 推导出同主机 :8889
-    let state = state_with_browser(
-        None,
-        Some("http://192.168.41.246:8000".to_string()),
-        dir,
-    )
-    .await;
+    let state = state_with_browser(None, Some("http://192.168.41.246:8000".to_string()), dir).await;
     let router = build_router(state);
     let token = login(&router).await;
 

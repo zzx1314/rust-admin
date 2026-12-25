@@ -33,7 +33,9 @@ fn push_filters<'a>(builder: &mut QueryBuilder<'a, sqlx::Sqlite>, query: &AlertQ
         .as_deref()
         .filter(|value| !value.is_empty() && *value != "全部")
     {
-        builder.push(" AND a.status = ").push_bind(status.to_string());
+        builder
+            .push(" AND a.status = ")
+            .push_bind(status.to_string());
     }
     if let Some(level) = query
         .level

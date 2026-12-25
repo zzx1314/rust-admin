@@ -2100,7 +2100,11 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<D
     };
     for item in boxes {
         // 无坐标占位框（counts 兜底生成）不触发「存在性」告警，避免无画面证据误报
-        if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+        if item
+            .get("synthetic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             continue;
         }
         let Some(label) = item.get("label").and_then(Value::as_str) else {
@@ -2263,7 +2267,11 @@ impl HitTracker {
         // 同一帧同一个类别可能有多个框：取「最大/最近」的那个做判定，只报一条。
         let mut candidates: HashMap<String, (f64, Option<NormRect>, f64, String)> = HashMap::new();
         for item in boxes {
-            if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+            if item
+                .get("synthetic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let Some(label) = item.get("label").and_then(Value::as_str) else {

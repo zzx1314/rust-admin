@@ -960,7 +960,7 @@ async fn maybe_auto_redispatch(state: &AppState, payload: &TaskProgressPayload) 
 /// `waypoint_round_start`——否则「跳过」会被同一轮的第二条异常上报算回原处，原地打转。
 ///
 /// **没有断点不等于返程**：5009 失败帧常常不带 `point`（`detail_index` 为空），
-/// 客户端就不上报 `waypointIndex`，而下发时 `last_waypoint_index` 被清成 NULL → 
+/// 客户端就不上报 `waypointIndex`，而下发时 `last_waypoint_index` 被清成 NULL →
 /// `resume_index` 也是 NULL。真的在返程（所有航点都到过 / 阶段是 `patrol.returning*`）
 /// 时重跑整条路线只会再烧一遍电，不套策略；但「前往第一个航点的路上就失败」时
 /// 失败点就是本轮起点，策略必须照常生效——以前一律当返程直接返回，现场表现是
@@ -1003,7 +1003,8 @@ async fn maybe_auto_retry_waypoint(state: &AppState, task_code: &str, stage: Opt
     let target = match row.resume_index.filter(|index| *index >= 0) {
         Some(resume) => resume.max(row.waypoint_round_start),
         None => {
-            if row.last_waypoint_index.is_some() || crate::domain::waypoint::is_return_stage(stage) {
+            if row.last_waypoint_index.is_some() || crate::domain::waypoint::is_return_stage(stage)
+            {
                 debug!("任务 {task_code} 的异常发生在返程（没有断点），不套航点策略");
                 return;
             }

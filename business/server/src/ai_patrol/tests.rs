@@ -1026,7 +1026,10 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
 fn label_notes_allow_500_chars_and_synthetic_boxes_never_alert() {
     let long_note = "规则".repeat(220); // 440 字 > 160，< 500
     let parsed = super::parse::parse_label_notes(Some(&json!({"Close_full": long_note})));
-    assert_eq!(parsed.get("Close_full").map(|s| s.chars().count()), Some(440));
+    assert_eq!(
+        parsed.get("Close_full").map(|s| s.chars().count()),
+        Some(440)
+    );
     let too_long = "规".repeat(600);
     let capped = super::parse::parse_label_notes(Some(&json!({"a": too_long})));
     assert_eq!(capped.get("a").map(|s| s.chars().count()), Some(500));

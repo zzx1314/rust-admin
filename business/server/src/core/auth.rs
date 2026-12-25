@@ -1,7 +1,7 @@
 use crate::app::AppState;
 use crate::core::error::{ApiResponse, AppError};
-use crate::domain::models::{LoginRequest, LoginResponse, UserInfo};
 use crate::device::zentai;
+use crate::domain::models::{LoginRequest, LoginResponse, UserInfo};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;

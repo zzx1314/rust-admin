@@ -91,10 +91,11 @@ async fn saving_a_route_rejects_a_waypoint_whose_recording_outlasts_its_dwell() 
     let msg = body["msg"].as_str().unwrap_or_default();
     assert!(msg.contains("P1「新航点 1」停留 10s < 录像 300s"), "{msg}");
     assert!(msg.contains("请把停留时长调到"), "{msg}");
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM routes WHERE route_name = '停留录像矛盾'")
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM routes WHERE route_name = '停留录像矛盾'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
     assert_eq!(count, 0, "矛盾路线不应落库");
 
     // ② 停留调到 ≥300s 后可以保存
@@ -133,7 +134,10 @@ async fn saving_a_route_rejects_a_waypoint_whose_recording_outlasts_its_dwell() 
         .await
         .unwrap();
     let stored: Value = serde_json::from_str(&stored).unwrap();
-    assert_eq!(stored["points"][0]["dwell"], 300, "被拦下的保存不能覆盖原值");
+    assert_eq!(
+        stored["points"][0]["dwell"], 300,
+        "被拦下的保存不能覆盖原值"
+    );
 
     // ④ 把录像时长调到 ≤ 停留时长也能保存（不是只许改成 300）
     let mut ok = valid_data();

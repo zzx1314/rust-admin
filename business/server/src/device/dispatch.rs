@@ -149,8 +149,7 @@ pub async fn build_dispatch_payload(
         None => None,
     };
     let (route_data_text, default_speed, _loop_mode) = route_row.unwrap_or((None, None, None));
-    let mut route_data: Option<Value> =
-        route_data_text.and_then(|s| serde_json::from_str(&s).ok());
+    let mut route_data: Option<Value> = route_data_text.and_then(|s| serde_json::from_str(&s).ok());
     // 验收任务：只保留触发告警的航点 / 航段的作业，其余航点 / 航段清空动作
     // （导航仍按原路线走，但不再执行 AI / 拍照 / 测温 / 播报 / 录像等任务）。
     if let Some(data) = route_data.as_mut()
@@ -188,7 +187,8 @@ pub async fn build_dispatch_payload(
     // 坐标守卫：航点必须是地图米制且在所选地图范围内（详见 [`check_route_data`]）。
     if let Some(data) = route_data.as_ref() {
         let frame =
-            crate::domain::coords::frame_for_map(db, map.as_ref().map(|item| item.map_id.as_str())).await?;
+            crate::domain::coords::frame_for_map(db, map.as_ref().map(|item| item.map_id.as_str()))
+                .await?;
         check_route_data(task.route_code.as_deref().unwrap_or("—"), data, &frame)?;
     }
 
@@ -406,7 +406,8 @@ pub async fn device_block_reason(
             // 能力占住了（这种一定伴随 13897 / 13440），文案要给对方向，否则运维会
             // 一直去关一个本来就关着的遥控器。
             let reason = crate::device::gateway::ctrl_preempt_reason(db, &gate.device_code).await;
-            let guidance = crate::device::gateway::ctrl_preempt_guidance(db, &gate.device_code).await;
+            let guidance =
+                crate::device::gateway::ctrl_preempt_guidance(db, &gate.device_code).await;
             return Ok(Some(format!(
                 "设备 {} 的控制权不在平台（1315 ctrl_source=3）：{reason}。{guidance}；\
                  完成后重新下发任务",

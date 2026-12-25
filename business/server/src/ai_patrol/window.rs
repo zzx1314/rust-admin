@@ -336,8 +336,7 @@ pub(crate) async fn run_window(
     // 当成「没找到 = 0 ≠ N / 未检出」。本地引擎照常结算。
     let cloud_unreliable = cloud_failed.load(Ordering::Relaxed)
         && matches!(config.engine.as_str(), "cloud" | "hybrid");
-    let enough = (expired || watched_enough(&config, started.elapsed()))
-        && !cloud_unreliable;
+    let enough = (expired || watched_enough(&config, started.elapsed())) && !cloud_unreliable;
     settle_no_hit(
         &state,
         &config,

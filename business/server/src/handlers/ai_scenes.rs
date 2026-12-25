@@ -79,12 +79,11 @@ pub(crate) async fn remember_catalog(pool: &SqlitePool, device_code: &str, catal
 pub async fn list_scenes(
     State(state): State<AppState>,
 ) -> Result<Json<ApiResponse<Value>>, AppError> {
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT scene, payload, updated_at FROM ai_scenes ORDER BY scene",
-    )
-    .fetch_all(&state.db)
-    .await
-    .map_err(|error| AppError::Internal(format!("读取平台 AI 模型库失败: {error}")))?;
+    let rows: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT scene, payload, updated_at FROM ai_scenes ORDER BY scene")
+            .fetch_all(&state.db)
+            .await
+            .map_err(|error| AppError::Internal(format!("读取平台 AI 模型库失败: {error}")))?;
 
     let scenes: Vec<Value> = rows
         .into_iter()

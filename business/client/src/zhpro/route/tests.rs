@@ -1988,7 +1988,10 @@ fn navigation_segments_break_at_speed_changes() {
     assert_eq!(plan_segments(&points, &speeds), vec![0..2, 2..4]);
     // 到达速度逐点不同 → 一点一段
     let speeds = [1.2, 0.6, 0.8, 1.0];
-    assert_eq!(plan_segments(&points, &speeds), vec![0..1, 1..2, 2..3, 3..4]);
+    assert_eq!(
+        plan_segments(&points, &speeds),
+        vec![0..1, 1..2, 2..3, 3..4]
+    );
 }
 
 /// 航段速度优先于全局 `speedLimit`（`legs[i].speed` 配了就按它跑）。
@@ -2986,7 +2989,10 @@ async fn slipping_during_the_point_hold_locks_and_unlocks_by_standing() {
                     .rev()
                     .position(|event| event == "1302:10")
                     .is_some_and(|unlock| {
-                        log.iter().rev().position(|e| e == "1302:13").is_none_or(|lock| unlock < lock)
+                        log.iter()
+                            .rev()
+                            .position(|e| e == "1302:13")
+                            .is_none_or(|lock| unlock < lock)
                     });
                 let motion = if unlocked {
                     "stand_up"
@@ -3026,7 +3032,11 @@ async fn slipping_during_the_point_hold_locks_and_unlocks_by_standing() {
         .expect("溜车驻车不能挂死")
         .expect("run 应返回执行结果");
     feeder.abort();
-    assert!(out.success, "锁定 + 站立解锁后任务应正常收尾: {}", out.message);
+    assert!(
+        out.success,
+        "锁定 + 站立解锁后任务应正常收尾: {}",
+        out.message
+    );
 
     let log = events.lock().await.clone();
     let lock_at = log
@@ -3037,10 +3047,7 @@ async fn slipping_during_the_point_hold_locks_and_unlocks_by_standing() {
         .iter()
         .rposition(|event| event == "1302:10")
         .unwrap_or_else(|| panic!("停留结束应下发 1302 cmd=10 站立解锁: {log:?}"));
-    assert!(
-        lock_at < unlock_at,
-        "先锁定、停留结束再解锁: {log:?}"
-    );
+    assert!(lock_at < unlock_at, "先锁定、停留结束再解锁: {log:?}");
     assert!(
         !log.iter().any(|event| event == "1302:62"),
         "溜车驻车不需要切导航模式（切模式会重置已收敛的定位）: {log:?}"

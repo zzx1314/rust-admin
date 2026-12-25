@@ -73,7 +73,9 @@ async fn shifts_can_link_multiple_tasks() {
     .await;
     assert_eq!(status, StatusCode::OK, "多计划排班新建失败: {created}");
     let shift_id = created["data"]["id"].as_i64().unwrap();
-    let linked = created["data"]["tasks"].as_array().expect("应返回 tasks 数组");
+    let linked = created["data"]["tasks"]
+        .as_array()
+        .expect("应返回 tasks 数组");
     assert_eq!(linked.len(), 2, "应关联两个计划: {created}");
     assert_eq!(linked[0]["taskId"], task_a);
     assert_eq!(linked[0]["taskName"], name_a.as_str());

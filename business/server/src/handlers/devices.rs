@@ -3,10 +3,10 @@ use crate::core::auth::{self, Claims};
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
 use crate::device::gateway;
+use crate::device::zentai;
 use crate::domain::models::{
     BindParkRequest, CommandRequest, Device, DeviceQuery, DeviceRequest, LocateRequest,
 };
-use crate::device::zentai;
 use axum::Json;
 use axum::extract::{Extension, Path, Query, State};
 use serde::Deserialize;
@@ -536,7 +536,8 @@ pub async fn bind_device(
                 if result.get("wsDelivered").and_then(Value::as_bool) == Some(false) {
                     tracing::warn!(
                         "设备 {} 已切换到园区 {}，但设备未在线，载图与重定位未送达（目标图 {target}）",
-                        device.device_id, payload.park_id
+                        device.device_id,
+                        payload.park_id
                     );
                 }
             }

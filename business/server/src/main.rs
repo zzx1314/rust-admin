@@ -1,6 +1,6 @@
-use robodog_ops_server::app::{AppState, build_router};
 use axum::middleware::from_fn_with_state;
 use robodog_ops_server::alert::notify;
+use robodog_ops_server::app::{AppState, build_router};
 use robodog_ops_server::core::{config::Config, db};
 use robodog_ops_server::device::{control_plane, gateway, schedule};
 use robodog_ops_server::media::video;

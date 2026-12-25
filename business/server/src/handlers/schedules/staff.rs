@@ -227,7 +227,8 @@ pub async fn import_staff(
         )));
     }
 
-    let outcome = crate::support::staff_import::parse_workbook(&bytes).map_err(AppError::BadRequest)?;
+    let outcome =
+        crate::support::staff_import::parse_workbook(&bytes).map_err(AppError::BadRequest)?;
     if outcome.total() == 0 {
         return Err(AppError::BadRequest(
             "文件里没有可导入的数据行：表头下面至少要填一行".to_string(),

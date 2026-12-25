@@ -357,7 +357,8 @@ async fn old_board_leg_runs_only_the_first_model_and_reports_models_ran() {
         "\"boxes\":[{\"label\":\"flame\",\"zh\":\"火焰\",\"conf\":0.88}]}\n\n"
     );
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
-    let agent = spawn_agent_with_status(calls.clone(), events.to_string(), None, None, STATUS).await;
+    let agent =
+        spawn_agent_with_status(calls.clone(), events.to_string(), None, None, STATUS).await;
     let mut patrol = AiPatrol::new(agent, true);
     patrol.set_settle_grace(Duration::ZERO);
     let ai = Arc::new(patrol);

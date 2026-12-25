@@ -1065,7 +1065,10 @@ fn cloud_label_notes_and_judge_reason_flow_through_payloads() {
 fn label_notes_keep_500_chars_and_take_hits_skips_synthetic() {
     let long = "规则".repeat(220);
     let notes = parse_label_notes(Some(&json!({"Close_full": long})));
-    assert_eq!(notes.get("Close_full").map(|s| s.chars().count()), Some(440));
+    assert_eq!(
+        notes.get("Close_full").map(|s| s.chars().count()),
+        Some(440)
+    );
 
     let mut seen = HashSet::new();
     let ev = json!({

@@ -16,11 +16,11 @@ mod common;
 
 use common::*;
 
+use robodog_ops_server::alert::alert_flow;
 use robodog_ops_server::alert::alert_flow::CountChange;
-use robodog_ops_server::app::AppState;
 use robodog_ops_server::alert::notify::Notice;
 use robodog_ops_server::alert::notify::Notifier;
-use robodog_ops_server::alert::alert_flow;
+use robodog_ops_server::app::AppState;
 use tokio::sync::mpsc;
 
 async fn test_state() -> (AppState, TempDb) {

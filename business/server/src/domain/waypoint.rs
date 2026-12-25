@@ -102,7 +102,11 @@ pub fn strip_skipped_points(data: &mut Value) -> usize {
 /// - 返航段：只有选中最后一个航点下标（`points.len() - 1`）时才保留 `returnLeg.actions`。
 ///
 /// `point_indexes` / `leg_indexes` 都是 0 基，口径与 `routeData` 下标一致。
-pub fn retain_alerted_actions(data: &mut Value, point_indexes: &[i64], leg_indexes: &[i64]) -> usize {
+pub fn retain_alerted_actions(
+    data: &mut Value,
+    point_indexes: &[i64],
+    leg_indexes: &[i64],
+) -> usize {
     let mut cleared = 0;
     let Some(points) = data.get_mut("points").and_then(Value::as_array_mut) else {
         return 0;
@@ -250,13 +254,12 @@ pub async fn route_data(db: &SqlitePool, route_id: i64) -> Option<Value> {
 /// AI 识别窗口的 `pointIndex` 都是**这份路线**的下标——必须用它解析动作与异常策略，
 /// 否则路线里有跳过点时下标会整体错位。
 pub async fn task_route_data(db: &SqlitePool, task_code: &str) -> Option<Value> {
-    let row: Option<(Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT route_snapshot, route_id FROM tasks WHERE task_code = ?1",
-    )
-    .bind(task_code)
-    .fetch_optional(db)
-    .await
-    .ok()?;
+    let row: Option<(Option<String>, Option<i64>)> =
+        sqlx::query_as("SELECT route_snapshot, route_id FROM tasks WHERE task_code = ?1")
+            .bind(task_code)
+            .fetch_optional(db)
+            .await
+            .ok()?;
     let (snapshot, route_id) = row?;
     if let Some(raw) = snapshot
         && let Ok(value) = serde_json::from_str::<Value>(&raw)
@@ -555,5 +558,4 @@ mod tests {
         retain_alerted_actions(&mut data, &[1], &[1]);
         assert!(data["returnLeg"]["actions"].as_array().unwrap().is_empty());
     }
-
 }

@@ -131,7 +131,10 @@ async fn heartbeat_catalog_populates_the_platform_library() {
     heartbeat_with_catalog(&mut ws, None).await;
     let lib = library(port).await;
     assert_eq!(scenes_of(&lib), vec!["fire".to_string()]);
-    assert_eq!(device_scenes(&lib, "RD-002"), Some(vec!["fire".to_string()]));
+    assert_eq!(
+        device_scenes(&lib, "RD-002"),
+        Some(vec!["fire".to_string()])
+    );
 }
 
 #[tokio::test]

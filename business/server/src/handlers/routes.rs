@@ -95,8 +95,7 @@ pub async fn create_route(
     crate::domain::waypoint::normalize_on_fail(&mut route_data);
     // 停留时长 < 航点录像时长时实际会停满录像时长（客户端 `hold_at_point` 取大），
     // 保存前就拦下并点明哪个点，免得现场以为狗卡住。
-    crate::domain::route_hold::ensure_holds_valid(&route_data)
-        .map_err(AppError::BadRequest)?;
+    crate::domain::route_hold::ensure_holds_valid(&route_data).map_err(AppError::BadRequest)?;
     let metrics = route_metrics(&route_data, speed);
     let timestamp = now();
     let map = resolve_route_map(&state, payload.park_id, payload.map_version_id.as_deref()).await?;
@@ -172,8 +171,7 @@ pub async fn update_route(
     // 航点异常策略归一成三个规范值（老数据里有「中止路线」「重试3次」这类写法）
     crate::domain::waypoint::normalize_on_fail(&mut route_data);
     // 同 `create_route`：停留 / 录像时长矛盾不落库（自动保存也会弹这条，用户当场就能改）。
-    crate::domain::route_hold::ensure_holds_valid(&route_data)
-        .map_err(AppError::BadRequest)?;
+    crate::domain::route_hold::ensure_holds_valid(&route_data).map_err(AppError::BadRequest)?;
     let metrics = route_metrics(&route_data, speed);
     let park_id = payload.park_id.or(existing.park_id);
     // 换地图基线 = 换坐标系（`resolution` / `origin` / 尺寸全来自地图版本），同一个
@@ -346,7 +344,8 @@ pub async fn validate_route(
         .unwrap_or(false);
 
     // 坐标语义与地图范围：智航 5000 的 goals 是地图米制，画布像素 / 示意坐标不能下发
-    let frame = crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
+    let frame =
+        crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
     let map_frame_ok = crate::domain::coords::is_map_frame(&data) && !frame.schematic;
     let outside = crate::domain::coords::points_outside(&data, &frame);
     let bounds_ok = map_frame_ok && outside.is_empty();
@@ -521,7 +520,8 @@ pub async fn publish_route(
             "航点不足，无法发布".to_string()
         }));
     }
-    let frame = crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
+    let frame =
+        crate::domain::coords::frame_for_map(&state.db, route.map_version_id.as_deref()).await?;
     if !crate::domain::coords::is_map_frame(&data) {
         return Err(AppError::BadRequest(
             "航点还是画布像素坐标（缺 coordFrame=map），不能发布；请在编辑器里重新保存一次完成米制换算"

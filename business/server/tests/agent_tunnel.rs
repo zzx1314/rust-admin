@@ -301,7 +301,10 @@ async fn a_disconnected_client_takes_its_tunnel_registration_with_it() {
     assert_eq!(data["mode"], json!("none"));
     // 这台设备配了编号但没配 Agent 地址：文案要把「配置可选」与「视频不受影响」分开说，
     // 隧道到底怎么了单独一句，别再把两者拼成一个「视频请求失败」
-    let error = data["agent"]["error"].as_str().unwrap_or_default().to_string();
+    let error = data["agent"]["error"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
     assert!(error.contains("没有配 Agent 地址"), "文案：{error}");
     assert!(error.contains("视频不受影响"), "文案：{error}");
     assert!(error.contains("隧道代调"), "文案：{error}");

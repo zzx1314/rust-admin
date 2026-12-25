@@ -180,8 +180,8 @@ async fn normal_reading_only_leaves_a_timeline_row() {
         "SELECT COUNT(*) FROM alerts WHERE alert_code LIKE 'AL-THERM-%'",
     )
     .fetch_one(&state.db)
-        .await
-        .expect("查告警失败");
+    .await
+    .expect("查告警失败");
     assert_eq!(alerts, 0, "读数正常不该落告警");
     assert!(rx.try_recv().is_err(), "读数正常不该推企业微信");
 }
@@ -215,7 +215,10 @@ async fn failed_measurement_is_not_an_alert() {
         1,
     )
     .await;
-    assert_eq!(events, 1, "测温失败也要留一行时间线（现场要能看出模组没上电）");
+    assert_eq!(
+        events, 1,
+        "测温失败也要留一行时间线（现场要能看出模组没上电）"
+    );
     let title: String = sqlx::query_scalar(
         "SELECT title FROM task_events WHERE event_type = 'thermal' ORDER BY id DESC LIMIT 1",
     )
@@ -227,8 +230,8 @@ async fn failed_measurement_is_not_an_alert() {
         "SELECT COUNT(*) FROM alerts WHERE alert_code LIKE 'AL-THERM-%'",
     )
     .fetch_one(&state.db)
-        .await
-        .expect("查告警失败");
+    .await
+    .expect("查告警失败");
     assert_eq!(alerts, 0, "模组没上电不该半夜叫人");
     assert!(rx.try_recv().is_err(), "测温失败不该推企业微信");
 }

@@ -11,10 +11,7 @@ pub mod mapdir;
 ///
 /// 读 `park_map_bindings`；老园区（迁移 042 之前 / 没写过绑定行）退回 `parks.map_version_id`
 /// 这一条，别让它们变成「没有任何地图」。
-pub async fn park_baseline_maps(
-    db: &SqlitePool,
-    park_id: i64,
-) -> Result<Vec<String>, sqlx::Error> {
+pub async fn park_baseline_maps(db: &SqlitePool, park_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows: Vec<(String,)> = sqlx::query_as(
         "SELECT map_version_id FROM park_map_bindings WHERE park_id = ?1
          ORDER BY is_default DESC, sort_order ASC, created_at ASC",
@@ -119,7 +116,10 @@ mod tests {
             .await
             .unwrap();
         }
-        assert_eq!(park_baseline_maps(&pool, 16).await.unwrap(), vec!["B@v1.0", "A@v1.1"]);
+        assert_eq!(
+            park_baseline_maps(&pool, 16).await.unwrap(),
+            vec!["B@v1.0", "A@v1.1"]
+        );
     }
 
     /// 迁移 042 之前的老园区没有绑定行：退回 `parks.map_version_id`，不能变成空。
@@ -130,7 +130,10 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-        assert_eq!(park_baseline_maps(&pool, 4).await.unwrap(), vec!["LEGACY@v1.0"]);
+        assert_eq!(
+            park_baseline_maps(&pool, 4).await.unwrap(),
+            vec!["LEGACY@v1.0"]
+        );
         assert!(park_baseline_maps(&pool, 99).await.unwrap().is_empty());
     }
 }

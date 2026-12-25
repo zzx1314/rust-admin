@@ -345,7 +345,10 @@ async fn stale_route_autosave_is_rejected_with_conflict() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let fresh = body["data"]["updatedAt"].as_str().expect("应有 updatedAt").to_string();
+    let fresh = body["data"]["updatedAt"]
+        .as_str()
+        .expect("应有 updatedAt")
+        .to_string();
     assert_ne!(fresh, stale, "保存后应推进 updatedAt");
 
     // 旧页面还带着 stale 自动保存：409，不许覆盖
@@ -363,7 +366,10 @@ async fn stale_route_autosave_is_rejected_with_conflict() {
     .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(
-        body["msg"].as_str().unwrap_or_default().contains("已被其他人修改"),
+        body["msg"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("已被其他人修改"),
         "冲突文案要告诉现场刷新页面: {body}"
     );
     let name: String = sqlx::query_scalar("SELECT route_name FROM routes WHERE id = ?1")

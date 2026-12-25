@@ -317,10 +317,7 @@ async fn manual_status_change_records_the_operator() {
         .iter()
         .filter_map(|event| event["actor"].as_str())
         .collect();
-    assert!(
-        actors.contains(&"admin"),
-        "事件接口要带 actor 字段：{body}"
-    );
+    assert!(actors.contains(&"admin"), "事件接口要带 actor 字段：{body}");
 }
 
 /// 客户端门禁拒发（「本体正在执行上一轮任务」）不是这条计划的错，**不能吃掉熔断预算**。
@@ -381,7 +378,9 @@ async fn busy_rejections_do_not_burn_the_breaker_budget() {
     // 时间线里不该出现熔断：它要留给「真的在失败」的计划
     let trail = events(&state, id).await;
     assert!(
-        !trail.iter().any(|(kind, _, _)| kind == "auto_retry_blocked"),
+        !trail
+            .iter()
+            .any(|(kind, _, _)| kind == "auto_retry_blocked"),
         "被拒发不触发自动重派，也不该写熔断事件：{trail:?}"
     );
 

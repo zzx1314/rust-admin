@@ -67,7 +67,11 @@ pub(crate) async fn handle_thermal_report(
                 format!("红外测温 · {place}"),
                 format!(
                     "{region} {temperature:.1}℃（告警阈值 {threshold:.1}℃），{}",
-                    if over { "超阈值，已告警" } else { "正常" }
+                    if over {
+                        "超阈值，已告警"
+                    } else {
+                        "正常"
+                    }
                 ),
             )
         }
@@ -106,7 +110,9 @@ pub(crate) async fn handle_thermal_report(
     // 不拿带温度的标题比相等——每轮读数都会变）
     let dedup_key = format!(
         "thermal:{device_id}:{task_code}:{}",
-        point_index.map(|index| index.to_string()).unwrap_or_default()
+        point_index
+            .map(|index| index.to_string())
+            .unwrap_or_default()
     );
     let alert_code = format!(
         "AL-THERM-{device_id}-{}",

@@ -17,8 +17,8 @@
 use crate::app::AppState;
 use crate::core::db::now;
 use crate::core::error::{ApiResponse, AppError};
-use crate::maps::ingest::{self, IngestRequest};
 use crate::device::zentai;
+use crate::maps::ingest::{self, IngestRequest};
 use axum::Json;
 use axum::extract::{Multipart, State};
 use serde_json::{Value, json};
@@ -141,9 +141,9 @@ pub async fn ingest_map(
         // 所以排序要按「谁才是本体这张图的那一份」来：同设备 > 本体回传入库 > 有中台链接 >
         // 未归档 > 最新。命中不算副本的行由下面显式跳过（不覆盖、也不报失败）。
         let existing: Option<ExistingMapRow> = match device_code.as_deref() {
-                Some(code) => {
-                    sqlx::query_as(
-                        "SELECT id, source_id, file_path, status, source FROM map_versions
+            Some(code) => {
+                sqlx::query_as(
+                    "SELECT id, source_id, file_path, status, source FROM map_versions
                      WHERE (device_code = ?1 OR device_code IS NULL) AND source_ref = ?2
                      ORDER BY CASE WHEN device_code = ?1 THEN 0 ELSE 1 END,
                               CASE WHEN source = 'robot-mapping' THEN 0 ELSE 1 END,
@@ -151,27 +151,27 @@ pub async fn ingest_map(
                               CASE WHEN status = '已归档' THEN 1 ELSE 0 END,
                               created_at DESC, id DESC
                      LIMIT 1",
-                    )
-                    .bind(code)
-                    .bind(source_ref)
-                    .fetch_optional(&state.db)
-                    .await?
-                }
-                None => {
-                    sqlx::query_as(
-                        "SELECT id, source_id, file_path, status, source FROM map_versions
+                )
+                .bind(code)
+                .bind(source_ref)
+                .fetch_optional(&state.db)
+                .await?
+            }
+            None => {
+                sqlx::query_as(
+                    "SELECT id, source_id, file_path, status, source FROM map_versions
                      WHERE source_ref = ?1
                      ORDER BY CASE WHEN source = 'robot-mapping' THEN 0 ELSE 1 END,
                               CASE WHEN source_id IS NULL OR TRIM(source_id) = '' THEN 1 ELSE 0 END,
                               CASE WHEN status = '已归档' THEN 1 ELSE 0 END,
                               created_at DESC, id DESC
                      LIMIT 1",
-                    )
-                    .bind(source_ref)
-                    .fetch_optional(&state.db)
-                    .await?
-                }
-            };
+                )
+                .bind(source_ref)
+                .fetch_optional(&state.db)
+                .await?
+            }
+        };
         if let Some(row) = existing {
             let ExistingMapRow {
                 id: map_id,
@@ -219,7 +219,10 @@ pub async fn ingest_map(
                 let reason = if archived {
                     format!("业务记录 {map_id} 已归档，同步不改动（如需更新请派生新版本）")
                 } else if !robot_copy {
-                    format!("业务记录 {map_id} 不是本体回传入库的图（来源 {}），同步不改动", source.trim())
+                    format!(
+                        "业务记录 {map_id} 不是本体回传入库的图（来源 {}），同步不改动",
+                        source.trim()
+                    )
                 } else {
                     format!("业务记录 {map_id} 没有中台链接（派生 / 手工登记），同步不改动")
                 };

@@ -416,10 +416,11 @@ mod tests {
     /// 长任务进度文案：录像论「段」、图片论「张」，别把两种单位混着写。
     #[test]
     fn long_task_progress_text_uses_the_right_unit() {
-        let record = serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(
-            progress("回传录像", 2, 1, 5),
-        )
-        .expect("进度应能解析");
+        let record =
+            serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(
+                progress("回传录像", 2, 1, 5),
+            )
+            .expect("进度应能解析");
         let text = long_task_progress_text(&record);
         assert!(text.contains("回传中：已上传 2/5 段"), "{text}");
         assert!(text.contains("失败 1 段"), "{text}");
@@ -436,17 +437,16 @@ mod tests {
     /// 不能沿用「已上传」（否则设备页一直显示「已上传 0/5」，实际在处理）。
     #[test]
     fn map_sync_progress_text_counts_processed_maps() {
-        let payload = serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(
-            json!({
+        let payload =
+            serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(json!({
                 "requestId": "req-map",
                 "command": "同步地图",
                 "uploaded": 1,
                 "failed": 0,
                 "total": 5,
                 "done": 2,
-            }),
-        )
-        .expect("进度应能解析");
+            }))
+            .expect("进度应能解析");
         let text = long_task_progress_text(&payload);
         assert!(text.contains("已处理 2/5 张"), "{text}");
         assert!(text.contains("新增/更新 1"), "{text}");
@@ -458,10 +458,11 @@ mod tests {
     /// 进度回写中台要带指令名：中台按它核对这条回执属于哪一条审计。
     #[test]
     fn long_task_progress_body_carries_the_action() {
-        let payload = serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(
-            progress("回传录像", 1, 0, 3),
-        )
-        .expect("进度应能解析");
+        let payload =
+            serde_json::from_value::<crate::domain::gateway_types::CommandProgressPayload>(
+                progress("回传录像", 1, 0, 3),
+            )
+            .expect("进度应能解析");
         let body = long_task_progress_body("DOG-1", &payload);
         assert_eq!(body["action"], "回传录像");
         assert_eq!(body["status"], "running");

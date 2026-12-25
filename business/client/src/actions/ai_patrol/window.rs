@@ -75,7 +75,11 @@ impl AiPatrol {
         //   （顺序切片在航段上不可行：窗口寿命 = 走完这一段的时间，`secs` 只是 30 min
         //   兜底，没有可均分的时长）。平台据此不结算没跑的动作 + 写任务时间线。
         if start.scope == AiScope::Leg {
-            let ran_views: &[AiStart] = if multi && !parallel { &views[..1] } else { &views };
+            let ran_views: &[AiStart] = if multi && !parallel {
+                &views[..1]
+            } else {
+                &views
+            };
             if multi && !parallel {
                 warn!(
                     "航段 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
@@ -462,8 +466,16 @@ impl AiPatrol {
             views.len(),
             reason
         );
-        self.send_ai_end(out_tx, start, reason, total, expired, cloud_failed, views.len())
-            .await;
+        self.send_ai_end(
+            out_tx,
+            start,
+            reason,
+            total,
+            expired,
+            cloud_failed,
+            views.len(),
+        )
+        .await;
         // 槽位清理只认「还是自己 / 已经空了」。`stop_detection` 可能在板端
         // `/api/detect/stop` 上等 2~3s，这期间下一个节点的新窗口可能已经登记 ——
         // 无条件写 `None` 会把新窗口的槽位抹掉，随后它的 `post_detect` 误判

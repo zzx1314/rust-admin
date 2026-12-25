@@ -351,11 +351,10 @@ pub(crate) async fn resolve_shift_tasks(
         if !seen.insert(*task_id) {
             continue;
         }
-        let name: Option<(String,)> =
-            sqlx::query_as("SELECT task_name FROM tasks WHERE id = ?1")
-                .bind(task_id)
-                .fetch_optional(db)
-                .await?;
+        let name: Option<(String,)> = sqlx::query_as("SELECT task_name FROM tasks WHERE id = ?1")
+            .bind(task_id)
+            .fetch_optional(db)
+            .await?;
         let Some((name,)) = name else {
             return Err(AppError::BadRequest(format!(
                 "关联的巡检计划 {task_id} 不存在"
@@ -412,15 +411,14 @@ pub(crate) async fn attach_shift_tasks(
         }
     }
     builder.push(") ORDER BY shift_id ASC, rowid ASC");
-    let rows: Vec<(i64, i64, Option<String>)> =
-        builder.build_query_as().fetch_all(db).await?;
+    let rows: Vec<(i64, i64, Option<String>)> = builder.build_query_as().fetch_all(db).await?;
     let mut grouped: std::collections::HashMap<i64, Vec<ShiftTask>> =
         std::collections::HashMap::new();
     for (shift_id, task_id, task_name) in rows {
-        grouped.entry(shift_id).or_default().push(ShiftTask {
-            task_id,
-            task_name,
-        });
+        grouped
+            .entry(shift_id)
+            .or_default()
+            .push(ShiftTask { task_id, task_name });
     }
     for shift in shifts.iter_mut() {
         shift.tasks = grouped.remove(&shift.id).unwrap_or_default();

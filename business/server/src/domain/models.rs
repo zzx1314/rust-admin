@@ -371,10 +371,7 @@ pub fn skip_index_labels(raw: Option<&str>) -> String {
     if list.is_empty() {
         return String::new();
     }
-    let text: Vec<String> = list
-        .iter()
-        .map(|index| (index + 1).to_string())
-        .collect();
+    let text: Vec<String> = list.iter().map(|index| (index + 1).to_string()).collect();
     format!("（第 {} 个航点）", text.join("、"))
 }
 

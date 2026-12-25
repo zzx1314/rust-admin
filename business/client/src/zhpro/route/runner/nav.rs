@@ -756,11 +756,7 @@ impl RouteRunner {
     ///
     /// 锁了之后还在滑（坡太陡 / 固件没锁住）→ 返回 `Err`，由调用方把断点留在当前点：
     /// 位姿已经不可信，不能带着它去跑下一段。
-    async fn hold_with_slip_guard(
-        &self,
-        point: &Waypoint,
-        hold: Duration,
-    ) -> Result<(), String> {
+    async fn hold_with_slip_guard(&self, point: &Waypoint, hold: Duration) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + hold;
         let mut base_mile = self.body_odometer().await;
         let mut moving_frames = 0_u32;
@@ -795,8 +791,7 @@ impl RouteRunner {
             }
             let slipping = moved_by_mile || moving_frames >= SLIP_FRAMES;
             if slipping && !locked {
-                let retry_ok = last_lock_attempt
-                    .is_none_or(|at| at.elapsed() >= SLIP_LOCK_RETRY);
+                let retry_ok = last_lock_attempt.is_none_or(|at| at.elapsed() >= SLIP_LOCK_RETRY);
                 if retry_ok {
                     last_lock_attempt = Some(tokio::time::Instant::now());
                     warn!(
@@ -929,12 +924,8 @@ impl RouteRunner {
             points.len()
         );
         let round_points = points.len().max(1);
-        let budget = Duration::from_secs(patrol_timeout_secs_from(
-            entry,
-            points,
-            speed,
-            round_points,
-        ));
+        let budget =
+            Duration::from_secs(patrol_timeout_secs_from(entry, points, speed, round_points));
         debug!(
             "导航段超时预算 {}s（{} 个目标，含进入本段的那条腿）",
             budget.as_secs(),

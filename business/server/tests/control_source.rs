@@ -847,18 +847,21 @@ async fn external_roamerx_owner_alerts_even_during_a_task() {
     )
     .await;
     assert_eq!(ctrl_owner_of(&state).await, Some(18));
-    assert_eq!(preempt_alerts(&state).await, (0, 0), "任务期间的 3 仍不误报");
+    assert_eq!(
+        preempt_alerts(&state).await,
+        (0, 0),
+        "任务期间的 3 仍不误报"
+    );
     assert_eq!(
         owner_alerts(&state).await,
         (1, 1),
         "RoamerX owner 被别人拿走，任务执行期间也要弹"
     );
-    let content: String =
-        sqlx::query_scalar("SELECT content FROM alerts WHERE dedup_key = ?1")
-            .bind(format!("ctrl:{DEVICE_CODE}:owner"))
-            .fetch_one(&state.db)
-            .await
-            .unwrap();
+    let content: String = sqlx::query_scalar("SELECT content FROM alerts WHERE dedup_key = ?1")
+        .bind(format!("ctrl:{DEVICE_CODE}:owner"))
+        .fetch_one(&state.db)
+        .await
+        .unwrap();
     assert!(
         content.contains("client_id=18") && content.contains(DEVICE_CODE),
         "要写清是谁抢走的: {content}"
@@ -906,5 +909,9 @@ async fn body_offline_clears_the_external_owner() {
     )
     .await;
     assert_eq!(ctrl_owner_of(&state).await, None);
-    assert_eq!(owner_alerts(&state).await, (1, 0), "掉线后不该继续挂着接管告警");
+    assert_eq!(
+        owner_alerts(&state).await,
+        (1, 0),
+        "掉线后不该继续挂着接管告警"
+    );
 }

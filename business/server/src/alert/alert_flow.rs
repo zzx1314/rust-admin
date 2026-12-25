@@ -928,13 +928,22 @@ mod tests {
     fn any_linked_task_matches_the_running_task() {
         let mut multiple = candidate("SH-008", None, Some(1), Some(2), None, "待确认", None);
         multiple.task_ids_csv = Some("8,9".to_string());
-        assert_eq!(candidate_score(&multiple, Some(1), Some(2), Some(9)), 40 + 20 + 10);
-        assert_eq!(candidate_score(&multiple, Some(1), Some(2), Some(10)), 20 + 10);
+        assert_eq!(
+            candidate_score(&multiple, Some(1), Some(2), Some(9)),
+            40 + 20 + 10
+        );
+        assert_eq!(
+            candidate_score(&multiple, Some(1), Some(2), Some(10)),
+            20 + 10
+        );
         // 旧列 `task_id` 依旧生效（历史数据 / 单计划写入）
         let mut legacy = multiple.clone();
         legacy.task_ids_csv = None;
         legacy.task_id = Some(7);
-        assert_eq!(candidate_score(&legacy, Some(1), Some(2), Some(7)), 40 + 20 + 10);
+        assert_eq!(
+            candidate_score(&legacy, Some(1), Some(2), Some(7)),
+            40 + 20 + 10
+        );
     }
 
     #[test]

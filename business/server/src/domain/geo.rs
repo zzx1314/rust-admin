@@ -64,8 +64,8 @@ pub fn route_metrics(data: &Value, default_speed: f64) -> RouteMetrics {
     if loop_mode == "闭环" && points.len() > 2 {
         let first = &points[0];
         let last = &points[points.len() - 1];
-        let distance = (number(last, "x") - number(first, "x"))
-            .hypot(number(last, "y") - number(first, "y"));
+        let distance =
+            (number(last, "x") - number(first, "x")).hypot(number(last, "y") - number(first, "y"));
         meters += distance;
         travel_s += distance / return_speed;
     }
@@ -157,7 +157,10 @@ pub fn auto_heading(points: &[Value], index: usize, closed_loop: bool) -> Option
         .find(|&candidate| !crate::domain::waypoint::is_skipped(&points[candidate]));
     let (from, to) = if let Some(next) = next {
         (current, &points[next])
-    } else if closed_loop && let Some(first) = first && first != index {
+    } else if closed_loop
+        && let Some(first) = first
+        && first != index
+    {
         (current, &points[first])
     } else {
         (&points[prev?], current)
@@ -177,11 +180,7 @@ pub fn auto_heading(points: &[Value], index: usize, closed_loop: bool) -> Option
 /// - 顺序优化会重排航点，自动点必须跟着重算；
 /// - 下发前再算一次是兜底：别的客户端 / 脚本写进来的路线也不会带着过期的角度跑。
 pub fn apply_auto_headings(data: &mut Value) -> Vec<usize> {
-    let closed_loop = data
-        .get("loop")
-        .and_then(Value::as_str)
-        .unwrap_or("闭环")
-        == "闭环";
+    let closed_loop = data.get("loop").and_then(Value::as_str).unwrap_or("闭环") == "闭环";
     let points = data
         .get("points")
         .and_then(Value::as_array)
@@ -343,14 +342,8 @@ mod tests {
         assert_eq!(bearing_degrees(&origin, &json!({"x": -10, "y": 0})), 180.0);
         assert_eq!(bearing_degrees(&origin, &json!({"x": 0, "y": -10})), 270.0);
         // 斜向：+X 与 +Y 之间 45°，负数也归一到 [0, 360)
-        assert_eq!(
-            bearing_degrees(&origin, &json!({"x": 10, "y": 10})),
-            45.0
-        );
-        assert_eq!(
-            bearing_degrees(&json!({"x": 10, "y": 10}), &origin),
-            225.0
-        );
+        assert_eq!(bearing_degrees(&origin, &json!({"x": 10, "y": 10})), 45.0);
+        assert_eq!(bearing_degrees(&json!({"x": 10, "y": 10}), &origin), 225.0);
     }
 
     #[test]
@@ -406,7 +399,10 @@ mod tests {
         assert_eq!(points[0]["heading"], 0.0);
         assert_eq!(points[1]["heading"], 123.0, "手动点位不能被覆盖");
         assert_eq!(points[2]["heading"], 90.0);
-        assert_eq!(points[3]["heading"], 45.0, "缺 headingMode = 手动（历史数据）");
+        assert_eq!(
+            points[3]["heading"], 45.0,
+            "缺 headingMode = 手动（历史数据）"
+        );
     }
 
     #[test]

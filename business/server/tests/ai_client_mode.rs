@@ -3327,10 +3327,7 @@ async fn cloud_error_window_does_not_settle_count_zero() {
         .await
         .expect("发送航段 ai_point 失败");
     let start = next_msg_type(&mut ws, "ai_start").await;
-    let window_id = start["payload"]["windowId"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
 
     tokio::time::sleep(Duration::from_millis(4_200)).await;
 
@@ -4183,7 +4180,9 @@ async fn ai_end_models_skips_settling_actions_that_never_ran() {
     .expect("发送 ai_point 失败");
     let start = next_msg_type(&mut ws, "ai_start").await;
     assert_eq!(
-        start["payload"]["models"].as_array().map(|items| items.len()),
+        start["payload"]["models"]
+            .as_array()
+            .map(|items| items.len()),
         Some(2),
         "航点窗口照旧下发两个模型: {start}"
     );

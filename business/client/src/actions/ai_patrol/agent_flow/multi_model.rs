@@ -267,13 +267,8 @@ async fn parallel_models_never_borrow_each_others_whole_frame() {
         "\"boxes\":[{\"label\":\"garbage_bin\",\"zh\":\"垃圾桶\",\"conf\":0.8}]}\n\n"
     );
     let calls: Calls = Arc::new(Mutex::new(Vec::new()));
-    let agent =
-        spawn_agent_with_status(calls, events.to_string(), None, None, MULTI_STATUS).await;
-    let mut patrol = AiPatrol::with_jobs_dir(
-        agent,
-        true,
-        Some(root.to_string_lossy().to_string()),
-    );
+    let agent = spawn_agent_with_status(calls, events.to_string(), None, None, MULTI_STATUS).await;
+    let mut patrol = AiPatrol::with_jobs_dir(agent, true, Some(root.to_string_lossy().to_string()));
     patrol.set_settle_grace(Duration::ZERO);
     let ai = Arc::new(patrol);
     let (tx, mut rx) = mpsc::channel(32);
@@ -324,7 +319,9 @@ async fn parallel_models_never_borrow_each_others_whole_frame() {
             .expect("证据图应是合法 base64")
     };
     assert_eq!(
-        find("fire_extinguisher")["evidence"].as_str().unwrap_or_default(),
+        find("fire_extinguisher")["evidence"]
+            .as_str()
+            .unwrap_or_default(),
         fire.to_string_lossy(),
         "灭火器要带自己那张"
     );

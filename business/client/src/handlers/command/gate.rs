@@ -47,7 +47,13 @@ fn motion_command(command: &str, action: &str) -> bool {
             | "下发地图"
     ) || matches!(
         action,
-        "stand_up" | "lie_down" | "lock" | "gait_walk" | "generic_mode" | "in_place_mode" | "navigation_mode"
+        "stand_up"
+            | "lie_down"
+            | "lock"
+            | "gait_walk"
+            | "generic_mode"
+            | "in_place_mode"
+            | "navigation_mode"
     )
 }
 

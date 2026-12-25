@@ -417,10 +417,7 @@ pub async fn enter_navigation_mode(client: &ZhProClient) -> Result<String, Strin
 /// 与遥控面板那条路（[`send_body_command`]）的区别：**不走接管态门禁** —— 溜车驻车
 /// 锁定（`cmd=13`）与解锁（`cmd=10` 站立）是客户端自己的安全动作，本体在任务里
 /// （`ctrl_source=3`）时同样要能发。本固件不回 `1303`，效果只能看 `1315`。
-pub(crate) async fn send_auto_action(
-    client: &ZhProClient,
-    cmd: BodyCommand,
-) -> Result<(), String> {
+pub(crate) async fn send_auto_action(client: &ZhProClient, cmd: BodyCommand) -> Result<(), String> {
     send_cmd(client, cmd).await
 }
 

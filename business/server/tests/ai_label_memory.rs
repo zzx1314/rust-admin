@@ -245,27 +245,34 @@ async fn backfill_seeds_memory_from_existing_route_actions() {
             "returnLeg": null
         })
     };
-    let insert_route = |code: &'static str, name: &'static str, note: &'static str, at: &'static str| {
-        let data = make_route(note).to_string();
-        let db = state.db.clone();
-        async move {
-            sqlx::query(
-                "INSERT INTO routes
+    let insert_route =
+        |code: &'static str, name: &'static str, note: &'static str, at: &'static str| {
+            let data = make_route(note).to_string();
+            let db = state.db.clone();
+            async move {
+                sqlx::query(
+                    "INSERT INTO routes
                     (route_code, route_name, status, version, loop_mode, default_speed,
                      route_data, created_at, updated_at)
                  VALUES (?1, ?2, '草稿', 'v0.1', '闭环', 1.2, ?3, ?4, ?4)",
-            )
-            .bind(code)
-            .bind(name)
-            .bind(data)
-            .bind(at)
-            .execute(&db)
-            .await
-            .expect("插入历史路线失败");
-        }
-    };
+                )
+                .bind(code)
+                .bind(name)
+                .bind(data)
+                .bind(at)
+                .execute(&db)
+                .await
+                .expect("插入历史路线失败");
+            }
+        };
     insert_route("RT-OLD", "旧路线", "旧路线里的说明", "2026-12-20 10:00:00").await;
-    insert_route("RT-NEW", "新路线", "最近路线里的说明", "2026-12-21 10:00:00").await;
+    insert_route(
+        "RT-NEW",
+        "新路线",
+        "最近路线里的说明",
+        "2026-12-21 10:00:00",
+    )
+    .await;
 
     let touched = robodog_ops_server::handlers::ai_label_memory::backfill_from_routes(&state.db)
         .await

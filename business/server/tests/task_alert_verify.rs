@@ -229,7 +229,10 @@ async fn plan_alerts_summary_and_acceptance_flow() {
     assert_eq!(verify_source, Some(task_id));
     assert_eq!(verify_points.as_deref(), Some("1"));
     assert_eq!(verify_legs.as_deref(), Some("0"));
-    assert!(task_name.contains("验收"), "新任务名应标明验收: {task_name}");
+    assert!(
+        task_name.contains("验收"),
+        "新任务名应标明验收: {task_name}"
+    );
 
     let (status, progress, closed_at): (String, i64, Option<String>) =
         sqlx::query_as("SELECT status, progress, closed_at FROM work_orders WHERE id = ?1")
@@ -362,7 +365,9 @@ async fn unhandled_alert_blocks_acceptance_and_workorder_submit_syncs_alert() {
     .await
     .unwrap();
     assert!(
-        events.iter().any(|title| title.contains("执行前验收告警工单")),
+        events
+            .iter()
+            .any(|title| title.contains("执行前验收告警工单")),
         "任务事件流应有执行前验收记录: {events:?}"
     );
 }
@@ -385,7 +390,11 @@ async fn unscoped_device_alert_cannot_build_acceptance_task() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "设备级告警无法定位航点: {result}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "设备级告警无法定位航点: {result}"
+    );
     assert!(
         result["msg"]
             .as_str()

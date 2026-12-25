@@ -50,7 +50,8 @@ fn cache() -> &'static Mutex<Vec<StartPoseRecord>> {
 
 /// 落盘路径：与 `body_map_state` 共用一个目录，换一个文件名。
 fn path() -> Option<PathBuf> {
-    crate::task::body_map_state::default_path().map(|state| state.with_file_name("task-start-poses.json"))
+    crate::task::body_map_state::default_path()
+        .map(|state| state.with_file_name("task-start-poses.json"))
 }
 
 fn load_disk() -> Vec<StartPoseRecord> {
@@ -124,7 +125,11 @@ fn upsert(records: &mut Vec<StartPoseRecord>, record: StartPoseRecord) {
 }
 
 /// 按任务号 + 地图找最近的一条（纯函数，便于回归）。
-fn find<'a>(records: &'a [StartPoseRecord], task_code: &str, map: &str) -> Option<&'a StartPoseRecord> {
+fn find<'a>(
+    records: &'a [StartPoseRecord],
+    task_code: &str,
+    map: &str,
+) -> Option<&'a StartPoseRecord> {
     records.iter().rev().find(|record| {
         record.task_code == task_code
             && (map.is_empty() || record.map.is_empty() || record.map == map)
@@ -156,7 +161,10 @@ mod tests {
     fn recall_requires_the_same_map_unless_it_is_unknown() {
         let records = vec![record("TK-1", "map-a", 3.0, 1)];
         assert!(find(&records, "TK-1", "map-a").is_some());
-        assert!(find(&records, "TK-1", "map-b").is_none(), "换了图坐标就没意义");
+        assert!(
+            find(&records, "TK-1", "map-b").is_none(),
+            "换了图坐标就没意义"
+        );
         assert!(find(&records, "TK-1", "").is_some(), "不知道图时不卡");
         // 记录里没有图（老版本写的）：也不卡
         let legacy = vec![record("TK-1", "", 3.0, 1)];
@@ -167,7 +175,10 @@ mod tests {
     fn the_oldest_records_are_dropped_past_the_limit() {
         let mut records = Vec::new();
         for index in 0..(MAX_RECORDS + 3) {
-            upsert(&mut records, record(&format!("TK-{index}"), "map-a", 0.0, index as i64));
+            upsert(
+                &mut records,
+                record(&format!("TK-{index}"), "map-a", 0.0, index as i64),
+            );
         }
         assert_eq!(records.len(), MAX_RECORDS);
         assert!(

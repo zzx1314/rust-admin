@@ -123,7 +123,11 @@ async fn filter_orders_by_plan() {
         .iter()
         .filter_map(|item| item["title"].as_str())
         .collect();
-    assert_eq!(titles_a, vec!["【计划A】告警派生工单"], "只回计划A的工单: {page_a}");
+    assert_eq!(
+        titles_a,
+        vec!["【计划A】告警派生工单"],
+        "只回计划A的工单: {page_a}"
+    );
     assert_eq!(page_a["total"], 1, "total 也应按计划过滤: {page_a}");
 
     let page_b = list_by_task(task_ids[1]).await;
@@ -133,16 +137,17 @@ async fn filter_orders_by_plan() {
         .iter()
         .filter_map(|item| item["title"].as_str())
         .collect();
-    assert_eq!(titles_b, vec!["【计划B】告警派生工单"], "只回计划B的工单: {page_b}");
+    assert_eq!(
+        titles_b,
+        vec!["【计划B】告警派生工单"],
+        "只回计划B的工单: {page_b}"
+    );
 
     // 看板统计同口径：切到计划A后 total / counts 都只算这一张单
-    let request = Request::get(format!(
-        "/api/workorders/stats?taskId={}",
-        task_ids[0]
-    ))
-    .header(header::AUTHORIZATION, format!("Bearer {token}"))
-    .body(Body::empty())
-    .unwrap();
+    let request = Request::get(format!("/api/workorders/stats?taskId={}", task_ids[0]))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
     let response = app.clone().oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let stats: Value = serde_json::from_slice(

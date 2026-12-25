@@ -328,7 +328,8 @@ async fn insert_aligned_row(
     let source_ref = match sibling_row.source_ref.map(|value| value.trim().to_string()) {
         Some(value) if !value.is_empty() => Some(value),
         _ => {
-            crate::maps::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref()).await?
+            crate::maps::mapdir::source_ref_for_file_name(&state.db, source.file_name.as_deref())
+                .await?
         }
     };
     let frame_id = source

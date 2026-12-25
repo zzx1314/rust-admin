@@ -704,14 +704,13 @@ pub(crate) async fn handle_heartbeat(
                 .await;
     }
     if let Some(heading) = payload.heading.filter(|value| value.is_finite()) {
-        let _ = sqlx::query(
-            "UPDATE devices SET heading = ?1, updated_at = ?2 WHERE device_id = ?3",
-        )
-        .bind(normalize_heading_degrees(heading))
-        .bind(&timestamp_clone)
-        .bind(&device_id_clone)
-        .execute(db)
-        .await;
+        let _ =
+            sqlx::query("UPDATE devices SET heading = ?1, updated_at = ?2 WHERE device_id = ?3")
+                .bind(normalize_heading_degrees(heading))
+                .bind(&timestamp_clone)
+                .bind(&device_id_clone)
+                .execute(db)
+                .await;
     }
     if let Some((total_km, raw_m)) = odometer_update {
         let _ = sqlx::query(

@@ -1,6 +1,6 @@
+use crate::alert::notify;
 use crate::core::db::{now, today};
 use crate::domain::geo::route_metrics;
-use crate::alert::notify;
 use crate::media::video;
 use bcrypt::{DEFAULT_COST, hash};
 use chrono::{Datelike, Duration, Local};

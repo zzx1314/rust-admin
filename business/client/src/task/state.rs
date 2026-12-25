@@ -2192,7 +2192,11 @@ mod pose_snapshot_tests {
                 "orientation": { "x": 0.0, "y": 0.0, "z": -half_sqrt2, "w": half_sqrt2 }
             }
         }));
-        assert_eq!(state.heartbeat().heading, Some(270.0), "-90° 应归一化成 270°");
+        assert_eq!(
+            state.heartbeat().heading,
+            Some(270.0),
+            "-90° 应归一化成 270°"
+        );
         assert_eq!(
             super::heading_degrees(359.96_f64.to_radians()),
             0.0,

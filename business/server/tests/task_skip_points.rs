@@ -139,7 +139,11 @@ async fn skipped_waypoints_are_not_dispatched_and_snapshot_matches() {
         .expect("routeData.legs");
     assert_eq!(legs.len(), 2, "航段跟着剩余航点数对齐");
     assert_eq!(legs[0]["actions"][0]["param"], json!("L1"));
-    assert_eq!(legs[1]["actions"][0]["param"], json!("L3"), "P2 出发的 L2 被剔除");
+    assert_eq!(
+        legs[1]["actions"][0]["param"],
+        json!("L3"),
+        "P2 出发的 L2 被剔除"
+    );
 
     let snapshot: Option<String> =
         sqlx::query_scalar("SELECT route_snapshot FROM tasks WHERE id = ?1")
@@ -238,7 +242,11 @@ async fn failure_index_uses_the_dispatched_route_after_skipping() {
     .await
     .unwrap();
     assert_eq!(status, "异常");
-    assert_eq!(resume, Some(2), "按剔除后的路线，P3 是下标 1，跳过后从下标 2 继续");
+    assert_eq!(
+        resume,
+        Some(2),
+        "按剔除后的路线，P3 是下标 1，跳过后从下标 2 继续"
+    );
     assert_eq!(skipped, 1);
 
     let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))

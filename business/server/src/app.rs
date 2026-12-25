@@ -1,5 +1,5 @@
+use crate::alert::notify::Notifier;
 use crate::core::auth::{list_accounts, login_handler, me_handler, refresh_handler, require_auth};
-use crate::media::backpack;
 use crate::core::config::Config;
 use crate::core::error::ApiResponse;
 use crate::device::gateway;
@@ -8,7 +8,7 @@ use crate::handlers::{
     ai_label_memory, ai_scenes, alerts, dashboard, devices, ingest, maps, media, notifications,
     parks, routes, schedules, service, settings, tasks, teleop, workorders, zones,
 };
-use crate::alert::notify::Notifier;
+use crate::media::backpack;
 use crate::media::phone_audio;
 use crate::media::video::{self, VideoHub};
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -147,7 +147,10 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         // 播放凭证：`<video src>` 带不上 Bearer，先换一个只对这条录像有效的 `?pt=` 令牌
-        .route("/recordings/{id}/play", get(crate::media::recordings::play_link))
+        .route(
+            "/recordings/{id}/play",
+            get(crate::media::recordings::play_link),
+        )
         .route(
             "/recordings/{id}",
             axum::routing::delete(crate::media::recordings::delete_recording),
@@ -164,12 +167,18 @@ pub fn build_router(state: AppState) -> Router {
             )),
         )
         // 原图（前端取 blob 后挂 <img> / 下载；?download=1 走附件下载）
-        .route("/photos/{id}/file", get(crate::media::photos::download_photo))
+        .route(
+            "/photos/{id}/file",
+            get(crate::media::photos::download_photo),
+        )
         .route(
             "/photos/{id}",
             axum::routing::delete(crate::media::photos::delete_photo),
         )
-        .route("/tasks/{id}/photos", get(crate::media::photos::list_task_photos))
+        .route(
+            "/tasks/{id}/photos",
+            get(crate::media::photos::list_task_photos),
+        )
         .route("/map-versions/{id}", get(maps::get_map))
         .route("/map-versions/{id}/raster", get(maps::map_raster))
         // 中台「标注」点位（垃圾桶 / 消防栓 / 灭火器 / 其他）：只读透传，不落业务库
@@ -299,8 +308,9 @@ pub fn build_router(state: AppState) -> Router {
         // 导入是文件上传：axum 默认 2MB 请求体上限会直接 413，这里跟 `MAX_FILE_BYTES` 对齐
         .route(
             "/staff/import",
-            post(schedules::import_staff)
-                .layer(DefaultBodyLimit::max(crate::support::staff_import::MAX_FILE_BYTES)),
+            post(schedules::import_staff).layer(DefaultBodyLimit::max(
+                crate::support::staff_import::MAX_FILE_BYTES,
+            )),
         )
         .route(
             "/staff/{id}",

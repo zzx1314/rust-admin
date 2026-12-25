@@ -909,8 +909,8 @@ impl AiPatrol {
             };
             // 云端调用失败时（本窗口收到过 `cloud_error`），云端 / 混合引擎动作
             // 不能结算「看满没找到」：那是没调成功，不是数量 0 ≠ N（本地引擎照常）。
-            let cloud_unreliable = payload.cloud_error
-                && matches!(action.cfg.engine.as_str(), "cloud" | "hybrid");
+            let cloud_unreliable =
+                payload.cloud_error && matches!(action.cfg.engine.as_str(), "cloud" | "hybrid");
             settle_no_hit(
                 state,
                 &action.cfg,

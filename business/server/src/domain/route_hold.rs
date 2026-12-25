@@ -110,9 +110,9 @@ fn action_record_seconds(action: &Value) -> Option<u64> {
         .get("param")
         .and_then(Value::as_str)
         .and_then(seconds_from_param);
-    explicit.or(parsed).map(|seconds| {
-        seconds.clamp(MIN_POINT_RECORD_SECS, MAX_POINT_RECORD_SECS)
-    })
+    explicit
+        .or(parsed)
+        .map(|seconds| seconds.clamp(MIN_POINT_RECORD_SECS, MAX_POINT_RECORD_SECS))
 }
 
 /// 从执行参数文本里抠秒数：「1080P / 25fps / 15s」→ 15；「航点录像 · 300 秒」→ 300。
@@ -128,11 +128,8 @@ fn seconds_from_param(param: &str) -> Option<u64> {
             continue;
         }
         let next = chars.get(index + 1).copied();
-        let unit_follows = ch.is_whitespace()
-            || *ch == 's'
-            || *ch == 'S'
-            || *ch == '秒'
-            || next == Some('s');
+        let unit_follows =
+            ch.is_whitespace() || *ch == 's' || *ch == 'S' || *ch == '秒' || next == Some('s');
         if unit_follows && let Ok(value) = current.parse::<u64>() {
             return Some(value);
         }
@@ -166,7 +163,10 @@ mod tests {
         assert_eq!(conflicts[0].dwell, 10);
         assert_eq!(conflicts[0].record, 300);
         let message = ensure_holds_valid(&data).unwrap_err();
-        assert!(message.contains("P1「新航点 1」停留 10s < 录像 300s"), "{message}");
+        assert!(
+            message.contains("P1「新航点 1」停留 10s < 录像 300s"),
+            "{message}"
+        );
         assert!(message.contains("≥ 录像时长"), "{message}");
     }
 

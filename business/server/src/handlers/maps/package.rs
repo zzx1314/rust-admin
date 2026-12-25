@@ -38,9 +38,7 @@ fn is_robot_write_entry(name: &str) -> bool {
         return true;
     }
     lower.rsplit('/').next() == Some("edit_info.json")
-        && lower
-            .split('/')
-            .any(|segment| segment == "map_edit")
+        && lower.split('/').any(|segment| segment == "map_edit")
 }
 
 /// 打一份只含「本体写回用得到的文件」的瘦包。

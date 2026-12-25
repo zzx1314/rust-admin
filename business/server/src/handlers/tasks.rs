@@ -383,7 +383,11 @@ async fn pending_alert_scopes(
             legs.insert(leg);
         }
     }
-    Ok((points.into_iter().collect(), legs.into_iter().collect(), pending_count))
+    Ok((
+        points.into_iter().collect(),
+        legs.into_iter().collect(),
+        pending_count,
+    ))
 }
 
 /// 生成验收任务：克隆原计划的基本配置，记录只执行的航点 / 航段（迁移 055）。
@@ -407,7 +411,10 @@ async fn create_acceptance_task(
     let task_name = format!("验收：{}", source.task_name);
     let mut scope_parts = Vec::new();
     if !points.is_empty() {
-        let labels: Vec<String> = points.iter().map(|index| format!("P{}", index + 1)).collect();
+        let labels: Vec<String> = points
+            .iter()
+            .map(|index| format!("P{}", index + 1))
+            .collect();
         scope_parts.push(format!("航点 {}", labels.join("、")));
     }
     if !legs.is_empty() {
@@ -501,8 +508,7 @@ pub async fn verify_task_alerts(
 ) -> Result<Json<ApiResponse<TaskVerifyResult>>, AppError> {
     let task = fetch_task(&state, id).await?;
     super::parks::ensure_owner(&task, &claims)?;
-    let (verify_points, verify_legs, pending_count) =
-        pending_alert_scopes(&state, &task).await?;
+    let (verify_points, verify_legs, pending_count) = pending_alert_scopes(&state, &task).await?;
     if pending_count > 0 && verify_points.is_empty() && verify_legs.is_empty() {
         return Err(AppError::BadRequest(
             "关联告警未定位到具体航点或航段（仅设备级告警），无法生成验收任务".to_string(),
@@ -525,8 +531,13 @@ pub async fn verify_task_alerts(
         .await?;
         result.verify_task_id = Some(acceptance.id);
         result.verify_task_code = Some(acceptance.task_code.clone());
-        match dispatch_task_or_error(&state, &acceptance, Some("告警验收"), Some(&claims.username))
-            .await
+        match dispatch_task_or_error(
+            &state,
+            &acceptance,
+            Some("告警验收"),
+            Some(&claims.username),
+        )
+        .await
         {
             Ok(()) => result.verify_dispatched = true,
             Err(error) => {
@@ -708,7 +719,8 @@ pub async fn create_task_core_as(
         )));
     }
     let timestamp = now();
-    let published_at = (publish_status == crate::device::schedule::PUBLISHED).then(|| timestamp.clone());
+    let published_at =
+        (publish_status == crate::device::schedule::PUBLISHED).then(|| timestamp.clone());
     let result = sqlx::query(
         "INSERT INTO tasks (task_code, task_name, task_type, execute_mode, end_task, level, device_id,
             park_id, zone_id, route_id, plan_start, plan_end, schedule_days, task_status, progress,
@@ -959,7 +971,8 @@ pub(crate) async fn push_task_dispatch(
     // 不在就在这里拒下来——以前会把任务推到设备，客户端回一句「地图不在本体上」，
     // 平台侧只看到「已下发 → 异常」，看不出是地图没同步。
     if let Some(reason) =
-        crate::device::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref()).await?
+        crate::device::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref())
+            .await?
     {
         warn!("任务 {} 拒绝下发：{reason}", task.task_code);
         return Err(AppError::BadRequest(reason));
@@ -1230,7 +1243,8 @@ pub(crate) async fn dispatch_task_or_error(
     };
     // 本体节点 / 急停 / 控制权 / 远程接管：与补发路径共用同一套门禁
     // （`dispatch::device_block_reason`），避免两处判据漂移。
-    if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
+    if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await?
+    {
         return Err(AppError::BadRequest(reason));
     }
     // 同一台设备同一时刻只允许一条任务：另一条正在跑 / 暂停着时直接 400。
@@ -1427,7 +1441,8 @@ pub async fn publish_task(
         task.schedule_days.as_deref(),
     )?;
     // 发布即意味着会被自动下发：路线坐标不合法时宁可现在拦住，也别等设备上线才失败
-    crate::device::dispatch::ensure_route_dispatchable(&state.db, task.route_id, task.park_id).await?;
+    crate::device::dispatch::ensure_route_dispatchable(&state.db, task.route_id, task.park_id)
+        .await?;
 
     sqlx::query(
         "UPDATE tasks SET publish_status = ?1, published_at = ?2, updated_at = ?2 WHERE id = ?3",
@@ -1506,7 +1521,10 @@ pub async fn unpublish_task(
 const CALL_MAX_CHARS: usize = 40;
 
 /// 呼叫做完之后的公共收尾：取任务绑定的设备（不绑设备 / 设备不在线都给可读原因）。
-async fn call_device(state: &AppState, task: &Task) -> Result<crate::domain::models::Device, AppError> {
+async fn call_device(
+    state: &AppState,
+    task: &Task,
+) -> Result<crate::domain::models::Device, AppError> {
     let Some(code) = task.device_code.as_deref().filter(|code| !code.is_empty()) else {
         return Err(AppError::BadRequest(format!(
             "任务 {} 未绑定执行设备，无法呼叫",
@@ -1630,8 +1648,8 @@ pub async fn update_task(
     };
     let plan_start = crate::device::schedule::normalize_clock(payload.plan_start.clone())
         .or(existing.plan_start.clone());
-    let plan_end =
-        crate::device::schedule::normalize_clock(payload.plan_end.clone()).or(existing.plan_end.clone());
+    let plan_end = crate::device::schedule::normalize_clock(payload.plan_end.clone())
+        .or(existing.plan_end.clone());
     let execute_mode = payload
         .execute_mode
         .clone()

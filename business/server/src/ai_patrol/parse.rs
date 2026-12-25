@@ -518,7 +518,11 @@ pub(crate) fn detect_hit(
     let boxes = event.get("boxes").and_then(Value::as_array)?;
     boxes.iter().find_map(|item| {
         // 云端只返回 counts 数量没坐标时生成的占位框：无画面证据，不触发告警
-        if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+        if item
+            .get("synthetic")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
             return None;
         }
         let conf = item.get("conf").and_then(Value::as_f64)?;
@@ -697,7 +701,11 @@ impl DirectHitTracker {
         let mut candidates: std::collections::HashMap<String, (f64, Option<NormRect>, String)> =
             std::collections::HashMap::new();
         for item in boxes {
-            if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+            if item
+                .get("synthetic")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 continue;
             }
             let Some(conf) = item.get("conf").and_then(Value::as_f64) else {

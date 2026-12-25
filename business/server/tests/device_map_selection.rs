@@ -44,21 +44,16 @@ async fn first_park_device(state: &AppState) -> (i64, String) {
 /// 园区 1 的第二张可用地图（测试里把 v2.0 从已归档改回已发布并写好本体目录名）
 async fn second_park_map(state: &AppState, dir: &str) -> String {
     let map_id = "MAP-ZJ-01@v2.0".to_string();
-    sqlx::query(
-        "UPDATE map_versions SET status = '已发布', source_ref = ?1 WHERE id = ?2",
-    )
-    .bind(format!("/ota/alg_data/map/history_map/{dir}"))
-    .bind(&map_id)
-    .execute(&state.db)
-    .await
-    .expect("准备第二张地图失败");
+    sqlx::query("UPDATE map_versions SET status = '已发布', source_ref = ?1 WHERE id = ?2")
+        .bind(format!("/ota/alg_data/map/history_map/{dir}"))
+        .bind(&map_id)
+        .execute(&state.db)
+        .await
+        .expect("准备第二张地图失败");
     map_id
 }
 
-async fn connect_ws(
-    state: &AppState,
-    device_code: &str,
-) -> broadcast::Receiver<PendingCommand> {
+async fn connect_ws(state: &AppState, device_code: &str) -> broadcast::Receiver<PendingCommand> {
     let (tx, rx) = broadcast::channel(8);
     state
         .device_connections
@@ -117,8 +112,7 @@ async fn editing_device_map_saves_and_triggers_relocalize() {
     assert_eq!(frame.payload["command"], "重新定位");
     assert_eq!(frame.payload["params"]["params"]["mapId"], map_id);
     assert_eq!(
-        frame.payload["params"]["params"]["mapDir"],
-        "2026_11_23_10_49_02",
+        frame.payload["params"]["params"]["mapDir"], "2026_11_23_10_49_02",
         "必须下发本体目录名（source_ref 末段）: {frame:?}"
     );
 
@@ -135,8 +129,7 @@ async fn editing_device_map_saves_and_triggers_relocalize() {
     let frame = recv_command(&mut rx).await;
     assert_eq!(frame.payload["command"], "重新定位");
     assert_eq!(
-        frame.payload["params"]["params"]["mapId"],
-        "MAP-ZJ-01@v2.1",
+        frame.payload["params"]["params"]["mapId"], "MAP-ZJ-01@v2.1",
         "清空后应回退园区默认基线: {frame:?}"
     );
 }
@@ -343,7 +336,9 @@ async fn binding_device_to_another_park_triggers_relocalize() {
             Request::post(format!("/api/devices/{id}/bind"))
                 .header(header::AUTHORIZATION, format!("Bearer {token}"))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(json!({ "parkId": 2, "zoneId": null }).to_string()))
+                .body(Body::from(
+                    json!({ "parkId": 2, "zoneId": null }).to_string(),
+                ))
                 .unwrap(),
         )
         .await
@@ -351,7 +346,10 @@ async fn binding_device_to_another_park_triggers_relocalize() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = json_body(response).await;
     assert_eq!(body["data"]["parkId"], 2, "{body}");
-    assert!(body["data"]["mapVersionId"].is_null(), "换园区要清空旧选图: {body}");
+    assert!(
+        body["data"]["mapVersionId"].is_null(),
+        "换园区要清空旧选图: {body}"
+    );
 
     // 先收到 park_binding，再收到「重新定位」
     let frame = tokio::time::timeout(Duration::from_secs(5), async {
@@ -366,8 +364,7 @@ async fn binding_device_to_another_park_triggers_relocalize() {
     .expect("5s 内应收到重新定位指令");
     assert_eq!(frame.payload["command"], "重新定位");
     assert_eq!(
-        frame.payload["params"]["params"]["mapId"],
-        "MAP-LG-01@v1.4",
+        frame.payload["params"]["params"]["mapId"], "MAP-LG-01@v1.4",
         "应按新园区（园区 2）默认基线载图: {:?}",
         frame
     );

@@ -21,7 +21,7 @@ mod common;
 use common::*;
 
 use robodog_ops_server::app::AppState;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 const DEVICE_CODE: &str = "RD-003";
 const TASK_CODE: &str = "TK-SNAPSHOT-1";
@@ -239,7 +239,10 @@ async fn route_snapshot_version_in_list_tracks_each_dispatch() {
     // 第一次下发：版本 1，详情快照 = -10
     assert_eq!(dispatch_task(port, &token, id).await, 200);
     let frame = next_msg_type(&mut ws, "task_dispatch").await;
-    assert_eq!(frame["payload"]["routeData"]["points"][0]["x"], json!(-10.0));
+    assert_eq!(
+        frame["payload"]["routeData"]["points"][0]["x"],
+        json!(-10.0)
+    );
     let row = list_tasks(port, &token)
         .await
         .into_iter()
@@ -262,7 +265,10 @@ async fn route_snapshot_version_in_list_tracks_each_dispatch() {
         .unwrap();
     assert_eq!(dispatch_task(port, &token, id).await, 200);
     let frame = next_msg_type(&mut ws, "task_dispatch").await;
-    assert_eq!(frame["payload"]["routeData"]["points"][0]["x"], json!(-12.0));
+    assert_eq!(
+        frame["payload"]["routeData"]["points"][0]["x"],
+        json!(-12.0)
+    );
     let row = list_tasks(port, &token)
         .await
         .into_iter()

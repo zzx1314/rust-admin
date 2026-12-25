@@ -38,8 +38,7 @@ pub const JWT_SECRET: &str = "test-secret-at-least-32-bytes-long!!";
 /// 中台内部接口令牌（带令牌的用例统一用它）。
 pub const SERVICE_TOKEN: &str = "test-service-token";
 /// 假企业微群机器人地址：只验「入没入队」，消费端不启动所以不会真发外网。
-pub const WECOM_WEBHOOK: &str =
-    "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key";
+pub const WECOM_WEBHOOK: &str = "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=test-key";
 
 /// 用例专属临时目录（含 SQLite 库、录像 / 照片 / 上传落盘目录），Drop 时整目录清掉。
 pub struct TempDb {
@@ -284,9 +283,8 @@ pub async fn login_http(port: u16) -> String {
         .to_string()
 }
 
-pub type DeviceWs = tokio_tungstenite::WebSocketStream<
-    tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
->;
+pub type DeviceWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 /// 扮演设备客户端：连上网关并注册，`register_ack` 成功才返回连接。
 pub async fn register_device(port: u16, device_id: &str) -> DeviceWs {

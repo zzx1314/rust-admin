@@ -156,7 +156,8 @@ async fn insert_route_p4_skip(pool: &sqlx::SqlitePool, map_id: &str) -> i64 {
     .last_insert_rowid()
 }
 
-async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {    let device_pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
+async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {
+    let device_pk: i64 = sqlx::query_scalar("SELECT id FROM devices WHERE device_id = ?1")
         .bind(DEVICE_CODE)
         .fetch_one(pool)
         .await
@@ -183,7 +184,15 @@ async fn insert_task(pool: &sqlx::SqlitePool, route_id: i64) -> i64 {    let dev
 ///  waypoint_retry_count, skipped_waypoints, skipped_waypoint_indexes)
 async fn task_row(
     state: &AppState,
-) -> (String, Option<i64>, i64, Option<i64>, i64, i64, Option<String>) {
+) -> (
+    String,
+    Option<i64>,
+    i64,
+    Option<i64>,
+    i64,
+    i64,
+    Option<String>,
+) {
     sqlx::query_as(
         "SELECT task_status, resume_index, waypoint_round_start, waypoint_retry_point,
                 waypoint_retry_count, skipped_waypoints, skipped_waypoint_indexes
@@ -514,7 +523,10 @@ async fn failure_while_heading_to_the_first_waypoint_still_honours_the_policy() 
         "从起点跑时不下发 startIndex：{frame}"
     );
     assert_eq!(task_row(&state).await.2, 0, "本轮起点 = 0");
-    assert!(last_waypoint(&state).await.is_none(), "下发时清掉上一轮到点");
+    assert!(
+        last_waypoint(&state).await.is_none(),
+        "下发时清掉上一轮到点"
+    );
 
     // 前往 P1 的途中（5009 只有 stage，没有 point）
     report(
@@ -796,13 +808,17 @@ async fn skipped_waypoints_stay_visible_after_completion_and_reset_next_round() 
     let (status, _, _, _, _, skipped, skipped_idx) = task_row(&state).await;
     assert_eq!(status, "已完成");
     assert_eq!(skipped, 1, "「已完成」不许清零：这一轮确实有 1 个点没做");
-    assert_eq!(skipped_idx.as_deref(), Some("1"), "完成了也要留得住是哪个点");
+    assert_eq!(
+        skipped_idx.as_deref(),
+        Some("1"),
+        "完成了也要留得住是哪个点"
+    );
     let note = latest_event_title(&state, id, "%已完成（跳过%").await;
     assert!(
         note.as_deref()
             .is_some_and(|text| text.contains("第 2 个航点")
-            && text.contains("AI 识别")
-            && text.contains("补跑")),
+                && text.contains("AI 识别")
+                && text.contains("补跑")),
         "时间线要写清「跑完了但有作业没做」以及怎么补：{note:?}"
     );
 
@@ -1083,7 +1099,10 @@ async fn skip_policy_keeps_working_after_the_retry_breaker_trips() {
         let frame = next_msg(&mut ws, "task_dispatch", Duration::from_secs(5))
             .await
             .unwrap_or_else(|| {
-                panic!("第 {} 次失败后「跳过继续」仍然要重派（熔断不能拦航点策略）", index + 1)
+                panic!(
+                    "第 {} 次失败后「跳过继续」仍然要重派（熔断不能拦航点策略）",
+                    index + 1
+                )
             });
         assert_eq!(
             frame["payload"]["startIndex"],
@@ -1104,7 +1123,10 @@ async fn skip_policy_keeps_working_after_the_retry_breaker_trips() {
         .fetch_one(&state.db)
         .await
         .unwrap();
-    assert!(streak >= 6, "连续失败照样记（计划健康度），只是不拦跳过：{streak}");
+    assert!(
+        streak >= 6,
+        "连续失败照样记（计划健康度），只是不拦跳过：{streak}"
+    );
     let blocked: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM task_events WHERE task_id = ?1 AND event_type = 'auto_retry_blocked'",
     )
@@ -1112,7 +1134,10 @@ async fn skip_policy_keeps_working_after_the_retry_breaker_trips() {
     .fetch_one(&state.db)
     .await
     .unwrap();
-    assert_eq!(blocked, 0, "跳过是推进动作，不该写「已熔断、平台不再自动重派」");
+    assert_eq!(
+        blocked, 0,
+        "跳过是推进动作，不该写「已熔断、平台不再自动重派」"
+    );
 
     // 对照：真的定位失效时熔断仍然生效（不再自动重派，并留一条熔断事件）
     report(

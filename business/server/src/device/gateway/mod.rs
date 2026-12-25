@@ -22,9 +22,9 @@ mod commands;
 mod device;
 mod events;
 mod tasks;
-mod thermal;
 #[cfg(test)]
 mod tests;
+mod thermal;
 
 // 对外 API（`crate::device::gateway::*`）：别的模块真正用到的那几个。
 pub use commands::{
@@ -362,18 +362,12 @@ async fn route_message(
         // 不落库、不影响任何业务判断：拿不到就是少画一条线。
         "path" => {
             if let Some(device) = registered(device_id.as_deref(), "path") {
-                ctx.state
-                    .caches
-                    .body_path
-                    .on_path(device, &message.payload);
+                ctx.state.caches.body_path.on_path(device, &message.payload);
             }
         }
         "body_pose" => {
             if let Some(device) = registered(device_id.as_deref(), "body_pose") {
-                ctx.state
-                    .caches
-                    .body_path
-                    .on_pose(device, &message.payload);
+                ctx.state.caches.body_path.on_pose(device, &message.payload);
             }
         }
         // ── 网页对讲（`phone_audio.rs`）──────────────────────

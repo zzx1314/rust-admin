@@ -342,7 +342,10 @@ pub(crate) async fn handle_server_message(
             // 主读循环继续处理心跳 / 摇杆 / 取消暂停（否则平台会判离线、后续指令
             // 攒在 WS 缓冲里等它跑完，回执早就超时了 —— 见 [`is_long_command`]）。
             // 其余指令（急停 / 接管 / 本体动作）仍然内联，现场点一下要立刻生效。
-            let command = msg.payload["command"].as_str().unwrap_or_default().to_string();
+            let command = msg.payload["command"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
             if is_long_command(&command) {
                 let Ok(permit) = long_command_gate().try_lock() else {
                     warn!("指令 {command} 被拒绝: 上一条长任务还在执行");

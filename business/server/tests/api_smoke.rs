@@ -636,7 +636,11 @@ async fn park_baseline_requires_a_published_map() {
             .unwrap()
     };
 
-    let response = app.clone().oneshot(put_baseline("RD-009@draft")).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(put_baseline("RD-009@draft"))
+        .await
+        .unwrap();
     assert_eq!(
         response.status(),
         StatusCode::BAD_REQUEST,
@@ -918,13 +922,14 @@ async fn import_backend_map_requires_a_published_map() {
     };
 
     let response = import(app.clone(), token.clone()).await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST, "未发布的地图不能导入");
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "未发布的地图不能导入"
+    );
     let body = json_body(response).await;
     let msg = body["msg"].as_str().unwrap_or_default();
-    assert!(
-        msg.contains("已发布"),
-        "错误要说清「先在中台发布」: {msg}"
-    );
+    assert!(msg.contains("已发布"), "错误要说清「先在中台发布」: {msg}");
 
     // 中台发布之后才允许导入
     sqlx::query("UPDATE dog_map SET map_status = '已发布' WHERE id = 9")
@@ -2099,8 +2104,8 @@ mod zentai_service_token {
     use axum::http::HeaderMap;
     use axum::routing::{get, post};
     use robodog_ops_server::core::config::Config;
-    use robodog_ops_server::maps::ingest::{self, IngestMode, IngestRequest, ParkRef};
     use robodog_ops_server::device::zentai::{self, DeviceUpsert};
+    use robodog_ops_server::maps::ingest::{self, IngestMode, IngestRequest, ParkRef};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -3009,7 +3014,10 @@ async fn legacy_route_coordinates_are_migrated_once() {
 /// 取一条任务（与 `handlers::tasks::TASK_SELECT` 同列），用于组装下发载荷。
 ///
 /// 走 `TaskRow`（持久化投影）再转 `Task`（对外形状），和服务端同一条路径。
-async fn fetch_task_row(pool: &sqlx::SqlitePool, id: i64) -> robodog_ops_server::domain::models::Task {
+async fn fetch_task_row(
+    pool: &sqlx::SqlitePool,
+    id: i64,
+) -> robodog_ops_server::domain::models::Task {
     let row: robodog_ops_server::domain::models::TaskRow = sqlx::query_as(&format!(
         "{} WHERE t.id = ?1",
         robodog_ops_server::handlers::tasks::TASK_SELECT
@@ -3454,7 +3462,10 @@ async fn auto_heading_points_face_the_next_waypoint_in_the_payload() {
             .expect("接口应返回 routeData 字符串"),
     )
     .expect("routeData 应是合法 JSON");
-    assert_eq!(stored["points"][0]["heading"], 90.0, "保存时重算：P1 面向北边的 P2");
+    assert_eq!(
+        stored["points"][0]["heading"], 90.0,
+        "保存时重算：P1 面向北边的 P2"
+    );
     assert_eq!(stored["points"][2]["heading"], 15.0, "手动角度原样落库");
 }
 
@@ -4357,9 +4368,7 @@ async fn fake_zentai(
 }
 
 /// 用假中台搭一个「业务库里已经有一行 + 本地存了同一份包」的现场。
-async fn ingest_state(
-    zentai_base: &str,
-) -> (AppState, TempDb, axum::Router, String, Vec<u8>) {
+async fn ingest_state(zentai_base: &str) -> (AppState, TempDb, axum::Router, String, Vec<u8>) {
     let (state, db_dir) = test_state_with_token(Some("test-service-token")).await;
     let mut config = (*state.config).clone();
     config.zentai_base_url = Some(zentai_base.to_string());
@@ -4556,10 +4565,11 @@ async fn ingest_refresh_skips_archived_business_row_instead_of_failing() {
         uploads.lock().unwrap().is_empty(),
         "跳过不能上传 → 不新建重复副本，也不撞「已发布不可覆盖」"
     );
-    let status: String = sqlx::query_scalar("SELECT status FROM map_versions WHERE id = 'ROS-MAP-42@v1.0'")
-        .fetch_one(&state.db)
-        .await
-        .unwrap();
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM map_versions WHERE id = 'ROS-MAP-42@v1.0'")
+            .fetch_one(&state.db)
+            .await
+            .unwrap();
     assert_eq!(status, "已归档");
 }
 
@@ -5441,10 +5451,7 @@ async fn alerts_are_listed_page_by_page() {
     );
 
     // 再造 5 条（occurredAt 排在最前，方便断言翻页顺序）
-    for (i, level) in ["提示", "提示", "警告", "警告", "严重"]
-        .iter()
-        .enumerate()
-    {
+    for (i, level) in ["提示", "提示", "警告", "警告", "严重"].iter().enumerate() {
         let (status, body) = send(post(
             "/api/alerts",
             format!(
@@ -5482,8 +5489,11 @@ async fn alerts_are_listed_page_by_page() {
     assert_eq!(clamped["data"]["pageSize"], 200);
 
     // 状态筛选在服务端生效：`total` 只算过滤后的条数
-    let (_, unhandled) =
-        send(auth("GET", "/api/alerts?status=%E6%9C%AA%E5%A4%84%E7%90%86&pageSize=200")).await;
+    let (_, unhandled) = send(auth(
+        "GET",
+        "/api/alerts?status=%E6%9C%AA%E5%A4%84%E7%90%86&pageSize=200",
+    ))
+    .await;
     let unhandled_items = unhandled["data"]["items"].as_array().unwrap();
     assert_eq!(
         unhandled["data"]["total"].as_i64(),
@@ -5494,7 +5504,9 @@ async fn alerts_are_listed_page_by_page() {
         "status 过滤应只回未处理: {unhandled}"
     );
     assert!(
-        unhandled_items.iter().any(|row| row["content"] == "分页用例 0"),
+        unhandled_items
+            .iter()
+            .any(|row| row["content"] == "分页用例 0"),
         "新建的告警应在未处理列表里: {unhandled}"
     );
 }
@@ -5594,9 +5606,7 @@ async fn work_orders_are_listed_page_by_page() {
         "status 过滤应只回待接单: {pending}"
     );
     assert!(
-        pending_items
-            .iter()
-            .any(|row| row["title"] == "分页用例 2"),
+        pending_items.iter().any(|row| row["title"] == "分页用例 2"),
         "新建的工单默认是待接单，应在列表里: {pending}"
     );
 }
@@ -5869,7 +5879,8 @@ officedocument.spreadsheetml.sheet\r\n\r\n"
         .collect(),
         widths: vec![],
     };
-    let bytes = robodog_ops_server::support::xlsx::write_workbook(&[sheet]).expect("构造测试 xlsx 失败");
+    let bytes =
+        robodog_ops_server::support::xlsx::write_workbook(&[sheet]).expect("构造测试 xlsx 失败");
     let request = upload(bytes, "staff2.xlsx");
     let (status, _, _, raw) = send(request).await;
     let body: Value = serde_json::from_slice(&raw).unwrap();
@@ -6317,12 +6328,12 @@ async fn map_package_is_slim_by_default_and_full_on_demand() {
         let options = SimpleFileOptions::default();
         for (name, content) in [
             ("map.pgm", b"P5 raster".as_slice()),
-            (
-                "map.yaml",
-                b"image: map.pgm\nresolution: 0.05\n".as_slice(),
-            ),
+            ("map.yaml", b"image: map.pgm\nresolution: 0.05\n".as_slice()),
             ("map_edit/map.pgm", b"P5 edited".as_slice()),
-            ("map_edit/edit_info.json", b"{\"erase_areas\":[]}".as_slice()),
+            (
+                "map_edit/edit_info.json",
+                b"{\"erase_areas\":[]}".as_slice(),
+            ),
             ("model_map.bin", b"localization model".as_slice()),
             ("map.pcd", b"points".as_slice()),
         ] {
@@ -6341,8 +6352,8 @@ async fn map_package_is_slim_by_default_and_full_on_demand() {
     .unwrap();
 
     let entries_of = |body: &[u8]| {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(body.to_vec()))
-            .expect("响应不是 zip");
+        let mut archive =
+            zip::ZipArchive::new(std::io::Cursor::new(body.to_vec())).expect("响应不是 zip");
         let mut names = Vec::new();
         for index in 0..archive.len() {
             names.push(archive.by_index(index).expect("条目").name().to_string());
@@ -6463,10 +6474,11 @@ async fn deriving_a_version_does_not_archive_maps() {
         .unwrap();
     assert_eq!(sibling, "已发布", "同园区的其他地图也不许被顺手归档");
 
-    let baseline: Option<String> = sqlx::query_scalar("SELECT map_version_id FROM parks WHERE id = 1")
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+    let baseline: Option<String> =
+        sqlx::query_scalar("SELECT map_version_id FROM parks WHERE id = 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     assert_eq!(
         baseline.as_deref(),
         Some(new_id.as_str()),

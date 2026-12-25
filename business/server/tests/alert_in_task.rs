@@ -12,8 +12,8 @@ mod common;
 use common::*;
 
 use robodog_ops_server::alert::alert_flow;
-use robodog_ops_server::app::AppState;
 use robodog_ops_server::alert::notify::Notice;
+use robodog_ops_server::app::AppState;
 use tokio::sync::mpsc;
 
 /// 有 webhook 但**不启动消费端**：只看「入没入队」，不发外网。

@@ -375,11 +375,20 @@ mod tests {
         value["routeData"]["returnLeg"] = json!({ "speed": 0.5 });
 
         let plan = parse_flight_plan(&value, "/m").expect("plan");
-        assert!((plan.speed_limit - 1.2).abs() < 1e-9, "全局兜底速度还是 speedLimit");
+        assert!(
+            (plan.speed_limit - 1.2).abs() < 1e-9,
+            "全局兜底速度还是 speedLimit"
+        );
         assert_eq!(plan.leg_speeds, vec![Some(0.6), Some(0.8)]);
         assert_eq!(plan.return_leg_speed, Some(0.5));
-        assert!((plan.arrival_speed(1) - 0.6).abs() < 1e-9, "到达 P2 用 legs[0]");
-        assert!((plan.arrival_speed(2) - 0.8).abs() < 1e-9, "到达 P3 用 legs[1]");
+        assert!(
+            (plan.arrival_speed(1) - 0.6).abs() < 1e-9,
+            "到达 P2 用 legs[0]"
+        );
+        assert!(
+            (plan.arrival_speed(2) - 0.8).abs() < 1e-9,
+            "到达 P3 用 legs[1]"
+        );
         assert!((plan.return_speed() - 0.5).abs() < 1e-9);
 
         // P2 标记跳过：P2 出发的那一段（legs[1]）一起删掉，剩下 legs[0] 对 P1→P3

@@ -556,7 +556,8 @@ async fn dispatch_due(
         report_waiting(state, task, now, "任务还没有分配执行设备").await?;
         return Ok(false);
     };
-    if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await? {
+    if let Some(reason) = crate::device::dispatch::device_block_reason(&state.db, device_pk).await?
+    {
         report_waiting(state, task, now, &reason).await?;
         return Ok(false);
     }
