@@ -50,6 +50,11 @@ const EVIDENCE_MTIME_SLACK: Duration = Duration::from_secs(5);
 /// 命中帧不连续，第二/三帧到 18:54:53.0 才凑够，图 18:54:53.7 落盘——比检出晚
 /// **4.6s**。所以命中先挂起等 `plan_hit`，最多等这么久；还是等不到就先发卡片保告警。
 const EVIDENCE_PENDING_WAIT: Duration = Duration::from_secs(8);
+/// 标记视频体积上限（原文件字节）：企业微信普通文件消息（`msgtype=file`）硬上限 20MB。
+const EVIDENCE_VIDEO_MAX_BYTES: u64 = 20 * 1024 * 1024;
+/// 等板端后台线程把带框标记视频拼完的上限：`ai_video.py` 收口后在后台线程
+/// 逐帧画框 + ffmpeg 拼 mp4（几秒；帧多时十几秒）。
+const EVIDENCE_VIDEO_WAIT: Duration = Duration::from_secs(30);
 /// 板端存证根目录（`detect_jobs`）的默认位置：Agent 把命中帧写在
 /// `<jobs_dir>/<planId>/pt<航点下标>/` 下。
 ///
@@ -1843,6 +1848,62 @@ async fn evidence_image_from_path(path: &str) -> Option<String> {
     }
     debug!(
         "航点 AI 识别：证据图随告警上报（{} 字节，{path}）",
+        bytes.len()
+    );
+    Some(BASE64.encode(&bytes))
+}
+
+/// 读板端数量核对的带框标记视频（mp4）→ base64。
+///
+/// 视频是窗口收口后后台线程渲染的（`ai_video.py`）：`plan_hit.evidence_video`
+/// 给的是**将要生成**的路径，文件可能晚几秒才出现，所以要轮询等到 `wait` 到期。
+/// 企业微信群机器人**没有 video 消息类型** → 平台按普通文件（`msgtype=file`）发，
+/// 单文件硬上限 20MB；超限 / 读不到 / 不是 MP4 都返回 None（不能影响告警）。
+pub(crate) async fn evidence_video_base64(path: &str, wait: Duration) -> Option<String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.len() > 1024 => {
+                if meta.len() > EVIDENCE_VIDEO_MAX_BYTES {
+                    debug!(
+                        "航点 AI 识别：标记视频 {} 字节，超过企业微信 20MB 上限，不上报文件（{path}）",
+                        meta.len()
+                    );
+                    return None;
+                }
+                break;
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    debug!("航点 AI 识别：等待标记视频超时（{path}）");
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
+    let bytes = match tokio::fs::read(path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            debug!("航点 AI 识别：标记视频读不到（{path}）: {error}");
+            return None;
+        }
+    };
+    if bytes.len() as u64 > EVIDENCE_VIDEO_MAX_BYTES
+        || bytes.len() < 12
+        || &bytes[4..8] != b"ftyp"
+    {
+        debug!("航点 AI 识别：标记视频不是 MP4 或超过 20MB，不上报文件（{path}）");
+        return None;
+    }
+    debug!(
+        "航点 AI 识别：标记视频随数量结论上报（{} 字节，{path}）",
         bytes.len()
     );
     Some(BASE64.encode(&bytes))

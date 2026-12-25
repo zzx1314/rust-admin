@@ -97,7 +97,7 @@ use crate::app::AppState;
 use crate::core::db::now;
 use crate::domain::gateway_types::{
     AiAlertPayload, AiCountPayload, AiDetectPayload, AiEndPayload, AiErrorPayload,
-    AiEvidencePayload, AiPointPayload, TaskProgressPayload,
+    AiEvidencePayload, AiPointPayload, AiVideoPayload, TaskProgressPayload,
 };
 use crate::media::backpack;
 use serde_json::{Value, json};

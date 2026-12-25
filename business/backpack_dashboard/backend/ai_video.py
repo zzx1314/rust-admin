@@ -32,6 +32,47 @@ import evidence
 _SAFE_NAME = re.compile(r"^[0-9A-Za-z_\-\u4e00-\u9fff]+$")
 _CAM_SAFE = re.compile(r"[^0-9A-Za-z_\-]+")
 
+# 板端 ffmpeg（Rockchip 定制版）**没有 libx264**，只有 `h264_rkmpp` /
+# `h264_v4l2m2m`。写死 `-c:v libx264 -preset ...` 会直接 exit 8（
+# `Unrecognized option 'preset'`），带框标记视频永远出不来（2026-12-25 现场：
+# 告警里只剩证据图、没有视频）。按可用编码器依次尝试。
+_ENCODERS = None
+_ENC_LOCK = threading.Lock()
+_ENCODER_CANDIDATES = ("libx264", "h264_rkmpp", "h264_v4l2m2m", "mpeg4")
+
+
+def _available_encoders():
+    global _ENCODERS
+    with _ENC_LOCK:
+        if _ENCODERS is not None:
+            return list(_ENCODERS)
+        out = ""
+        try:
+            proc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                                  stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, timeout=10)
+            out = (proc.stdout or b"").decode("utf-8", "replace")
+        except Exception:
+            out = ""
+        picked = [name for name in _ENCODER_CANDIDATES if name in out]
+        if not picked:
+            picked = ["libx264"]
+        _ENCODERS = picked
+        return list(picked)
+
+
+def _encoder_args(name):
+    """各编码器自己的质量 / 码率参数（`-preset` / `-crf` 只有 libx264 认）。"""
+    if name == "libx264":
+        return ["-c:v", "libx264", "-preset", "veryfast", "-crf", "28"]
+    if name == "h264_rkmpp":
+        return ["-c:v", "h264_rkmpp", "-b:v", "800k", "-g", "10", "-bf", "0"]
+    if name == "h264_v4l2m2m":
+        return ["-c:v", "h264_v4l2m2m", "-b:v", "800k", "-g", "10"]
+    if name == "mpeg4":
+        return ["-c:v", "mpeg4", "-q:v", "6"]
+    return ["-c:v", name]
+
 
 def _log(msg):
     print("[ai_video] %s" % msg, flush=True)
@@ -249,25 +290,32 @@ class LegVideoJob:
                 safe = annotated[-1][0].replace("'", "'\\''")
                 handle.write("file '%s'\n" % safe)
             tmp_mp4 = out_mp4 + ".part.mp4"
-            cmd = [
+            base_cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-f", "concat", "-safe", "0", "-i", list_path,
                 "-vf", ("scale=640:360:force_original_aspect_ratio=decrease,"
                         "pad=640:360:(ow-iw)/2:(oh-ih)/2,format=yuv420p"),
-                "-r", "5", "-c:v", "libx264", "-preset", "veryfast", "-crf", "28",
-                "-movflags", "+faststart", "-use_editlist", "0", tmp_mp4,
+                "-r", "5",
             ]
-            proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                  stderr=subprocess.PIPE, timeout=180)
-            if proc.returncode != 0 or not os.path.isfile(tmp_mp4) or \
-                    os.path.getsize(tmp_mp4) <= 1024:
+            tail_cmd = ["-movflags", "+faststart", "-use_editlist", "0", tmp_mp4]
+            encoders = _available_encoders()
+            proc = None
+            for enc in encoders:
+                cmd = base_cmd + _encoder_args(enc) + tail_cmd
+                proc = subprocess.run(cmd, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, timeout=180)
+                if proc.returncode == 0 and os.path.isfile(tmp_mp4) and \
+                        os.path.getsize(tmp_mp4) > 1024:
+                    break
                 tail = (proc.stderr or b"").decode("utf-8", "replace")[-200:]
-                _log("拼 mp4 失败（plan=%s rc=%s）: %s"
-                     % (self.plan_id, proc.returncode, tail))
+                _log("拼 mp4 失败（plan=%s 编码器=%s rc=%s）: %s"
+                     % (self.plan_id, enc, proc.returncode, tail))
                 try:
                     os.remove(tmp_mp4)
                 except OSError:
                     pass
+            if proc is None or proc.returncode != 0 or not os.path.isfile(tmp_mp4) or \
+                    os.path.getsize(tmp_mp4) <= 1024:
                 return None
             os.replace(tmp_mp4, out_mp4)
             # 3) 边车（字段与 record.py 一致 + AI 数量结论摘要）

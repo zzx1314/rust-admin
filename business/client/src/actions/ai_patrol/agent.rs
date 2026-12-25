@@ -106,7 +106,40 @@ impl AiPatrol {
     }
 }
 
-/// 上报一条检出（`ai_detect`）。
+/// 上报数量核对的带框标记视频（`ai_video`）：平台按普通文件（`msgtype=file`）
+/// 补发到企业微信群（群机器人没有 `video` 消息类型）。
+pub(crate) async fn send_ai_video(
+    out_tx: &mpsc::Sender<WsMessage>,
+    start: &AiStart,
+    kind: &str,
+    evidence: &str,
+    video: String,
+) {
+    let payload = json!({
+        "windowId": start.window_id,
+        "taskCode": start.task_code,
+        "task": start.task,
+        "actionIndex": start.action_index,
+        "planId": start.plan_id,
+        "pointIndex": start.point_index,
+        "scope": start.scope.as_str(),
+        "kind": kind,
+        "evidence": evidence,
+        "evidenceVideo": video,
+    });
+    let bytes = payload
+        .get("evidenceVideo")
+        .and_then(Value::as_str)
+        .map(str::len)
+        .unwrap_or(0);
+    info!(
+        "航点 AI 识别：标记视频已上报（kind={kind}，{} 字节 base64，{evidence}）",
+        bytes
+    );
+    send(out_tx, "ai_video", payload).await;
+}
+
+/// 上报一条检出（`ai_detect`）。/// 上报一条检出（`ai_detect`）。
 ///
 /// `evidence` = （板端路径, base64）：拿到命中帧就带图，没拿到就只发卡片
 /// （见 [`EVIDENCE_PENDING_WAIT`]——先挂起等板端落盘，等不到也不能把告警拖没了）。

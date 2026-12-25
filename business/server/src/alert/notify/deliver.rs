@@ -35,6 +35,8 @@ pub(crate) async fn flush_overflow(ctx: &NotifyCtx, client: &reqwest::Client, ga
         mentions: Vec::new(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         cleanup: None,
         bypass_min_level: false,
     };
@@ -59,6 +61,13 @@ pub(crate) async fn deliver(
         {
             // 图真的进群了，板端这一轮存证可以删了
             dispatch_evidence_cleanup(ctx, notice).await;
+        }
+        return;
+    }
+    // 只补发普通文件（数量核对的带框标记视频，卡片/图片早已发过）
+    if notice.file_only {
+        if let Some(file) = &notice.file {
+            send_file(client, url, gate, file).await;
         }
         return;
     }
@@ -178,6 +187,108 @@ pub(crate) async fn send_image(
             false
         }
     }
+}
+
+/// 发一条 `msgtype=file`（企业微信普通文件消息）。
+///
+/// 群机器人**没有 `video` 消息类型**：数量核对的带框标记视频（mp4）只能当普通文件：
+/// 1. `POST upload_media?key=KEY&type=file`，`multipart/form-data` 字段名 `media`
+///    （`filename` 决定群里显示的文件名），拿到 `media_id`（3 天有效）；
+/// 2. `POST webhook` `{"msgtype":"file","file":{"media_id":...}}`。
+///
+/// 普通文件 ≤ 20MB；上传或发送失败只记日志（正文/图片早已送到，不能因此把告警判失败）。
+/// 返回企业微信是否真的收了。
+pub(crate) async fn send_file(
+    client: &reqwest::Client,
+    webhook: &str,
+    gate: &mut RateGate,
+    file: &NoticeFile,
+) -> bool {
+    let Some(upload_url) = upload_media_url(webhook) else {
+        warn!(
+            "wecom: webhook 地址里解析不出 key，无法上传附件（{}）",
+            file.file_name
+        );
+        return false;
+    };
+    let part = match reqwest::multipart::Part::bytes(file.bytes.clone())
+        .file_name(file.file_name.clone())
+        .mime_str("application/octet-stream")
+    {
+        Ok(part) => part,
+        Err(error) => {
+            warn!("wecom: 构造附件表单失败（{}）: {error}", file.file_name);
+            return false;
+        }
+    };
+    let form = reqwest::multipart::Form::new().part("media", part);
+    let media_id = match client.post(&upload_url).multipart(form).send().await {
+        Ok(response) => {
+            let status = response.status();
+            let text = response.text().await.unwrap_or_default();
+            let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let errcode = value.get("errcode").and_then(Value::as_i64).unwrap_or(-1);
+            if status.is_success() && errcode == 0 {
+                value
+                    .get("media_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string()
+            } else {
+                warn!(
+                    bytes = file.bytes.len(),
+                    "wecom: 上传附件失败（HTTP {status}，errcode {errcode}）: {}",
+                    truncate_bytes(&text, 200)
+                );
+                String::new()
+            }
+        }
+        Err(error) => {
+            warn!(
+                "wecom: 上传附件请求失败（{}，{} 字节）: {error}",
+                file.file_name,
+                file.bytes.len()
+            );
+            String::new()
+        }
+    };
+    if media_id.is_empty() {
+        return false;
+    }
+    let body = json!({ "msgtype": "file", "file": { "media_id": media_id } });
+    gate.acquire().await;
+    match post(client, webhook, &body).await {
+        Ok(()) => {
+            debug!(
+                bytes = file.bytes.len(),
+                name = %file.file_name,
+                "wecom: 标记视频（文件消息）推送成功"
+            );
+            true
+        }
+        Err(failure) => {
+            warn!(
+                name = %file.file_name,
+                "wecom: 文件消息发送失败（上传已成功）: {}", failure.message
+            );
+            false
+        }
+    }
+}
+
+/// webhook 地址 → `upload_media` 上传地址。
+///
+/// `https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=KEY`
+/// → `https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key=KEY&type=file`
+pub(crate) fn upload_media_url(webhook: &str) -> Option<String> {
+    let (base, query) = webhook.split_once('?')?;
+    let key = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("key=").map(str::trim))
+        .filter(|key| !key.is_empty())?;
+    let base = base.trim_end_matches('/');
+    let prefix = base.strip_suffix("/send").unwrap_or(base);
+    Some(format!("{prefix}/upload_media?key={key}&type=file"))
 }
 
 /// 证据图进群之后，让板端把这一轮的存证删掉（`detect_jobs/<计划>/pt<航点>/`）。

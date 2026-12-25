@@ -165,10 +165,13 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   - 多类别动作的 `found_count` 仍是各 label 合计（count 任务建议只勾一个类别）。
 - **带框标记视频**（`ai_video.py`，默认开）：窗口期间保留模型真正判过的帧（有检出的帧
   全留，空帧按 `DETECT_LEG_VIDEO_FPS` 降密，上限 `DETECT_LEG_VIDEO_MAX_FRAMES`，超出均匀
-  降采样），收口后台线程逐帧画框（标签带 `#track`）并拼 mp4（640x360 h264），落
+  降采样），收口后台线程逐帧画框（标签带 `#track`）并拼 mp4（640x360 h264，编码器按
+  `ffmpeg -encoders` 探测 `libx264`→`h264_rkmpp`→`h264_v4l2m2m`→`mpeg4`；板端没有
+  libx264，写死 libx264 会 exit 8「Unrecognized option 'preset'」导致视频永远出不来），落
   `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4` + 边车（`kind=ai_mark`、`scope=leg`、
   `pointName` 带「AI标记」、`foundCount/countOk/countMode`），由现有「回传录像」上传到
-  平台任务录像；`plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
+  平台任务录像；同时客户端轮询该 mp4（≤20MB）补报 `ai_video`，平台按**普通文件**
+  （`msgtype=file`，群机器人没有 video 类型）补发到企业微信群（开关 `wecom_alert_video`）；`plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
   `ai_timeline_<ts>.jsonl`）与 `leg_count` 明细（`unique/max/per_frame/tracks`）。
   **不做实时烧框**：云端结果 1~5s 才回，实烧会把框画到已经走远的画面上；现在每帧只画
   它自己的框，视频与判定帧一一对应。

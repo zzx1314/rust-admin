@@ -26,6 +26,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BACKEND = os.path.dirname(HERE)
 sys.path.insert(0, BACKEND)
 
+import ai_video  # noqa: E402
 import config  # noqa: E402
 import detect  # noqa: E402
 import evidence  # noqa: E402
@@ -231,6 +232,15 @@ def main():
                           any(item.get("name", "").endswith(os.path.basename(video))
                               for item in listed),
                           str([item.get("name") for item in listed]))
+                # 板端 ffmpeg 没有 libx264（只有 h264_rkmpp / h264_v4l2m2m）：
+                # 编码器要按探测结果选，不能写死 libx264 + -preset
+                encs = ai_video._available_encoders()
+                check("编码器探测：非 libx264 不带 -preset/-crf",
+                      bool(encs) and all(
+                          ("-preset" not in ai_video._encoder_args(enc)
+                           and "-crf" not in ai_video._encoder_args(enc))
+                          for enc in encs if enc != "libx264"),
+                      str(encs))
             else:
                 check("无 ffmpeg 时视频跳过、不影响数量结论", hit is not None)
 

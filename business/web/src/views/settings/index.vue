@@ -147,6 +147,12 @@ const switches = [
     detail: "原图 ≤2MB、JPG/PNG；关掉只发文字卡片。"
   },
   {
+    key: "wecom_alert_video",
+    title: "企业微信 · 数量核对标记视频",
+    desc: "数量核对后把带框标记视频（mp4）当普通文件补发到群里",
+    detail: "企业微信没有视频消息类型，按普通文件（≤20MB）补发；关掉只留平台任务录像。"
+  },
+  {
     key: "wecom_task_abnormal",
     title: "企业微信 · 任务执行异常",
     desc: "任务被判异常时推送到企业微信群",

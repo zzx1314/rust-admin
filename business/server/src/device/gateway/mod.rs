@@ -341,6 +341,13 @@ async fn route_message(
                 on_ai_evidence(ctx, device, message.payload).await;
             }
         }
+        // 数量核对的带框标记视频（mp4）晚到：企业微信没有 video 类型，
+        // 当普通文件（msgtype=file）补发，卡片/图片不重发
+        "ai_video" => {
+            if let Some(device) = registered(device_id.as_deref(), "ai_video") {
+                on_ai_video(ctx, device, message.payload).await;
+            }
+        }
         "command_result" => {
             if let Some(device) = registered(device_id.as_deref(), "command_result") {
                 on_command_result(ctx, device, message.payload).await;
@@ -779,6 +786,16 @@ async fn on_ai_evidence(ctx: &ConnectionCtx<'_>, device: &str, payload: Value) {
     ctx.state
         .ai_patrol
         .on_client_evidence(ctx.state, device, &payload)
+        .await;
+}
+
+/// `ai_video`：数量核对的带框标记视频（mp4）→ 企业微信普通文件消息。
+async fn on_ai_video(ctx: &ConnectionCtx<'_>, device: &str, payload: Value) {
+    let payload: crate::domain::gateway_types::AiVideoPayload =
+        serde_json::from_value(payload).unwrap_or_default();
+    ctx.state
+        .ai_patrol
+        .on_client_video(ctx.state, device, &payload)
         .await;
 }
 

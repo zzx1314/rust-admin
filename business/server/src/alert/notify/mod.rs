@@ -48,11 +48,12 @@ mod webhook;
 
 // 对外 API（`crate::alert::notify::*`）：只列真正要给别的模块/测试用的东西。
 pub use model::{
-    EvidenceCleanup, Level, Notice, NoticeImage, evidence_cleanup, evidence_image, truncate_bytes,
+    EvidenceCleanup, Level, Notice, NoticeFile, NoticeImage, evidence_cleanup, evidence_image,
+    truncate_bytes, video_file,
 };
 pub use policy::{
-    CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence,
-    count_matched, exist_normal, send_test, task_abnormal,
+    CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence, alert_video,
+    count_matched, count_video, exist_normal, send_test, task_abnormal,
 };
 pub use webhook::{WebhookSource, key_tail, mask_webhook, stored_webhook, validate_webhook};
 
@@ -97,6 +98,8 @@ const QUEUE_CAPACITY: usize = 256;
 
 /// 图片消息的体积上限（**原图字节**，base64 编码前）。企业微信硬限制 2MB。
 pub const IMAGE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// 普通文件（`msgtype=file`）的体积上限（原文件字节）。企业微信硬限制 20MB。
+pub const VIDEO_MAX_BYTES: usize = 20 * 1024 * 1024;
 /// 平台设置页保存 webhook 的 settings 键（`value_type = 'secret'`）。
 ///
 /// 刻意**不出现在** `GET /api/settings` 的列表里：地址即凭据，通用设置接口
@@ -278,6 +281,12 @@ impl Notifier {
         if notice.image.is_some() && tx.capacity() < QUEUE_CAPACITY / 2 {
             debug!(key = %notice.dedupe_key, "wecom: 队列积压，本条只发卡片不带证据图");
             notice.image = None;
+        }
+        // 附件（标记视频 mp4）比图还大（最多 20MB）：队列积压时整条丢掉，
+        // 不能把内存吃满；视频仍留在平台任务录像里（回传录像）。
+        if notice.file.is_some() && tx.capacity() < QUEUE_CAPACITY / 2 {
+            debug!(key = %notice.dedupe_key, "wecom: 队列积压，本条附件消息丢弃");
+            return false;
         }
         match tx.try_send(notice) {
             Ok(()) => true,

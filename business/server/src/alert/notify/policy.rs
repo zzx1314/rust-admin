@@ -111,6 +111,26 @@ pub(crate) async fn image_push_enabled(ctx: &NotifyCtx) -> bool {
     }
 }
 
+/// 数量核对的带框标记视频（`msgtype=file` 普通文件）是否推到企业微信。
+///
+/// 缺行视为**开启**（与证据图一致）；嫌群文件大/刷屏时在设置页关掉，
+/// 视频仍然留在平台任务录像里（「回传录像」）。
+pub(crate) async fn video_push_enabled(ctx: &NotifyCtx) -> bool {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT setting_value FROM settings WHERE setting_key = 'wecom_alert_video'",
+    )
+    .fetch_optional(&ctx.db)
+    .await
+    .unwrap_or(None);
+    match row {
+        Some((Some(value),)) => !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "false" | "0" | "off"
+        ),
+        _ => true,
+    }
+}
+
 /// `alert_created` 回查用：告警 + 设备 + 园区 + 区域。
 #[derive(Debug, sqlx::FromRow)]
 pub(crate) struct AlertLookup {
@@ -411,6 +431,8 @@ pub async fn alert_created_with_image(
         },
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         cleanup: None,
         bypass_min_level: false,
     };
@@ -492,9 +514,111 @@ pub async fn alert_evidence(ctx: &NotifyCtx, alert_code: &str, image: NoticeImag
         mentions: Vec::new(),
         image: Some(image),
         image_only: true,
+        file: None,
+        file_only: false,
         // 晚到的图马上要进群：板端存证可以清了（客户端会等窗口收尾再动手）
         cleanup: evidence_cleanup(dedup_key.as_deref(), device_code.as_deref()),
         bypass_min_level: false,
+    });
+}
+
+/// 给**已经推过的**数量告警补一条带框标记视频（普通文件消息，卡片不重发）。
+///
+/// 视频是板端窗口收口后后台渲染的（`ai_video.py`），比告警卡片晚几秒到几十秒；
+/// 企业微信群机器人**没有 `video` 类型**，只能 `upload_media?type=file` +
+/// `msgtype=file` 当普通文件发（群里点开可播放/下载）。
+///
+/// 门禁与 [`alert_evidence`] 一致（通道开关 + `wecom_alert_video` + 只在执行计划期间），
+/// 否则卡片都没推、单独冒出一个视频文件。
+pub async fn alert_video(ctx: &NotifyCtx, alert_code: &str, file: NoticeFile) {
+    if !ctx.notifier.is_enabled() {
+        return;
+    }
+    if !channel_enabled(ctx, Channel::Alert).await {
+        return;
+    }
+    if !video_push_enabled(ctx).await {
+        debug!(alert = %alert_code, "wecom: 已关闭告警视频推送，不补发文件");
+        return;
+    }
+    if !crate::alert::alert_flow::should_dispatch(&ctx.db, alert_code).await {
+        debug!(alert = %alert_code, "wecom: 告警不在任务执行期间，补发视频也跳过");
+        return;
+    }
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT level FROM alerts WHERE alert_code = ?1")
+            .bind(alert_code)
+            .fetch_optional(&ctx.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((level,)) = row else {
+        debug!(alert = %alert_code, "wecom: 回查不到告警级别，跳过补发视频");
+        return;
+    };
+    ctx.notifier.enqueue(Notice {
+        level: Level::parse(&level),
+        ref_type: Channel::Alert.ref_type(),
+        ref_id: None,
+        // 与卡片/图片分开去重：同一个视频重复上报只发一次
+        dedupe_key: format!("alert-video:{alert_code}"),
+        dedupe_window: None,
+        title: String::new(),
+        fields: Vec::new(),
+        body: None,
+        action: None,
+        link: None,
+        mention_all: false,
+        mentions: Vec::new(),
+        image: None,
+        image_only: false,
+        file: Some(file),
+        file_only: true,
+        cleanup: None,
+        bypass_min_level: false,
+    });
+}
+
+/// 「数量核对一致」回执的带框标记视频（普通文件消息）。
+///
+/// 回执不是告警（不落 `alerts`），所以没有 `alert_code`；按窗口 id 去重，
+/// 级别 `Info` 并绕开 `wecom_min_level`（与 [`count_matched`] 一致）。
+pub async fn count_video(
+    ctx: &NotifyCtx,
+    device_code: &str,
+    task_code: &str,
+    window_id: &str,
+    file: NoticeFile,
+) {
+    if !ctx.notifier.is_enabled() {
+        return;
+    }
+    if !channel_enabled(ctx, Channel::Alert).await {
+        return;
+    }
+    if !video_push_enabled(ctx).await {
+        debug!("wecom: 已关闭告警视频推送，不补发数量一致回执的视频");
+        return;
+    }
+    ctx.notifier.enqueue(Notice {
+        level: Level::Info,
+        ref_type: "count",
+        ref_id: None,
+        dedupe_key: format!("count-video:{device_code}:{task_code}:{window_id}"),
+        dedupe_window: Some(AI_HIT_DEDUPE_WINDOW),
+        title: String::new(),
+        fields: Vec::new(),
+        body: None,
+        action: None,
+        link: None,
+        mention_all: false,
+        mentions: Vec::new(),
+        image: None,
+        image_only: false,
+        file: Some(file),
+        file_only: true,
+        cleanup: None,
+        bypass_min_level: true,
     });
 }
 
@@ -601,6 +725,8 @@ pub async fn count_matched(ctx: &NotifyCtx, matched: CountMatched<'_>) {
         mentions: Vec::new(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         // 存证由「计划跑完删整个目录」那条统一收（`ai_cleanup` 只认告警去重键）
         cleanup: None,
         // 级别是「提示」，而默认 `wecom_min_level=警告`：运维在航点上显式勾了
@@ -715,6 +841,8 @@ pub async fn exist_normal(ctx: &NotifyCtx, normal: ExistNormal<'_>) {
         mentions: Vec::new(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         // 没有告警行可挂存证清理：由计划跑完删目录那条统一收
         cleanup: None,
         bypass_min_level: true,
@@ -796,6 +924,8 @@ pub async fn task_abnormal(ctx: &NotifyCtx, task_code: &str, level: Level, reaso
             .unwrap_or_default(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         // 任务异常没有板端存证要清（AI 存证只跟「带图的告警」走）
         cleanup: None,
         bypass_min_level: false,
@@ -839,6 +969,8 @@ pub async fn send_test(ctx: &NotifyCtx) -> Result<String, String> {
         mentions: Vec::new(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         cleanup: None,
         bypass_min_level: false,
     };

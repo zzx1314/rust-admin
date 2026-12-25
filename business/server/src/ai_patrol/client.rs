@@ -1199,4 +1199,123 @@ impl AiPatrol {
         .await;
         crate::alert::notify::alert_evidence(&state.notify(), &alert_code, image).await;
     }
+
+    /// 客户端补发数量核对的**带框标记视频**（`ai_video`）：企业微信群机器人没有
+    /// `video` 消息类型，只能当普通文件（`upload_media?type=file` → `msgtype=file`）
+    /// 发到群里（卡片/图片早已发过，不重发）。
+    ///
+    /// `kind = alert` 归到本窗口那条数量告警（去重键与 `ai_dedup_key(config, "count")`
+    /// 同一口径，直接查 `alerts.dedup_key`）；`kind = ok` 是数量一致回执（不落告警）。
+    pub async fn on_client_video(
+        &self,
+        state: &AppState,
+        device_code: &str,
+        payload: &AiVideoPayload,
+    ) {
+        let file = payload.evidence_video.as_deref().and_then(|raw| {
+            let name = ai_video_file_name(payload);
+            match crate::alert::notify::video_file(raw, &name) {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    warn!("AI 识别：客户端上报的标记视频不可用，跳过: {error}");
+                    None
+                }
+            }
+        });
+        let Some(file) = file else {
+            return;
+        };
+        let kind = payload.kind.trim().to_ascii_lowercase();
+        if kind == "alert" {
+            let key = ai_video_dedup_key(device_code, payload);
+            let row: Option<(String,)> = sqlx::query_as(
+                "SELECT alert_code FROM alerts WHERE dedup_key = ?1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(&key)
+            .fetch_optional(&state.db)
+            .await
+            .ok()
+            .flatten();
+            match row {
+                Some((alert_code,)) => {
+                    info!(
+                        "航点 AI 识别：补发数量告警标记视频（{} 字节，告警 {alert_code}，任务 {}，证据：{}）",
+                        file.bytes.len(),
+                        payload.task_code,
+                        payload.evidence.trim()
+                    );
+                    crate::alert::notify::alert_video(&state.notify(), &alert_code, file).await;
+                }
+                None => debug!(
+                    "航点 AI 识别：找不到对应的数量告警（去重键 {key}），跳过标记视频"
+                ),
+            }
+        } else if kind == "ok" {
+            info!(
+                "航点 AI 识别：补发数量一致回执的标记视频（{} 字节，任务 {}）",
+                file.bytes.len(),
+                payload.task_code
+            );
+            crate::alert::notify::count_video(
+                &state.notify(),
+                device_code,
+                &payload.task_code,
+                &payload.window_id,
+                file,
+            )
+            .await;
+        } else {
+            debug!(
+                "航点 AI 识别：未知的 ai_video kind（{}），忽略",
+                payload.kind
+            );
+        }
+    }
+}
+
+/// `ai_video` 归到哪条数量告警：与 [`ai_dedup_key`] 同一口径（航段带 `leg:` 前缀，
+/// 第 2 个及之后的动作带 `a<N>:` 前缀，`what = count`）。
+fn ai_video_dedup_key(device_code: &str, payload: &AiVideoPayload) -> String {
+    let task = if payload.task_code.trim().is_empty() {
+        payload.plan_id.trim()
+    } else {
+        payload.task_code.trim()
+    };
+    let scope = if payload.scope.trim().eq_ignore_ascii_case(SCOPE_LEG) {
+        "leg:"
+    } else {
+        ""
+    };
+    let action_index = payload.action_index.unwrap_or(0).max(0) as usize;
+    let action = if action_index == 0 {
+        String::new()
+    } else {
+        format!("a{}:", action_index + 1)
+    };
+    format!(
+        "ai:{}:{}:{}:{}{}count",
+        device_code.trim(),
+        task,
+        payload.point_index.unwrap_or(0),
+        scope,
+        action
+    )
+}
+
+/// 群里展示的标记视频文件名：`AI标记_<任务号>_<航点/航段下标+1>.mp4`。
+fn ai_video_file_name(payload: &AiVideoPayload) -> String {
+    let task = if payload.task_code.trim().is_empty() {
+        payload.plan_id.trim()
+    } else {
+        payload.task_code.trim()
+    };
+    let task: String = task
+        .chars()
+        .map(|ch| if ch == '/' || ch == '\\' { '_' } else { ch })
+        .collect();
+    format!(
+        "AI标记_{}_P{}.mp4",
+        if task.is_empty() { "task" } else { &task },
+        payload.point_index.unwrap_or(0).max(0) + 1
+    )
 }

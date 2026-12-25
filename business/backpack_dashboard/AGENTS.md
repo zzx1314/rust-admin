@@ -234,12 +234,19 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   把模型**真正判过的帧**（有检出的帧都留，空帧按 `DETECT_LEG_VIDEO_FPS` 降密；超
   `DETECT_LEG_VIDEO_MAX_FRAMES` 时空帧均匀降采样）写到临时目录，收口后台线程逐帧
   用 `evidence.save_frame` 画框（标签带 `#track`）并拼成 mp4（`scale=640:360`、
-  `libx264`、`-r 5` + 真实抓帧时长），落 `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4`
+  编码器按 `ffmpeg -encoders` 探测顺序取 `libx264`→`h264_rkmpp`→`h264_v4l2m2m`→`mpeg4`，
+  `-r 5` + 真实抓帧时长），落 `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4`
   + 同名 `.json` 边车（`scope=leg`、`kind=ai_mark`、`foundCount/countOk/countMode`，
   `pointName` 带「AI标记」）。**不实时烧框**（云端结果延迟 1~5s，会框位错帧），
-  而是每帧画它自己的框。视频走现有 `record.py list_files` → 客户端「回传录像」→
-  平台任务录像，无需改客户端/平台；`plan_hit/result.json` 带 `evidence_video` /
-  `evidence_timeline`（`ai_timeline_<ts>.jsonl` 每帧一行）+ `leg_count` 明细
+  而是每帧画它自己的框。⚠️ **板端 ffmpeg 没有 libx264**（Rockchip 定制版只有
+  `h264_rkmpp` / `h264_v4l2m2m`）：写死 `-c:v libx264 -preset ...` 会 exit 8
+  （`Unrecognized option 'preset'`），视频永远出不来、告警只剩证据图
+  （2026-12-25 现场）；只有 libx264 才加 `-preset/-crf`。视频走现有
+  `record.py list_files` → 客户端「回传录像」→ 平台任务录像；客户端另会轮询该 mp4
+  补报 `ai_video`，平台当普通文件（`msgtype=file`，群机器人没有 video 类型）推到
+  企业微信群（开关 `wecom_alert_video`）；
+  `plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`
+  （`ai_timeline_<ts>.jsonl` 每帧一行）+ `leg_count` 明细
   （`mode/unique/max/frames_judged/tracks/per_frame`）。
 - **云端失败不报 0 ≠ N**：窗口里只要出现过 `cloud_error`，整段零命中时
   `plan_miss` 的 `count_alert=false` 且带 `cloud_error`；客户端把「本窗口收到过

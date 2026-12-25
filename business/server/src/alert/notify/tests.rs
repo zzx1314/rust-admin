@@ -32,6 +32,8 @@ fn notice(level: Level) -> Notice {
         mentions: Vec::new(),
         image: None,
         image_only: false,
+        file: None,
+        file_only: false,
         cleanup: None,
         bypass_min_level: false,
     }
@@ -407,4 +409,20 @@ fn mask_webhook_never_echoes_the_full_key() {
     assert!(masked.contains("key=94fdb35e…"), "{masked}");
     assert!(!masked.contains("1234"), "只回显前 8 位: {masked}");
     assert_eq!(key_tail("send?key=ab12cd"), "ab12cd");
+}
+
+
+/// `msgtype=file` 都要先 `upload_media`：从 webhook 地址拼上传地址（key 要保留）
+#[test]
+fn upload_media_url_keeps_key_and_swaps_path() {
+    assert_eq!(
+        upload_media_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=abc-123"),
+        Some(
+            "https://qyapi.weixin.qq.com/cgi-bin/webhook/upload_media?key=abc-123&type=file"
+                .to_string()
+        )
+    );
+    // 没有 key / 没有 query 一律返回 None（发不出去，不要猜）
+    assert!(upload_media_url("https://qyapi.weixin.qq.com/cgi-bin/webhook/send").is_none());
+    assert!(upload_media_url("https://example.com/hook?foo=1").is_none());
 }

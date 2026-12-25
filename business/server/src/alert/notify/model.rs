@@ -113,6 +113,14 @@ pub struct Notice {
     /// 第二条推后几秒，群里看到的效果与「卡片 + 图」一样；不发卡片是因为重发一遍
     /// 会让群里当成两条告警。
     pub image_only: bool,
+    /// 普通文件附件（企业微信 `msgtype=file`）：数量核对的**带框标记视频**（mp4）。
+    ///
+    /// 群机器人**没有 `video` 消息类型**（官方只有 text/markdown/markdown_v2/
+    /// image/news/file/voice/template_card）：视频只能当普通文件发
+    /// （`upload_media?type=file` → `msgtype=file`，群里点开可播放/下载）。
+    pub file: Option<NoticeFile>,
+    /// 只发文件、不发 markdown 卡片（视频是窗口收口后后台渲染的，比卡片晚到）。
+    pub file_only: bool,
     /// 推完这条（含 `msgtype=image`）之后要清掉的板端存证目录。
     ///
     /// 只有**真的带了证据图**的 AI 告警才有（见 [`EvidenceCleanup`]）：图进了群、
@@ -248,6 +256,62 @@ pub fn evidence_image(base64_input: &str) -> Result<NoticeImage, String> {
 /// 文件头判定：JPEG `FF D8 FF` / PNG `89 50 4E 47`
 pub(crate) fn is_jpeg_or_png(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0xD8, 0xFF]) || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47])
+}
+
+/// 一条待发的普通文件消息（企业微信 `msgtype=file`，数量核对的带框标记视频 mp4）。
+///
+/// 群机器人没有 `video` 消息类型，只能先 `upload_media?type=file` 换 `media_id`，
+/// 再发 `{"msgtype":"file","file":{"media_id":...}}`；普通文件硬上限 20MB。
+#[derive(Debug, Clone)]
+pub struct NoticeFile {
+    /// 群里展示的文件名（`upload_media` 的 `filename`，决定消息里显示的名字）
+    pub file_name: String,
+    /// 原文件字节（≤ 20MB）
+    pub bytes: Vec<u8>,
+}
+
+/// 把客户端上报的 mp4 base64 变成可发的 [`NoticeFile`]。
+///
+/// 校验：合法 base64、> 5 字节且 ≤ [`VIDEO_MAX_BYTES`]（20MB）、MP4 文件头
+///（`ftyp` box 在 `bytes[4..8]`）。任何一项不过就返回错误，调用方只记日志
+///（**不能因为视频把告警/回执搞丢**）。
+pub fn video_file(base64_input: &str, file_name: &str) -> Result<NoticeFile, String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let cleaned: String = base64_input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if cleaned.is_empty() {
+        return Err("标记视频为空".to_string());
+    }
+    let bytes = BASE64
+        .decode(cleaned.as_bytes())
+        .map_err(|error| format!("标记视频不是合法 base64: {error}"))?;
+    if bytes.len() > VIDEO_MAX_BYTES {
+        return Err(format!(
+            "标记视频 {} 字节，超过企业微信 20MB 上限",
+            bytes.len()
+        ));
+    }
+    if bytes.len() <= 5 || !is_mp4(&bytes) {
+        return Err("标记视频不是合法 MP4".to_string());
+    }
+    let name = file_name.trim();
+    Ok(NoticeFile {
+        file_name: if name.is_empty() {
+            "ai-mark.mp4".to_string()
+        } else {
+            name.to_string()
+        },
+        bytes,
+    })
+}
+
+/// MP4 文件头：第 4~8 字节是 `ftyp` box。
+pub(crate) fn is_mp4(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp"
 }
 
 /// 去掉卡片正文里的板端证据路径（`（证据：/root/…/dogcam_1.jpg）`）。

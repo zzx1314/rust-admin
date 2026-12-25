@@ -1563,6 +1563,9 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 （`scope=leg` + `count`）不再 3 帧早结算：全程累计，`unique`（默认，跳帧 track 去重，含云端
 `track` 编号 + 锚帧）或 `max` 口径，窗口收口才出结论；同时产出「模型判过的帧 + 每帧自己的框」
 带框 mp4（落 `RECORD_DIR/<plan>/leg<n>-ai-*`，走「回传录像」传平台）与 `ai_timeline.jsonl`；
+⚠️ 拼 mp4 的编码器按 `ffmpeg -encoders` 探测（`libx264`→`h264_rkmpp`→`h264_v4l2m2m`→`mpeg4`），
+**板端 ffmpeg 没有 libx264**（只有 `h264_rkmpp`），写死 `-c:v libx264 -preset` 会 exit 8
+（`Unrecognized option 'preset'`）→ 视频永远出不来，告警只剩证据图（2026-12-25 现场）；
 窗口内有 `cloud_error` 时 `ai_end.cloudError=true`，服务端不把云端全失败当成 0≠N。回归
 `leg_count_selftest.py` / `cloud_ai_selftest.py` / `ai_client_mode`。API Key 走环境变量 `DASHSCOPE_API_KEY` 或板端 `backend/dashscope_api_key`（600，
 gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP 错只记日志并返回空框，
@@ -2293,6 +2296,17 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 `late_evidence_after_window_closed_is_still_pushed` 窗口关了才补图）、
 `client ai_patrol::agent_flow::evidence_landing_seconds_late_still_rides_with_the_alert`、
 `client ai_patrol::agent_flow::card_sent_without_image_is_followed_by_ai_evidence`。
+
+⚠️ **数量核对的带框标记视频也进群，但只能当「普通文件」发**（企业微信群机器人**没有
+`video` 消息类型**，官方只有 text/markdown/markdown_v2/image/news/file/voice/template_card）：
+板端 `ai_video.py` 收口后后台渲染 `RECORD_DIR/<plan>/leg<n>-ai-*.mp4`（`plan_hit` 带
+`evidence_video` 路径，文件晚几秒才出现）→ 客户端轮询等到、校验 MP4 且 ≤20MB、base64 后补报
+`ai_video`（`kind=alert` 归数量告警 / `kind=ok` 归一致回执，带 `scope`/`actionIndex` 算
+`ai_dedup_key`）→ 服务端 `notify::alert_video` / `count_video` 入队 `Notice.file` +
+`file_only`，`deliver` 里 `upload_media?type=file`（multipart 字段 `media`，文件名进群展示）
+再发 `msgtype=file`。开关 `settings.wecom_alert_video`（默认开）；失败只记日志，不影响告警
+卡片/图片，也不删板端视频（仍可「回传录像」传平台任务录像）。回归 `tests/alert_video.rs`、
+`client ai_patrol::tests::evidence_video_polls_for_rendered_mp4_and_validates`。
 
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`

@@ -91,6 +91,8 @@ async fn push_real_alert_card_with_evidence_image() {
         mentions: Vec::new(),
         image: Some(image),
         image_only: false,
+        file: None,
+        file_only: false,
         cleanup: None,
         bypass_min_level: false,
     };

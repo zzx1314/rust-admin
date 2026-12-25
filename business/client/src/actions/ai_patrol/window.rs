@@ -696,6 +696,34 @@ impl AiPatrol {
                                         "航点 AI 识别：数量核对不一致（检查 {expect} / 检出 {found}），上报告警"
                                     );
                                     send(out_tx, "ai_alert", alert).await;
+                                    // 带框标记视频（mp4）是板端收口后后台渲染的，晚几秒才出现：
+                                    // 单独轮询读出补一条 `ai_video`，平台当普通文件发群里
+                                    // （企业微信群机器人没有 video 消息类型）。
+                                    if let Some(path) = event
+                                        .get("evidence_video")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|path| !path.is_empty())
+                                        .map(str::to_string)
+                                    {
+                                        let out = out_tx.clone();
+                                        let video_start = start.clone();
+                                        tokio::spawn(async move {
+                                            if let Some(video) =
+                                                evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT)
+                                                    .await
+                                            {
+                                                send_ai_video(
+                                                    &out,
+                                                    &video_start,
+                                                    "alert",
+                                                    &path,
+                                                    video,
+                                                )
+                                                .await;
+                                            }
+                                        });
+                                    }
                                 }
                                 // 板端已判定「数量与检查目标数量一致」：动作勾了
                                 // `notifyWhenCountOk` 时转发成 `ai_count`。平台只发一条
@@ -720,6 +748,32 @@ impl AiPatrol {
                                         "航点 AI 识别：数量核对一致（检查 {expect} / 检出 {found}），上报通知"
                                     );
                                     send(out_tx, "ai_count", counted).await;
+                                    // 数量一致的回执同样带带框标记视频（普通文件补发）
+                                    if let Some(path) = event
+                                        .get("evidence_video")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|path| !path.is_empty())
+                                        .map(str::to_string)
+                                    {
+                                        let out = out_tx.clone();
+                                        let video_start = start.clone();
+                                        tokio::spawn(async move {
+                                            if let Some(video) =
+                                                evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT)
+                                                    .await
+                                            {
+                                                send_ai_video(
+                                                    &out,
+                                                    &video_start,
+                                                    "ok",
+                                                    &path,
+                                                    video,
+                                                )
+                                                .await;
+                                            }
+                                        });
+                                    }
                                 }
                                 // 板端 `plan_hit` 里的证据图路径能反推出存证根目录：记下来，
                                 // 下一轮（甚至本轮后续航点）扫目录时就不用猜 `detect_jobs` 在哪

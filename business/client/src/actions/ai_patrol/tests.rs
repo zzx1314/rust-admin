@@ -257,6 +257,62 @@ async fn evidence_image_reads_board_file_and_skips_unusable_ones() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 数量核对的带框标记视频（mp4）：板端收口后后台渲染、晚几秒才出现 →
+/// 要轮询等到；只认 MP4 且 ≤ 20MB（企业微信普通文件上限）。
+#[tokio::test]
+async fn evidence_video_polls_for_rendered_mp4_and_validates() {
+    let dir = std::env::temp_dir().join(format!("robodog-evidence-video-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // ① 后台渲染晚到：350ms 后才写盘，轮询应能等到
+    let late = dir.join("leg0-ai-dogcam-000.mp4");
+    let late_clone = late.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut bytes = vec![0_u8, 0, 0, 0x18];
+        bytes.extend_from_slice(b"ftypmp42");
+        bytes.extend_from_slice(&[0_u8; 2048]);
+        std::fs::write(&late_clone, bytes).unwrap();
+    });
+    let encoded = evidence_video_base64(&late.to_string_lossy(), Duration::from_secs(3))
+        .await
+        .expect("晚到的 mp4 应能等到并读出");
+    assert!(
+        encoded.starts_with("AAAAGGZ0eXBtcDQy"),
+        "mp4 字节要原样 base64"
+    );
+
+    // ② 不是 MP4（文件头不对）→ 不上报
+    let fake = dir.join("fake.mp4");
+    std::fs::write(&fake, vec![b'x'; 2048]).unwrap();
+    assert!(
+        evidence_video_base64(&fake.to_string_lossy(), Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    // ③ 超过企业微信 20MB 上限 → 不上报
+    let huge = dir.join("huge.mp4");
+    let mut bytes = vec![0_u8, 0, 0, 0x18];
+    bytes.extend_from_slice(b"ftypmp42");
+    bytes.resize(EVIDENCE_VIDEO_MAX_BYTES as usize + 1, 0);
+    std::fs::write(&huge, &bytes).unwrap();
+    assert!(
+        evidence_video_base64(&huge.to_string_lossy(), Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    // ④ 等不到（超时）→ 不上报（告警已经发出，不能因视频卡住）
+    assert!(
+        evidence_video_base64(&dir.join("nope.mp4").to_string_lossy(), Duration::from_millis(100))
+            .await
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 板端 `plan_hit.evidence` 能反推出存证根目录（板子路径前缀不统一，不硬编码）
 #[test]
 fn jobs_root_is_learned_from_plan_hit_evidence() {

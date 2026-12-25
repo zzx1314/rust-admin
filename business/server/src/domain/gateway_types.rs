@@ -502,6 +502,39 @@ pub struct AiCountPayload {
     pub found_cam_title: String,
 }
 
+/// 客户端 → 服务端：数量核对的**带框标记视频**（mp4，窗口收口后板端后台渲染）。
+///
+/// 企业微信群机器人没有 `video` 消息类型，服务端把它当**普通文件**
+/// （`upload_media?type=file` → `msgtype=file`）补发到群里；文件 ≤ 20MB。
+/// 卡片/图片早已发过，这条只补文件、不重发卡片。
+#[derive(Debug, Deserialize, Clone, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AiVideoPayload {
+    pub window_id: String,
+    /// 属于窗口里第几个动作（老客户端不带 = 0）
+    #[serde(default)]
+    pub action_index: Option<i64>,
+    #[serde(default)]
+    pub task_code: String,
+    /// 计划 id（= 业务任务号）：板端视频落在 `RECORD_DIR/<plan>/leg<n>-ai-*.mp4`
+    #[serde(default)]
+    pub plan_id: String,
+    #[serde(default)]
+    pub point_index: Option<i64>,
+    /// 挂在航点还是航段（`point` / `leg`）：与 `ai_dedup_key` 同一口径
+    #[serde(default)]
+    pub scope: String,
+    /// `alert` = 数量核对不一致告警；`ok` = 数量一致回执
+    #[serde(default)]
+    pub kind: String,
+    /// 板端 mp4 路径（仅作运维线索）
+    #[serde(default)]
+    pub evidence: String,
+    /// mp4 字节的 base64（客户端从板端 RECORD_DIR 读出）
+    #[serde(default)]
+    pub evidence_video: Option<String>,
+}
+
 /// 客户端 → 服务端：补发本窗口的命中帧（卡片已经发过，只补一张图）
 ///
 /// 正常路径下检出与图是**一起**上报的（客户端等板端 `plan_hit` 里的 `evidence`）。

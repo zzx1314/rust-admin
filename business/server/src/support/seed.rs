@@ -116,6 +116,13 @@ async fn ensure_settings(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         ),
         (
             "notification",
+            "wecom_alert_video",
+            "true",
+            "bool",
+            "数量核对的带框标记视频（mp4）作为普通文件消息推到企业微信群",
+        ),
+        (
+            "notification",
             "alert_auto_workorder",
             "true",
             "bool",
