@@ -222,17 +222,41 @@ def _selected_labels(info, labels):
     return out
 
 
+def _label_note_max_chars():
+    return max(1, int(getattr(config, "DASHSCOPE_LABEL_NOTE_MAX_CHARS", 500)))
+
+
 def _norm_label_notes(notes):
-    """自定义标签说明：{标签名: 补充说明}，trim / 去空 / 限长，查找时忽略大小写。"""
+    """标签说明（内置 / 自定义类别均可）：{标签名: 补充说明}，trim / 去空 / 限长 500。"""
     out = {}
     if not isinstance(notes, dict):
         return out
+    limit = _label_note_max_chars()
     for key, value in notes.items():
         name = str(key or "").strip()
         text = value.strip() if isinstance(value, str) else ""
         if name and text:
-            out[name.lower()] = text[:160]
+            out[name.lower()] = text[:limit]
     return out
+
+
+_FIRE_ALIAS_RE = re.compile(r"^fire\s*[-_]?\s*v\d", re.IGNORECASE)
+
+
+def _canonical_label(info, name):
+    """把模型包里的版本别名通道（如 `fire - v1 ...`）归并到主类别（`fire`）。
+
+    背景：`fire` 模型包 labels.txt 里 `fire` / `fire - v1 ...` / `fire - v2 ...`
+    三个通道都是火焰；大模型返回其中任意一个，都应算同一个 `fire`，否则同一处火
+    会被拆成多个类别、多算数量。仅当目录里确实存在 `fire` 主类别时才归并。
+    """
+    name = str(name or "").strip()
+    if not name or not _FIRE_ALIAS_RE.match(name):
+        return name
+    for item in (info or {}).get("labels") or []:
+        if isinstance(item, dict) and str(item.get("name") or "").strip().lower() == "fire":
+            return str(item.get("name") or "fire").strip()
+    return name
 
 
 def _label_note(notes, item):
@@ -269,15 +293,46 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
     items = _selected_labels(info, labels)
     notes = _norm_label_notes(label_notes)
     lines = []
+    canonical_seen = set()
     for item in items:
         name = str(item.get("name") or "").strip()
         zh = str(item.get("zh") or name).strip()
+        canon = _canonical_label(info, name)
+        if canon != name:
+            # 版本别名合并到主类别说明里，避免模型把同一处火按 v1/v2 重复计数
+            if canon.lower() in canonical_seen:
+                continue
+            canonical_seen.add(canon.lower())
+            main_item = next((it for it in items if str(it.get("name")) == canon), None)
+            if main_item is not None:
+                zh = str(main_item.get("zh") or canon).strip()
+                note = _label_note(notes, main_item) or _label_note(notes, item)
+            else:
+                note = _label_note(notes, item)
+            entry = ('- "%s"（中文：%s；统一用 "%s" 作为 label，'% (canon, zh, canon)
+                     + "其它带版本号的火焰变体也都是同一类，不要分开输出；")
+            entry += ("类别说明：%s）" % note if note else "类别说明：可见明火/火苗）")
+            lines.append(entry)
+            continue
+        canonical_seen.add(canon.lower())
         note = _label_note(notes, item)
-        if note:
-            lines.append('- "%s"（中文：%s；类别说明：%s）' % (name, zh, note))
+        extra = ""
+        if name.lower() == "fire" and any(
+                isinstance(it, dict) and _FIRE_ALIAS_RE.match(str(it.get("name") or ""))
+                for it in (info or {}).get("labels") or []):
+            extra = "；其它带版本号的火焰变体也是同一类，统一用 \"fire\" 输出、不要分开计数"
+        if note or extra:
+            body = "；类别说明：%s" % note if note else ""
+            lines.append('- "%s"（中文：%s%s%s）' % (name, zh, extra, body))
         else:
             lines.append('- "%s"（中文：%s）' % (name, zh))
     label_block = "\n".join(lines) if lines else "- （没有可用类别，返回空数组）"
+    rule_header = (
+        "判定规则：严格依据上面的类别说明（含判定依据）判断；遇到外观相近的干扰物"
+        "（如蒸汽/白雾/扬尘之于烟雾、灯光/夕阳/红色物体之于火焰、影子/反光之于物体）"
+        "不要凭猜测输出，拿不准或特征不充分时宁可不报；只报告画面中清晰可见的目标，"
+        "不要根据场景常识臆测画面外或被完全遮挡的目标。\n"
+    )
     try:
         count = max(1, int(frame_count))
     except (TypeError, ValueError):
@@ -302,7 +357,7 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
             + anchor_note
             + "请只识别下面列出的类别，不要输出列表之外的类别；"
             "类别说明是判定该标签的依据：\n"
-            f"{label_block}\n\n"
+            f"{label_block}\n{rule_header}\n"
             "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
             '{"frames":[{"frame":1,"reason":"第1帧所有检出的整体判断原因",'
             '"detections":[{"label":"类别英文名","confidence":0.9,"track":1,'
@@ -326,7 +381,7 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
     return (
         "你是视觉目标检测模型。请只识别下面列出的类别，不要输出列表之外的类别；"
         "类别说明是判定该标签的依据：\n"
-        f"{label_block}\n\n"
+        f"{label_block}\n{rule_header}\n"
         "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
         '{"reason":"本帧所有检出的整体判断原因",'
         '"detections":[{"label":"类别英文名","confidence":0.9,'
@@ -620,8 +675,21 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
         zh = str(item.get("zh") or "").strip()
         if zh:
             lookup.setdefault(zh, name)
-    allowed = {str(item.get("name")) for item in selected}
-    wanted = {str(item).strip() for item in (labels or []) if str(item).strip()}
+    # 火焰版本别名也指向归一后的主类别（模型偶尔不照提示词、回了 `fire - v1 ...`）
+    has_fire_target = "fire" in {str(it.get("name") or "").strip().lower()
+                                 for it in selected}
+    if has_fire_target:
+        for key in list(lookup.keys()):
+            if _FIRE_ALIAS_RE.match(key):
+                lookup[key] = "fire"
+        for it in (info or {}).get("labels") or []:
+            if isinstance(it, dict) and _FIRE_ALIAS_RE.match(str(it.get("name") or "")):
+                for key in (str(it.get("name") or ""), str(it.get("zh") or "")):
+                    if key:
+                        lookup[key] = "fire"
+                        lookup[key.lower()] = "fire"
+    allowed = {_canonical_label(info, item.get("name")) for item in selected}
+    wanted = {_canonical_label(info, item) for item in (labels or []) if str(item).strip()}
     if wanted:
         allowed &= wanted
     boxes = []
@@ -643,6 +711,7 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
                     break
         if not name:
             return None
+        name = _canonical_label(info, name)
         if allowed and name not in allowed:
             return None
         return name
@@ -994,6 +1063,9 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
         # 结构化输出：要求模型直接返回一个 JSON 对象（提示词里也已写明只输出 JSON），
         # 不再走 SSE 流式，一次性等完整响应（`_extract_content` 仍兼容 SSE 文本）。
         "response_format": {"type": "json_object"},
+        # 采样温度：默认 0（config.DASHSCOPE_TEMPERATURE），让识别 / 计数可复现，
+        # 避免同一场景两次跑框数和判定理由漂移。
+        "temperature": float(getattr(config, "DASHSCOPE_TEMPERATURE", 0.0)),
         # 关思考：`enable_thinking` 是 DashScope 的非标准字段，走 raw JSON 时直接
         # 放请求体顶层（OpenAI Python SDK 里是 extra_body）。关掉后模型只输出
         # 正文，更快更省 token。

@@ -242,7 +242,7 @@ pub(crate) fn normalize_engine(value: Option<&str>) -> String {
     }
 }
 
-/// 自定义标签说明归一：`{标签: 补充说明}`，trim / 去空 / 限长（最多 50 条）。
+/// 标签说明归一（内置 / 自定义类别均可）：`{标签: 补充说明}`，trim / 去空 / 限长 500 字（最多 50 条）。
 /// 未知 / 非对象一律空表（老路线没有这个字段）。
 pub(crate) fn parse_label_notes(
     value: Option<&Value>,
@@ -261,7 +261,7 @@ pub(crate) fn parse_label_notes(
         }
         out.insert(
             name.chars().take(64).collect(),
-            note.chars().take(160).collect(),
+            note.chars().take(500).collect(),
         );
         if out.len() >= 50 {
             break;
@@ -517,6 +517,10 @@ pub(crate) fn detect_hit(
         .to_string();
     let boxes = event.get("boxes").and_then(Value::as_array)?;
     boxes.iter().find_map(|item| {
+        // 云端只返回 counts 数量没坐标时生成的占位框：无画面证据，不触发告警
+        if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+            return None;
+        }
         let conf = item.get("conf").and_then(Value::as_f64)?;
         if conf < threshold {
             return None;
@@ -693,6 +697,9 @@ impl DirectHitTracker {
         let mut candidates: std::collections::HashMap<String, (f64, Option<NormRect>, String)> =
             std::collections::HashMap::new();
         for item in boxes {
+            if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
             let Some(conf) = item.get("conf").and_then(Value::as_f64) else {
                 continue;
             };

@@ -484,8 +484,8 @@ pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
     None
 }
 
-/// 自定义标签说明：路线动作 `aiLabelNotes`（新字段）/ `labelNotes` 都认。
-/// 空 / 非对象 → 空表；键 trim（≤64）、值 trim（≤160），最多 50 条。
+/// 标签说明（内置 / 自定义类别均可）：路线动作 `aiLabelNotes`（新字段）/ `labelNotes` 都认。
+/// 空 / 非对象 → 空表；键 trim（≤64）、值 trim（≤500，与前端 / ai_label_memory 一致），最多 50 条。
 pub(crate) fn parse_label_notes(value: Option<&Value>) -> HashMap<String, String> {
     let mut out = HashMap::new();
     let Some(map) = value.and_then(Value::as_object) else {
@@ -501,7 +501,7 @@ pub(crate) fn parse_label_notes(value: Option<&Value>) -> HashMap<String, String
         }
         out.insert(
             name.chars().take(64).collect(),
-            note.chars().take(160).collect(),
+            note.chars().take(500).collect(),
         );
         if out.len() >= 50 {
             break;
@@ -2099,6 +2099,10 @@ fn take_hits(event: &Value, threshold: f64, seen: &mut HashSet<String>) -> Vec<D
         return out;
     };
     for item in boxes {
+        // 无坐标占位框（counts 兜底生成）不触发「存在性」告警，避免无画面证据误报
+        if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+            continue;
+        }
         let Some(label) = item.get("label").and_then(Value::as_str) else {
             continue;
         };
@@ -2259,6 +2263,9 @@ impl HitTracker {
         // 同一帧同一个类别可能有多个框：取「最大/最近」的那个做判定，只报一条。
         let mut candidates: HashMap<String, (f64, Option<NormRect>, f64, String)> = HashMap::new();
         for item in boxes {
+            if item.get("synthetic").and_then(Value::as_bool).unwrap_or(false) {
+                continue;
+            }
             let Some(label) = item.get("label").and_then(Value::as_str) else {
                 continue;
             };

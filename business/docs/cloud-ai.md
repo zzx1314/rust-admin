@@ -32,6 +32,11 @@
 （提示词里已要求只输出一个 JSON 对象）；不再使用 SSE。
 | `DASHSCOPE_REASONING_MIN_TOKENS` | `3072` | **推理模型**（名称含 `deepseek` / `reason` / `thinking`）的最小输出预算：它先输出 `reasoning_content` 与正文共用 `max_tokens`，512 时 `finish_reason=length` 且正文为空；实际取 `max(MAX_TOKENS, 本值)` |
 | `DASHSCOPE_HYBRID_HIGH_CONF` | `0.75` | 混合引擎（`hybrid`）高置信度阈值：本地通过 `conf` 过滤后的最高分 ≥ 它就不请求云端；低于它才发云端确认 |
+| `DASHSCOPE_TEMPERATURE` | `0` | 云端采样温度：识别 / 计数默认低温求稳，减少同一画面结果漂移 |
+| `DASHSCOPE_LABEL_NOTE_MAX_CHARS` | `500` | 标签说明长度上限（与前端输入框 / `ai_label_memory` 的 500 字一致；服务端与客户端 `parse_label_notes` 也放宽到 500） |
+| `DETECT_FIRELANE_GATE` / `DETECT_FIRELANE_OVERLAP` | `1` / `0.10` | 消防通道占用几何门禁（`fire-lane`）：只输出与 `FirelaneArea` 重叠 ≥ 阈值（分母为障碍物面积）的障碍物（车/电动车/路障等），不含行人与通道区本身；旁边停车不再误报。只勾 `FirelaneArea` 时退回纯框区域显示；设 `0` 关闭 |
+| `DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS` | `0` | `hybrid` 漏报兜底：默认 0 = 本地无检出不上云（省流量）；设正数（如 10）后本地持续无检出时每 N 秒送 1 帧给云端复核，云端检出则采用 |
+| `DETECT_CLOUD_COUNT_AGG` | `median` | `engine=cloud` 的点级数量任务：多帧采样取「总框数最接近中位数的一帧」做结论，避免单帧幻觉多框把 `found_count` 定死；本地 / `hybrid` 仍取最大帧，设 `max` 可恢复 |
 
 > 默认模型仍是 `qwen3.8-omni-flash`；它的免费额度会用尽（HTTP 403
 > `insufficient_quota: Free quota exhausted`），这时可在平台改选
@@ -57,8 +62,11 @@
 
 ### 自定义标签说明与告警「判断原因」（云端 / 混合引擎）
 
-- 路线动作（Web / 移动端编辑器）在「自定义标签」下可以为每个云端自定义标签填一句
-  `aiLabelNotes`（`{标签: 补充说明}`）；链路：动作 `aiLabelNotes` →
+- 路线动作（Web）在「类别判定说明」下可以为**已勾选的内置类别和自定义标签**各填一句
+  `aiLabelNotes`（`{标签: 补充说明}`，最多 500 字；实时视频 AI 面板同样支持内置类别说明）；
+  提示词同时内置「反例边界」约束（蒸汽/白雾之于烟雾、灯光/夕阳/红色物体之于火焰等拿不准宁可不报）；
+  火焰模型包的版本别名通道（`fire - v1/v2 ...`）在云端提示词、解析和 `_emit` 里统一归并为 `fire`
+  并对重叠框去重（本地 C++ 通道下标契约不动）；链路：动作 `aiLabelNotes` →
   `ai_start.models[*].labelNotes`（+ 顶层 `labelNotes`）→ 板端 `/api/detect/start|config`
   的 `model(s)[*].labelNotes` → `cloud_ai.build_prompt()`，写进提示词当判定依据。
   本地 RKNN 引擎忽略该字段（模型包类别固定）。

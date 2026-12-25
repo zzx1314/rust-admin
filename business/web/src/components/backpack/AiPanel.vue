@@ -82,6 +82,27 @@ const customOptions = computed(() => {
   for (const name of customLabels.value) push(name);
   return out;
 });
+/** 可填写判定说明的类别：已勾选的内置类别 + 自定义标签（仅云端 / 混合引擎） */
+const noteOptions = computed(() => {
+  if (!manualEngine.value) return [] as { name: string; title: string }[];
+  const out: { name: string; title: string }[] = [];
+  const seen = new Set<string>();
+  for (const label of labelsOfTask.value) {
+    if (!labels.value.includes(label.name)) continue;
+    const key = label.name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name: label.name, title: `${label.zh || label.name}（${label.name}）` });
+  }
+  for (const name of customOptions.value) {
+    if (!labels.value.includes(name)) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ name, title: name });
+  }
+  return out;
+});
 const running = computed(() => !!props.detect?.running);
 const aiDisabled = computed(() => props.busy || !!props.disabledReason);
 const cloudBlocked = computed(() =>
@@ -406,8 +427,8 @@ function applyIfRunning() {
             <span class="muted">（云端 / 混合可识别模型包之外的类别；平台共享，所有操作员都能看到）</span>
             <span
               class="ai-action-info"
-              title="自定义标签说明会写进云端模型提示词作为判定依据；云端返回的判断原因会随企业微信 / 工单告警展示"
-              aria-label="自定义标签说明"
+              title="标签说明会写进云端模型提示词作为判定依据；内置类别和自定义标签都可在下方填写（建议写清：什么算、什么不算/易混淆反例、最小判定条件），云端返回的判断原因会随企业微信 / 工单告警展示"
+              aria-label="标签说明提示"
             >
               <AppIcon name="info" :size="13" />
             </span>
@@ -451,26 +472,30 @@ function applyIfRunning() {
               添加
             </button>
           </div>
-          <div v-if="customOptions.length" class="ai-custom-notes">
-            <label
-              v-for="name in customOptions"
-              :key="`note-${name}`"
-              class="ai-custom-note-row"
-            >
-              <span class="ai-custom-note-name">{{ name }} 说明</span>
-              <textarea
-                v-autogrow
-                class="textarea ai-custom-note-input"
-                maxlength="500"
-                rows="1"
-                placeholder="补充说明（选填，最多 500 字）"
-                :value="labelNotes[name] ?? ''"
-                :disabled="aiDisabled"
-                @change="setLabelNote(name, ($event.target as HTMLTextAreaElement).value)"
-              />
-            </label>
-          </div>
         </template>
+        <div v-if="noteOptions.length" class="ai-custom-notes">
+          <div class="ai-label-head ai-custom-head">
+            类别判定说明
+            <span class="muted">（选填，写进提示词；建议写：怎么算、不算的情况、最小特征）</span>
+          </div>
+          <label
+            v-for="item in noteOptions"
+            :key="`note-${item.name}`"
+            class="ai-custom-note-row"
+          >
+            <span class="ai-custom-note-name" :title="item.title">{{ item.title }}</span>
+            <textarea
+              v-autogrow
+              class="textarea ai-custom-note-input"
+              maxlength="500"
+              rows="1"
+              placeholder="判定依据与反例边界（选填，最多 500 字）"
+              :value="labelNotes[item.name] ?? ''"
+              :disabled="aiDisabled"
+              @change="setLabelNote(item.name, ($event.target as HTMLTextAreaElement).value)"
+            />
+          </label>
+        </div>
       </div>
 
       <div class="field">

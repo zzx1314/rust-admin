@@ -1572,6 +1572,12 @@ gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP �
 说明这一处，同类别多处用 `；` 合并 → `plan_hit.judge_reason` → `ai_detect/ai_alert.reason`
 → `alerts.content`，企业微信与工单都读它；客户端 / 平台优先取整体 `judge_reason`、正文不截断
 120 字；**别和 `plan_hit.reason`（窗口结束原因）混**）
+云端提准口径（2026-12）：`labelNotes` 内置类别与自定义标签都能填，上限统一 500 字
+（板端 / server / client 三处一致）；请求带 `DASHSCOPE_TEMPERATURE`（默认 0）+ 反例边界提示；
+`fire` 版本别名归并为 `fire` 去重；`fire-lane` 默认启用重叠门禁（`DETECT_FIRELANE_GATE`，障碍物与
+`FirelaneArea` 重叠 ≥ 0.10 才算占用，行人/通道区本身不算）；`synthetic` 无坐标占位框不触发 `exist`
+告警（板端 `_emit` + server + client 三层过滤）；纯 `cloud` 点级数量任务采样结论取中位数帧
+（`DETECT_CLOUD_COUNT_AGG`）；`hybrid` 漏报兜底默认关（`DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS`>0 开启）。
 见 `business/docs/cloud-ai.md`。
 
 **航段是「相邻航点直连」，两个点各自干净不等于中间能走**（2026-11-24 广汇二期

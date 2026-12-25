@@ -372,15 +372,124 @@ def _norm_model_cams(value):
 
 
 def _norm_label_notes(value):
-    """自定义标签说明：{标签名: 补充说明}（trim / 去空 / 忽略大小写键 / 限长）。"""
+    """标签说明（内置 / 自定义类别均可）：trim / 去空 / 忽略大小写键 / 限长 500。"""
     if not isinstance(value, dict):
         return {}
     out = {}
+    limit = max(1, int(getattr(config, "DASHSCOPE_LABEL_NOTE_MAX_CHARS", 500)))
     for key, raw in value.items():
         name = str(key or "").strip()
         text = raw.strip() if isinstance(raw, str) else ""
         if name and text:
-            out[name[:64]] = text[:160]
+            out[name[:64]] = text[:limit]
+    return out
+
+
+_FIRE_VERSION_ALIAS_RE = re.compile(r"^fire\s*[-_]?\s*v\d", re.IGNORECASE)
+
+
+def _canonical_box_label(info, raw_label):
+    """版本别名通道（`fire - v1 ...`）归并到主类别 `fire`（目录里有 `fire` 时）。"""
+    name = str(raw_label or "").strip()
+    if not name or not _FIRE_VERSION_ALIAS_RE.match(name):
+        return name
+    for item in (info or {}).get("labels") or []:
+        if isinstance(item, dict) and str(item.get("name") or "").strip().lower() == "fire":
+            return str(item.get("name") or "fire").strip()
+    return name
+
+
+def _box_iou(a, b):
+    try:
+        ax1, ay1, ax2, ay2 = float(a["x1"]), float(a["y1"]), float(a["x2"]), float(a["y2"])
+        bx1, by1, bx2, by2 = float(b["x1"]), float(b["y1"]), float(b["x2"]), float(b["y2"])
+    except (KeyError, TypeError, ValueError):
+        return 0.0
+    iw = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    ih = max(0.0, min(ay2, by2) - max(ay1, by1))
+    inter = iw * ih
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - inter
+    return inter / union if union > 0 else 0.0
+
+
+def _dedup_canonical_boxes(boxes, iou_thr=0.7):
+    """归一类别后抑制高度重叠的同实例重复框（如火焰主类与 v1 通道各报一框）。"""
+    keep = [True] * len(boxes)
+    order = sorted(range(len(boxes)),
+                   key=lambda i: float(boxes[i].get("conf") or 0.0), reverse=True)
+    for pos, i in enumerate(order):
+        if not keep[i]:
+            continue
+        for j in order[pos + 1:]:
+            if (keep[j] and boxes[i].get("label") == boxes[j].get("label")
+                    and not boxes[i].get("synthetic") and not boxes[j].get("synthetic")
+                    and _box_iou(boxes[i], boxes[j]) >= iou_thr):
+                keep[j] = False
+    return [box for idx, box in enumerate(boxes) if keep[idx]]
+
+
+def _firelane_overlap_cfg():
+    default = float(getattr(config, "DETECT_FIRELANE_OVERLAP", 0.10))
+    try:
+        with open(os.path.join(MODELS_DIR, "fire-lane", "model.json"),
+                  "r", encoding="utf-8") as f:
+            raw = json.load(f).get("overlap")
+        val = float(raw)
+        if 0 < val < 1:
+            return val
+    except Exception:
+        pass
+    return default
+
+
+def _firelane_gate_boxes(boxes, overlap=None):
+    """消防通道占用门禁：只保留与 FirelaneArea 重叠达到阈值的障碍物（车/电动车/路障等）。
+
+    - `Person`（行人路过）与 `FirelaneArea` 自身不算障碍物；
+    - 重叠率分母用**障碍物框面积**（一个车大部分压在通道外、只有一点压线也不算占用）；
+    - 没检出 FirelaneArea 时返回空（不知道通道在哪，不能把通道旁边的车当占用）；
+    - `synthetic` 无坐标占位框不参与几何判定。
+    """
+    if overlap is None:
+        overlap = _firelane_overlap_cfg()
+    zones = [b for b in boxes
+             if b.get("label") == "FirelaneArea" and not b.get("synthetic")]
+    if not zones:
+        return []
+    out = []
+    for b in boxes:
+        label = b.get("label")
+        if label in ("FirelaneArea", "Person") or b.get("synthetic"):
+            continue
+        try:
+            bx1, by1 = float(b["x1"]), float(b["y1"])
+            bx2, by2 = float(b["x2"]), float(b["y2"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        b_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+        if b_area <= 0:
+            continue
+        best = 0.0
+        for z in zones:
+            try:
+                ix1 = max(bx1, float(z["x1"]))
+                iy1 = max(by1, float(z["y1"]))
+                ix2 = min(bx2, float(z["x2"]))
+                iy2 = min(by2, float(z["y2"]))
+            except (KeyError, TypeError, ValueError):
+                continue
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            best = max(best, inter / b_area)
+        if best + 1e-9 >= float(overlap):
+            item = dict(b)
+            note = "障碍物与消防通道区域重叠 %.0f%%" % round(best * 100)
+            prev_reason = str(item.get("reason") or "").strip()
+            item["reason"] = (prev_reason + "；" + note) if prev_reason else note
+            out.append(item)
     return out
 
 
@@ -1179,6 +1288,19 @@ class DetectManager:
                         self._cloud_submit(slot, frame_jpg, cam,
                                            ts if ts is not None else time.time())
                     continue
+                # 3b) 漏报兜底（可选，DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS > 0 时开启）：
+                #     本地一直没检出时，每隔 N 秒送 1 帧给云端复核；云端检出时下一轮
+                #     步骤 1 会优先用云端结果上报，失败仍走本地（不误吞）。
+                recall_secs = float(
+                    getattr(config, "DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS", 0) or 0)
+                if (not cloud_failed and not signal and recall_secs > 0 and frame_jpg):
+                    now_mono = time.monotonic()
+                    cloud_state = slot.get("cloud") or {}
+                    last_recall = float(cloud_state.get("last_recall_at") or 0.0)
+                    if now_mono - last_recall >= recall_secs:
+                        cloud_state["last_recall_at"] = now_mono
+                        self._cloud_submit(slot, frame_jpg, cam,
+                                           ts if ts is not None else time.time())
                 # 4) 配了云端自定义标签（模型包目录里没有的类）：本地永远检不出，
                 #    必须让云端跑（worker 自己限流）；云端结论就绪后上一分支会优先用云端。
                 info_labels = {
@@ -1764,6 +1886,7 @@ class DetectManager:
             plans[task] = {
                 "id": pid[:80],
                 "task": task,
+                "engine": str(spec.get("engine") or "local"),
                 "labels": spec.get("labels"),
                 "conf": spec.get("conf"),
                 "label_notes": dict(spec.get("label_notes") or {}),
@@ -2083,6 +2206,8 @@ class DetectManager:
                     st = {
                         "cam": cam,
                         "left": need - 1,
+                        # 云端数量任务的中位数样本池（不受媒体归档 save_frames 截断影响）
+                        "sample_totals": [(total, record)] if self._use_median_count(plan) else [],
                         # 本次窗口内看到的命中帧（最多 save_frames 张），媒体归档用
                         "frames": [record],
                         "best_total": total,
@@ -2106,7 +2231,10 @@ class DetectManager:
                     st["frames"].append(record)
                     del st["frames"][:-save_frames]
                     _track_label_best(st, cam, record)
-                    if total >= st["best_total"]:
+                    if self._use_median_count(plan):
+                        st.setdefault("sample_totals", []).append((total, record))
+                        self._pick_median_sample(st)
+                    elif total >= st["best_total"]:
                         st.update(best_total=total, best_counts=dict(counts or {}),
                                   best_boxes=boxes, best_jpg=jpg,
                                   best_frame=dict(frame or {}),
@@ -2239,6 +2367,33 @@ class DetectManager:
         except Exception as e:
             print("[detect] 媒体归档 result.json 写入失败: %s" % e, flush=True)
         return out_dir, written
+
+    @staticmethod
+    def _use_median_count(plan):
+        """云端纯大模型（engine=cloud）的数量任务用多帧中位数计数，防单帧幻觉多框。
+
+        本地 / hybrid（本地先筛）仍用原有「取最多的一帧」，避免漏框导致数量偏少。
+        可用 `DETECT_CLOUD_COUNT_AGG=max` 退回老口径。
+        """
+        mode = str(getattr(config, "DETECT_CLOUD_COUNT_AGG", "median") or "median").lower()
+        if mode != "median" or plan.get("check_type") != CHECK_COUNT:
+            return False
+        return (plan.get("engine") or "local") == "cloud"
+
+    @staticmethod
+    def _pick_median_sample(st):
+        """从 sample_totals 里挑「总框数最接近中位数」的那一帧作为结论（并列取较早帧）。"""
+        pool = st.get("sample_totals") or []
+        if not pool:
+            return
+        ordered = sorted(t for t, _rec in pool)
+        median = ordered[len(ordered) // 2]
+        _total, rec = min(pool, key=lambda pair: (abs(pair[0] - median), pair[0]))
+        st.update(best_total=int(rec["total"]), best_counts=dict(rec["counts"]),
+                  best_boxes=rec["boxes"], best_jpg=rec["jpg"],
+                  best_frame=dict(rec["frame"]), best_cam=rec["cam"],
+                  best_ts=rec["ts"],
+                  best_judge_reason=rec.get("judge_reason") or "")
 
     def _plan_miss(self, plan, reason):
         """窗口结束仍未命中：写 found:false 的结果；数量任务另发 `plan_miss`。
@@ -2649,12 +2804,25 @@ class DetectManager:
             # 多模型时 key 是 `<task>|<类别>`（同名类别在不同模型里含义不同）。
             label_paths = dict(plan.get("evidence_paths") or {})
         lmap = {l["name"]: l for l in (info.get("labels") or [])}
+        canonical_enabled = ({_canonical_box_label(info, x) for x in enabled}
+                             if enabled is not None else None)
+        is_firelane = str(slot.get("task") or self.cfg.get("task") or "") == "fire-lane"
         boxes = []
         for b in resp.get("boxes") or []:
-            meta = lmap.get(b.get("label"), {})
+            raw_label = b.get("label")
+            meta = lmap.get(raw_label) or {}
             if meta.get("ignored"):
                 continue
-            if enabled is not None and b.get("label") not in enabled:
+            canon = _canonical_box_label(info, raw_label)
+            # 归一后的主类元数据优先（火焰版本别名 → fire 的中文名/颜色）
+            if canon != raw_label:
+                meta = lmap.get(canon) or meta
+            if meta.get("ignored"):
+                continue
+            if canonical_enabled is not None and canon not in canonical_enabled:
+                continue
+            # 无坐标的 counts 占位框：不能触发存在性 / 计划命中（没画面证据却会报警）
+            if b.get("synthetic") and (plan.get("check_type") or slot.get("check_type")) != CHECK_COUNT:
                 continue
             try:
                 score = float(b.get("score") or 0)
@@ -2666,8 +2834,8 @@ class DetectManager:
             if not (isinstance(color, str) and len(color) == 7 and color[0] == "#"):
                 color = "#E24B4A"
             box = {
-                "label": b.get("label"),
-                "zh": meta.get("zh") or b.get("label"),
+                "label": canon,
+                "zh": meta.get("zh") or canon,
                 "color": color,
                 "conf": round(score, 3),
                 "x1": b.get("x1"), "y1": b.get("y1"),
@@ -2683,8 +2851,16 @@ class DetectManager:
                 # 判断原因不限制字数（多处实例都要写全），这里不再截断
                 box["reason"] = reason
             boxes.append(box)
-            if len(boxes) >= config.DETECT_MAX_BOXES:
-                break
+        boxes = _dedup_canonical_boxes(
+            boxes, float(getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7)))
+        # 消防通道占用：只有障碍物压进通道区域才算占用（旁边停车不误报）；
+        # 用户只勾 FirelaneArea 区域本身时不套占用门禁。
+        if (is_firelane and bool(getattr(config, "DETECT_FIRELANE_GATE", True))
+                and (canonical_enabled is None
+                     or (canonical_enabled - {"FirelaneArea"}))):
+            boxes = _firelane_gate_boxes(boxes)[:int(config.DETECT_MAX_BOXES)]
+        else:
+            boxes = boxes[:int(config.DETECT_MAX_BOXES)]
 
         # ---- 同类计数 + 统一标签文字（版本 2.2）----
         # 数量 = 当前这一帧「通过类别/阈值过滤且实际画出」的同类框数。

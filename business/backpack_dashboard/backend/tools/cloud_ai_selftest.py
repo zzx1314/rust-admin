@@ -868,6 +868,179 @@ def main():
         config.DASHSCOPE_BATCH_MAX_FRAMES = o_batch_max
         config.DASHSCOPE_MIN_INTERVAL_SECS = o_min_interval
 
+    print("== 11. 准确率优化：500字说明 / 温度 / 火焰别名 / 消防通道门禁 / 占位框 / 中位数 / 漏报兜底 ==")
+    long_note = "算什么/不算什么/最小条件：" + "规则" * 220
+    check("标签说明不再被 160 字静默截断（500 字内完整保留）",
+          len(cloud_ai._norm_label_notes({"fire": long_note})["fire"]) == len(long_note)
+          and len(detect._norm_label_notes({"fire": long_note})["fire"]) == len(long_note),
+          str(len(long_note)))
+    fire_info = {
+        "task": "fire",
+        "labels": [
+            {"name": "fire", "zh": "火焰", "color": "#E24B4A", "ignored": False},
+            {"name": "fire - v1 2023-10-05 11-48am", "zh": "火焰V1", "ignored": False},
+        ],
+    }
+    fire_prompt = cloud_ai.build_prompt(fire_info, ["fire"])
+    check("火焰版本别名在提示词中合并为统一 fire 类别",
+          '统一用 "fire" 输出' in fire_prompt
+          and "火焰V1" not in fire_prompt.split("判定规则")[0], fire_prompt[:300])
+    fire_boxes = cloud_ai.parse_detections(
+        '{"detections":['
+        '{"label":"fire","confidence":0.9,"box":[0.1,0.1,0.3,0.3]},'
+        '{"label":"fire - v1 2023-10-05 11-48am","confidence":0.85,"box":[0.11,0.11,0.31,0.31]}]}',
+        fire_info, ["fire"], 1000, 1000)
+    check("云端返回别名 label 时归一为 fire 且同位置去重",
+          len(fire_boxes) == 1 and fire_boxes[0]["label"] == "fire", str(fire_boxes))
+
+    # 请求体带 temperature（默认 0）
+    captured_payloads = []
+
+    class TempHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            captured_payloads.append(json.loads(self.rfile.read(length).decode("utf-8")))
+            raw = json.dumps({"choices": [{"message": {"content": '{"detections":[]}'}}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    t_server, t_port = _serve(TempHandler)
+    old_url2 = config.DASHSCOPE_API_URL
+    old_temp = config.DASHSCOPE_TEMPERATURE
+    old_api_key3 = config.DASHSCOPE_API_KEY
+    try:
+        config.DASHSCOPE_API_URL = "http://127.0.0.1:%d/v1" % t_port
+        config.DASHSCOPE_API_KEY = "sk-temp-test"
+        cloud_ai.detect(fire_info, ["fire"], 0.3, _jpeg_header(), task="fire")
+        check("云端请求体带 temperature=0（低温减少结果漂移）",
+              bool(captured_payloads) and captured_payloads[0].get("temperature") == 0.0,
+              str(captured_payloads))
+    finally:
+        t_server.shutdown()
+        t_server.server_close()
+        config.DASHSCOPE_API_URL = old_url2
+        config.DASHSCOPE_TEMPERATURE = old_temp
+        config.DASHSCOPE_API_KEY = old_api_key3
+
+    # _emit 侧：别名归一 + 占位框过滤 + 消防通道重叠门禁
+    em = detect.DetectManager()
+    em._procs = []
+    emitted = []
+    em.set_publisher(emitted.append)
+    em.cfg.update({"task": "fire", "labels": None, "conf": 0.25})
+    _, f_counts = em._emit("cam0", {
+        "task": "fire", "engine": "cloud", "info": fire_info,
+        "labels": ["fire"], "conf": 0.25,
+    }, {"boxes": [
+        {"label": "fire", "score": 0.9, "x1": 10, "y1": 10, "x2": 100, "y2": 100},
+        {"label": "fire - v1 2023-10-05 11-48am", "score": 0.8, "x1": 12, "y1": 12, "x2": 102, "y2": 102},
+        {"label": "fire", "score": 0.9, "x1": 300, "y1": 300, "x2": 360, "y2": 360, "synthetic": True},
+    ], "frame": {"w": 1000, "h": 1000}}, time.time())
+    check("_emit：火焰版本别名合并计数、非数量任务过滤 synthetic 占位框",
+          f_counts == {"fire": 1}, str(f_counts))
+
+    fl_info = {"task": "fire-lane", "labels": [
+        {"name": "Barricade", "zh": "路障围挡", "ignored": False},
+        {"name": "Car", "zh": "汽车", "ignored": False},
+        {"name": "ElectricBike", "zh": "电动车", "ignored": False},
+        {"name": "FirelaneArea", "zh": "消防通道", "ignored": False},
+        {"name": "Person", "zh": "行人", "ignored": False},
+    ]}
+    slot_fl = {"task": "fire-lane", "engine": "cloud", "info": fl_info,
+               "labels": None, "conf": 0.25}
+    em.cfg["task"] = "fire-lane"
+    # 场景A：Car 在 FirelaneArea 外（旁边停车）→ 不报占用；Person 在通道里 → 行人不算占用
+    _, c1 = em._emit("cam0", slot_fl, {"boxes": [
+        {"label": "FirelaneArea", "score": 0.9, "x1": 0, "y1": 0, "x2": 200, "y2": 200},
+        {"label": "Car", "score": 0.9, "x1": 400, "y1": 400, "x2": 600, "y2": 600},
+        {"label": "Person", "score": 0.9, "x1": 20, "y1": 20, "x2": 60, "y2": 120},
+    ], "frame": {"w": 1000, "h": 1000}}, time.time())
+    check("消防通道门禁：车停在通道外 / 行人经过均不误报占用",
+          c1 == {}, str(c1))
+    # 场景B：Car 大部分压进通道（重叠 80% > 10%）→ 判占用
+    _, c2 = em._emit("cam0", slot_fl, {"boxes": [
+        {"label": "FirelaneArea", "score": 0.9, "x1": 0, "y1": 0, "x2": 200, "y2": 200},
+        {"label": "Car", "score": 0.9, "x1": 150, "y1": 150, "x2": 550, "y2": 550},
+    ], "frame": {"w": 1000, "h": 1000}}, time.time())
+    # 上面 Car 重叠面积 = 50*50 = 2500，Car 面积 160000 → 1.56% < 10%（只擦一点边，不算占用）
+    check("消防通道门禁：只轻微擦边（重叠 < 10%）不报占用", c2 == {}, str(c2))
+    _, c3 = em._emit("cam0", slot_fl, {"boxes": [
+        {"label": "FirelaneArea", "score": 0.9, "x1": 0, "y1": 0, "x2": 400, "y2": 400},
+        {"label": "Car", "score": 0.9, "x1": 100, "y1": 100, "x2": 300, "y2": 300},
+    ], "frame": {"w": 1000, "h": 1000}}, time.time())
+    check("消防通道门禁：车辆明显压入通道（重叠 100% ≥ 10%）判占用且只报 Car",
+          c3 == {"Car": 1}, str(c3))
+
+    # 云端数量任务多帧中位数采样：1、1、9 个 → 结论取 1（不是 max=9）
+    plan_m = {"task": "trash", "engine": "cloud", "check_type": "count"}
+    st_m = {"sample_totals": [(1, {"total": 1, "counts": {"a": 1}, "boxes": [],
+                                    "jpg": b"", "frame": {}, "cam": "c", "ts": 1}),
+                              (9, {"total": 9, "counts": {"a": 9}, "boxes": [],
+                                   "jpg": b"", "frame": {}, "cam": "c", "ts": 2}),
+                              (1, {"total": 1, "counts": {"a": 1}, "boxes": [],
+                                   "jpg": b"", "frame": {}, "cam": "c", "ts": 3})]}
+    detect.DetectManager._pick_median_sample(st_m)
+    check("云端 count 采样取中位数帧（1/9/1 → 1，不被单帧幻觉 9 带走）",
+          detect.DetectManager._use_median_count(plan_m) and st_m["best_total"] == 1,
+          str(st_m["best_total"]))
+    check("本地 / hybrid 计划不启用中位数口径",
+          not detect.DetectManager._use_median_count(
+              {"task": "trash", "engine": "local", "check_type": "count"})
+          and not detect.DetectManager._use_median_count(
+              {"task": "trash", "engine": "hybrid", "check_type": "count"}))
+
+    # hybrid 漏报兜底：开启 recall 后，本地无检出也会按间隔送云端
+    old_recall = config.DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS
+    old_cloud_d3 = cloud_ai.detect_frames
+    recall_calls = []
+
+    def fake_recall_cloud(info, labels, conf, jpgs, task="", timeout=None, model=None,
+                          label_notes=None, anchors=None):
+        recall_calls.append(1)
+        return {"ok": True, "task": task, "cloud": True,
+                "boxes": [{"label": "trash_bin", "score": 0.91,
+                           "x1": 10, "y1": 10, "x2": 120, "y2": 120}],
+                "frame": {"w": 1000, "h": 500}, "infer_ms": 10}
+
+    config.DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = 60.0  # 大间隔验证只发一次
+    cloud_ai.detect_frames = fake_recall_cloud
+    mr = detect.DetectManager()
+    rslot = {"task": "trash", "engine": "hybrid", "proc": None, "q": None,
+             "model": {}, "warnings": [], "info": fake_info,
+             "labels": ["trash_bin"], "conf": 0.3, "cams": [], "cloud": None}
+    mr._attach_cloud(rslot)
+    mr._procs = [rslot]
+    mr._request_on = lambda s, line, timeout=15: {
+        "ok": True, "task": "trash", "boxes": [],
+        "frame": {"w": 1000, "h": 500}, "infer_ms": 5}
+    try:
+        config.DASHSCOPE_MIN_INTERVAL_SECS = 0.0
+        r0 = mr._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            with rslot["cloud"]["lock"]:
+                ready = rslot["cloud"]["result_ready"]
+            if ready:
+                break
+            time.sleep(0.02)
+        r1 = mr._detect_all("/tmp/none.jpg", cam="cam0", frame_bytes=jpg, ts=time.time())
+        check("hybrid 漏报兜底开启后：本地无检出也会送云端复核并采用云端结果",
+              r0 == [] or (len(r0) == 1 and r0[0][1]["boxes"] == [])
+              and len(r1) == 1 and len(r1[0][1]["boxes"]) == 1 and len(recall_calls) == 1,
+              "r0=%s r1=%s calls=%s" % (len(r0), len(r1), len(recall_calls)))
+    finally:
+        (rslot["cloud"]["stop"]).set()
+        (rslot["cloud"]["wake"]).set()
+        rslot["cloud"]["thread"].join(timeout=2)
+        config.DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = old_recall
+        cloud_ai.detect_frames = old_cloud_d3
+
     print()
     if failures:
         print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))

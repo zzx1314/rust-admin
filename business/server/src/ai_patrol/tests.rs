@@ -1021,3 +1021,29 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
     assert_eq!(parse_leg_near_zone(Some(&json!("左方"))), "left");
     assert_eq!(parse_leg_near_zone(Some(&json!("右方"))), "right");
 }
+
+#[test]
+fn label_notes_allow_500_chars_and_synthetic_boxes_never_alert() {
+    let long_note = "规则".repeat(220); // 440 字 > 160，< 500
+    let parsed = super::parse::parse_label_notes(Some(&json!({"Close_full": long_note})));
+    assert_eq!(parsed.get("Close_full").map(|s| s.chars().count()), Some(440));
+    let too_long = "规".repeat(600);
+    let capped = super::parse::parse_label_notes(Some(&json!({"a": too_long})));
+    assert_eq!(capped.get("a").map(|s| s.chars().count()), Some(500));
+
+    // 无坐标占位框（云端只回 counts 时生成）在直连解析与航段 HitTracker 中都不触发告警
+    let synthetic_ev = json!({
+        "type": "detect", "cam": "cam0",
+        "boxes": [{"label": "fire", "zh": "火焰", "conf": 0.9, "synthetic": true}]
+    });
+    assert!(super::parse::detect_hit(&synthetic_ev, 0.35).is_none());
+    let real_ev = json!({
+        "type": "detect", "cam": "cam0",
+        "boxes": [{"label": "fire", "zh": "火焰", "conf": 0.9, "synthetic": true},
+                  {"label": "smoke", "zh": "烟雾", "conf": 0.88, "x1": 1, "y1": 1, "x2": 20, "y2": 20}]
+    });
+    assert_eq!(
+        super::parse::detect_hit(&real_ev, 0.35).map(|(_, conf, _, _, _)| conf),
+        Some(0.88)
+    );
+}

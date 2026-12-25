@@ -285,6 +285,27 @@ DASHSCOPE_BATCH_WINDOW_SECS = max(0.0, float(os.getenv("DASHSCOPE_BATCH_WINDOW_S
 # 请求体顶层，相当于 OpenAI SDK 的 `extra_body`）。默认关闭：识别只要一段 JSON，
 # 思考过程只会多花 token / 拖慢响应；需要时设成 `1`。
 DASHSCOPE_ENABLE_THINKING = os.getenv("DASHSCOPE_ENABLE_THINKING", "0") == "1"
+# 云端采样温度：识别/计数任务要的是稳定可复现，默认 0（低温减少同一画面结果漂移），
+# 需要更发散的描述时可环境变量覆盖。
+DASHSCOPE_TEMPERATURE = float(os.getenv("DASHSCOPE_TEMPERATURE", "0"))
+# 标签说明长度上限：与前端输入框 / ai_label_memory 的 500 字保持一致
+# （以前板端截 160、服务端/客户端也截 160，长判定规则被静默截断）。
+DASHSCOPE_LABEL_NOTE_MAX_CHARS = max(
+    1, int(os.getenv("DASHSCOPE_LABEL_NOTE_MAX_CHARS", "500")))
+# 消防通道占用几何门禁（scene=fire-lane）：只有障碍物（车/电动车/路障等，不含行人与
+# 通道区域本身）与消防通道区域 FirelaneArea 重叠 ≥ overlap 才算「占用」；
+# 「车停在通道旁边」不再误报。0 = 关闭门禁（退回通用逐框输出）。
+DETECT_FIRELANE_GATE = os.getenv("DETECT_FIRELANE_GATE", "1") == "1"
+DETECT_FIRELANE_OVERLAP = float(os.getenv("DETECT_FIRELANE_OVERLAP", "0.10"))
+# 混合引擎「漏报兜底」（本地连续无检出时隔 N 秒发 1 帧给云端复核）：
+# 0（默认）= 关闭，保持「本地没检出就不发云端」的省流量口径；
+# 设正数（如 10）= 本地持续没检出时每 N 秒主动送 1 帧给云端查漏，云端检出则采用。
+DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = float(
+    os.getenv("DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS", "0"))
+# 云端（engine=cloud）数量任务的多帧采样结论口径：
+#   median（默认）= 按采样帧计数中位数选「最接近中位计数的一帧」做结论，避免单帧幻觉多框
+#   把 found_count 定死；max = 老口径（取检出最多的一帧）。本地 / hybrid 不受影响。
+DETECT_CLOUD_COUNT_AGG = os.getenv("DETECT_CLOUD_COUNT_AGG", "median").strip().lower()
 # 返回 JSON 的最大 token：判断原因（顶层总结 + 逐框原因）不限制字数，多检出时
 # 512 会把 JSON 截断成非法内容，放宽到 1024（仍可用环境变量覆盖）。
 DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "1024"))

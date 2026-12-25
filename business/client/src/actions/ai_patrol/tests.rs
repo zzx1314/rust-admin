@@ -1060,3 +1060,25 @@ fn cloud_label_notes_and_judge_reason_flow_through_payloads() {
     .expect("数量不一致应转 ai_alert");
     assert_eq!(alert["reason"], "画面中只看到 1 个垃圾桶，另一个被遮挡");
 }
+
+#[test]
+fn label_notes_keep_500_chars_and_take_hits_skips_synthetic() {
+    let long = "规则".repeat(220);
+    let notes = parse_label_notes(Some(&json!({"Close_full": long})));
+    assert_eq!(notes.get("Close_full").map(|s| s.chars().count()), Some(440));
+
+    let mut seen = HashSet::new();
+    let ev = json!({
+        "type": "detect", "cam": "cam0",
+        "boxes": [{"label": "fire", "conf": 0.9, "synthetic": true}]
+    });
+    assert!(take_hits(&ev, 0.35, &mut seen).is_empty());
+    let ev2 = json!({
+        "type": "detect", "cam": "cam0",
+        "boxes": [{"label": "fire", "conf": 0.9, "synthetic": true},
+                  {"label": "smoke", "conf": 0.88}]
+    });
+    let hits = take_hits(&ev2, 0.35, &mut seen);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label, "smoke");
+}
