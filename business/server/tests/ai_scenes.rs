@@ -42,7 +42,9 @@ async fn heartbeat_with_catalog(ws: &mut DeviceWs, catalog: Option<Value>) {
     next_msg_type(ws, "heartbeat_ack").await;
 }
 
-fn catalog_of(scenes: &[(&str, &str, &[(&str, &str)])]) -> Value {
+type SceneSpec<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+fn catalog_of(scenes: &[SceneSpec<'_>]) -> Value {
     let tasks: Vec<Value> = scenes
         .iter()
         .map(|(task, name, labels)| {

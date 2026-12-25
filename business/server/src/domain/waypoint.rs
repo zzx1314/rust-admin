@@ -145,17 +145,17 @@ pub fn retain_alerted_actions(
             }
         }
     }
-    if let Some(return_leg) = data.get_mut("returnLeg").and_then(Value::as_object_mut) {
-        if !leg_indexes.contains(&last_point_index) {
-            if !return_leg
-                .get("actions")
-                .and_then(Value::as_array)
-                .is_none_or(Vec::is_empty)
-            {
-                cleared += 1;
-            }
-            return_leg.insert("actions".to_string(), Value::Array(Vec::new()));
+    if let Some(return_leg) = data.get_mut("returnLeg").and_then(Value::as_object_mut)
+        && !leg_indexes.contains(&last_point_index)
+    {
+        if !return_leg
+            .get("actions")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            cleared += 1;
         }
+        return_leg.insert("actions".to_string(), Value::Array(Vec::new()));
     }
     cleared
 }

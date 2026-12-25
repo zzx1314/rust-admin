@@ -87,7 +87,7 @@ pub async fn list_scenes(
 
     let scenes: Vec<Value> = rows
         .into_iter()
-        .filter_map(|(scene, payload, updated_at)| {
+        .map(|(scene, payload, updated_at)| {
             let mut item: Value = serde_json::from_str(&payload).unwrap_or(Value::Null);
             if !item.is_object() {
                 item = json!({ "task": scene });
@@ -96,7 +96,7 @@ pub async fn list_scenes(
                 object.insert("task".to_string(), json!(scene));
                 object.insert("updatedAt".to_string(), json!(updated_at));
             }
-            Some(item)
+            item
         })
         .collect();
 
@@ -115,14 +115,13 @@ pub async fn list_scenes(
     let mut devices: Vec<Value> = Vec::new();
     for (device_code, tasks, updated_at) in device_rows {
         let parsed = serde_json::from_str::<Value>(&tasks).ok();
-        if let Some(snapshot) = parsed.as_ref().and_then(|value| value.get("cloud")) {
-            if snapshot.is_object()
-                && cloud
-                    .as_ref()
-                    .is_none_or(|(latest, _)| updated_at >= *latest)
-            {
-                cloud = Some((updated_at.clone(), snapshot.clone()));
-            }
+        if let Some(snapshot) = parsed.as_ref().and_then(|value| value.get("cloud"))
+            && snapshot.is_object()
+            && cloud
+                .as_ref()
+                .is_none_or(|(latest, _)| updated_at >= *latest)
+        {
+            cloud = Some((updated_at.clone(), snapshot.clone()));
         }
         let list = parsed
             .and_then(|value| value.get("tasks").and_then(Value::as_array).cloned())
