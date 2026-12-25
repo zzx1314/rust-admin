@@ -21,11 +21,11 @@
 | `DASHSCOPE_API_URL` | 现场 workspace 的 `.../compatible-mode/v1` | OpenAI 兼容 base URL（换地域 / 工作空间改它） |
 | `DASHSCOPE_MODEL` | `qwen3.8-omni-flash` | 板端默认模型名（支持图像输入；空 / 没选模型时用它） |
 | `DASHSCOPE_MODELS` | `qwen3.8-omni-flash,deepseek-v4.1-flash-1214` | 可选模型清单（逗号分隔）：平台「云端模型」下拉用它；`DASHSCOPE_MODEL` 排最前 |
-| `DASHSCOPE_TIMEOUT_SECS` | `30` | 单次请求超时（秒） |
+| `DASHSCOPE_TIMEOUT_SECS` | `45` | 单次请求超时（秒）；多帧多目标生成较慢（2048 token ≈ 28s），30s 会贴超时 |
 | `DASHSCOPE_MIN_INTERVAL_SECS` | `2.0` | 两次云端请求最小间隔；间隔到了把攒下的多帧一起发 |
 | `DASHSCOPE_BATCH_MAX_FRAMES` | `4` | 一次请求最多带几张图（DashScope 多图输入；`1` = 退回每路只留最新一帧） |
 | `DASHSCOPE_BATCH_WINDOW_SECS` | `1.0` | 攒帧窗口（秒）：从这一批第一帧进缓冲起，攒满窗口或攒满最大帧数就发请求；`0` = 有帧就发 |
-| `DASHSCOPE_MAX_TOKENS` | `1024` | 模型返回 JSON 的最大 token（普通模型；判断原因不限制字数，多检出时 512 容易把 JSON 截断） |
+| `DASHSCOPE_MAX_TOKENS` | `1536` | 模型返回 JSON 的最大 token（普通模型；单帧多目标长 reason 1024 也可能截断；多帧每多一帧再加 768） |
 | `DASHSCOPE_ENABLE_THINKING` | `0`（关） | 是否让云端模型思考。请求体顶层带 `enable_thinking: false`（DashScope 非标准字段，raw JSON 直接放顶层，相当于 OpenAI SDK 的 `extra_body`）；设 `1` 打开 |
 
 请求为非流式 OpenAI Chat Completions，带结构化输出 `response_format: {"type":"json_object"}`

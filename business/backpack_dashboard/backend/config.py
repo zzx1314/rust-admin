@@ -270,7 +270,7 @@ DASHSCOPE_MODELS = [
 ]
 # 单次云端请求超时（秒）：4G 链路慢，但也别把调度线程拖死（云端在独立线程里跑）
 # 推理模型（deepseek）思考阶段更久，默认 30s。
-DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "30"))
+DASHSCOPE_TIMEOUT_SECS = float(os.getenv("DASHSCOPE_TIMEOUT_SECS", "45"))
 # 两次云端请求的最小间隔（秒）：推理一次要 1~3s，不需要每帧都发；
 # 间隔到了把攒下来的多帧一起发（多图输入，见下）。
 DASHSCOPE_MIN_INTERVAL_SECS = float(os.getenv("DASHSCOPE_MIN_INTERVAL_SECS", "2.0"))
@@ -308,7 +308,7 @@ DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = float(
 DETECT_CLOUD_COUNT_AGG = os.getenv("DETECT_CLOUD_COUNT_AGG", "median").strip().lower()
 # 返回 JSON 的最大 token：判断原因（顶层总结 + 逐框原因）不限制字数，多检出时
 # 512 会把 JSON 截断成非法内容，放宽到 1024（仍可用环境变量覆盖）。
-DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "1024"))
+DASHSCOPE_MAX_TOKENS = int(os.getenv("DASHSCOPE_MAX_TOKENS", "1536"))
 # 推理模型（名称含 deepseek/reason/thinking）的最小输出 token 预算：它先输出
 # `reasoning_content` 与正文共用 max_tokens，512 时正文还没开始就 finish_reason=length
 # （2026-12 实测 content 为空）；3072 才能把 JSON 输出完整。实际取两者最大值。

@@ -1588,6 +1588,8 @@ gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP �
 （2026-12-25 航段 2→3：模型回了 8+ 辆 Car，3 帧 2048 token 被截成非法 JSON，`_parse_json_object` 静默回 `{}`
 → ok=True + 0 框冒充「未检出」）；多帧每帧 token 预算改为 `+768*(帧数-1)`，且**多帧提示词里每条框的
 `reason` 限 20 字以内**（每帧顶层 `judge_reason` 仍不限制字数、告警正文不受影响），避免输出超长再被截断。
+基础预算 `DASHSCOPE_MAX_TOKENS` 1024→**1536**（单帧多目标长 reason 1024 也会截断），
+`DASHSCOPE_TIMEOUT_SECS` 30→**45**（2048 token ≈ 28s，30s 会贴超时；加大 token 不同步加超时只会变超时失败）。
 云端失败现在所有计划都记 `cloud_failed/cloud_error`，`plan_miss` 带 `cloud_error`（不只数量任务），
 `_drain_cloud_plans` 遇错也会 `_emit` 带 `cloud_error` 的事件（以前直接 `continue` 吞掉）。见
 `business/docs/cloud-ai.md`。

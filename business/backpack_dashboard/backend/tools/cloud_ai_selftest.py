@@ -311,6 +311,11 @@ def main():
               multi.get("boxes") == []
               and multi.get("judge_reason") == "第3帧有一个垃圾桶",
               str(multi.get("boxes")) + " / " + str(multi.get("judge_reason")))
+        check("token 预算：单帧默认 1536、多帧每帧 +768（3 帧 ≥ 3072）",
+              int(req.get("body", {}).get("max_tokens") or 0) >= 1536
+              and int(req_m.get("body", {}).get("max_tokens") or 0) >= 3072,
+              "%s / %s" % (req.get("body", {}).get("max_tokens"),
+                           req_m.get("body", {}).get("max_tokens")))
         # 锚点帧：前 1 张是上一批最后一帧，只用于让云端保持 track 连续；
         # 返回的 frames 只包含当前要识别的 2 帧（丢弃锚点结果）
         anchored = cloud_ai.detect_frames(
