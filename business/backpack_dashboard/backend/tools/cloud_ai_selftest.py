@@ -54,6 +54,12 @@ def _serve(handler_cls):
 
 def main():
     failures = []
+    # 自检也走云端请求日志：指到临时文件，别往仓库 / 板端正式日志里写 mock 行
+    log_root_main = tempfile.mkdtemp(prefix="cloud_ai_selftest_log_")
+    old_log_file_main = getattr(config, "DASHSCOPE_LOG_FILE", "")
+    config.DASHSCOPE_LOG_FILE = os.path.join(log_root_main, "cloud_ai_log.jsonl")
+    old_events_file_main = detect.EVENTS_FILE
+    detect.EVENTS_FILE = os.path.join(log_root_main, "detect_events.jsonl")
 
     def check(name, ok, detail=""):
         print(("  OK   " if ok else "  FAIL ") + name
@@ -1036,6 +1042,55 @@ def main():
         config.DASHSCOPE_API_KEY = old_key4
         config.DASHSCOPE_LOG_FILE = old_log_file0
 
+    # 输出被 max_tokens 截断（finish_reason=length，JSON 不完整）：必须带 cloud_error，
+    # 不能 ok=True + 0 框冒充「未检出」（2026-12-25 航段 2→3 现场）
+    class TruncHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            content = ('{"frames":[{"frame":1,"detections":[{"label":"fire",'
+                       '"confidence":0.9,"box":[0.1,0.1,0.3,0.3],"reason":"很长')
+            raw = json.dumps({"choices": [{
+                "message": {"content": content}, "finish_reason": "length"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    tserver, tport = _serve(TruncHandler)
+    trunc_log_dir = tempfile.mkdtemp(prefix="cloud_ai_trunc_")
+    old_log_file1 = getattr(config, "DASHSCOPE_LOG_FILE", "")
+    old_url4 = config.DASHSCOPE_API_URL
+    old_key5 = config.DASHSCOPE_API_KEY
+    try:
+        config.DASHSCOPE_LOG_FILE = os.path.join(trunc_log_dir, "cloud_ai_log.jsonl")
+        config.DASHSCOPE_API_URL = "http://127.0.0.1:%d/v1" % tport
+        config.DASHSCOPE_API_KEY = "sk-trunc-test"
+        tresp = cloud_ai.detect_frames(
+            fire_info, ["fire"], 0.3, [_jpeg_header()] * 3, task="fire", cam="cam1")
+        check("云端输出被 max_tokens 截断：带 cloud_error，不能当 0 框「未检出」",
+              tresp.get("ok") is True and not (tresp.get("boxes") or [])
+              and "截断" in str(tresp.get("cloud_error") or ""),
+              str(tresp)[:200])
+        with open(config.DASHSCOPE_LOG_FILE, encoding="utf-8") as fh:
+            tlines = [json.loads(x) for x in fh if x.strip()]
+        trec = next((x for x in tlines if x.get("kind") == "cloud_request"), {})
+        check("截断日志：finish_reason=length / parse_ok=false / ok=false / content_chars>0",
+              trec.get("finish_reason") == "length"
+              and trec.get("parse_ok") is False and trec.get("ok") is False
+              and int(trec.get("content_chars") or 0) > 0,
+              str(trec)[:200])
+    finally:
+        tserver.shutdown()
+        tserver.server_close()
+        config.DASHSCOPE_API_URL = old_url4
+        config.DASHSCOPE_API_KEY = old_key5
+        config.DASHSCOPE_LOG_FILE = old_log_file1
+
     # 云端数量任务多帧中位数采样：1、1、9 个 → 结论取 1（不是 max=9）
     plan_m = {"task": "trash", "engine": "cloud", "check_type": "count"}
     st_m = {"sample_totals": [(1, {"total": 1, "counts": {"a": 1}, "boxes": [],
@@ -1100,6 +1155,8 @@ def main():
         config.DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = old_recall
         cloud_ai.detect_frames = old_cloud_d3
 
+    config.DASHSCOPE_LOG_FILE = old_log_file_main
+    detect.EVENTS_FILE = old_events_file_main
     print()
     if failures:
         print("FAILED: %d 项（%s）" % (len(failures), "; ".join(failures)))

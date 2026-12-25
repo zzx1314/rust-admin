@@ -191,7 +191,7 @@ def _box_summary(boxes):
 
 
 def _log_request(task, cam, model, count, started, ok, resp=None, raw="",
-                 error=""):
+                 error="", finish_reason="", content_chars=0, parse_ok=True):
     """每次云端请求写一行（原始回复 + 逐帧框 + 耗时 + 错误）。
 
     为什么必须落盘：成功但 0 框时板端不发 `detect` 事件、不写 `detect_events.jsonl`，
@@ -224,6 +224,9 @@ def _log_request(task, cam, model, count, started, ok, resp=None, raw="",
         "frames": int(count or 0),
         "ok": bool(ok),
         "latency_ms": int(round((time.monotonic() - started) * 1000)),
+        "finish_reason": str(finish_reason or ""),
+        "content_chars": int(content_chars or 0),
+        "parse_ok": bool(parse_ok),
         "error": str(error or resp.get("cloud_error") or ""),
         "judge_reason": str(resp.get("judge_reason") or "")[:500],
         "frames_summary": frames_summary,
@@ -461,8 +464,9 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
             "6. 每帧的 reason 字段必须是**一句话总结该帧所有检出**（中文）：哪几个类别、"
             "每一处的位置 / 数量 / 状态都要覆盖，不能只描述其中一处；不限制字数，"
             "不要截断，把判定依据说完整；\n"
-            "7. 每条检出的 reason 字段说明**这一处**的判断原因（中文）：同一类别有多个"
-            "实例时，每处分别写清自己的位置和状态，不要复用同一句，也不限制字数；\n"
+            "7. 每条检出的 reason 字段简短说明**这一处**的位置 / 状态（中文，20 字以内，"
+            "不要写长段落，避免多帧多目标时输出超长被截断）；同一类别有多个实例时"
+            "每处分别写、不要复用同一句；\n"
             "8. 全部帧都没有发现任何目标时，每帧仍保留一条记录且 detections 为空数组。"
         )
     return (
@@ -554,6 +558,36 @@ def _label_lookup(info):
             if variant:
                 lookup[variant.lower()] = name
     return lookup
+
+
+def _extract_finish_reason(text):
+    """从 OpenAI 兼容响应里取 finish_reason（`length` = 输出被 max_tokens 截断）。"""
+    stripped = (text or "").lstrip()
+    if stripped.startswith("data:") or "\ndata:" in text:
+        reason = ""
+        for line in (text or "").splitlines():
+            line = line.strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if not data or data == "[DONE]":
+                continue
+            try:
+                obj = json.loads(data)
+            except Exception:
+                continue
+            for choice in obj.get("choices") or []:
+                if isinstance(choice, dict) and choice.get("finish_reason"):
+                    reason = str(choice.get("finish_reason"))
+        return reason
+    try:
+        obj = json.loads(text)
+    except Exception:
+        return ""
+    for choice in obj.get("choices") or []:
+        if isinstance(choice, dict) and choice.get("finish_reason"):
+            return str(choice.get("finish_reason"))
+    return ""
 
 
 def _parse_json_object(text):
@@ -1143,8 +1177,9 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
     content.append({"type": "text", "text": prompt})
     tokens = max_tokens_for(chosen)
     if total > 1:
-        # 多帧的逐帧 JSON 更长，按帧数给输出预算留余量
-        tokens = min(16384, tokens + 512 * (total - 1))
+        # 多帧的逐帧 JSON 更长，按帧数给输出预算留余量（512 帧/帧时 3 帧多目标
+        # 会被 max_tokens 截成非法 JSON，2026-12-25 现场航段 2→3 实测）
+        tokens = min(16384, tokens + 768 * (total - 1))
     payload = {
         "model": chosen,
         "messages": [{"role": "user", "content": content}],
@@ -1178,13 +1213,29 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
         with urllib.request.urlopen(req, timeout=req_timeout) as resp:
             raw = resp.read().decode("utf-8", "replace")
         content_text = _extract_content(raw)
+        finish_reason = _extract_finish_reason(raw)
+        content_chars = len(content_text)
+        parsed_obj = _parse_json_object(content_text)
+        if finish_reason == "length" or (not parsed_obj and content_text.strip()):
+            # 输出被 max_tokens 截断 / 不是合法 JSON：**绝不能当成 0 框「未检出」**
+            # （2026-12-25 航段 2→3：模型回了 8+ 辆 Car，但 JSON 截断解析失败，
+            # 以前 ok=True + 空框，平台只写「未检出」）。
+            msg = ("云端返回被 max_tokens 截断（finish_reason=length，输出不完整）"
+                   if finish_reason == "length"
+                   else "云端返回不是合法 JSON（无法解析）")
+            _note_error(msg)
+            _log_request(task, cam, chosen, len(frames), started, False, base,
+                         raw=content_text, error=msg, finish_reason=finish_reason,
+                         content_chars=content_chars, parse_ok=False)
+            return _fail_response(base, dims, msg,
+                                  int(round((time.monotonic() - started) * 1000)))
         if total <= 1:
             boxes, summary = parse_result(content_text, info or {}, labels,
                                           dims[0][0], dims[0][1])
             boxes_by_frame = [boxes]
             summaries = [summary]
         else:
-            data = _parse_json_object(content_text)
+            data = parsed_obj
             raw_list = data.get("frames") if isinstance(data, dict) else None
             use_all = True
             if anchor_count > 0 and isinstance(raw_list, list) and raw_list:
@@ -1227,7 +1278,9 @@ def detect_frames(info, labels, conf, jpgs, task="", timeout=None, model=None,
                    infer_ms=infer_ms, frames=out_frames)
         if last.get("judge_reason"):
             out["judge_reason"] = last["judge_reason"]
-        _log_request(task, cam, chosen, count, started, True, out, raw=content_text)
+        _log_request(task, cam, chosen, count, started, True, out, raw=content_text,
+                     finish_reason=finish_reason, content_chars=content_chars,
+                     parse_ok=True)
         return out
     except urllib.error.HTTPError as e:
         detail = ""

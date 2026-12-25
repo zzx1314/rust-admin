@@ -35,7 +35,7 @@
 | `DASHSCOPE_TEMPERATURE` | `0` | 云端采样温度：识别 / 计数默认低温求稳，减少同一画面结果漂移 |
 | `DASHSCOPE_LABEL_NOTE_MAX_CHARS` | `500` | 标签说明长度上限（与前端输入框 / `ai_label_memory` 的 500 字一致；服务端与客户端 `parse_label_notes` 也放宽到 500） |
 | `DETECT_FIRELANE_GATE` / `DETECT_FIRELANE_OVERLAP` | `1` / `0.10` | 消防通道占用几何门禁（`fire-lane`）：只输出与 `FirelaneArea` 重叠 ≥ 阈值（分母为障碍物面积）的障碍物（车/电动车/路障等），不含行人与通道区本身；旁边停车不再误报。**模型没回 `FirelaneArea` 时原样放行**（2026-12-25 航段 2→3 模型只回 Car 被门禁清空成「未检出」）；只勾 `FirelaneArea` 时退回纯框区域显示；设 `0` 关闭 |
-| `DASHSCOPE_LOG_FILE` / `_MAX_BYTES` / `_RAW_CHARS` | `backend/cloud_ai_log.jsonl` / `8MB` / `2000` | 云端请求排查日志（jsonl，按大小轮转 `.1`）：每次请求一行，含 `task/cam/model/帧数/耗时/逐帧 boxes/judge_reason/cloud_error` + 原始回复截断；`_emit` 过滤成 0 框/门禁丢框再写 `kind=detect_filter`。写失败不影响识别，不记 API Key |
+| `DASHSCOPE_LOG_FILE` / `_MAX_BYTES` / `_RAW_CHARS` | `backend/cloud_ai_log.jsonl` / `8MB` / `2000` | 云端请求排查日志（jsonl，按大小轮转 `.1`）：每次请求一行，含 `task/cam/model/帧数/耗时/finish_reason/content_chars/parse_ok/逐帧 boxes/judge_reason/cloud_error` + 原始回复截断；`_emit` 过滤成 0 框/门禁丢框再写 `kind=detect_filter`。写失败不影响识别，不记 API Key |
 | `DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS` | `0` | `hybrid` 漏报兜底：默认 0 = 本地无检出不上云（省流量）；设正数（如 10）后本地持续无检出时每 N 秒送 1 帧给云端复核，云端检出则采用 |
 | `DETECT_CLOUD_COUNT_AGG` | `median` | `engine=cloud` 的点级数量任务：多帧采样取「总框数最接近中位数的一帧」做结论，避免单帧幻觉多框把 `found_count` 定死；本地 / `hybrid` 仍取最大帧，设 `max` 可恢复 |
 
@@ -172,6 +172,9 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   `ai_timeline_<ts>.jsonl`）与 `leg_count` 明细（`unique/max/per_frame/tracks`）。
   **不做实时烧框**：云端结果 1~5s 才回，实烧会把框画到已经走远的画面上；现在每帧只画
   它自己的框，视频与判定帧一一对应。
+- **输出截断 / JSON 解析失败算云端失败**：`finish_reason=length` 或返回不是合法 JSON 时返回 `cloud_error`
+  （不再 `ok=True + 0 框` 冒充「未检出」）；多帧每帧 token 预算 `+768*(帧数-1)`，多帧提示词每条框的
+  `reason` 限 20 字以内（每帧顶层 `judge_reason` 不限制字数）。
 - **云端失败不报 0 ≠ N**：窗口内出现过 `cloud_error` 时，整段零命中的 `plan_miss`
   `count_alert=false` 并带 `cloud_error`（存在性计划同样记 `cloud_failed/cloud_error`，不再只报「未检出」）；
   收口 drain 阶段拿到的 `cloud_error` 也会发带 `cloud_error` 的 `detect` 事件（不再静默 `continue`）；

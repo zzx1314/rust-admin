@@ -1581,12 +1581,16 @@ gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP �
 告警（板端 `_emit` + server + client 三层过滤）；纯 `cloud` 点级数量任务采样结论取中位数帧
 （`DETECT_CLOUD_COUNT_AGG`）；`hybrid` 漏报兜底默认关（`DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS`>0 开启）。
 **云端请求日志**：`cloud_ai.py` 每次请求写一行 `cloud_ai_log.jsonl`（`DASHSCOPE_LOG_FILE`，默认 backend 目录，
-8MB 轮转 `.1`）——含 `task/cam/model/帧数/耗时/逐帧 boxes/judge_reason/cloud_error` + 原始回复截断
-（`DASHSCOPE_LOG_RAW_CHARS` 默认 2000）；`_emit` 过滤后 0 框或门禁丢框再补一条 `kind=detect_filter`
-（`raw_boxes/kept_boxes/gate_dropped/raw_labels`）。排查「未检出」先看这个文件，别再只看
-`detect_events.jsonl`（它只在有框时写）。云端失败现在所有计划都记 `cloud_failed/cloud_error`，
-`plan_miss` 带 `cloud_error`（不只数量任务），`_drain_cloud_plans` 遇错也会 `_emit` 带 `cloud_error` 的
-事件（以前直接 `continue` 吞掉）。见 `business/docs/cloud-ai.md`。
+8MB 轮转 `.1`）——含 `task/cam/model/帧数/耗时/finish_reason/content_chars/parse_ok/逐帧 boxes/judge_reason/cloud_error`
++ 原始回复截断（`DASHSCOPE_LOG_RAW_CHARS` 默认 2000）；`_emit` 过滤后 0 框或门禁丢框再补一条
+`kind=detect_filter`（`raw_boxes/kept_boxes/gate_dropped/raw_labels`）。排查「未检出」先看这个文件，别再只看
+`detect_events.jsonl`（它只在有框时写）。**输出被 `max_tokens` 截断 / JSON 解析失败必须置 `cloud_error`**
+（2026-12-25 航段 2→3：模型回了 8+ 辆 Car，3 帧 2048 token 被截成非法 JSON，`_parse_json_object` 静默回 `{}`
+→ ok=True + 0 框冒充「未检出」）；多帧每帧 token 预算改为 `+768*(帧数-1)`，且**多帧提示词里每条框的
+`reason` 限 20 字以内**（每帧顶层 `judge_reason` 仍不限制字数、告警正文不受影响），避免输出超长再被截断。
+云端失败现在所有计划都记 `cloud_failed/cloud_error`，`plan_miss` 带 `cloud_error`（不只数量任务），
+`_drain_cloud_plans` 遇错也会 `_emit` 带 `cloud_error` 的事件（以前直接 `continue` 吞掉）。见
+`business/docs/cloud-ai.md`。
 
 **航段是「相邻航点直连」，两个点各自干净不等于中间能走**（2026-11-24 广汇二期
 `TK-1124-17`：RT-011 的 P6→P7 是 55 m 直线，其中 39.8 m 横穿平台标的「未知」区，逐点
