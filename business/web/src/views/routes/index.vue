@@ -1553,11 +1553,15 @@ function viewBoxCoords(event: { clientX: number; clientY: number }) {
     const mapped = point.matrixTransform(ctm.inverse());
     return { x: mapped.x, y: mapped.y };
   }
+  // 无 getScreenCTM 的兜底：svg 铺满 .rt-canvas，viewBox 按 meet 等比缩放并居中（letterbox）
   const rect = svg.getBoundingClientRect();
   if (!rect.width || !rect.height) return { x: 0, y: 0 };
+  const scale = Math.min(rect.width / CANVAS_WIDTH, rect.height / CANVAS_HEIGHT);
+  const offsetX = (rect.width - CANVAS_WIDTH * scale) / 2;
+  const offsetY = (rect.height - CANVAS_HEIGHT * scale) / 2;
   return {
-    x: ((event.clientX - rect.left) / rect.width) * CANVAS_WIDTH,
-    y: ((event.clientY - rect.top) / rect.height) * CANVAS_HEIGHT
+    x: ((event.clientX - rect.left - offsetX) / scale),
+    y: ((event.clientY - rect.top - offsetY) / scale)
   };
 }
 
@@ -1625,6 +1629,9 @@ function onCanvasClick(event: MouseEvent) {
     return;
   }
   if (mode.value !== "add" || !draft.value) return;
+  // 点在画布留白（letterbox）区域时忽略，别夹到边缘误加一个航点
+  const raw = viewBoxCoords(event);
+  if (raw.x < 0 || raw.x > CANVAS_WIDTH || raw.y < 0 || raw.y > CANVAS_HEIGHT) return;
   const click = svgCoords(event);
   const hit = legAt(click);
   if (!hit) {
