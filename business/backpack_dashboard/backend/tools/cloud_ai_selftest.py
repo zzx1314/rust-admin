@@ -753,6 +753,22 @@ def main():
         {"custom_flag": "车停在划线车位内且未压线"})
     check("自定义标签说明写进提示词", "类别说明：车停在划线车位内且未压线" in noted,
           noted[:240])
+    check("提示词带二维透视几何约束（不许用画面倾斜推断真实朝向）",
+          "画面几何约束" in noted and "不要用图像里物体轮廓或边线的倾斜" in noted
+          and "只按画面中肉眼清晰可见" in noted, noted[:400])
+    check("非停车类标签不加停车判定补充",
+          "停车/占位类判定补充" not in noted, noted[:400])
+    park_prompt = cloud_ai.build_prompt(
+        info, ["未规范停车"], {"未规范停车": "车辆是否规范停在车位内"})
+    check("未规范停车类标签带透视/压线边界约束",
+          "停车/占位类判定补充" in park_prompt
+          and "车身倾斜或未正对镜头" in park_prompt
+          and "压住/越过车位边线" in park_prompt
+          and "前端 T 形标记" in park_prompt, park_prompt[:500])
+    park_by_note = cloud_ai.build_prompt(
+        info, ["smoke"], {"smoke": "仅限于判断是否违停占道时不算烟雾"})
+    check("labelNotes 提到违停也触发停车判定补充",
+          "停车/占位类判定补充" in park_by_note, park_by_note[:400])
     check("提示词要求顶层 reason 一句话总结所有检出且不限字数",
           "reason" in noted and "判断原因" in noted
           and "顶层 reason" in noted and "所有检出" in noted

@@ -361,6 +361,30 @@ def _label_note(notes, item):
     return ""
 
 
+# 违停 / 停车规范类标签：云端提示词额外加「透视不算违规」的边界约束（2026-12-25
+# 广汇二期 AL-2922 误报：白色 SUV 完整停在车位内，模型把广角侧视角造成的车身
+# 倾斜当成「未与黄色标线平行」，报了未规范停车）。
+_PARKING_JUDGE_RE = re.compile(
+    r"(未规范停车|不规范停车|违规停车|违规停放|违章停车|乱停车|乱停放|违停|"
+    r"停车规范|规范停车|规范停放|占道停车|未按规定停车|不按规定停车|"
+    r"illegal[\s_-]*park|improper[\s_-]*park|parking[\s_-]*violation|"
+    r"no[\s_-]*parking)",
+    re.IGNORECASE,
+)
+
+
+def _has_parking_judge_context(items, notes):
+    """这轮识别是否包含「停车是否规范」类判定标签（看 name / zh / labelNotes）。"""
+    for item in items or []:
+        texts = [str(item.get("name") or ""), str(item.get("zh") or "")]
+        note = _label_note(notes, item)
+        if note:
+            texts.append(note)
+        if any(_PARKING_JUDGE_RE.search(text) for text in texts if text):
+            return True
+    return False
+
+
 def _one_line_reason(raw):
     """把模型给的判断原因压成一行（去换行 / 多余空白，**不限制字数**）。
 
@@ -417,11 +441,30 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
         else:
             lines.append('- "%s"（中文：%s）' % (name, zh))
     label_block = "\n".join(lines) if lines else "- （没有可用类别，返回空数组）"
+    perspective_rule = (
+        "画面几何约束：输入是单张二维图像，广角/低机位/侧视角会让平行线在画面里汇聚、"
+        "矩形和车身显得倾斜（越靠画面边缘越明显）；不要用图像里物体轮廓或边线的倾斜、"
+        "透视、远近大小推断真实三维朝向、角度或是否摆正。只按画面中肉眼清晰可见、"
+        "可直接举证的证据判断（物体实际压线/跨线/越界、遮挡或占用通道、越出划定区域"
+        "等）；证据不足或需要猜测时不要报，判断原因（reason）也只写画面可见证据，"
+        "不写推测。"
+    )
+    parking_rule = ""
+    if _has_parking_judge_context(items, notes):
+        parking_rule = (
+            "停车/占位类判定补充：车辆完整停在车位内、四轮未压线未跨线、未占用通道/"
+            "消防通道/盲道时，即使因拍摄角度看起来车身倾斜或未正对镜头，也不得判为"
+            "「未规范停车/违停/占道」，不要报；只有画面能清楚看到车轮或车身压住/越过"
+            "车位边线、跨占两个车位、停在非车位区域、占用或堵塞通道/消防通道等明确"
+            "证据时才报。画面里看不到完整车位侧边线、只能看到车位前端 T 形标记时，"
+            "禁止仅凭车身方向判「未与标线平行」或「未规范停车」。"
+        )
     rule_header = (
         "判定规则：严格依据上面的类别说明（含判定依据）判断；遇到外观相近的干扰物"
         "（如蒸汽/白雾/扬尘之于烟雾、灯光/夕阳/红色物体之于火焰、影子/反光之于物体）"
         "不要凭猜测输出，拿不准或特征不充分时宁可不报；只报告画面中清晰可见的目标，"
-        "不要根据场景常识臆测画面外或被完全遮挡的目标。\n"
+        "不要根据场景常识臆测画面外或被完全遮挡的目标。"
+        + perspective_rule + parking_rule + "\n"
     )
     try:
         count = max(1, int(frame_count))
