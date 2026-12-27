@@ -1581,6 +1581,10 @@ gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP �
 模型判「未规范停车」）：通用规则禁止用画面轮廓/边线倾斜推断真实三维朝向，只认可见的压线/
 跨线/越界/占道证据；`未规范停车/违停/占道` 类标签再追加停车边界（未压线未跨线不算，只有前端
 T 形标记没有完整侧边线时禁止判「未与标线平行」）——见 `cloud_ai.build_prompt`；
+停车类标签还要求每条检出带结构化 `evidence`（`full_stall_visible/side_lines_visible/
+front_line_visible/wheel_or_body_cross_line/occupies_lane/in_parking_area`），`detect.py::_emit`
+走 `parking_gate.py` 保守裁决（`DETECT_PARKING_GATE` 默认 `shadow` 只写 `kind=parking_gate`
+日志不丢框，`1` 才强制过滤；无 evidence / 仅透视倾斜 / 只看得到前端 T 标都算无法举证）；
 `fire` 版本别名归并为 `fire` 去重；`fire-lane` 默认启用重叠门禁（`DETECT_FIRELANE_GATE`，障碍物与
 `FirelaneArea` 重叠 ≥ 0.10 才算占用，行人/通道区本身不算；**模型没回 `FirelaneArea` 时原样放行**——
 2026-12-25 现场航段 2→3 模型只回 4 个 Car、没回 FirelaneArea，门禁 `return []` 把整帧框全丢，

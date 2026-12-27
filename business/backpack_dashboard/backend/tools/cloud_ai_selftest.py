@@ -28,6 +28,7 @@ import config  # noqa: E402
 import cloud_ai  # noqa: E402
 import detect  # noqa: E402
 import evidence  # noqa: E402
+import parking_gate  # noqa: E402
 
 RAW_JPEG = b"\xff\xd8" + b"stub-jpeg" + b"\xff\xd9"
 
@@ -758,6 +759,7 @@ def main():
           and "只按画面中肉眼清晰可见" in noted, noted[:400])
     check("非停车类标签不加停车判定补充",
           "停车/占位类判定补充" not in noted, noted[:400])
+    check("非停车类提示词不带停车 evidence 结构", '"evidence"' not in noted, noted[:400])
     park_prompt = cloud_ai.build_prompt(
         info, ["未规范停车"], {"未规范停车": "车辆是否规范停在车位内"})
     check("未规范停车类标签带透视/压线边界约束",
@@ -765,10 +767,24 @@ def main():
           and "车身倾斜或未正对镜头" in park_prompt
           and "压住/越过车位边线" in park_prompt
           and "前端 T 形标记" in park_prompt, park_prompt[:500])
+    check("未规范停车提示词要求结构化 evidence（6 个可见事实字段）",
+          '"evidence"' in park_prompt
+          and "full_stall_visible" in park_prompt
+          and "side_lines_visible" in park_prompt
+          and "wheel_or_body_cross_line" in park_prompt
+          and "occupies_lane" in park_prompt
+          and "in_parking_area" in park_prompt
+          and "无法判断填 null" in park_prompt, park_prompt[:500])
+    park_multi = cloud_ai.build_prompt(
+        info, ["未规范停车"], None, frame_count=3)
+    check("多帧停车提示词也要求每条检出带 evidence",
+          '"evidence"' in park_multi and "9. 每条检出还必须带 evidence" in park_multi,
+          park_multi[-500:])
     park_by_note = cloud_ai.build_prompt(
         info, ["smoke"], {"smoke": "仅限于判断是否违停占道时不算烟雾"})
     check("labelNotes 提到违停也触发停车判定补充",
-          "停车/占位类判定补充" in park_by_note, park_by_note[:400])
+          "停车/占位类判定补充" in park_by_note
+          and '"evidence"' in park_by_note, park_by_note[:400])
     check("提示词要求顶层 reason 一句话总结所有检出且不限字数",
           "reason" in noted and "判断原因" in noted
           and "顶层 reason" in noted and "所有检出" in noted
@@ -789,6 +805,22 @@ def main():
         info, ["smoke"], 1000, 800)
     check("判断原因压成一行", bad_reason[0].get("reason") == "第一行 第二行",
           str(bad_reason))
+    ev_boxes = cloud_ai.parse_detections(
+        '{"detections":[{"label":"未规范停车","confidence":0.95,'
+        '"box":[0.1,0.3,0.4,0.8],"reason":"车身倾斜",'
+        '"evidence":{"fullStallVisible":false,"side_lines_visible":"false",'
+        '"frontLineVisible":true,"wheel_or_body_cross_line":0,'
+        '"occupies_lane":0,"in_parking_area":1,"unknown":true}}]}',
+        info, ["未规范停车"], 1000, 800)
+    check("云端 evidence 随框解析并归一 camelCase/字符串/0-1",
+          ev_boxes[0].get("evidence") == {
+              "full_stall_visible": False,
+              "side_lines_visible": False,
+              "front_line_visible": True,
+              "wheel_or_body_cross_line": False,
+              "occupies_lane": False,
+              "in_parking_area": True,
+          }, str(ev_boxes))
 
     print("== 9. 多条判断原因合并（detect 侧，不限制字数）==")
     check("同类别多处 / 多类别原因拼成一句话且去重",
@@ -1175,6 +1207,101 @@ def main():
         rslot["cloud"]["thread"].join(timeout=2)
         config.DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS = old_recall
         cloud_ai.detect_frames = old_cloud_d3
+
+    # 停车规范类标签：结构化 evidence 门禁（shadow 只记日志 / enforce 丢框）
+    print("== 12. 停车规范 evidence 门禁（AL-2922 透视误报）==")
+    ev_bad = {"full_stall_visible": False, "side_lines_visible": False,
+              "front_line_visible": True, "wheel_or_body_cross_line": False,
+              "occupies_lane": False, "in_parking_area": True}
+    ev_cross = {"full_stall_visible": False, "side_lines_visible": True,
+                "front_line_visible": True, "wheel_or_body_cross_line": True,
+                "occupies_lane": False, "in_parking_area": True}
+    ev_keep_checks = [
+        ("只有前端T标+在车位内 → 不判违规", {"label": "未规范停车", "zh": "未规范停车",
+         "evidence": ev_bad}, True, False),
+        ("可见侧边线+压线 → 保留违规", {"label": "未规范停车", "zh": "未规范停车",
+         "evidence": ev_cross}, False, True),
+        ("占用通道 → 保留违规", {"label": "未规范停车", "zh": "未规范停车",
+         "evidence": {"occupies_lane": True}}, False, True),
+        ("明确不在车位内 → 保留违规", {"label": "未规范停车", "zh": "未规范停车",
+         "evidence": {"in_parking_area": False}}, False, True),
+        ("无 evidence → 无法举证，丢弃", {"label": "未规范停车", "zh": "未规范停车"},
+         True, False),
+        ("非停车标签不受门禁影响", {"label": "Car", "zh": "汽车"}, False, True),
+        ("synthetic 占位框不受门禁影响",
+         {"label": "未规范停车", "zh": "未规范停车", "synthetic": True}, False, True),
+    ]
+    for name, box, expect_drop, expect_keep in ev_keep_checks:
+        kept, dropped = parking_gate.split_boxes([box])
+        check("停车门禁：" + name,
+              (len(kept) == 1) == expect_keep and (len(dropped) == 1) == expect_drop,
+              "kept=%s dropped=%s" % (kept, dropped))
+    check("停车 evidence 归一：中文键/别名/null",
+          parking_gate.normalize_evidence({
+              "完整车位可见": "否", "压线": "是", "占用通道": False,
+              "inParkingArea": None, "unknown_key": True}) == {
+              "full_stall_visible": False,
+              "wheel_or_body_cross_line": True,
+              "occupies_lane": False,
+          }, str(parking_gate.normalize_evidence({
+              "完整车位可见": "否", "压线": "是", "占用通道": False,
+              "inParkingArea": None, "unknown_key": True})))
+
+    print("== 13. _emit 接停车门禁（shadow / enforce）==")
+    park_info = {"task": "parking", "labels": [
+        {"name": "未规范停车", "zh": "未规范停车", "ignored": False}]}
+    slot_p = {"task": "parking", "engine": "cloud", "info": park_info,
+              "labels": ["未规范停车"], "conf": 0.25}
+    pm = detect.DetectManager()
+    pm._procs = []
+    p_events = []
+    pm.set_publisher(p_events.append)
+    pm.cfg.update({"task": "parking", "labels": ["未规范停车"], "conf": 0.25})
+    old_park_mode = config.DETECT_PARKING_GATE
+    old_park_log = config.DASHSCOPE_LOG_FILE
+    park_log_dir = tempfile.mkdtemp(prefix="parking_gate_log_")
+    config.DASHSCOPE_LOG_FILE = os.path.join(park_log_dir, "cloud_ai_log.jsonl")
+    bad_resp = {"boxes": [{
+        "label": "未规范停车", "score": 0.95,
+        "x1": 100, "y1": 200, "x2": 400, "y2": 400,
+        "reason": "第2帧画面左侧白色SUV车身明显歪斜，未与标线平行",
+        "evidence": ev_bad,
+    }], "frame": {"w": 1000, "h": 1000}}
+    try:
+        config.DETECT_PARKING_GATE = "shadow"
+        _, cs = pm._emit("cam1", slot_p, bad_resp, time.time())
+        check("shadow 模式不丢框（只留日志观察）", cs == {"未规范停车": 1}, str(cs))
+        config.DETECT_PARKING_GATE = "1"
+        _, ce = pm._emit("cam1", slot_p, bad_resp, time.time())
+        check("enforce 模式按 evidence 丢掉透视误报", ce == {}, str(ce))
+        good_resp = {"boxes": [{
+            "label": "未规范停车", "score": 0.95,
+            "x1": 100, "y1": 200, "x2": 400, "y2": 400,
+            "reason": "车轮明显压住车位侧边线",
+            "evidence": ev_cross,
+        }], "frame": {"w": 1000, "h": 1000}}
+        _, cg = pm._emit("cam1", slot_p, good_resp, time.time())
+        check("enforce 模式保留有明确压线证据的违规", cg == {"未规范停车": 1}, str(cg))
+        lines = []
+        with open(config.DASHSCOPE_LOG_FILE, encoding="utf-8") as fh:
+            lines = [json.loads(x) for x in fh if x.strip()]
+        pg = [x for x in lines if x.get("kind") == "parking_gate"]
+        check("停车门禁日志落盘（mode / 丢框原因 / evidence）",
+              len(pg) >= 2
+              and any(x.get("mode") == "shadow" and x.get("dropped") == 1
+                      and not x.get("enforced") for x in pg)
+              and any(x.get("mode") == "enforce" and x.get("dropped") == 1
+                      and x.get("enforced") for x in pg)
+              and pg[0].get("details", [{}])[0].get("gate_reason") == "no_clear_evidence"
+              and "front_line_visible" in pg[0].get("details", [{}])[0].get("evidence", {}),
+              str(pg)[:300])
+        df = [x for x in lines if x.get("kind") == "detect_filter"]
+        check("enforce 丢框同时进 detect_filter 日志",
+              any(x.get("gate_dropped") == 1 and x.get("kept_boxes") == 0
+                  for x in df), str(df)[:200])
+    finally:
+        config.DETECT_PARKING_GATE = old_park_mode
+        config.DASHSCOPE_LOG_FILE = old_park_log
 
     config.DASHSCOPE_LOG_FILE = old_log_file_main
     detect.EVENTS_FILE = old_events_file_main

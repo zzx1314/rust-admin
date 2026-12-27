@@ -37,6 +37,7 @@ backend/
 ├── agent.py          FastAPI 主程序：摄像头清单、AI 启停、遥测/控制、SSE、WHEP 同源代理
 ├── config.py         全部可调项（环境变量 + 默认值），改参数只改这里
 ├── detect.py         AI 识别：拉 RTSP 旁路 → 帧 → 调 C++ detector（--serve）→ 框/事件/存证
+├── parking_gate.py   停车规范类标签 evidence 门禁（shadow 默认只记日志 / enforce 丢框）
 ├── evidence.py       证据图落盘：DETECT_JOBS_DIR/<plan|job>/pt<n>/*.jpg + result.json
 ├── osd.py            板端画框（ffmpeg 叠加，写 FIFO；中继「preview」流靠它带框）
 ├── relay.py          dogcam 归一化/转发（本体 RTSP → mediamtx）
@@ -205,9 +206,14 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
 - 失败安全：缺 key / 断网 / HTTP 错误 / 非法 JSON 一律返回 `ok=True` + 空框，只记
   限流日志并在 `status.cloud` / `models[*].cloud.error` 展示；**绝不影响本地模型与
   巡检**。`scan_tasks.cloud` 报告 `available/model/models/error`（不含 key）。
+- 停车规范类标签（未规范停车/违停/占道等）：云端提示词要求每条检出带结构化
+  `evidence`（完整车位/侧边线/前端线可见、是否压线、是否占道、是否在车位内），
+  `detect.py::_emit` 走 `parking_gate.py` 保守门禁：只有明确轨迹才保留；`DETECT_PARKING_GATE`
+  默认 `shadow`（只写 `kind=parking_gate` 日志不丢框），观察后再设 `1` 强制过滤；
+  背景见 2026-12-25 AL-2922 广角透视误判。
 
-回归：`python3 backend/tools/cloud_ai_selftest.py`（本地假 DashScope + 云端槽全链路）、
-`python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见
+回归：`python3 backend/tools/cloud_ai_selftest.py`（本地假 DashScope + 云端槽全链路 +
+停车 evidence 门禁）、`python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见
 `business/docs/cloud-ai.md`。
 
 ## 航段数量核对（`scope=leg` + `check_type=count`，2026-12 起）

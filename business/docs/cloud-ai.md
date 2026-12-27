@@ -35,6 +35,7 @@
 | `DASHSCOPE_TEMPERATURE` | `0` | 云端采样温度：识别 / 计数默认低温求稳，减少同一画面结果漂移 |
 | `DASHSCOPE_LABEL_NOTE_MAX_CHARS` | `500` | 标签说明长度上限（与前端输入框 / `ai_label_memory` 的 500 字一致；服务端与客户端 `parse_label_notes` 也放宽到 500） |
 | `DETECT_FIRELANE_GATE` / `DETECT_FIRELANE_OVERLAP` | `1` / `0.10` | 消防通道占用几何门禁（`fire-lane`）：只输出与 `FirelaneArea` 重叠 ≥ 阈值（分母为障碍物面积）的障碍物（车/电动车/路障等），不含行人与通道区本身；旁边停车不再误报。**模型没回 `FirelaneArea` 时原样放行**（2026-12-25 航段 2→3 模型只回 Car 被门禁清空成「未检出」）；只勾 `FirelaneArea` 时退回纯框区域显示；设 `0` 关闭 |
+| `DETECT_PARKING_GATE` | `shadow` | 停车规范类标签（未规范停车/违停/占道等）的**结构化 evidence 门禁**：云端提示词要求每条检出带 `evidence`（`full_stall_visible` / `side_lines_visible` / `front_line_visible` / `wheel_or_body_cross_line` / `occupies_lane` / `in_parking_area`），板端按保守规则裁决——只有明确占用通道、不在车位内、或有可见侧边线/完整车位且压线才保留；仅前端 T 标/透视倾斜/无 evidence 一律视为无法举证。`shadow`（默认）只写 `kind=parking_gate` 日志不丢框；`1`/`enforce` 才真正过滤；`0`/`off` 关闭。2026-12-25 AL-2922（白色 SUV 完整在车位内因广角透视被误判） |
 | `DASHSCOPE_LOG_FILE` / `_MAX_BYTES` / `_RAW_CHARS` | `backend/cloud_ai_log.jsonl` / `8MB` / `2000` | 云端请求排查日志（jsonl，按大小轮转 `.1`）：每次请求一行，含 `task/cam/model/帧数/耗时/finish_reason/content_chars/parse_ok/逐帧 boxes/judge_reason/cloud_error` + 原始回复截断；`_emit` 过滤成 0 框/门禁丢框再写 `kind=detect_filter`。写失败不影响识别，不记 API Key |
 | `DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS` | `0` | `hybrid` 漏报兜底：默认 0 = 本地无检出不上云（省流量）；设正数（如 10）后本地持续无检出时每 N 秒送 1 帧给云端复核，云端检出则采用 |
 | `DETECT_CLOUD_COUNT_AGG` | `median` | `engine=cloud` 的点级数量任务：多帧采样取「总框数最接近中位数的一帧」做结论，避免单帧幻觉多框把 `found_count` 定死；本地 / `hybrid` 仍取最大帧，设 `max` 可恢复 |
@@ -216,6 +217,7 @@ client `ai_patrol`、server `ai_client_mode` / `ai_patrol`。
 | --- | --- |
 | `business/backpack_dashboard/backend/cloud_ai.py` | key 读取 / 提示词 / DashScope 请求 / JSON 与坐标解析 / `public_info()`（不含 key） |
 | `business/backpack_dashboard/backend/detect.py` | `scan_tasks.cloud`、`_norm_engine`、`_norm_models(... engine=)`、云端槽 `_spawn_cloud` / `_attach_cloud` / `_cloud_worker_loop`、`_detect_all` 混合本地 + 云端 + `hybrid` 本地先筛/低置信度云端确认、`status.engine/cloud` |
+| `business/backpack_dashboard/backend/parking_gate.py` | 停车规范类标签关键词 + `evidence` 归一 / 保守裁决（`split_boxes` / `gate_mode`），供 `cloud_ai.py` 提示词与 `detect.py::_emit` 门禁共用 |
 | `business/backpack_dashboard/backend/agent.py` | `/api/detect/start|config` 透传 `engine` |
 | `business/web/src/components/backpack/AiActionPicker.vue` / `AiPanel.vue` | 路线动作 / 实时视频的「推理引擎」+「云端模型」选择器 + `DASHSCOPE_API_KEY` 未配置提示 |
 | `business/server/src/ai_patrol/` | 路线动作 `aiEngine` / `aiCloudModel` → `ai_start.models[*].engine|model`（直连模式顶层 `engine` / `model`）；`handlers/ai_scenes.rs` 顺带汇总 `cloud`（含 `models` 清单） |

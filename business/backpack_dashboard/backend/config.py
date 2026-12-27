@@ -297,6 +297,12 @@ DASHSCOPE_LABEL_NOTE_MAX_CHARS = max(
 # 「车停在通道旁边」不再误报。0 = 关闭门禁（退回通用逐框输出）。
 DETECT_FIRELANE_GATE = os.getenv("DETECT_FIRELANE_GATE", "1") == "1"
 DETECT_FIRELANE_OVERLAP = float(os.getenv("DETECT_FIRELANE_OVERLAP", "0.10"))
+# 停车规范类标签（未规范停车 / 违停 / 占道等）的结构化证据门禁（云端 / 混合引擎）：
+# 模型每条检出要回 evidence（是否压线/占道/在车位内等事实），板端按保守规则裁决；
+#   shadow（默认）= 只写 parking_gate 日志、不丢框（先现场观察误判率）
+#   1 / enforce  = 按证据过滤框；0 / off = 关闭门禁
+# 背景：2026-12-25 AL-2922 白色 SUV 完整在车位内，因广角侧视角显得倾斜被误判未规范停车。
+DETECT_PARKING_GATE = os.getenv("DETECT_PARKING_GATE", "shadow").strip()
 # 混合引擎「漏报兜底」（本地连续无检出时隔 N 秒发 1 帧给云端复核）：
 # 0（默认）= 关闭，保持「本地没检出就不发云端」的省流量口径；
 # 设正数（如 10）= 本地持续没检出时每 N 秒主动送 1 帧给云端查漏，云端检出则采用。

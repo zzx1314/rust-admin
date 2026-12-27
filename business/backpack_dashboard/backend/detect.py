@@ -47,6 +47,7 @@ import leg_count   # 航段数量核对：整段跨帧去重 / track 计数
 import ai_video    # 航段数量的带框标记视频
 import osd
 import evidence   # 任务存证：命中帧画框 JPG + result.json
+import parking_gate   # 停车规范类标签的结构化证据门禁
 import relay   # 只读 dogcam relay 状态，供前端一次轮询判断「狗前置是否有源」
 
 MODELS_DIR = config.DETECT_MODELS_DIR
@@ -2870,6 +2871,9 @@ class DetectManager:
             if reason:
                 # 判断原因不限制字数（多处实例都要写全），这里不再截断
                 box["reason"] = reason
+            evidence = b.get("evidence")
+            if isinstance(evidence, dict) and evidence:
+                box["evidence"] = dict(evidence)
             boxes.append(box)
         boxes = _dedup_canonical_boxes(
             boxes, float(getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7)))
@@ -2882,9 +2886,45 @@ class DetectManager:
                      or (canonical_enabled - {"FirelaneArea"}))):
             gated = _firelane_gate_boxes(boxes)
             gate_dropped = max(0, len(boxes) - len(gated))
-            boxes = gated[:int(config.DETECT_MAX_BOXES)]
-        else:
-            boxes = boxes[:int(config.DETECT_MAX_BOXES)]
+            boxes = gated
+        # 停车规范类标签（未规范停车 / 违停 / 占道等）：要求云端模型回结构化
+        # evidence，板端按保守规则裁决。shadow（默认）只记日志，enforce 才丢框；
+        # 无 evidence / 仅透视倾斜 / 只有前端 T 形标记 → 不可举证，不告警。
+        parking_mode = parking_gate.gate_mode()
+        if parking_mode != "off":
+            p_kept, p_dropped = parking_gate.split_boxes(boxes)
+            if p_dropped:
+                try:
+                    cloud_ai.log_event({
+                        "ts": time.time(),
+                        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                        "kind": "parking_gate",
+                        "mode": parking_mode,
+                        "enforced": parking_mode == "enforce",
+                        "task": task,
+                        "cam": cam,
+                        "engine": slot.get("engine") or "local",
+                        "raw_boxes": len(boxes),
+                        "kept_boxes": len(p_kept),
+                        "dropped": len(p_dropped),
+                        "details": [
+                            {
+                                "label": b.get("label"),
+                                "zh": b.get("zh"),
+                                "conf": b.get("conf"),
+                                "gate_reason": parking_gate.evaluate_box(b)[1],
+                                "evidence": b.get("evidence") or {},
+                                "reason": str(b.get("reason") or "")[:200],
+                            }
+                            for b in p_dropped
+                        ][:20],
+                    })
+                except Exception:
+                    pass
+                if parking_mode == "enforce":
+                    gate_dropped += len(p_dropped)
+                    boxes = p_kept
+        boxes = boxes[:int(config.DETECT_MAX_BOXES)]
         if raw_boxes and (not boxes or gate_dropped):
             # 模型有框但被过滤光 / 被门禁丢了：留一条日志，事后能分清是「模型没检出」
             # 还是「检出了被过滤掉」（原始回复在同一次请求的 cloud_request 日志里）。

@@ -43,6 +43,7 @@ import urllib.error
 import urllib.request
 
 import config
+import parking_gate
 
 _LAST_LOG = {"msg": "", "at": 0.0}
 _LOG_LOCK = threading.Lock()
@@ -186,6 +187,9 @@ def _box_summary(boxes):
         reason = str(box.get("reason") or "").strip()
         if reason:
             item["reason"] = reason[:200]
+        evidence = box.get("evidence")
+        if isinstance(evidence, dict) and evidence:
+            item["evidence"] = evidence
         out.append(item)
     return out
 
@@ -361,28 +365,12 @@ def _label_note(notes, item):
     return ""
 
 
-# 违停 / 停车规范类标签：云端提示词额外加「透视不算违规」的边界约束（2026-12-25
-# 广汇二期 AL-2922 误报：白色 SUV 完整停在车位内，模型把广角侧视角造成的车身
-# 倾斜当成「未与黄色标线平行」，报了未规范停车）。
-_PARKING_JUDGE_RE = re.compile(
-    r"(未规范停车|不规范停车|违规停车|违规停放|违章停车|乱停车|乱停放|违停|"
-    r"停车规范|规范停车|规范停放|占道停车|未按规定停车|不按规定停车|"
-    r"illegal[\s_-]*park|improper[\s_-]*park|parking[\s_-]*violation|"
-    r"no[\s_-]*parking)",
-    re.IGNORECASE,
-)
-
-
 def _has_parking_judge_context(items, notes):
-    """这轮识别是否包含「停车是否规范」类判定标签（看 name / zh / labelNotes）。"""
-    for item in items or []:
-        texts = [str(item.get("name") or ""), str(item.get("zh") or "")]
-        note = _label_note(notes, item)
-        if note:
-            texts.append(note)
-        if any(_PARKING_JUDGE_RE.search(text) for text in texts if text):
-            return True
-    return False
+    """这轮识别是否包含「停车是否规范」类判定标签（看 name / zh / labelNotes）。
+
+    规则统一放在 `parking_gate.py`，与板端 `_emit` 的停车证据门禁共用同一份关键词。
+    """
+    return parking_gate.has_judge_context(items, notes)
 
 
 def _one_line_reason(raw):
@@ -466,6 +454,26 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
         "不要根据场景常识臆测画面外或被完全遮挡的目标。"
         + perspective_rule + parking_rule + "\n"
     )
+    parking_evidence = _has_parking_judge_context(items, notes)
+    evidence_field = ""
+    evidence_req_body = ""
+    if parking_evidence:
+        evidence_field = (
+            ',"evidence":{"full_stall_visible":false,"side_lines_visible":false,'
+            '"front_line_visible":true,"wheel_or_body_cross_line":false,'
+            '"occupies_lane":false,"in_parking_area":true}'
+        )
+        evidence_req_body = (
+            "每条检出还必须带 evidence 对象（只按画面真实可见事实填 true/false，"
+            "无法判断填 null，不要凭透视或猜测）："
+            "full_stall_visible=完整车位（左右边线+前后边界）都在画面内可见；"
+            "side_lines_visible=与车辆纵向平行的车位侧边线清晰可见；"
+            "front_line_visible=车位前端横线/T形标记可见；"
+            "wheel_or_body_cross_line=车轮或车身实际压住/越过可见车位边线；"
+            "occupies_lane=占用行车道/通道/消防通道/盲道/出入口；"
+            "in_parking_area=车辆整体位于划定车位区域内（只有明确看到不在车位内才填 false，"
+            "看不出来填 null）。"
+        )
     try:
         count = max(1, int(frame_count))
     except (TypeError, ValueError):
@@ -494,7 +502,8 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
             "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
             '{"frames":[{"frame":1,"reason":"第1帧所有检出的整体判断原因",'
             '"detections":[{"label":"类别英文名","confidence":0.9,"track":1,'
-            '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"}]}]}\n'
+            '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"'
+            + evidence_field + '}]}]}\n'
             "要求：\n"
             "1. frames 数组必须按顺序覆盖第 1 帧到第 %d 帧（每帧一条，frame 从 1 开始）；"
             "这一帧没有检出也要保留记录：detections 为空数组、reason 为空字符串；\n" % count
@@ -511,6 +520,7 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
             "不要写长段落，避免多帧多目标时输出超长被截断）；同一类别有多个实例时"
             "每处分别写、不要复用同一句；\n"
             "8. 全部帧都没有发现任何目标时，每帧仍保留一条记录且 detections 为空数组。"
+            + (("\n9. " + evidence_req_body) if evidence_req_body else "")
         )
     return (
         "你是视觉目标检测模型。请只识别下面列出的类别，不要输出列表之外的类别；"
@@ -519,7 +529,8 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
         "请严格只输出一个 JSON 对象，不要 Markdown 代码块，不要解释。格式：\n"
         '{"reason":"本帧所有检出的整体判断原因",'
         '"detections":[{"label":"类别英文名","confidence":0.9,'
-        '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"}]}\n'
+        '"box":[x1,y1,x2,y2],"reason":"该处检出的判断原因"'
+        + evidence_field + '}]}\n'
         "要求：\n"
         "1. label 必须使用上面给出的英文名；\n"
         "2. box 为归一化坐标，范围 0~1，左上角为原点 [x1,y1,x2,y2]；\n"
@@ -530,6 +541,7 @@ def build_prompt(info, labels, label_notes=None, frame_count=1, anchor_count=0):
         "5. 每条检出的 reason 字段说明**这一处**的判断原因（中文）：同一类别有多个"
         "实例时，每处分别写清自己的位置和状态，不要复用同一句，也不限制字数；\n"
         "6. 没有发现任何目标就输出 {\"reason\":\"\",\"detections\":[]}。"
+        + (("\n7. " + evidence_req_body) if evidence_req_body else "")
     )
 
 
@@ -880,7 +892,7 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
             return None
         return name
 
-    def add(label, conf, coords, reason="", track=None):
+    def add(label, conf, coords, reason="", track=None, evidence=None):
         name = resolve_label(label)
         if not name:
             return
@@ -910,6 +922,9 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
         t = _num(track)
         if t is not None:
             box["track"] = int(t)
+        ev = parking_gate.normalize_evidence(evidence)
+        if ev:
+            box["evidence"] = ev
         boxes.append(box)
 
     items = data.get("detections")
@@ -938,12 +953,14 @@ def _parse_result_data(data, info, labels, frame_w, frame_h):
                 if item.get(key) is not None:
                     track = item.get(key)
                     break
+            evidence = (item.get("evidence") or item.get("facts")
+                        or item.get("evidence_fields"))
             count = _num(item.get("count"))
             if count is not None and count > 0 and coords is None:
                 for idx in range(min(50, int(count))):
-                    add(label, score, None, reason, track=track)
+                    add(label, score, None, reason, track=track, evidence=evidence)
             else:
-                add(label, score, coords, reason, track=track)
+                add(label, score, coords, reason, track=track, evidence=evidence)
 
     # 兼容 {"counts": {"trash_bin": 2}} / {"trash_bin": 2} 这类只给数量的返回
     counts = data.get("counts")
