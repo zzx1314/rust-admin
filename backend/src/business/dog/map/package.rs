@@ -1989,7 +1989,8 @@ mod tests {
     fn moving_a_forbidden_area_clears_the_old_pixels() {
         // 先在左上角画一块 2×2（像素 1..3, 1..3）
         let first = forbidden_area(9, 2.0, 2.0, 2.0, 2.0, 0.0);
-        let with_area = set_forbidden_areas(&forbidden_package(), &[first.clone()]).unwrap();
+        let with_area =
+            set_forbidden_areas(&forbidden_package(), std::slice::from_ref(&first)).unwrap();
         assert_eq!(raster_of(&with_area).pixels[8 + 1], FORBIDDEN_VALUE);
 
         // 同一条记录整体飘到右下角
