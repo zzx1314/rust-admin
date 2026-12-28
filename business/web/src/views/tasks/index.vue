@@ -319,6 +319,41 @@ const listTasks = computed(() => {
   });
 });
 
+/** 列表视图分页：任务数据本来就全量拉回（看板要用），列表只按页展示 */
+const tablePage = ref(1);
+const tablePageSize = ref(20);
+const tableTotal = computed(() => listTasks.value.length);
+const lastTablePage = computed(() =>
+  Math.max(1, Math.ceil(tableTotal.value / tablePageSize.value))
+);
+const pagedListTasks = computed(() => {
+  const start = (tablePage.value - 1) * tablePageSize.value;
+  return listTasks.value.slice(start, start + tablePageSize.value);
+});
+
+// 筛选条件变了回到第一页，避免停在一个已经不存在的页码上
+watch(
+  () => [
+    activeStatus.value,
+    tableFilter.keyword,
+    tableFilter.publishStatus,
+    tableFilter.taskType,
+    tableFilter.executeMode,
+    tableFilter.parkId,
+    tableFilter.deviceId
+  ],
+  () => {
+    tablePage.value = 1;
+  }
+);
+// 自动刷新 / 删除任务后总数变少：当前页越界就退到最后一页
+watch(lastTablePage, last => {
+  if (tablePage.value > last) tablePage.value = last;
+});
+watch(tablePageSize, () => {
+  tablePage.value = 1;
+});
+
 /** 表格状态列可选项：含历史 / 后续新增状态（与看板列口径一致） */
 const statusOptions = computed(() => columns.value.map(column => column.key));
 
@@ -2346,7 +2381,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-for="task in listTasks" :key="task.id">
+            <tr v-for="task in pagedListTasks" :key="task.id">
               <td class="mono cell-main">{{ task.taskCode }}</td>
               <td>
                 <div class="cell-main">
@@ -2499,7 +2534,18 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
-      <div class="tfoot"><span>共 {{ listTasks.length }} 项任务</span></div>
+      <div class="tfoot">
+        <span>共 {{ tableTotal }} 项任务</span>
+        <el-pagination
+          v-model:current-page="tablePage"
+          v-model:page-size="tablePageSize"
+          :total="tableTotal"
+          :page-sizes="[10, 20, 50, 100]"
+          layout="sizes, prev, pager, next, jumper"
+          background
+          small
+        />
+      </div>
     </div>
 
     <el-dialog
