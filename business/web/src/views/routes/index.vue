@@ -277,6 +277,10 @@ const routeForm = reactive({
   routeDescription: "",
   mapVersionId: ""
 });
+/** 新建路线时「复制自现有路线」：源路线 id + 深拷贝的 routeData */
+const copyFromId = ref<number | null>(null);
+const copyRouteData = ref<RouteData | null>(null);
+const copySourceMapId = ref<string | null>(null);
 
 const actionForm = reactive({
   type: "可见光拍照",
@@ -3300,10 +3304,52 @@ async function publishRoute() {
   ElMessage.success(`${updated.routeCode} 已发布为 ${updated.version}，可被任务引用`);
 }
 
-function openNewRoute() {
+/** 把源路线的基础信息与航点 / 动作深拷贝进新建表单（换图 / 换园区后坐标不能沿用） */
+function applyCopySource(source: Route) {
+  const parkId = source.parkId ?? preferredPark()?.id ?? 1;
+  const requestedMapId = source.mapVersionId ?? "";
+  editingMapId.value = requestedMapId || null;
+  const availableMaps = mapsOfPark(parkId, requestedMapId || null);
+  const mapId = availableMaps.some(map => map.id === requestedMapId)
+    ? requestedMapId
+    : availableMaps[0]?.id ?? "";
+  const sameMap = Boolean(requestedMapId) && mapId === requestedMapId;
+  Object.assign(routeForm, {
+    routeName: `${source.routeName} 副本`,
+    parkId,
+    // 区域必须属于所选园区，否则选中的是别的园区的区域
+    zoneId:
+      source.zoneId ?? zones.value.find(zone => zone.parkId === parkId)?.id ?? null,
+    defaultSpeed: source.defaultSpeed || 1.2,
+    // 复制出来的是新路线：默认草稿，避免误把未核对的副本当成已发布模板
+    status: "草稿",
+    routeDescription: source.routeDescription ?? "",
+    mapVersionId: mapId
+  });
+  copyFromId.value = source.id;
+  copyRouteData.value = sameMap ? cloneRouteData(parseRouteData(source.routeData)) : null;
+  copySourceMapId.value = sameMap ? mapId : null;
+}
+
+function onCopySourceChange(raw: string) {
+  const id = raw ? Number(raw) : null;
+  copyFromId.value = id;
+  if (!id) {
+    copyRouteData.value = null;
+    copySourceMapId.value = null;
+    return;
+  }
+  const source = routes.value.find(item => item.id === id);
+  if (source) applyCopySource(source);
+}
+
+function openNewRoute(source?: Route) {
   const park = preferredPark();
   const parkId = park?.id ?? 1;
   editingMapId.value = null;
+  copyFromId.value = null;
+  copyRouteData.value = null;
+  copySourceMapId.value = null;
   Object.assign(routeForm, {
     routeName: "",
     parkId,
@@ -3314,6 +3360,7 @@ function openNewRoute() {
     routeDescription: "",
     mapVersionId: mapsOfPark(parkId)[0]?.id ?? ""
   });
+  if (source) applyCopySource(source);
   routeDialog.value = true;
 }
 
@@ -3326,17 +3373,28 @@ async function createRoute() {
     ElMessage.warning("请选择地图基线版本；未绑定基线的园区不能编排路线");
     return;
   }
+  const copiedData =
+    copyRouteData.value && copySourceMapId.value === routeForm.mapVersionId
+      ? cloneRouteData(copyRouteData.value)
+      : null;
+  // 闭环方式不再让用户选（路线模板固定「闭环」：跑完返航回起点）。
+  // 要「原地待命」在巡检计划的「结束动作」里选，那里优先级更高。
+  const routeData = copiedData ?? newRouteData();
   const created = await routeApi.create({
     ...routeForm,
-    // 闭环方式不再让用户选（路线模板固定「闭环」：跑完返航回起点）。
-    // 要「原地待命」在巡检计划的「结束动作」里选，那里优先级更高。
-    routeData: newRouteData()
+    loopMode: routeData.loop,
+    routeData
   });
   routeDialog.value = false;
   currentId.value = created.id;
   await load();
-  mode.value = "add";
-  ElMessage.success(`路线 ${created.routeCode} 已创建，请点击画布添加航点`);
+  const copiedPoints = copiedData?.points.length ?? 0;
+  mode.value = copiedPoints ? "select" : "add";
+  ElMessage.success(
+    copiedPoints
+      ? `路线 ${created.routeCode} 已创建，已复制 ${copiedPoints} 个航点及其动作`
+      : `路线 ${created.routeCode} 已创建，请点击画布添加航点`
+  );
 }
 
 /**
@@ -3892,6 +3950,18 @@ watch(
   }
 );
 
+// 换地图基线 = 换坐标系：复制来的航点 / 动作不能沿用（静默清空，避免错位下发）
+watch(
+  () => routeForm.mapVersionId,
+  mapId => {
+    if (!copyRouteData.value) return;
+    if ((mapId || null) === copySourceMapId.value) return;
+    copyRouteData.value = null;
+    copyFromId.value = null;
+    copySourceMapId.value = null;
+  }
+);
+
 /* 工具条只在有 draft 时才渲染，而 draft 是异步加载的 —— onMounted 那一刻 toolbarRef 还是
    null，挂不上观察器（第一版就踩在这儿：窄屏下 dense 一直是 0，图标照样折行）。
    所以盯模板 ref：它一出现就挂 ResizeObserver 并立刻量一次；收起属性栏 / 展开左栏
@@ -4016,7 +4086,7 @@ onBeforeUnmount(() => {
           <AppIcon name="check" />保存
         </button>
         <button class="btn" :disabled="!draft" @click="publishRoute"><AppIcon name="send" />发布路线</button>
-        <button class="btn" @click="openNewRoute"><AppIcon name="plus" />新建路线</button>
+        <button class="btn" @click="openNewRoute()"><AppIcon name="plus" />新建路线</button>
         <span v-if="lastSavedAt" class="rs-save-hint">已保存 {{ lastSavedAt }}</span>
       </template>
     </PageHeader>
@@ -4049,7 +4119,7 @@ onBeforeUnmount(() => {
         </span>
       </p>
       <div class="actions" style="justify-content: center; margin-top: 10px">
-        <button class="btn primary" @click="openNewRoute">
+        <button class="btn primary" @click="openNewRoute()">
           <AppIcon name="plus" />新建路线
         </button>
         <button class="btn" @click="goParks">
@@ -4118,7 +4188,7 @@ onBeforeUnmount(() => {
           </button>
           <span class="rt-rail-count" title="路线模板数量">{{ routes.length }}</span>
           <span v-if="draft" class="rt-rail-name" :title="draft.routeName">{{ draft.routeName }}</span>
-          <button class="rt-rail-btn" title="新建路线模板" @click="openNewRoute">
+          <button class="rt-rail-btn" title="新建路线模板" @click="openNewRoute()">
             <AppIcon name="plus" />
           </button>
         </div>
@@ -4152,6 +4222,13 @@ onBeforeUnmount(() => {
                 <StatusBadge :status="route.status" />
                 <span class="tag">{{ route.version }}</span>
                 <button
+                  class="rt-copy"
+                  title="复制为新路线（带出航点、航段与动作）"
+                  @click.stop="openNewRoute(route)"
+                >
+                  <AppIcon name="copy" />
+                </button>
+                <button
                   class="rt-del"
                   :class="{ blocked: route.usedTaskCount > 0 }"
                   :title="
@@ -4179,7 +4256,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="rp-foot">
-            <button class="rt-new" @click="openNewRoute">
+            <button class="rt-new" @click="openNewRoute()">
               <AppIcon name="plus" />新建路线模板
             </button>
           </div>
@@ -5297,6 +5374,31 @@ onBeforeUnmount(() => {
 
     <el-dialog v-model="routeDialog" title="新建巡检路线" width="600px">
       <div class="form-grid">
+        <div class="field" style="grid-column: 1 / -1">
+          <label>复制自现有路线（可选）</label>
+          <select
+            class="select"
+            :value="copyFromId ?? ''"
+            @change="onCopySourceChange(($event.target as HTMLSelectElement).value)"
+          >
+            <option value="">— 空白新建 —</option>
+            <option v-for="route in routes" :key="route.id" :value="route.id">
+              {{ route.routeName }} · {{ route.routeCode }} · {{ route.parkName }} ·
+              {{ route.pointCount }} 点
+            </option>
+          </select>
+          <div class="rt-hint" style="margin: 6px 0 0">
+            选择后带出该路线的航点、航段与动作（深拷贝，之后互不影响），路线名自动加「副本」；
+            换地图基线会清空复制来的航点，需要按新地图重新编排。
+          </div>
+          <div
+            v-if="copyFromId && !copyRouteData"
+            class="rt-hint"
+            style="margin: 6px 0 0; color: var(--warn, #b45309)"
+          >
+            原路线的地图基线已不可用，只能复制基础信息，航点与动作需重新编排。
+          </div>
+        </div>
         <div class="field" style="grid-column: 1 / -1">
           <label>路线名称 <em>*</em></label>
           <input v-model="routeForm.routeName" class="input" placeholder="例如：B区立体仓库巡检" />

@@ -553,8 +553,10 @@ button{cursor:pointer}
 .rt-item .rt-meta{display:flex;gap:10px;margin-top:9px;font-size:10.5px;color:var(--text-2)}
 .rt-item .rt-meta span{display:flex;align-items:center;gap:4px}
 .rt-item .rt-meta .ic{width:12px;height:12px;color:var(--muted)}
-.rt-del{margin-left:auto;width:24px;height:24px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;transition:.15s}
-.rt-del .ic{width:13px;height:13px}
+.rt-copy,.rt-del{width:24px;height:24px;border-radius:7px;border:1px solid transparent;background:transparent;color:var(--muted);display:inline-flex;align-items:center;justify-content:center;transition:.15s}
+.rt-copy{margin-left:auto}
+.rt-copy .ic,.rt-del .ic{width:13px;height:13px}
+.rt-copy:hover{color:var(--brand);border-color:#b9d4e8;background:#eaf6ff}
 .rt-del:hover{color:#dc2626;border-color:#fecaca;background:#fef2f2}
 .rt-del.blocked{opacity:.45}
 .rt-del.blocked:hover{color:var(--muted);border-color:transparent;background:transparent}
