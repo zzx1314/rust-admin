@@ -1,8 +1,9 @@
 //! 远程终端执行台账（`dog_shell_exec`）。
 //!
 //! 内存里的实时输出（[`super::hub`]）只活几分钟，命令结束后页面回放、事后追查
-//! 「谁在这台机器上跑了什么」都靠这张表。输出**截断后**落库（默认 64 KiB，
-//! 尾部保留）：终端可能刷出几百 MB 日志，整段塞进 SQLite 既拖慢页面也没意义。
+//! 「谁在这台机器上跑了什么」都靠这张表。输出**按上限截断后**落库（保留前段，
+//! 上限取 [`super::ShellApi::history_output_limit`]，默认与下发给代理的输出上限
+//! 一致 = 256 KiB）：终端可能刷出几百 MB 日志，整段塞进 SQLite 既拖慢页面也没意义。
 
 use crate::common::error::AppError;
 use crate::common::util::format_datetime;
@@ -12,8 +13,6 @@ use sea_orm::{
 };
 use std::sync::Arc;
 
-/// 落库输出上限：够看清报错，又不会把库撑大。
-pub const DB_OUTPUT_LIMIT: usize = 64 * 1024;
 /// 历史保留天数（每次下发新命令顺手清一次）。
 pub const KEEP_DAYS: i64 = 30;
 

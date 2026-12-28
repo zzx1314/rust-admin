@@ -2417,7 +2417,10 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 - 中台：`backend/src/business/dog/device/shell/`（`hub` 按设备编号路由、`store` 落
   `dog_shell_exec`、`handlers` 是 WS 端点 + 设备页 HTTP 接口），**不经过业务平台**；
 - 台账：`dog_shell_exec`（操作人 / 设备 / 命令 / 退出码 / 截断输出，保留 30 天），
-  与设备指令的 `dog_command_audit` 分表。
+  与设备指令的 `dog_command_audit` 分表。**输出截断口径只有一个**：
+  `[dog] shell_max_output_bytes`（默认 256 KiB）同时是下发给代理的上限和落库上限
+  （`ShellApi::history_output_limit`，再被实时缓冲 1 MiB 夹住）——别在 store / 前端
+  另写一个更小的数（曾经是 64 KiB，页面回放比实时输出少一截，看着像丢日志）。
 
 三条不能松：① **默认关闭**——中台没配 `APP_DOG__SHELL_TOKEN` 时 WS 端点直接拒绝，
 代理没有 `SHELL_AGENT_ENABLED=1` 拒绝启动（这是 root shell，装完不能自动对外）；

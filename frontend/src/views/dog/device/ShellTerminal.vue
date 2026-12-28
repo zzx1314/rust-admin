@@ -58,6 +58,9 @@ const allowed = ref(true);
 const online = ref(false);
 const agent = ref<Record<string, any> | null>(null);
 const maxTimeoutSecs = ref(3600);
+/** 输出上限（中台下发 / 历史落库同一个值，默认 256 KiB） */
+const maxOutputBytes = ref(256 * 1024);
+const historyOutputBytes = ref(256 * 1024);
 const recent = ref<Array<Record<string, any>>>([]);
 const statusLoading = ref(false);
 
@@ -83,6 +86,11 @@ const canRun = computed(
   () => enabled.value && allowed.value && online.value && !runningExecId.value
 );
 
+function formatBytes(bytes: number) {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MiB`;
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+}
+
 function resetOutput() {
   output.value = "";
   afterSeq.value = 0;
@@ -93,7 +101,7 @@ function resetOutput() {
 function appendOutput(text: string) {
   output.value += text;
   if (output.value.length > MAX_OUTPUT_CHARS) {
-    output.value = `…（前面 ${output.value.length - MAX_OUTPUT_CHARS} 字符已截断，完整输出见下方历史）\n${output.value.slice(-MAX_OUTPUT_CHARS)}`;
+    output.value = `…（前面 ${output.value.length - MAX_OUTPUT_CHARS} 字符已截断；历史里只保留最后 ${formatBytes(historyOutputBytes.value)}）\n${output.value.slice(-MAX_OUTPUT_CHARS)}`;
   }
   scrollToBottom();
 }
@@ -127,6 +135,10 @@ async function refreshStatus() {
       agent.value = data.agent ?? null;
       recent.value = data.recent ?? [];
       maxTimeoutSecs.value = data.maxTimeoutSecs ?? 3600;
+      maxOutputBytes.value = Number(data.maxOutputBytes ?? 256 * 1024);
+      historyOutputBytes.value = Number(
+        data.historyOutputBytes ?? data.maxOutputBytes ?? 256 * 1024
+      );
     } else {
       message(res.msg || "读取终端状态失败", { type: "error" });
     }
@@ -249,7 +261,9 @@ function finishExec(data: Record<string, any>) {
   const error = data.error ? ` · ${data.error}` : "";
   appendLine(`\n[${statusLabel(status)}${exitCode} · ${seconds}s${error}]`);
   if (truncated.value) {
-    appendLine("[输出超过上限，后面的内容没有转发；完整结果见下方历史]");
+    appendLine(
+      `[输出超过上限（${formatBytes(maxOutputBytes.value)}），后面的内容没有转发；可缩小范围（如 journalctl --since / tail -n）重跑]`
+    );
   }
   runningExecId.value = null;
   runningCommand.value = "";
@@ -391,6 +405,7 @@ onBeforeUnmount(() => {
     <pre ref="outputEl" class="shell-out" @scroll="onOutputScroll">{{
       output ||
       `$ 在这里执行命令（不是 PTY：vim / top 这类全屏程序请改用 ssh）
+输出上限 ${formatBytes(maxOutputBytes.value)}
 `
     }}</pre>
 
@@ -425,7 +440,7 @@ onBeforeUnmount(() => {
 
     <div v-if="runningExecId" class="shell-running">
       正在执行：<code>{{ runningCommand }}</code> · 超时上限
-      {{ maxTimeoutSecs }}s
+      {{ maxTimeoutSecs }}s · 输出上限 {{ formatBytes(maxOutputBytes.value) }}
     </div>
 
     <div class="shell-quick">

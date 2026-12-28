@@ -170,7 +170,10 @@ impl App {
             .shell_timeout_secs
             .unwrap_or(crate::business::dog::device::shell::MAX_TIMEOUT_SECS)
             .max(crate::business::dog::device::shell::domain::MIN_TIMEOUT_SECS);
-        state.shell_api.max_output_bytes = config.dog.shell_max_output_bytes.unwrap_or(256 * 1024);
+        state.shell_api.max_output_bytes = config
+            .dog
+            .shell_max_output_bytes
+            .unwrap_or(crate::business::dog::device::shell::DEFAULT_MAX_OUTPUT_BYTES);
         state
     }
 

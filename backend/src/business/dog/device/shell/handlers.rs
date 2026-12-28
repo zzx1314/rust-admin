@@ -8,7 +8,7 @@ use super::domain::{
     ShellExecRequest, ShellWsQuery, valid_device_code,
 };
 use super::hub::{AgentInfo, Frame, SERVICE_TOKEN_HEADER};
-use super::store::{DB_OUTPUT_LIMIT, FinishShellExec, NewShellExec};
+use super::store::{FinishShellExec, NewShellExec};
 use super::MAX_TIMEOUT_SECS;
 use crate::api::AppState;
 use crate::api::middleware::RequestUser;
@@ -255,7 +255,8 @@ async fn handle_agent_frame(state: &AppState, device_code: &str, text: &str) -> 
                 .finish_exec(&exec_id, &status, exit_code, error.clone(), duration_ms)
                 .await
             {
-                let (output, truncated) = live.merged_output(DB_OUTPUT_LIMIT);
+                let (output, truncated) =
+                    live.merged_output(state.shell_api.history_output_limit());
                 if let Err(error) = state
                     .shell_api
                     .store
@@ -651,6 +652,9 @@ pub async fn shell_status_handler(
         "recent": recent_json,
         "maxTimeoutSecs": state.shell_api.max_timeout_secs.min(MAX_TIMEOUT_SECS),
         "defaultTimeoutSecs": DEFAULT_TIMEOUT_SECS,
+        // 页面提示要用：输出上限（下发 / 历史落库同一个值）
+        "maxOutputBytes": state.shell_api.max_output_bytes,
+        "historyOutputBytes": state.shell_api.history_output_limit(),
     }))))
 }
 
@@ -663,7 +667,7 @@ async fn mark_interrupted(state: &AppState, exec_id: &str, reason: &str) {
         return;
     }
     let (output, truncated) = match state.shell_api.hub.snapshot(exec_id).await {
-        Some(live) => live.merged_output(DB_OUTPUT_LIMIT),
+        Some(live) => live.merged_output(state.shell_api.history_output_limit()),
         None => (String::new(), false),
     };
     state
