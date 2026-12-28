@@ -47,7 +47,6 @@ import { parseRouteData } from "@/utils/format";
 import { apiBaseUrl } from "@/utils/runtime";
 import { normalizeSpeakText } from "@/utils/speak";
 import { useAuthStore } from "@/stores/auth";
-import { phoneCallSupport, usePhoneCall } from "@/composables/usePhoneCall";
 
 const router = useRouter();
 const auth = useAuthStore();
@@ -1182,7 +1181,6 @@ async function openDetail(task: Task) {
   detailAlerts.value = [];
   detailPhotos.value = [];
   stopRecordingPullPoll();
-  void stopWebPhone("切换任务");
   revokeAllPhotoUrls();
   detailVisible.value = true;
   // 地图上的「本体规划路径」立刻拉一次（不等 2s 定时器）
@@ -1279,49 +1277,6 @@ async function stopCall() {
   } finally {
     callBusy.value = false;
   }
-}
-
-// ---------------- 电话（对讲） ----------------
-//
-// 网页直连：本页 → WS `/api/devices/{id}/audio/ws` → 平台 → 设备客户端（当板端的
-// 本机 UDP 对端）→ 板端 voice_call。协议与带宽见 `usePhoneCall.ts` /
-// `business/docs/phone-intercom.md`。
-
-/**
- * 网页直连对讲：音频经设备客户端中继（浏览器发不了裸 UDP），不需要填 IP。
- * 板端 FIFO / UDP 只有一路，所以同一时间只能有一个页面在说话。
- */
-/**
- * 网页对讲依赖 AudioWorklet + 麦克风，两者都只在安全上下文（https / localhost /
- * 浏览器白名单）可用。http + 明文 IP 打开时按钮要禁用并给出开启办法，否则一点就报
- * 「Cannot read properties of undefined (reading 'addModule')」。
- */
-const callSupport = phoneCallSupport();
-const pageOrigin = typeof location === "undefined" ? "" : location.origin;
-
-const {
-  active: webPhoneActive,
-  connecting: webPhoneConnecting,
-  muted: webPhoneMuted,
-  status: webPhoneStatus,
-  error: webPhoneError,
-  stats: webPhoneStats,
-  start: startWebPhone,
-  stop: stopWebPhone,
-  setMuted: setWebPhoneMuted
-} = usePhoneCall();
-
-async function toggleWebPhone() {
-  const device = deviceOf(detailTask.value);
-  if (!device) {
-    ElMessage.warning("任务未绑定执行设备，无法通话");
-    return;
-  }
-  if (webPhoneActive.value || webPhoneConnecting.value) {
-    await stopWebPhone("挂断");
-    return;
-  }
-  await startWebPhone({ deviceId: device.id });
 }
 
 /** 相机短名（照片 / 录像列表共用）：`cam0` → 「左前」 */
@@ -1434,12 +1389,8 @@ function revokePhotoUrl(id: number) {
   }
 }
 
-/**
- * 关详情：先收掉网页对讲（板端 FIFO 单通道，不收会让狗一直停在 phone 模式），
- * 再释放照片的 objectURL。
- */
+/** 关详情：释放照片的 objectURL（一次巡检几十张，不释放会一直占内存） */
 function onDetailClosed() {
-  void stopWebPhone("关闭详情");
   revokeAllPhotoUrls();
 }
 
@@ -3114,70 +3065,6 @@ onBeforeUnmount(() => {
           （≤30 字，空格会被去掉）。循环播报会占住语音通道，走之前记得点「停止呼叫」；
           板端看门狗最多 600 秒兜底。
         </div>
-
-        <div class="call-row" style="margin-top: 10px; align-items: center">
-          <span class="muted" style="font-size: 11.5px">电话（对讲）</span>
-          <button
-            class="btn sm"
-            :disabled="webPhoneConnecting || !callSupport.ok"
-            :title="callSupport.ok ? '' : callSupport.reason"
-            @click="toggleWebPhone"
-          >
-            <AppIcon :name="webPhoneActive ? 'close' : 'sound'" />
-            {{ webPhoneActive || webPhoneConnecting ? "挂断" : "网页直连通话" }}
-          </button>
-          <label
-            v-if="webPhoneActive"
-            class="muted"
-            style="font-size: 11.5px; display: inline-flex; align-items: center; gap: 4px"
-          >
-            <input
-              type="checkbox"
-              :checked="webPhoneMuted"
-              @change="setWebPhoneMuted(($event.target as HTMLInputElement).checked)"
-            />静音
-          </label>
-          <span
-            class="mono muted"
-            style="font-size: 11.5px"
-            :style="{ color: webPhoneActive ? '#15803d' : undefined }"
-          >
-            {{ webPhoneStatus }}
-            <template v-if="webPhoneActive">
-              · 收 {{ webPhoneStats.rx }} / 发 {{ webPhoneStats.tx }} · 积压
-              {{ webPhoneStats.backlog }}ms · 欠载 {{ webPhoneStats.underruns }}ms<template
-                v-if="webPhoneStats.drops > 0"
-              >
-                · <span style="color: #b91c1c">丢 {{ webPhoneStats.drops }} 帧（帧长不是 640B）</span></template
-              >
-            </template>
-          </span>
-        </div>
-        <div class="muted" style="font-size: 11px; margin-top: 4px; line-height: 1.6">
-          <strong>网页直连</strong>不需要填 IP：音频经设备客户端中继（板端 UDP → 客户端 →
-          平台 → 浏览器），公网也能用；占用约 256kbps 上行。<strong>建议戴耳机</strong>
-          （外放会啸叫），并避开正在跑视频中继的时候不要长时间占用。
-          <span v-if="webPhoneError" style="color: #b91c1c">· {{ webPhoneError }}</span>
-        </div>
-        <div
-          v-if="!callSupport.ok"
-          class="muted"
-          style="font-size: 11px; margin-top: 4px; line-height: 1.7; color: #b45309"
-        >
-          ⚠ {{ callSupport.reason }}。
-          <template v-if="callSupport.insecure">
-            <br />
-            · Chrome / Edge：地址栏打开
-            <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code>，把
-            <code>{{ pageOrigin }}</code> 填进去并设为 Enabled，重启浏览器；
-            <br />
-            · Firefox：<code>about:config</code> 里把 <code>media.devices.insecure.enabled</code>
-            与 <code>media.getusermedia.insecure.enabled</code> 设为 true；
-            <br />
-            · 长期方案：给控制台配 https（域名 + 证书），一次配好所有操作员都能直接用。
-          </template>
-        </div>
-
         </FoldSection>
 
         <FoldSection v-model:open="foldOpen.sequence" title="下发后的航点执行序列" icon="route">

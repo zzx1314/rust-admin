@@ -1,14 +1,14 @@
 # 电话（对讲）：浏览器 ⇄ 板端的双向通话
 
-「和现场的人说话」这件事的完整说明。平台侧**只有一个入口**：任务详情 →
-「远程呼叫」→「网页直连通话」。音频经设备客户端中继，**不需要填 IP、公网浏览器可用**。
+「和现场的人说话」这件事的完整说明。平台侧**只有一个入口**：设备管理 → 设备抽屉 →
+「电话（对讲）」→「网页直连通话」。音频经设备客户端中继，**不需要填 IP、公网浏览器可用**。
 
 （板端仍保留 `/api/phone` / `/api/phone/stop` 与 `/api/lingsi/mode` 的 phone 通道，
 现场调试可以照旧用 `pc_tools/voice_call_pc.py`，但平台已经不提供「拨给某台 PC」的入口。）
 
 | 在哪 | 文件 | 职责 |
 |---|---|---|
-| 页面 | `business/web/src/composables/usePhoneCall.ts`、`views/tasks/index.vue` | AudioWorklet 采集/播放 + 抖动缓冲，WS 连接与状态展示 |
+| 页面 | `business/web/src/composables/usePhoneCall.ts`、`components/PhoneCallPanel.vue`、`components/DeviceDrawer.vue` | AudioWorklet 采集/播放 + 抖动缓冲，WS 连接与状态展示 |
 | 业务平台 | `business/server/src/media/phone_audio.rs` | 浏览器 WS 会话、一次一路、把帧转给客户端 |
 | 设备客户端 | `business/client/src/media/phone_relay.rs`（+`phone.rs`） | 本机当**板端 UDP 对端**，UDP ⇄ 设备 WS 双向搬运 |
 | 板端 Agent | `business/backpack_dashboard/backend/phone.py` | 严格的 IPv4/端口校验 + 写成聆思 FIFO 命令 |
@@ -39,7 +39,7 @@
    → AudioWorklet 抖动缓冲（攒 3 帧/60ms）+ 16k→48k 播放；
 4. 上行：麦克风 48k → AudioWorklet 3 取平均降到 16k → 二进制帧 → 平台 → 客户端补
    12 字节头 → UDP 板端 5000；
-5. 挂断 / 关弹窗 / 切任务 / 关页面 / 断网 → 平台下发 `phone_stream {action:"stop"}`
+5. 挂断 / 关抽屉 / 切设备 / 关页面 / 断网 → 平台下发 `phone_stream {action:"stop"}`
    → 客户端 `phone stop` + 收 socket。
 
 **一次只允许一路**：板端 FIFO / UDP 都是单通道。同一设备第二个页面会接管，先来的
@@ -53,7 +53,7 @@
    不做 trim，带空格/换行一律拒。回归：`phone_selftest.py` 的注入用例、
    `client phone::tests::peer_must_be_a_plain_ipv4_with_a_real_port`。
 2. **收尾是硬要求**：任何退出路径都要 `phone stop`，否则板子停在 phone 模式
-   （唤醒词失效、还占着 FIFO）。三层兜底：页面 `onBeforeUnmount` / `onDetailClosed`；
+   （唤醒词失效、还占着 FIFO）。三层兜底：页面 `onBeforeUnmount` / 关抽屉或切设备时 `stop`；
    平台会话结束/超时/被接管下发 stop；客户端 `recv_loop` 发现平台连接断了也自己收口。
 3. **平台不落库、不混音**：只搬字节，通话内容平台留不下。
 

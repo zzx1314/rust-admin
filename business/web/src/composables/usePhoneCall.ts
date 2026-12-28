@@ -162,7 +162,7 @@ export function phoneCallSupport(): {
 } {
   // ⚠️ 不要碰 `AudioContext.prototype.audioWorklet`：它是 `BaseAudioContext` 上的
   // **accessor**，在原型对象上读会抛 `TypeError: Illegal invocation`（我们踩过：
-  // 计划管理页在 setup 阶段直接白屏）。用 `typeof AudioWorkletNode` 判断：
+  // 设备抽屉在 setup 阶段直接白屏）。用 `typeof AudioWorkletNode` 判断：
   // 它是 `[SecureContext]` 暴露的全局构造器，不安全上下文里根本不存在。
   try {
     const secure = typeof window !== "undefined" && window.isSecureContext === true;
@@ -188,7 +188,7 @@ export function phoneCallSupport(): {
       reason: "当前浏览器不支持网页对讲（需要 AudioWorklet + 麦克风权限），建议用较新的 Chrome / Edge"
     };
   } catch (cause) {
-    // 再兜一层：这段代码跑在页面 setup 里，任何异常都会让整个计划管理页白屏
+    // 再兜一层：这段代码跑在页面 setup 里，任何异常都会让整个页面白屏
     return {
       ok: false,
       insecure: false,

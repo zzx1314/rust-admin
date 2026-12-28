@@ -164,7 +164,7 @@ cd business/web && bash scripts/trust-platform-ca.sh   # Linux(Debian/Fedora) / 
 **桌面端专属细节**：
 - 窗口初始 1440×900，最小 1080×720，页面标题自动同步窗口标题；
 - 下载通过 Tauri `on_download` 落到系统「下载」目录（同名自动编号）；
-- 原生壳放行本应用麦克风权限（计划管理 → 网页对讲，Linux / Windows / macOS 同一回调）；其他权限仍按平台默认；
+- 原生壳放行本应用麦克风权限（设备管理 → 设备抽屉 → 电话（对讲），Linux / Windows / macOS 同一回调）；其他权限仍按平台默认；
 - `on_download` / 麦克风权限都在 `src-tauri/src/lib.rs`，前端页面不感知桌面端存在（除登录页服务器入口）。
 
 #### 打 Windows 安装包（Linux 交叉编译，2026-12-21 实测）

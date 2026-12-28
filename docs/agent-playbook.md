@@ -691,7 +691,8 @@ min(1, 1/view.scale)`（与路线编辑器 `views/routes/index.vue` 同一套口
 `client speak::tests`、`client pump::tests::waypoint_speech_fires_on_arrival_and_stops_on_leave`。
 
 **电话（对讲）是另一条链路**（双向实时语音，不是 TTS），平台入口只有**网页直连**一个：
-任务详情「远程呼叫 → 网页直连通话」→ 浏览器 WS `/api/devices/{id}/audio/ws?token=…`
+设备管理 → 设备抽屉「电话（对讲）」（`business/web/src/components/PhoneCallPanel.vue`）→
+浏览器 WS `/api/devices/{id}/audio/ws?token=…`
 → 平台 `phone_audio.rs` → 设备 WS → 客户端 `phone_relay.rs` 当**本机 UDP 对端**
 （`phone 127.0.0.1:<port>`）→ 板端 5000；音频裸 PCM16@16k/20ms（640B），浏览器侧两个
 AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；板端一行都不用改。**

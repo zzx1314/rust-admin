@@ -7,6 +7,7 @@ import { verifyCommandAccepted } from "@/utils/commandFeedback";
 import AppIcon from "./AppIcon.vue";
 import StatusBadge from "./StatusBadge.vue";
 import FrontCameraVideo from "./FrontCameraVideo.vue";
+import PhoneCallPanel from "./PhoneCallPanel.vue";
 import TeleopJoystick from "./TeleopJoystick.vue";
 import {
   canGait,
@@ -488,6 +489,9 @@ async function emergencyStop() {
     </div>
 
     <div class="drawer-body">
+      <!-- 电话（对讲）：常驻挂在页签之上，切「手动遥控」不会挂断；关抽屉 / 切设备才收尾 -->
+      <PhoneCallPanel :device-id="device.id" :offline="!online" />
+
       <!-- ── 实时监控 ─────────────────────────────── -->
       <template v-if="tab === 'monitor'">
         <!-- 与「实时视频」页的前置摄像头同源同路（背包 dogcam） -->
