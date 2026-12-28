@@ -536,6 +536,49 @@ fn a_user_cancel_is_never_reported_as_a_localization_failure() {
     );
 }
 
+/// 2026-12-28 `TK-1228-47`：P35 终点被障碍物占了 → 本体每 5s 刷
+/// `13380 无有效绕障轨迹，终点附近有障碍物，等待中`，~2 分钟后 `13455 等待超时` 放弃
+/// 并报 `robot reported Failed`；同一 120s 窗口里还擦到了级别 1 的 `13381 定位延迟`
+/// （现场几乎每 20s 一条的告警噪声，`loc=100`）。老的兜底只挑定位类码，把整条失败写成
+/// 「定位失效」→ `failureKind=localization` → 平台走计划级定位重试（1/1 用完就停），
+/// P35 配的「跳过继续」永远轮不到。规划类故障与定位类同在窗口里时，规划类要赢。
+#[test]
+fn a_blocked_target_is_never_reported_as_a_localization_failure() {
+    let error =
+        "导航任务失败: 导航失败: [step AwaitArrival] navigation aborted: robot reported Failed";
+    // 现场真实序列：规划类为主，间或擦到两条 13381
+    let faults = [
+        13380, 13381, 13380, 13380, 13381, 13380, 13377, 13380, 13377,
+    ];
+    let message = describe_terminal_failure(error, &faults);
+    assert!(message.starts_with("航点进不去："), "{message}");
+    assert!(
+        message.contains("13377") && message.contains("13380"),
+        "要带上规划类码值: {message}"
+    );
+    assert!(!message.contains("13381"), "不能带定位类码值: {message}");
+    assert!(!message.contains("定位"), "不能带「定位」二字: {message}");
+    assert!(
+        !is_localization_failure(&message),
+        "不能打 failureKind=localization: {message}"
+    );
+
+    // 新增的「等待超时 / 终点附近有障碍物」码也要认成规划类
+    let timeout = describe_terminal_failure(error, &[13380, 13381, 13452, 13455, 13455]);
+    assert!(timeout.starts_with("航点进不去："), "{timeout}");
+    assert!(
+        timeout.contains("13452") && timeout.contains("13455"),
+        "{timeout}"
+    );
+    assert!(!is_localization_failure(&timeout), "{timeout}");
+
+    // 真的只有定位类告警码时仍是定位失效（老行为别弄丢）
+    assert_eq!(
+        describe_terminal_failure("导航失败: step AwaitArrival aborted", &[13120, 13381]),
+        "定位失效：导航失败: step AwaitArrival aborted（本体故障码 13120 / 13381）"
+    );
+}
+
 /// 定位类失败的分类：中英关键词 / 故障码都认，低电不算
 #[test]
 fn classifies_localization_failures() {
@@ -651,6 +694,15 @@ fn a_mid_route_stall_needs_a_next_point_time_and_planning_faults() {
     assert!(waypoint_stall_reason(2, 5, window, window, &[13378, 13378]).is_none());
     assert!(waypoint_stall_reason(2, 5, window, window, &[13120, 13136, 13381]).is_none());
     assert!(waypoint_stall_reason(2, 5, window, window, &[12672, 13504, 12608]).is_none());
+    // 2026-12-28 `TK-1228-47` 现场码：「终点附近有障碍物」与「等待超时」也算规划类
+    assert!(
+        waypoint_stall_reason(2, 5, window, window, &[13380, 13380, 13377]).is_some(),
+        "13380/13377 要能判成航点进不去"
+    );
+    assert!(
+        waypoint_stall_reason(2, 5, window, window, &[13452, 13455, 13380]).is_some(),
+        "13452/13455 等待超时也要能判成航点进不去"
+    );
     // 最后一个点归终点那条（停车位文案），单点航线没有「下一个点」
     assert!(waypoint_stall_reason(4, 5, window, window, &faults).is_none());
     assert!(waypoint_stall_reason(0, 1, window, window, &faults).is_none());

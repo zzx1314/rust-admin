@@ -71,8 +71,18 @@ pub fn is_cancel_failure(message: &str) -> bool {
 
 /// 终态失败的最终文案（含是否标「定位失效」）
 ///
-/// 抽成纯函数是为了能单测三条边界：**取消**（原文返回，不打标）/ 文案里就能看出定位
-/// （直接打标）/ 只能靠回看故障码（`13120` 这种告警级，只在真的不是取消时才当证据）。
+/// 抽成纯函数是为了能单测四条边界：**取消**（原文返回，不打标）/ 文案里就能看出定位
+/// （直接打标）/ 规划类故障优先于定位类告警码 / 只能靠回看故障码（`13120` 这种告警级，
+/// 只在真的不是取消、也不是规划失败时才当证据）。
+///
+/// ⚠️ **规划类故障优先**（2026-12-28 `TK-1228-47` 现场）：P35 终点被障碍物占了，本体
+/// 每 5s 刷 `13380 无有效绕障轨迹，终点附近有障碍物，等待中`，~2 分钟后 `13455 等待超时`
+/// 放弃并让导航 abort（`robot reported Failed`）。同一 120s 窗口里还擦到了级别 1 的
+/// `13381 定位延迟`（现场几乎每 20s 一条的告警噪声，`loc=100`）。老的兜底只看定位类码，
+/// 于是把整条失败写成「定位失效」→ `failureKind=localization` → 平台走计划级定位重试
+/// （`locate_retries` 用完即停），该点配的航点异常策略（「跳过继续」）永远轮不到，任务
+/// 停在异常。现在两类同时在窗口里时按条数取多的、平手取规划类；规划类的结论文案里
+/// **不能出现「定位」二字或定位类码值**，否则 `is_localization_failure` 又会把它认回定位。
 pub fn describe_terminal_failure(error: &str, fault_codes: &[i64]) -> String {
     if is_cancel_failure(error) {
         return error.to_string();
@@ -80,18 +90,38 @@ pub fn describe_terminal_failure(error: &str, fault_codes: &[i64]) -> String {
     if is_localization_failure(error) {
         return format!("定位失效：{error}");
     }
-    let mut codes: Vec<i64> = fault_codes
+    let planning_count = fault_codes
         .iter()
-        .copied()
+        .filter(|code| PLANNING_FAULT_CODES.contains(code))
+        .count();
+    let loc_count = fault_codes
+        .iter()
         .filter(|code| LOCALIZATION_FAULT_CODES.contains(code))
-        .collect();
+        .count();
+    if planning_count > 0 && planning_count >= loc_count {
+        let codes = collect_codes(fault_codes, &PLANNING_FAULT_CODES);
+        return format!(
+            "航点进不去：{error}（本体故障码 {}，即「无有效绕障轨迹 / 全局规划失败-目标或起点被障碍物占据」，按该点的异常策略处理）",
+            codes.join(" / ")
+        );
+    }
+    let codes = collect_codes(fault_codes, &LOCALIZATION_FAULT_CODES);
     if codes.is_empty() {
         return error.to_string();
     }
+    format!("定位失效：{error}（本体故障码 {}）", codes.join(" / "))
+}
+
+/// 窗口内命中 `whitelist` 的码值（去重、升序、转成文案用的字符串）
+fn collect_codes(fault_codes: &[i64], whitelist: &[i64]) -> Vec<String> {
+    let mut codes: Vec<i64> = fault_codes
+        .iter()
+        .copied()
+        .filter(|code| whitelist.contains(code))
+        .collect();
     codes.sort_unstable();
     codes.dedup();
-    let codes: Vec<String> = codes.into_iter().map(|code| code.to_string()).collect();
-    format!("定位失效：{error}（本体故障码 {}）", codes.join(" / "))
+    codes.into_iter().map(|code| code.to_string()).collect()
 }
 
 /// 错误串里是否为「能力忙」（13897）

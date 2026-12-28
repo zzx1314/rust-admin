@@ -1057,7 +1057,15 @@ failed`（2026-11-29 现场「删 `test` 园区报数据库操作失败」就是
 就把整点作业静默跳掉。回归 `client zhpro::route::tests::start_stages_do_not_count_as_localization_lost` /
 `navigation_segment_fails_fast_when_localization_is_lost`，
 终态错误按 `13120/13136/13381` + 关键词回看打标；老客户端不带字段时服务端按消息里的
-「定位 / localiz」关键字兜底。
+「定位 / localiz」关键字兜底。⚠️ **规划类故障优先于定位类告警码**（2026-12-28
+`TK-1228-47`）：P35 终点被障碍物占 → 每 5s 刷 `13380 无有效绕障轨迹，终点附近有障碍物，
+等待中`、约 2 分钟后 `13455 等待超时` abort，而同一 120s 窗口里还擦到了级别 1 的
+`13381 定位延迟`（现场几乎每 20s 一条、`loc=100` 的告警噪声）；只挑定位类码就会写成
+「定位失效」→ `failureKind=localization` → 走计划级定位重试（`1/1` 用完就停），P35 配的
+「跳过继续」永远轮不到。现在 `route::failure::describe_terminal_failure` 两类同在窗口里时
+按条数取多、平手取规划类，结论写成「航点进不去：…（本体故障码 …）」——**文案里不能出现
+「定位」或定位类码值**（否则 `is_localization_failure` 又认回定位）。回归
+`client zhpro::route::tests::a_blocked_target_is_never_reported_as_a_localization_failure`。
 ⚠️ **取消不算定位失败**（2026-12-02 现场 `TK-1127-21`）：遥控器抢 RoamerX 控制权
 （`RoamerX 控制权已切换到其他客户端` → `ctrl_source=3`）→ 任务暂停 → 客户端发 `5002` →
 本体回 `task cancelled: task cancelled by user`。以前这句会走到「回看 4021 故障码」的兜底，
@@ -1453,7 +1461,7 @@ P3 到点后控制权交回 APP（3 → 1 / `mode=remote`），「返回起步�
 现在两条都收口：
 - 起步看门狗多一个来源：**1315 `still_for`（`speed` / 里程合成）持续 ≥ `START_STALL_GRACE`
   一点没动**就补那一对 `5004`→`5006`（`ctrl_source=3` 也判）；但**排除「规划器一直报
-  `13377/13378/13440/13446`」**的那种（那是这个点进不去，见 `waypoint_stall_reason`，
+  `13377/13378/13380/13440/13446/13452/13455`」**的那种（那是这个点进不去，见 `waypoint_stall_reason`，
   补暂停没用，还会顺带切一次导航模式、可能白载一份 6.5~8.8 GB 的图）。判定阶段限定
   `is_travel_stage`：到点停留 / 段尾作业时狗本来就该站着，不能拿它算「没动」。
 - 段预算把**起步位姿 → 第一点**那条腿算进第一段（`plan::segment_entry`）：`routeData` 里
@@ -1541,8 +1549,8 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 报「终点进不去」并给出改法（`route.rs::final_point_stall_reason`，故障码来自 4021 的本地
 日志 `ZhProClient::recent_fault_codes`），不再干等 `180 s/点` 的总超时。
 **中途点进不去也一样要当场给结论**（`route.rs::waypoint_stall_reason`）：本体停在原地
-≥90 s 且期间 ≥3 次规划类故障（`13377` / **`13378` 离障碍物太近，等待中** / `13440` /
-`13446`）就报「航点 P{n} 进不去」——现场 2026-12 就是前往下一个航点时一直刷
+≥90 s 且期间 ≥3 次规划类故障（`13377` / **`13378` 离障碍物太近，等待中** / `13380`
+终点附近有障碍物，等待中 / `13440` / `13446` / `13452`、`13455` 等待超时）就报「航点 P{n} 进不去」——现场 2026-12 就是前往下一个航点时一直刷
 `code=13378, 级别=1`，配了「跳过继续」也只能干等段预算跑完。客户端**只给结论、不自己
 跳点**：`onFail` 的消费方是平台（`business/server/src/domain/waypoint.rs`），收到「异常」
 后按断点 + 策略重派（`startIndex`）。文案里不能出现「定位 / 低电 / 急停」这类词，否则会
