@@ -878,6 +878,32 @@ pub(crate) async fn handle_heartbeat(
     if let Some(catalog) = payload.ai_catalog.as_ref() {
         crate::handlers::ai_scenes::remember_catalog(db, device_id, catalog).await;
     }
+    // 板端背包服务（`backpack-agent`）健康快照（客户端 30s 探一次 `GET /api/temp`
+    // 随心跳上报）：下发计划前 `dispatch::backpack_block_reason` 拿它拦「计划含
+    // AI / 拍照 / 录像 / 播报 / 测温 / 灯光动作但背包服务挂了」的任务。
+    // 只有带了才覆写（老客户端不带 → 库里保持 NULL = 不知道，不拦任务）；正常时清空
+    // 上次的异常原因，异常时记下原因并刷新 `backpack_at`。
+    if let Some(ok) = payload.backpack_ok {
+        let error = if ok {
+            None
+        } else {
+            payload
+                .backpack_error
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        };
+        let _ = sqlx::query(
+            "UPDATE devices SET backpack_ok = ?1, backpack_error = ?2, backpack_at = ?3,
+                updated_at = ?3 WHERE device_id = ?4",
+        )
+        .bind(i64::from(ok))
+        .bind(error)
+        .bind(&timestamp_clone)
+        .bind(&device_id_clone)
+        .execute(db)
+        .await;
+    }
     if let Some(fw) = payload
         .firmware
         .as_deref()

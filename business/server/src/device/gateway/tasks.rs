@@ -1391,6 +1391,25 @@ pub(crate) async fn dispatch_pending_tasks(
             return Ok(());
         }
     }
+    // 背包服务门禁（与 `push_task_dispatch` 同一套判据）：计划含依赖板端 Agent 的
+    // 动作、而设备报过背包服务异常时不补发，等它恢复。心跳补发每 10s 一次，
+    // 只记日志不写事件（否则刷爆时间线）。
+    let backpack_needed =
+        crate::device::dispatch::backpack_required_actions(&task, dispatch.route_data.as_ref());
+    match crate::device::dispatch::backpack_block_reason(db, device_pk, &backpack_needed).await {
+        Ok(Some(reason)) => {
+            debug!(
+                "device {device_id} 暂不补发任务 {}：{reason}",
+                task.task_code
+            );
+            return Ok(());
+        }
+        Ok(None) => {}
+        Err(error) => {
+            warn!("check backpack health for task {}: {error}", task.task_code);
+            return Ok(());
+        }
+    }
     let payload = serde_json::to_value(&dispatch).unwrap_or_default();
 
     // 先置态再发：与 `push_task_dispatch` 保持一致，客户端拒单的上报不会被覆盖。

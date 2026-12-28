@@ -411,7 +411,6 @@ fn mask_webhook_never_echoes_the_full_key() {
     assert_eq!(key_tail("send?key=ab12cd"), "ab12cd");
 }
 
-
 /// `msgtype=file` 都要先 `upload_media`：从 webhook 地址拼上传地址（key 要保留）
 #[test]
 fn upload_media_url_keeps_key_and_swaps_path() {

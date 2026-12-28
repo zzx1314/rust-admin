@@ -211,6 +211,9 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   `detect.py::_emit` 走 `parking_gate.py` 保守门禁：只有明确轨迹才保留；`DETECT_PARKING_GATE`
   默认 `shadow`（只写 `kind=parking_gate` 日志不丢框），观察后再设 `1` 强制过滤；
   背景见 2026-12-25 AL-2922 广角透视误判。
+- 云端提示词（`cloud_ai.build_prompt`）只交代**相机几何**（固定低机位广角、近似平视、广角
+  畸变、单视角看不到遮挡），**不写「机器狗视角」**身份描述（无稳定先验，只会脑补并污染
+  告警正文）——参见 playbook 提准口径。
 
 回归：`python3 backend/tools/cloud_ai_selftest.py`（本地假 DashScope + 云端槽全链路 +
 停车 evidence 门禁）、`python3 backend/tools/detect_lifecycle_selftest.py`；设计与部署见

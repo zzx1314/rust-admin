@@ -121,6 +121,13 @@ pub struct HeartbeatPayload {
     /// 与这台狗的可用场景快照（见 `handlers::ai_scenes`）。老客户端不带 → 保留上次快照。
     #[serde(default)]
     pub ai_catalog: Option<Value>,
+    /// 板端背包服务（`backpack-agent`）健康：客户端 30s 探一次 `GET /api/temp` 上报。
+    /// `None` = 老客户端没报过（平台当「不知道」，不拦下发）。
+    #[serde(default)]
+    pub backpack_ok: Option<bool>,
+    /// 背包服务异常时的原因（`backpack_ok = false` 时带），正常时不带。
+    #[serde(default)]
+    pub backpack_error: Option<String>,
 }
 
 /// 服务端 → 客户端：心跳确认

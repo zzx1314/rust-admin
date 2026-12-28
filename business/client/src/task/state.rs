@@ -1398,6 +1398,9 @@ impl RobotState {
             signal: None,
             signal_source: None,
             ai_catalog: self.ai_catalog.clone(),
+            // 由 `session` 从板端背包服务健康探针填（见 `core::backpack`）
+            backpack_ok: None,
+            backpack_error: None,
         }
     }
 }

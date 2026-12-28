@@ -133,11 +133,16 @@ async fn resolve_map(db: &SqlitePool, task: &Task) -> Result<Option<DispatchMap>
     }))
 }
 
-/// 组装一条任务的下发载荷
-pub async fn build_dispatch_payload(
+/// 读取「真正要下发的路线数据」：`routes.route_data` 原样 + 验收任务过滤 +
+/// 剔除 `skip=true` 航点 + 重算 `auto` 朝向，并带回路线速度上限。
+///
+/// `build_dispatch_payload` 与 [`task_backpack_required`] 必须共用这一份：
+/// 背包服务门禁要按「客户端真正会收到的动作」判断，验收任务被过滤掉的动作、
+/// 被跳过航点上的动作都不该算进来。
+async fn load_dispatch_route_data(
     db: &SqlitePool,
     task: &Task,
-) -> Result<TaskDispatchPayload, AppError> {
+) -> Result<(Option<Value>, Option<f64>), AppError> {
     // 路线数据与速度上限
     let route_row: Option<(Option<String>, Option<f64>, Option<String>)> = match task.route_id {
         Some(route_id) => {
@@ -180,6 +185,15 @@ pub async fn build_dispatch_payload(
         // 正好被跳过了。保存与顺序优化时也会算，这里再兜底一次。
         crate::domain::geo::apply_auto_headings(data);
     }
+    Ok((route_data, default_speed))
+}
+
+/// 组装一条任务的下发载荷
+pub async fn build_dispatch_payload(
+    db: &SqlitePool,
+    task: &Task,
+) -> Result<TaskDispatchPayload, AppError> {
+    let (route_data, default_speed) = load_dispatch_route_data(db, task).await?;
 
     let map = resolve_map(db, task).await?;
     let (end_task, end_task_mode) = resolve_task_end(task);
@@ -614,15 +628,194 @@ pub async fn map_block_reason(
     )))
 }
 
-/// 快照是否还新鲜（`body_maps_at` 是平台收到上报的时间）
-fn body_map_snapshot_fresh(reported_at: Option<&str>) -> bool {
+/// 快照是否还新鲜（`*_at` 是平台收到上报的时间，格式 `YYYY-MM-DD HH:MM:SS`）
+fn snapshot_fresh(reported_at: Option<&str>, max_age_secs: i64) -> bool {
     let Some(raw) = reported_at.map(str::trim).filter(|value| !value.is_empty()) else {
         return false;
     };
     let Ok(at) = chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") else {
         return false;
     };
-    (chrono::Local::now().naive_local() - at).num_seconds() <= BODY_MAP_FRESH_SECS
+    (chrono::Local::now().naive_local() - at).num_seconds() <= max_age_secs
+}
+
+/// 快照是否还新鲜（`body_maps_at` 是平台收到上报的时间）
+fn body_map_snapshot_fresh(reported_at: Option<&str>) -> bool {
+    snapshot_fresh(reported_at, BODY_MAP_FRESH_SECS)
+}
+
+/// 背包服务健康快照的有效期。
+///
+/// 客户端 30s 探一次 `GET /api/temp`、心跳 10s 带一次；超过 5 分钟没刷新说明
+/// 客户端停了 / 断线很久，这份快照不再代表「现在的背包」，按「不知道」处理——
+/// 与 `BODY_MAP_FRESH_SECS` 同一条原则：宁可退回客户端/巡检侧兜底，不拿旧快照拦任务。
+pub const BACKPACK_FRESH_SECS: i64 = 300;
+
+/// 路线动作里哪些依赖板端背包服务（`backpack-agent`）。
+///
+/// 判据与客户端六个动作解码器（`actions/{ai_patrol,photo,record,speak,thermal,lights}.rs`）
+/// 保持同一套口径：动作 `type` 关键字 + `lightFill` / `lightLed` 字段 + 计划级灯光开关。
+/// 动作由客户端在航点/航段执行时调板端 Agent；Agent 挂了这些动作会全部失败（巡检本身
+/// 还能走完，但作业一个都做不了），所以下发前要按这份清单做门禁。
+///
+/// 返回的是给现场看的动作名（去重、按发现顺序）：如 `["AI 识别", "拍照"]`。
+pub fn backpack_required_actions(task: &Task, route_data: Option<&Value>) -> Vec<&'static str> {
+    fn push_unique(out: &mut Vec<&'static str>, label: &'static str) {
+        if !out.contains(&label) {
+            out.push(label);
+        }
+    }
+    let mut needed: Vec<&'static str> = Vec::new();
+    // 计划级「自动开灯」：配了就以计划为准，全程开灯 → 也走板端 Agent
+    if task.light_fill || task.light_led {
+        push_unique(&mut needed, "灯光");
+    }
+    let Some(data) = route_data else {
+        return needed;
+    };
+    // 遍历 points[].actions / legs[].actions / returnLeg.actions（与客户端 RouteActions 同序）
+    let mut nodes: Vec<&Vec<Value>> = Vec::new();
+    if let Some(points) = data.get("points").and_then(Value::as_array) {
+        for point in points {
+            if let Some(actions) = point.get("actions").and_then(Value::as_array) {
+                nodes.push(actions);
+            }
+        }
+    }
+    if let Some(legs) = data.get("legs").and_then(Value::as_array) {
+        for leg in legs {
+            if let Some(actions) = leg.get("actions").and_then(Value::as_array) {
+                nodes.push(actions);
+            }
+        }
+    }
+    if let Some(actions) = data
+        .get("returnLeg")
+        .and_then(|leg| leg.get("actions"))
+        .and_then(Value::as_array)
+    {
+        nodes.push(actions);
+    }
+    for actions in nodes {
+        for action in actions {
+            let fill = action
+                .get("lightFill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let led = action
+                .get("lightLed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if fill || led {
+                push_unique(&mut needed, "灯光");
+            }
+            let kind = action
+                .get("type")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or_default();
+            if !kind.is_empty() {
+                if kind.to_ascii_uppercase().contains("AI") || kind.contains("识别") {
+                    push_unique(&mut needed, "AI 识别");
+                }
+                if kind.contains("录像") || kind.contains("摄像") {
+                    push_unique(&mut needed, "录像");
+                }
+                if !kind.contains("录像")
+                    && (kind.contains("拍照") || kind.contains("抓拍") || kind.contains("相片"))
+                {
+                    push_unique(&mut needed, "拍照");
+                }
+                if !kind.contains("静默")
+                    && !kind.contains("关闭语音")
+                    && (kind.contains("播报") || kind.contains("语音"))
+                {
+                    push_unique(&mut needed, "语音播报");
+                }
+                if kind.contains("测温") && !kind.contains("连续") {
+                    push_unique(&mut needed, "红外测温");
+                }
+            }
+        }
+    }
+    needed
+}
+
+/// 计划是否要用背包服务 + 设备报过「背包服务异常」→ 拒发原因。
+///
+/// 只在下发前读设备行上的心跳快照（`devices.backpack_ok` / `backpack_at`），
+/// 不发任何帧、不等回执——人工下发、自动下发、上线补发三条路共用。
+/// 计划不含依赖背包服务的动作 / 老客户端没报过 / 快照过期 / 模拟模式 → 放行。
+pub async fn backpack_block_reason(
+    db: &SqlitePool,
+    device_pk: i64,
+    needed: &[&str],
+) -> Result<Option<String>, AppError> {
+    if needed.is_empty() {
+        return Ok(None);
+    }
+    type Row = (
+        String,
+        Option<String>,
+        Option<i64>,
+        Option<String>,
+        Option<String>,
+    );
+    let row: Option<Row> = sqlx::query_as(
+        "SELECT device_id, run_mode, backpack_ok, backpack_error, backpack_at
+           FROM devices WHERE id = ?1",
+    )
+    .bind(device_pk)
+    .fetch_optional(db)
+    .await?;
+    let Some((device_code, run_mode, ok, error, at)) = row else {
+        return Ok(None);
+    };
+    // 纯模拟设备没有背包/本体，保持升级前行为（前端联调用）
+    if run_mode.as_deref() == Some("sim") {
+        return Ok(None);
+    }
+    // 老客户端没报过 / 快照过期 → 不知道，不拦（升级平台不能把老现场全堵死）
+    let Some(ok) = ok else {
+        return Ok(None);
+    };
+    if !snapshot_fresh(at.as_deref(), BACKPACK_FRESH_SECS) {
+        return Ok(None);
+    }
+    if ok != 0 {
+        return Ok(None);
+    }
+    let detail = error
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|value| format!("板端 backpack-agent 未响应（{value}）"))
+        .unwrap_or_else(|| "板端 backpack-agent 未响应".to_string());
+    Ok(Some(format!(
+        "设备 {device_code} 的背包服务异常：{detail}；本计划包含 {} 等依赖背包服务的动作，         现在下发这些动作无法执行。请先在背包板重启板端 Agent         （systemctl restart backpack-agent，并确认 GET /api/temp 正常）后再执行计划",
+        needed.join(" / ")
+    )))
+}
+
+/// 计划要用哪些背包服务动作（读下发用的路线数据，口径与 [`build_dispatch_payload`] 一致）
+pub async fn task_backpack_required(
+    db: &SqlitePool,
+    task: &Task,
+) -> Result<Vec<&'static str>, AppError> {
+    let (route_data, _speed) = load_dispatch_route_data(db, task).await?;
+    Ok(backpack_required_actions(task, route_data.as_ref()))
+}
+
+/// [`backpack_block_reason`] 的任务级入口：建计划 / 补发前预检用。
+pub async fn task_backpack_block_reason(
+    db: &SqlitePool,
+    task: &Task,
+) -> Result<Option<String>, AppError> {
+    let Some(device_pk) = task.device_id else {
+        return Ok(None);
+    };
+    let needed = task_backpack_required(db, task).await?;
+    backpack_block_reason(db, device_pk, &needed).await
 }
 
 /// 下发载荷里地图目录名的候选集：与客户端 `MapManager::resolve` 的核对顺序一致
@@ -764,9 +957,8 @@ mod tests {
         assert_eq!(resolve_end_task(None), "none");
     }
 
-    #[test]
-    fn explicit_end_task_wins_over_execute_mode() {
-        let mut task = Task {
+    fn test_task() -> Task {
+        Task {
             id: 1,
             task_code: "TK-1".to_string(),
             task_name: "巡检".to_string(),
@@ -824,7 +1016,11 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             created_by: None,
-        };
+        }
+    }
+    #[test]
+    fn explicit_end_task_wins_over_execute_mode() {
+        let mut task = test_task();
         assert_eq!(resolve_task_end(&task), ("none", Some("none")));
 
         // 未显式配置：沿用 executeMode 推断，且不带 endTaskMode（老客户端 / 老行为）
@@ -952,5 +1148,61 @@ mod tests {
             .format("%Y-%m-%d %H:%M:%S")
             .to_string();
         assert!(!body_map_snapshot_fresh(Some(&old)));
+    }
+
+    /// 背包服务门禁的动作识别必须与客户端六个解码器同一口径：
+    /// 认 AI / 拍照 / 录像 / 播报 / 测温 / 灯光，且不把「录像」算拍照、「连续测温」算红外测温。
+    #[test]
+    fn backpack_required_actions_mirrors_the_client_action_parsers() {
+        let mut task = test_task();
+        let route = json!({
+            "points": [
+                {"name": "P1", "actions": [
+                    {"type": "AI 识别"},
+                    {"type": "可见光拍照"},
+                    {"type": "语音播报", "speakText": "请避让"}
+                ]},
+                {"name": "P2", "actions": [
+                    {"type": "红外测温", "thermalThreshold": 65},
+                    {"type": "静默通行"}
+                ]}
+            ],
+            "legs": [
+                {"actions": [{"type": "录像采集", "recordSeconds": 15, "lightFill": true}]},
+                {"actions": [{"type": "连续测温"}, {"type": "关闭语音提示"}]}
+            ],
+            "returnLeg": {"actions": [{"type": "静默通行", "lightLed": true}]}
+        });
+        let needed = backpack_required_actions(&task, Some(&route));
+        for label in ["AI 识别", "拍照", "语音播报", "红外测温", "录像", "灯光"] {
+            assert!(needed.contains(&label), "缺少 {label}：{needed:?}");
+        }
+        assert_eq!(
+            needed.len(),
+            6,
+            "去重且不把「录像」算拍照 / 「连续测温」算红外测温：{needed:?}"
+        );
+
+        // 纯导航路线（没有任何动作）不需要背包服务
+        let plain = json!({"points": [{"name": "P1", "actions": []}], "legs": [{"actions": []}]});
+        assert!(backpack_required_actions(&task, Some(&plain)).is_empty());
+        assert!(backpack_required_actions(&task, None).is_empty());
+
+        // 计划级自动开灯同样走板端 Agent（即使路线里没有动作）
+        task.light_led = true;
+        assert_eq!(backpack_required_actions(&task, Some(&plain)), vec!["灯光"]);
+    }
+
+    /// 背包服务快照新鲜度：过期 / 没报过 → 不知道，不拦
+    #[test]
+    fn stale_backpack_snapshot_is_not_trusted() {
+        let fresh = crate::core::db::now();
+        assert!(snapshot_fresh(Some(&fresh), BACKPACK_FRESH_SECS));
+        assert!(!snapshot_fresh(None, BACKPACK_FRESH_SECS));
+        assert!(!snapshot_fresh(Some("不是时间"), BACKPACK_FRESH_SECS));
+        let old = (chrono::Local::now() - chrono::Duration::seconds(BACKPACK_FRESH_SECS + 5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        assert!(!snapshot_fresh(Some(&old), BACKPACK_FRESH_SECS));
     }
 }

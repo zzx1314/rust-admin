@@ -757,6 +757,9 @@ def main():
     check("提示词带二维透视几何约束（不许用画面倾斜推断真实朝向）",
           "画面几何约束" in noted and "不要用图像里物体轮廓或边线的倾斜" in noted
           and "只按画面中肉眼清晰可见" in noted, noted[:400])
+    check("提示词交代取景几何：固定低机位广角相机/单视角（不写机器狗身份）",
+          "固定低机位广角相机" in noted and "近似平视" in noted
+          and "看不到被遮挡部分" in noted and "机器狗" not in noted, noted[:400])
     check("非停车类标签不加停车判定补充",
           "停车/占位类判定补充" not in noted, noted[:400])
     check("非停车类提示词不带停车 evidence 结构", '"evidence"' not in noted, noted[:400])

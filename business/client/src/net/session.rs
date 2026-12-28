@@ -244,6 +244,7 @@ pub(crate) async fn run_client(
     let speaker = runtime.speaker.clone();
     let phone_relay = runtime.phone_relay.clone();
     let signal = runtime.signal.clone();
+    let backpack = runtime.backpack.clone();
 
     // 本体链路（可变）：断连后原地重建，业务 WebSocket 不受影响
     let body_ctx = BodyContext {
@@ -407,6 +408,11 @@ pub(crate) async fn run_client(
                 let network = signal.signal();
                 hb.signal = network.map(|item| item.value);
                 hb.signal_source = network.map(|item| item.source.as_str().to_string());
+                // 板端背包服务健康（`backpack` 探针）：还没探过就不带字段（平台当不知道）
+                if let Some(health) = backpack.health() {
+                    hb.backpack_ok = Some(health.ok);
+                    hb.backpack_error = health.error;
+                }
                 send(&out_tx, "heartbeat", serde_json::to_value(hb).unwrap_or_default()).await;
             }
 

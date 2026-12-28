@@ -39,6 +39,7 @@ use crate::zhpro::route::RouteRunner;
 use crate::zhpro::status::TaskMonitor;
 use crate::zhpro::teleop::SharedTeleop;
 use crate::zhpro::teleop::TeleopState;
+use robodog_device_client::core::backpack::BackpackProbe;
 use robodog_device_client::core::config::Config;
 use robodog_device_client::core::signal::SignalProbe;
 use tracing::info;
@@ -70,6 +71,8 @@ pub(crate) struct Runtime {
     pub(crate) speaker: Arc<Speaker>,
     pub(crate) phone_relay: Arc<PhoneRelay>,
     pub(crate) signal: Arc<SignalProbe>,
+    /// 板端背包服务（backpack-agent）健康探针：随心跳 backpackOk/backpackError 上报
+    pub(crate) backpack: Arc<BackpackProbe>,
 }
 
 impl Runtime {
@@ -219,6 +222,17 @@ impl Runtime {
             info!("联网信号上报已关闭（--no-ai / ROBODOG_AI_ENABLED=0）");
         }
 
+        // 板端背包服务健康：客户端与 Agent 同机，30s 探一次 `/api/cameras`，
+        // 随心跳 `backpackOk` / `backpackError` 上报。平台下发计划前按它拦
+        // 「计划含 AI / 拍照 / 录像 / 播报 / 测温 / 灯光动作但背包服务挂了」的任务。
+        // 不受 `--no-ai` 影响：录像 / 拍照 / 播报 / 测温各有独立开关，都可能要用 Agent。
+        let backpack = BackpackProbe::new(config.ai_agent_url.clone());
+        backpack.spawn();
+        info!(
+            "背包服务健康探针已启用：板端 Agent = {}（读 /api/cameras，30s 一次随心跳上报）",
+            backpack.agent()
+        );
+
         // 兜一把残留：`detect_jobs` 下的计划目录本该在任务结束时删（`finish_plan`），
         // 但客户端被 kill / 断电时收尾没跑到，那些目录就永远留在板子上。这里只清
         // 「早就该走了」的（`STALE_PLAN_AGE`），不碰正在跑的和刚跑完的。
@@ -246,6 +260,7 @@ impl Runtime {
             speaker,
             phone_relay,
             signal,
+            backpack,
         }
     }
 

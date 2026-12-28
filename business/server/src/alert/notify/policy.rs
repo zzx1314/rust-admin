@@ -545,13 +545,12 @@ pub async fn alert_video(ctx: &NotifyCtx, alert_code: &str, file: NoticeFile) {
         debug!(alert = %alert_code, "wecom: 告警不在任务执行期间，补发视频也跳过");
         return;
     }
-    let row: Option<(String,)> =
-        sqlx::query_as("SELECT level FROM alerts WHERE alert_code = ?1")
-            .bind(alert_code)
-            .fetch_optional(&ctx.db)
-            .await
-            .ok()
-            .flatten();
+    let row: Option<(String,)> = sqlx::query_as("SELECT level FROM alerts WHERE alert_code = ?1")
+        .bind(alert_code)
+        .fetch_optional(&ctx.db)
+        .await
+        .ok()
+        .flatten();
     let Some((level,)) = row else {
         debug!(alert = %alert_code, "wecom: 回查不到告警级别，跳过补发视频");
         return;

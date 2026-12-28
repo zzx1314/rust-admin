@@ -1246,9 +1246,7 @@ impl AiPatrol {
                     );
                     crate::alert::notify::alert_video(&state.notify(), &alert_code, file).await;
                 }
-                None => debug!(
-                    "航点 AI 识别：找不到对应的数量告警（去重键 {key}），跳过标记视频"
-                ),
+                None => debug!("航点 AI 识别：找不到对应的数量告警（去重键 {key}），跳过标记视频"),
             }
         } else if kind == "ok" {
             info!(

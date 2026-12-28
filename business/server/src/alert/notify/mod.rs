@@ -52,8 +52,8 @@ pub use model::{
     truncate_bytes, video_file,
 };
 pub use policy::{
-    CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence, alert_video,
-    count_matched, count_video, exist_normal, send_test, task_abnormal,
+    CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence,
+    alert_video, count_matched, count_video, exist_normal, send_test, task_abnormal,
 };
 pub use webhook::{WebhookSource, key_tail, mask_webhook, stored_webhook, validate_webhook};
 

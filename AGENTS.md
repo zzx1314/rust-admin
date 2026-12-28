@@ -133,6 +133,9 @@ Any config key can be overridden with `APP_<SECTION>__<KEY>`.
 - **计划状态**：`publish_status`（默认已发布）决定自动调度；草稿不自动下发/不报窗口未执行；人工 dispatch 不受限。
 - **下发前地图门禁**：`devices.body_maps`（15min 新鲜）+ 候选集合与客户端 `resolve` 一致；未知≠没有（老客户端/无绑定图放行）；
   本体正载着该图（`active_map_id`）直接放行；到点/上线补发只留痕不报错。
+- **下发前背包服务门禁**：`devices.backpack_ok`/`backpack_at`（客户端 30s 探 `/api/cameras` 随心跳报，5min 新鲜）；
+  计划含依赖板端 Agent 的动作（AI/拍照/录像/播报/测温/灯光，按真下发的 `routeData` 判）且报过异常 → 400/保持待执行，
+  纯导航不拦；未知（老客户端/过期/sim）≠ 没有；动作判据与客户端解码器一致。
 - **异常处理顺序**：`is_cancel_failure` 先短路（取消永不算定位失败）；`is_untouchable_failure`
   （定位/低电/急停/掉线/取消/能力忙/本体未就绪）不套航点策略；航点策略（跳过继续 / 重试 N 次 / 终止）
   **不受熔断限制**，目标点取 `max(resume_index, waypoint_round_start)`；定位重试受

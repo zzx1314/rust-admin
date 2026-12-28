@@ -81,7 +81,10 @@ fn video_file_validates_mp4_header() {
     let file = notify::video_file(MP4_BASE64, "AI标记_TK-1_P1.mp4").expect("最小 MP4 应通过");
     assert_eq!(file.file_name, "AI标记_TK-1_P1.mp4");
     assert_eq!(file.bytes.len(), 12);
-    assert!(notify::video_file("aGVsbG8=", "x.mp4").is_err(), "hello 不是 MP4");
+    assert!(
+        notify::video_file("aGVsbG8=", "x.mp4").is_err(),
+        "hello 不是 MP4"
+    );
     assert!(notify::video_file("", "x.mp4").is_err());
     assert!(notify::video_file("@@@", "x.mp4").is_err());
     // 空白 / 换行要能吃掉（现场 base64 命令默认 76 列换行）

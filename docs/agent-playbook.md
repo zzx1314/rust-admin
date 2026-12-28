@@ -799,6 +799,24 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 回归：`tests/body_map_gate.rs`（含心跳 `maps` 链路）、`dispatch::tests::body_map_*` /
 `stale_body_map_snapshot_is_not_trusted`、`client state::battery_tests::heartbeat_carries_the_body_map_list`。
 
+**下发前先确认「背包服务正常」（2026-12 起，`dispatch::backpack_block_reason`）**：
+计划的航点 / 航段动作（AI 识别 / 拍照 / 录像 / 语音播报 / 红外测温 / 灯光，含计划级
+`lightFill`/`lightLed`）全由设备客户端在板端调 `127.0.0.1:8000` 的 `backpack-agent`；
+Agent 挂了 / 没起来时巡检能走完但那些动作一个都做不了，现场只看到「任务跑了、什么都
+没拍到」。现在客户端 30s 探一次 `GET /api/cameras`（静态配置、毫秒级；别用会跑传感器
+子进程的 `/api/temp`）随心跳 `backpackOk` / `backpackError` 上报（`devices.backpack_ok`
+/ `backpack_error` / `backpack_at`，迁移 060），平台按**这次真下发的 `routeData`**
+（验收过滤 / 跳过点剔除之后）算出依赖动作清单；设备报过背包异常且快照新鲜 → 人工
+「开始执行 / 重新下发 / 从断点继续」400 + 原因（任务保持待执行），建计划即下发只在
+时间线留「暂不下发：背包服务异常」（**不拦建计划**），到点自动下发走 `report_waiting`
+窗口内重试，设备上线补发只记日志。三条不能松：① **不含依赖动作的纯导航巡检不拦**
+（背包挂了照常跑，现场可能就是要先走路线）；② **不知道 ≠ 没有**——老客户端不带
+`backpackOk` / 快照超过 `dispatch::BACKPACK_FRESH_SECS`（5 分钟）/ 模拟模式一律放行；
+③ **动作判据要与客户端六个解码器一致**（`dispatch::backpack_required_actions`：
+`录像` 不算拍照、`连续测温` 不算红外测温、`静默通行/关闭语音提示` 不算播报）。
+回归：`tests/backpack_gate.rs`、`dispatch::tests::backpack_required_actions_mirrors_the_client_action_parsers`
+/ `stale_backpack_snapshot_is_not_trusted`、`client core::backpack::tests::*`。
+
 **一台设备同一时刻只允许一条任务（2026-12 起，`dispatch::device_busy_task` / `device_busy_block_reason`）**：
 `执行中` + `已暂停` 都算占用（`core::status::BUSY`）——本体对暂停中的任务**不回** `5003`，
 导航能力还挂在它身上，再下发只会拿到 `13897 capability busy`。四条下发路全部过这道门：
@@ -1579,7 +1597,10 @@ gitignore），**绝不写进仓库或接口响应**；缺 key / 断网 / HTTP �
 云端提准口径（2026-12）：`labelNotes` 内置类别与自定义标签都能填，上限统一 500 字
 （板端 / server / client 三处一致）；请求带 `DASHSCOPE_TEMPERATURE`（默认 0）+ 反例边界提示；
 **二维透视约束**（2026-12-25 AL-2922 误报：白色 SUV 完整在车位内，广角侧视角显得车身倾斜被云
-模型判「未规范停车」）：通用规则禁止用画面轮廓/边线倾斜推断真实三维朝向，只认可见的压线/
+模型判「未规范停车」）：先在规则开头交代取景几何——「固定低机位广角相机（离地低、近似平视、
+存在广角畸变、只能看到单视角看不到被遮挡部分）」（**只写相机几何，不写「机器狗视角」**：
+模型对身份没有稳定先验，只会引入与判定无关的脑补并污染告警正文）；通用规则禁止用画面轮廓/
+边线倾斜推断真实三维朝向，只认可见的压线/
 跨线/越界/占道证据；`未规范停车/违停/占道` 类标签再追加停车边界（未压线未跨线不算，只有前端
 T 形标记没有完整侧边线时禁止判「未与标线平行」）——见 `cloud_ai.build_prompt`；
 停车类标签还要求每条检出带结构化 `evidence`（`full_stall_visible/side_lines_visible/

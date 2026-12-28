@@ -305,9 +305,12 @@ async fn evidence_video_polls_for_rendered_mp4_and_validates() {
 
     // ④ 等不到（超时）→ 不上报（告警已经发出，不能因视频卡住）
     assert!(
-        evidence_video_base64(&dir.join("nope.mp4").to_string_lossy(), Duration::from_millis(100))
-            .await
-            .is_none()
+        evidence_video_base64(
+            &dir.join("nope.mp4").to_string_lossy(),
+            Duration::from_millis(100)
+        )
+        .await
+        .is_none()
     );
 
     let _ = std::fs::remove_dir_all(&dir);

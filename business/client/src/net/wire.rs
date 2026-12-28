@@ -106,6 +106,13 @@ pub(crate) struct HeartbeatPayload {
     /// 这台狗当前可用的场景快照；读不到时不带该字段（平台保留上次快照）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) ai_catalog: Option<Value>,
+    /// 板端背包服务（`backpack-agent`）健康：客户端 30s 探一次 `/api/cameras`。
+    /// 还没探过 / 老客户端不带该字段时平台保留上次快照（当「不知道」，不拦任务）。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) backpack_ok: Option<bool>,
+    /// 背包服务异常时的原因（`backpackOk = false` 时带）
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) backpack_error: Option<String>,
 }
 
 /// 任务进度上报

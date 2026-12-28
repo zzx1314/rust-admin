@@ -665,6 +665,8 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
         signal: None,
         signal_source: None,
         ai_catalog: None,
+        backpack_ok: None,
+        backpack_error: None,
     });
     handle_heartbeat(state, device, &payload).await;
     // 本体就绪后才补发待执行任务：注册时通常还没连上本体，

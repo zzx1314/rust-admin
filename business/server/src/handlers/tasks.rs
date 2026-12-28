@@ -861,6 +861,24 @@ pub async fn create_task_core_as(
                 .await?;
                 blocked = Some(reason);
             }
+            // 背包服务异常（且计划含依赖板端 Agent 的动作）：同样不推、保持待执行，
+            // 只在时间线留一行，等背包服务恢复后由扫描 / 补发自动接上。
+            if blocked.is_none()
+                && let Some(reason) =
+                    crate::device::dispatch::task_backpack_block_reason(&state.db, &task).await?
+            {
+                record_event(
+                    state,
+                    "dispatch",
+                    format!("任务 {} 暂不下发：背包服务异常", task.task_code),
+                    reason.clone(),
+                    task.device_id,
+                    Some(id),
+                    actor,
+                )
+                .await?;
+                blocked = Some(reason);
+            }
         }
         if let Some(reason) = blocked {
             warn!(
@@ -972,6 +990,19 @@ pub(crate) async fn push_task_dispatch(
     // 平台侧只看到「已下发 → 异常」，看不出是地图没同步。
     if let Some(reason) =
         crate::device::dispatch::map_block_reason(&state.db, device_pk, dispatch.map.as_ref())
+            .await?
+    {
+        warn!("任务 {} 拒绝下发：{reason}", task.task_code);
+        return Err(AppError::BadRequest(reason));
+    }
+    // 背包服务门禁：计划里含依赖板端 Agent 的动作（AI / 拍照 / 录像 / 播报 / 测温 /
+    // 灯光）时，设备必须报过「背包服务正常」。Agent 挂了照样下发的话巡检能走完，
+    // 但这些动作一个都执行不了，现场只会看到「任务跑了、什么都没拍到」。
+    // 判据用**这次真下发的 `route_data`**（验收过滤 / 跳过点剔除之后）。
+    let backpack_needed =
+        crate::device::dispatch::backpack_required_actions(task, dispatch.route_data.as_ref());
+    if let Some(reason) =
+        crate::device::dispatch::backpack_block_reason(&state.db, device_pk, &backpack_needed)
             .await?
     {
         warn!("任务 {} 拒绝下发：{reason}", task.task_code);

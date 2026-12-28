@@ -1895,9 +1895,7 @@ pub(crate) async fn evidence_video_base64(path: &str, wait: Duration) -> Option<
             return None;
         }
     };
-    if bytes.len() as u64 > EVIDENCE_VIDEO_MAX_BYTES
-        || bytes.len() < 12
-        || &bytes[4..8] != b"ftyp"
+    if bytes.len() as u64 > EVIDENCE_VIDEO_MAX_BYTES || bytes.len() < 12 || &bytes[4..8] != b"ftyp"
     {
         debug!("航点 AI 识别：标记视频不是 MP4 或超过 20MB，不上报文件（{path}）");
         return None;
