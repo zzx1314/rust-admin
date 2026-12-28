@@ -5,6 +5,7 @@
 
 | 目标 | 机器 | 装什么 | 脚本 |
 | --- | --- | --- | --- |
+| `0202222672400046`（`.236`，主用，仅云端控制台） | 客户端未变（`edd40596`）（仅 `robodog-web`：**新建路线支持复制现有路线**——新建路线弹窗新增「复制自现有路线」下拉，列表项新增复制按钮，深拷贝园区 / 区域 / 地图基线 / 航点 / 航段与动作，路线名自动加「副本」并默认草稿；换地图基线自动清空复制来的航点，原地图不可用时只复制基础信息并提示） | 2026-12-28 11:27 发布：`./deploy/external-hz/push.sh` 按需仅 `robodog-web`（rev `fa9777f9`，`DEPLOY_REV` 已更新；中台 / 业务后端 / mediamtx 未重启）；部署前 `tasks` 18 条全为异常、无执行中/已暂停/待执行；重启后 `mediamtx` / `rust-admin-zentai` / `rust-admin-robodog` 全 active、`:3008` 与 `https://127.0.0.1:3443` HTTP 200、`/api/health` ok；线上 `routes-CUztMxLo.js` 已含「复制自现有路线」；设备 `0202222672400046` 重启后 2s 重连注册（7 路视频 publisher 全部 attach） |
 | 正式环境 | `root@39.107.55.13` · `/opt/hz/rust-admin` | 中台（`x-rust` + 前端）+ 业务平台（`robodog-ops-server` + 控制台） | `deploy/external-hz/push.sh` |
 | 现场设备（**现主用**） | `root@192.168.41.236`（隧道 `ssh -p 3002`）· `/opt/robodog/client` | 设备客户端 `robodog-device-client`（aarch64，systemd）+ relay + Agent + 现场控制台 + frpc `:3002` | `business/client/deploy/build-aarch64.sh` + `scp`；`deploy/backpack-236-frpc/` |
 | 现场设备（原主用） | `root@192.168.41.246`（隧道 `ssh -p 3006`）· `/opt/robodog/client` | 同一套（客户端 + relay + Agent + 现场控制台）+ frpc `:3006` | 同上；[`backpack-246.md`](backpack-246.md) |
