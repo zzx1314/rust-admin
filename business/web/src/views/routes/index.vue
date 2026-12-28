@@ -5375,7 +5375,23 @@ onBeforeUnmount(() => {
     <el-dialog v-model="routeDialog" title="新建巡检路线" width="600px">
       <div class="form-grid">
         <div class="field" style="grid-column: 1 / -1">
-          <label>复制自现有路线（可选）</label>
+          <label>
+            复制自现有路线（可选）
+            <span
+              class="rt-info"
+              title="选择后带出该路线的航点、航段与动作（深拷贝，之后互不影响），路线名自动加「副本」；换地图基线会清空复制来的航点，需要按新地图重新编排。"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+            <span
+              v-if="copyFromId && !copyRouteData"
+              class="rt-info"
+              style="color: #b45309"
+              title="原路线的地图基线已不可用，只能复制基础信息，航点与动作需重新编排。"
+            >
+              <AppIcon name="warn" :size="13" />
+            </span>
+          </label>
           <select
             class="select"
             :value="copyFromId ?? ''"
@@ -5387,17 +5403,6 @@ onBeforeUnmount(() => {
               {{ route.pointCount }} 点
             </option>
           </select>
-          <div class="rt-hint" style="margin: 6px 0 0">
-            选择后带出该路线的航点、航段与动作（深拷贝，之后互不影响），路线名自动加「副本」；
-            换地图基线会清空复制来的航点，需要按新地图重新编排。
-          </div>
-          <div
-            v-if="copyFromId && !copyRouteData"
-            class="rt-hint"
-            style="margin: 6px 0 0; color: var(--warn, #b45309)"
-          >
-            原路线的地图基线已不可用，只能复制基础信息，航点与动作需重新编排。
-          </div>
         </div>
         <div class="field" style="grid-column: 1 / -1">
           <label>路线名称 <em>*</em></label>
