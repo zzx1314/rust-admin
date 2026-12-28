@@ -5,10 +5,12 @@
 
 - **单帧严格去重**：只抑制同 label 的重复框（高 IoU + 面积比接近，或中心几乎重合），
   不把并排/堆叠的真实目标合并（宁可不合并也不漏算）；
-- **`unique` 模式（默认）**：跨帧把同一目标关联成 track —— 同一 label、时间间隔
-  ≤ `max_gap`、面积比接近，且 IoU ≥ `min_iou` 或中心距 ≤ `max_dist`；云端模型在同一次
-  多图请求里给的同一个 `(batch, track)` 编号会强制关联。`found_count` = 整段**不同
-  目标数**（同一目标多帧只算 1 次）；
+- **`unique` 模式（默认）**：跨帧把同一目标关联成 track —— 同一相机、同一 label、
+  时间间隔 ≤ `max_gap`、面积比接近，且 IoU ≥ `min_iou` 或中心距 ≤ `max_dist`
+  （按 track 自身速度外推预测位置再比，抵消机器狗自运动断轨）；云端模型在同一次
+  多图请求里给的同一个 `(batch, track)` 编号会强制关联，跨批编号沿用只在几何合理时
+  放宽门限。`min_hits` > 1 时只算命中至少 N 帧的 track（压单帧误检）。
+  `found_count` = 整段**不同目标数**（同一目标多帧只算 1 次）；
 - **`max` 模式**：不跨帧合并，`found_count` = 全程「同一帧最多同时看到几个」。
 
 时间口径统一用**帧的抓帧时刻**（云端结果的 `_ts`），不用结果到达时间；多帧批量时
@@ -55,10 +57,23 @@ def _iou(a, b):
     return inter / union if union > 0 else 0.0
 
 
+def _center(rect):
+    return ((rect[0] + rect[2]) / 2.0, (rect[1] + rect[3]) / 2.0)
+
+
 def _center_dist(a, b):
-    ax, ay = (a[0] + a[2]) / 2.0, (a[1] + a[3]) / 2.0
-    bx, by = (b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0
+    ax, ay = _center(a)
+    bx, by = _center(b)
     return ((ax - bx) ** 2 + (ay - by) ** 2) ** 0.5
+
+
+def _rect_at_center(rect, cx, cy):
+    """把 rect 平移到新的中心 `(cx, cy)`（宽高不变，裁到 0~1）。"""
+    w = max(0.0, rect[2] - rect[0])
+    h = max(0.0, rect[3] - rect[1])
+    x1 = max(0.0, min(1.0 - w, cx - w / 2.0))
+    y1 = max(0.0, min(1.0 - h, cy - h / 2.0))
+    return (x1, y1, min(1.0, x1 + w), min(1.0, y1 + h))
 
 
 def _area_ratio(a, b):
@@ -72,13 +87,25 @@ class LegCounter:
     """整段航段的逐帧计数 + 跨帧唯一目标跟踪。"""
 
     def __init__(self, mode="unique", min_iou=0.25, max_dist=0.18,
-                 max_gap=8.0, dedup_iou=0.7, dedup_ratio=0.6):
+                 max_gap=8.0, dedup_iou=0.7, dedup_ratio=0.6,
+                 same_cam=True, velocity=True, min_hits=1,
+                 max_speed=1.5, predict_max_gap=3.0):
         self.mode = "max" if str(mode or "").strip().lower() == "max" else "unique"
         self.min_iou = float(min_iou)
         self.max_dist = float(max_dist)
         self.max_gap = max(0.1, float(max_gap))
         self.dedup_iou = float(dedup_iou)
         self.dedup_ratio = float(dedup_ratio)
+        # 跨相机不做几何关联：不同相机的归一化坐标没有几何意义，混着匹配会
+        # 把「左后画面里的一个目标」和「前置画面里另一个目标」误并成一个。
+        self.same_cam = bool(same_cam)
+        # 机器狗在走，目标框每帧会整体平移：用 track 自身速度预测下一帧位置再关联，
+        # 避免 IoU/上一帧中心距因为自运动断轨（同一目标被重复计数）。
+        self.velocity = bool(velocity)
+        self.max_speed = max(0.05, float(max_speed))
+        self.predict_max_gap = max(0.1, float(predict_max_gap))
+        # 至少命中 N 帧才计入结论（1 = 不确认，保留老行为；本地 3fps 建议设 2 压单帧误检）
+        self.min_hits = max(1, int(min_hits))
         self.tracks = []
         self._next_id = 1
         self.frames = []
@@ -126,12 +153,31 @@ class LegCounter:
         return [entry for idx, entry in enumerate(entries) if keep[idx]]
 
     # ---------- 跨帧匹配 ----------
-    def _can_match(self, rect, box, track, ts, batch):
+    def _predicted_rect(self, track, gap):
+        """按 track 的速度外推 gap 秒后的框；不确定 / 间隔太大就用上一帧的框。"""
+        last = track.get("rect")
+        if not self.velocity or last is None:
+            return last
+        if gap <= 0 or gap > self.predict_max_gap:
+            return last
+        vx = float(track.get("vx") or 0.0)
+        vy = float(track.get("vy") or 0.0)
+        if abs(vx) + abs(vy) < 1e-6:
+            return last
+        cx, cy = _center(last)
+        pcx = max(0.0, min(1.0, cx + vx * gap))
+        pcy = max(0.0, min(1.0, cy + vy * gap))
+        return _rect_at_center(last, pcx, pcy)
+
+    def _can_match(self, rect, box, track, ts, batch, cam=""):
         if rect is None or track.get("rect") is None:
             return None
         if box.get("label") != track.get("label"):
             return None
-        gap = ts - float(track.get("last_ts") or ts)
+        if self.same_cam and str(cam or "") != str(track.get("cam") or ""):
+            return None
+        raw_ts = track.get("last_ts")
+        gap = ts - (float(raw_ts) if raw_ts is not None else ts)
         if gap > self.max_gap + 1e-6:
             return None
         if gap < -self.max_gap - 1e-6:
@@ -139,13 +185,20 @@ class LegCounter:
         if _area_ratio(rect, track["rect"]) < _MIN_AREA_RATIO:
             return None
         model_track = box.get("track")
-        if (batch is not None and model_track is not None
-                and track.get("last_batch") == batch
-                and track.get("last_track") is not None
-                and int(track["last_track"]) == int(model_track)):
-            return (2, 1.0)      # 同一次多图请求里的同一 track：强制关联
-        iou = _iou(rect, track["rect"])
-        dist = _center_dist(rect, track["rect"])
+        same_model_id = (model_track is not None
+                         and track.get("last_track") is not None
+                         and int(track["last_track"]) == int(model_track))
+        if same_model_id and batch is not None and track.get("last_batch") == batch:
+            return (3, 1.0)      # 同一次多图请求里的同一 track：强制关联
+        last = track["rect"]
+        pred = self._predicted_rect(track, gap)
+        iou = max(_iou(rect, last), _iou(rect, pred))
+        dist = min(_center_dist(rect, last), _center_dist(rect, pred))
+        # 跨批沿用同一个模型 track 编号：放宽门限（只作为加分项，不无条件合并——
+        # 云端模型换批后编号可能被重置，远距离撞号不能算同一目标）。
+        if same_model_id and batch is not None:
+            if iou >= self.min_iou * 0.5 or dist <= self.max_dist * 2.0:
+                return (2, max(iou, max(0.0, 1.0 - dist / max(1e-6, self.max_dist * 2.0))))
         if iou >= self.min_iou:
             return (1, iou)
         if dist <= self.max_dist:
@@ -178,7 +231,7 @@ class LegCounter:
         pairs = []
         for i, (box, rect) in enumerate(entries):
             for t_idx, track in enumerate(self.tracks):
-                hit = self._can_match(rect, box, track, ts, batch)
+                hit = self._can_match(rect, box, track, ts, batch, cam)
                 if hit is None:
                     continue
                 priority, score = hit
@@ -212,6 +265,8 @@ class LegCounter:
                     "score": float(box.get("score") or 0.0),
                     "last_batch": batch,
                     "last_track": box.get("track"),
+                    "vx": 0.0,
+                    "vy": 0.0,
                 }
                 self._next_id += 1
                 self.tracks.append(track)
@@ -219,11 +274,37 @@ class LegCounter:
                 new_tracks.append(track["id"])
             else:
                 track = self.tracks[t_idx]
-                track["rect"] = rect if rect is not None else track.get("rect")
+                prev_rect = track.get("rect")
+                raw_ts = track.get("last_ts")
+                prev_ts = float(raw_ts) if raw_ts is not None else ts
+                new_rect = rect if rect is not None else prev_rect
+                dt = ts - prev_ts
+                if (new_rect is not None and prev_rect is not None
+                        and dt > 1e-3 and dt <= self.max_gap):
+                    old_cx, old_cy = _center(prev_rect)
+                    new_cx, new_cy = _center(new_rect)
+                    ivx = (new_cx - old_cx) / dt
+                    ivy = (new_cy - old_cy) / dt
+                    speed = (ivx * ivx + ivy * ivy) ** 0.5
+                    if speed > self.max_speed:
+                        scale = self.max_speed / speed
+                        ivx *= scale
+                        ivy *= scale
+                    if (dt > self.predict_max_gap
+                            or int(track.get("hits") or 0) <= 1):
+                        # 第一次出现位移 / 间隔太久：速度直接取当前位移（不要从 0 混一半）
+                        track["vx"], track["vy"] = ivx, ivy
+                    else:
+                        vx = float(track.get("vx") or 0.0)
+                        vy = float(track.get("vy") or 0.0)
+                        track["vx"] = vx * 0.5 + ivx * 0.5
+                        track["vy"] = vy * 0.5 + ivy * 0.5
+                track["rect"] = new_rect
                 track["last_ts"] = ts
                 track["last_batch"] = batch
                 track["last_track"] = box.get("track")
-                track["cam"] = cam
+                if cam:
+                    track["cam"] = cam
                 track["score"] = max(float(track.get("score") or 0.0),
                                      float(box.get("score") or 0.0))
             track["hits"] = int(track.get("hits") or 0) + 1
@@ -257,17 +338,24 @@ class LegCounter:
 
     # ---------- 结论 ----------
     def snapshot(self):
+        min_hits = self.min_hits
+        confirmed_ids = set()
         unique = {}
         per_track = []
         for track in self.tracks:
             label = track.get("label")
-            unique[label] = unique.get(label, 0) + 1
+            hits = int(track.get("hits") or 0)
+            confirmed = hits >= min_hits
+            if confirmed:
+                confirmed_ids.add(track.get("id"))
+                unique[label] = unique.get(label, 0) + 1
             per_track.append({
                 "id": track.get("id"),
                 "label": label,
                 "first_ts": track.get("first_ts"),
                 "last_ts": track.get("last_ts"),
-                "hits": track.get("hits"),
+                "hits": hits,
+                "confirmed": confirmed,
                 "cam": track.get("cam"),
                 "score": round(float(track.get("score") or 0.0), 3),
             })
@@ -277,9 +365,37 @@ class LegCounter:
         if len(frames) > 200:
             step = (len(frames) - 1) / 199.0
             frames = [frames[int(round(i * step))] for i in range(200)]
+        max_counts = dict(self.max_counts)
+        max_total = int(self.max_total)
+        max_ts = self.max_ts
+        max_cam = self.max_cam
+        if min_hits > 1:
+            # 只统计已确认的 track：按每帧的 track 集合重算 max
+            labels = {t.get("id"): t.get("label") for t in self.tracks}
+            best_total = 0
+            best_counts = {}
+            best_ts = None
+            best_cam = ""
+            for item in self.frames:
+                ids = [tid for tid in (item.get("tracks") or [])
+                       if tid in confirmed_ids]
+                if len(ids) < best_total:
+                    continue
+                counts = {}
+                for tid in ids:
+                    label = labels.get(tid)
+                    counts[label] = counts.get(label, 0) + 1
+                best_total = len(ids)
+                best_counts = counts
+                best_ts = item.get("ts")
+                best_cam = item.get("cam") or ""
+            max_counts = best_counts
+            max_total = best_total
+            max_ts = best_ts
+            max_cam = best_cam
         if self.mode == "max":
-            counts = dict(self.max_counts)
-            found = int(self.max_total)
+            counts = max_counts
+            found = max_total
         else:
             counts = dict(unique)
             found = int(unique_total)
@@ -290,10 +406,15 @@ class LegCounter:
             "counts": counts,
             "unique": dict(unique),
             "unique_total": unique_total,
-            "max": dict(self.max_counts),
-            "max_total": int(self.max_total),
-            "max_ts": self.max_ts,
-            "max_cam": self.max_cam,
+            "max": max_counts,
+            "max_total": max_total,
+            "max_ts": max_ts,
+            "max_cam": max_cam,
+            "min_hits": min_hits,
+            "same_cam": self.same_cam,
+            "velocity": self.velocity,
+            "unconfirmed_tracks": sum(
+                1 for t in per_track if not t.get("confirmed")),
             "started_ts": self.first_ts,
             "ended_ts": self.last_ts,
             "tracks": per_track[:200],

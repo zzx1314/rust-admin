@@ -1940,6 +1940,12 @@ class DetectManager:
                         max_gap=getattr(config, "DETECT_LEG_TRACK_MAX_GAP_SECS", 8.0),
                         dedup_iou=getattr(config, "DASHSCOPE_DEDUP_IOU", 0.7),
                         dedup_ratio=getattr(config, "DASHSCOPE_DEDUP_AREA_RATIO", 0.6),
+                        same_cam=getattr(config, "DETECT_LEG_TRACK_SAME_CAM", True),
+                        velocity=getattr(config, "DETECT_LEG_TRACK_VELOCITY", True),
+                        min_hits=getattr(config, "DETECT_LEG_TRACK_MIN_HITS", 1),
+                        max_speed=getattr(config, "DETECT_LEG_TRACK_MAX_SPEED", 1.5),
+                        predict_max_gap=getattr(
+                            config, "DETECT_LEG_TRACK_PREDICT_MAX_GAP_SECS", 3.0),
                     ),
                     "video": None,
                     "timeline_path": None,

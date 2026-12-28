@@ -231,6 +231,18 @@ DETECT_LEG_COUNT_MODE = os.getenv("DETECT_LEG_COUNT_MODE", "unique").strip().low
 DETECT_LEG_TRACK_MIN_IOU = float(os.getenv("DETECT_LEG_TRACK_MIN_IOU", "0.25"))
 DETECT_LEG_TRACK_MAX_DIST = float(os.getenv("DETECT_LEG_TRACK_MAX_DIST", "0.18"))
 DETECT_LEG_TRACK_MAX_GAP_SECS = float(os.getenv("DETECT_LEG_TRACK_MAX_GAP_SECS", "8.0"))
+# 跨帧关联的稳健性开关（2026-12 起）：
+# - 同相机才能关联：不同相机的归一化坐标没有几何意义，跨相机匹配会把两个目标误并；
+# - 速度预测：机器狗在走时目标框整体平移，按 track 自身速度外推下一帧位置再比
+#   （间隔 ≤ PREDICT_MAX_GAP），避免 IoU/上一帧中心距掉出门限导致同一目标被重复计数；
+# - 命中确认 min_hits：只把命中 ≥ N 帧的 track 算进结论（1 = 老行为；本地 3fps 可以设 2
+#   压掉单帧误检，代价是只出现 1 帧的真实目标不计）。
+DETECT_LEG_TRACK_SAME_CAM = os.getenv("DETECT_LEG_TRACK_SAME_CAM", "1") != "0"
+DETECT_LEG_TRACK_VELOCITY = os.getenv("DETECT_LEG_TRACK_VELOCITY", "1") != "0"
+DETECT_LEG_TRACK_MIN_HITS = max(1, int(os.getenv("DETECT_LEG_TRACK_MIN_HITS", "1")))
+DETECT_LEG_TRACK_MAX_SPEED = float(os.getenv("DETECT_LEG_TRACK_MAX_SPEED", "1.5"))
+DETECT_LEG_TRACK_PREDICT_MAX_GAP_SECS = float(
+    os.getenv("DETECT_LEG_TRACK_PREDICT_MAX_GAP_SECS", "3.0"))
 # 航段 count 的「带框标记视频」："模型判过的帧序列"（每帧就是该帧自己的框，不做实时
 # 烧框所以不会延迟错位）；窗口收口后由后台线程拼 mp4，落到 RECORD_DIR/<plan>/leg<n>-ai-*.mp4，
 # 沿用现有「回传录像」链路自动上传到平台任务录像。

@@ -232,11 +232,15 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   「同一实例重复框」；并排/堆叠的真实目标不合并（宁可不合也不漏算）；`counts` 占位框
   （`synthetic`）不参与去重。
 - **跨帧口径**（`DETECT_LEG_COUNT_MODE`）：
-  - `unique`（默认）：整段**不同目标数**。`leg_count.LegCounter` 按同 label + 时间窗
-    （`DETECT_LEG_TRACK_MAX_GAP_SECS`）+ 面积比接近 +（IoU≥`DETECT_LEG_TRACK_MIN_IOU`
+  - `unique`（默认）：整段**不同目标数**。`leg_count.LegCounter` 按**同相机**
+    （`DETECT_LEG_TRACK_SAME_CAM`，不同相机归一化坐标没有几何意义、不互相并轨）+ 同 label
+    + 时间窗（`DETECT_LEG_TRACK_MAX_GAP_SECS`）+ 面积比接近 +（IoU≥`DETECT_LEG_TRACK_MIN_IOU`
     或中心距≤`DETECT_LEG_TRACK_MAX_DIST`）把帧间框关成 track，同一目标多帧只算 1 次；
+    机器狗行进时按 track 速度外推预测位置再关联（`DETECT_LEG_TRACK_VELOCITY`，外推最多
+    `PREDICT_MAX_GAP_SECS`=3s，避免自运动断轨重复计数）；`DETECT_LEG_TRACK_MIN_HITS` >1
+    只算命中 ≥N 帧的 track（默认 1 保持老行为，本地 3fps 可设 2 压单帧误检）；
     云端多图一次请求给的 `(batch, track)` 同编号强制归同一 track（下一批带上一批最后
-    1 帧作锚帧 `DASHSCOPE_TRACK_ANCHORS`）；
+    1 帧作锚帧 `DASHSCOPE_TRACK_ANCHORS`），跨批沿用同编号只在 2× 门限内放宽、不无条件合并；
   - `max`：不跨帧合并，`found_count` = 全程同一帧最多同时看到几个。
   - 多类别动作仍是总目标数（`found_count` = 各 label 合计），建议 count 任务只勾一个类别。
 - **带框标记视频**（`ai_video.py`，`DETECT_LEG_VIDEO_ENABLED=1` 默认开）：窗口期间
@@ -268,7 +272,9 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
 - 失败安全：视频/时间线/画框/ffmpeg 任何一步失败只记日志，**不影响数量结论与巡检**。
 
 配置（`config.py`，环境变量可覆盖）：`DETECT_LEG_COUNT_MODE`（`unique`/`max`）、
-`DETECT_LEG_TRACK_MIN_IOU`/`DETECT_LEG_TRACK_MAX_DIST`/`DETECT_LEG_TRACK_MAX_GAP_SECS`、
+`DETECT_LEG_TRACK_MIN_IOU`/`DETECT_LEG_TRACK_MAX_DIST`/`DETECT_LEG_TRACK_MAX_GAP_SECS`/
+`DETECT_LEG_TRACK_SAME_CAM`/`DETECT_LEG_TRACK_VELOCITY`/`DETECT_LEG_TRACK_MIN_HITS`/
+`DETECT_LEG_TRACK_MAX_SPEED`/`DETECT_LEG_TRACK_PREDICT_MAX_GAP_SECS`、
 `DETECT_LEG_VIDEO_ENABLED`/`DETECT_LEG_VIDEO_FPS`/`DETECT_LEG_VIDEO_MAX_FRAMES`、
 `DASHSCOPE_DEDUP_IOU`/`DASHSCOPE_DEDUP_AREA_RATIO`/`DASHSCOPE_TRACK_ANCHORS`。
 

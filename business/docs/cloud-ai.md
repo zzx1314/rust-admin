@@ -39,6 +39,7 @@
 | `DASHSCOPE_LOG_FILE` / `_MAX_BYTES` / `_RAW_CHARS` | `backend/cloud_ai_log.jsonl` / `8MB` / `2000` | 云端请求排查日志（jsonl，按大小轮转 `.1`）：每次请求一行，含 `task/cam/model/帧数/耗时/finish_reason/content_chars/parse_ok/逐帧 boxes/judge_reason/cloud_error` + 原始回复截断；`_emit` 过滤成 0 框/门禁丢框再写 `kind=detect_filter`。写失败不影响识别，不记 API Key |
 | `DASHSCOPE_HYBRID_RECALL_INTERVAL_SECS` | `0` | `hybrid` 漏报兜底：默认 0 = 本地无检出不上云（省流量）；设正数（如 10）后本地持续无检出时每 N 秒送 1 帧给云端复核，云端检出则采用 |
 | `DETECT_CLOUD_COUNT_AGG` | `median` | `engine=cloud` 的点级数量任务：多帧采样取「总框数最接近中位数的一帧」做结论，避免单帧幻觉多框把 `found_count` 定死；本地 / `hybrid` 仍取最大帧，设 `max` 可恢复 |
+| `DETECT_LEG_TRACK_SAME_CAM` / `_VELOCITY` / `_MIN_HITS` | `1` / `1` / `1` | 航段数量跨帧跟踪稳健性：`SAME_CAM=1` 不同相机不互相关联（归一化坐标跨相机没有几何意义）；`VELOCITY=1` 按 track 速度外推下一帧位置再关联（抵消机器狗行进造成的框平移断轨，`DETECT_LEG_TRACK_PREDICT_MAX_GAP_SECS` 默认 3s、`DETECT_LEG_TRACK_MAX_SPEED` 1.5 归一化/秒）；`MIN_HITS` > 1 时只算命中 ≥ N 帧的 track（本地 3fps 可设 2 压单帧误检，但只露 1 帧的目标会漏计） |
 
 > 默认模型仍是 `qwen3.8-omni-flash`；它的免费额度会用尽（HTTP 403
 > `insufficient_quota: Free quota exhausted`），这时可在平台改选
@@ -161,11 +162,15 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   `DASHSCOPE_DEDUP_IOU` + 面积比 ≥ `DASHSCOPE_DEDUP_AREA_RATIO`），并排/堆叠的真实
   目标不合并；`counts` 占位框（`synthetic`）不去重。
 - **跨帧口径**（`DETECT_LEG_COUNT_MODE`）：
-  - `unique`（默认）= 整段不同目标数：同 label + 时间窗 ≤ `DETECT_LEG_TRACK_MAX_GAP_SECS`
+  - `unique`（默认）= 整段不同目标数：**同相机**（`DETECT_LEG_TRACK_SAME_CAM`，不同相机
+    归一化坐标没有几何意义、不互相关联）+ 同 label + 时间窗 ≤ `DETECT_LEG_TRACK_MAX_GAP_SECS`
     + 面积比接近 +（IoU ≥ `DETECT_LEG_TRACK_MIN_IOU` 或中心距 ≤ `DETECT_LEG_TRACK_MAX_DIST`）
-    归同一 track；多帧请求提示词要求每条检出带 `track` 整数编号（同目标跨帧相同），
-    count 任务的批量请求还会带上上一批最后一帧作**锚帧**（`DASHSCOPE_TRACK_ANCHORS`
-    默认 1）让模型跨批保持编号；同一 `(batch, track)` 强制归同一目标。
+    归同一 track；机器狗行进时按 track 速度外推预测位置再关联（`DETECT_LEG_TRACK_VELOCITY`，
+    外推最多 `PREDICT_MAX_GAP_SECS`=3s，避免自运动断轨重复计数）；`DETECT_LEG_TRACK_MIN_HITS`
+    > 1 只算命中 ≥N 帧的 track（默认 1 保持老行为）；多帧请求提示词要求每条检出带 `track`
+    整数编号（同目标跨帧相同），count 任务的批量请求还会带上上一批最后一帧作**锚帧**
+    （`DASHSCOPE_TRACK_ANCHORS` 默认 1）让模型跨批保持编号；同一 `(batch, track)` 强制归
+    同一目标，跨批沿用同编号只在 2× 门限内放宽（防编号重置撞号）。
   - `max` = 全程单帧最大同时可见数（不跨帧合并）。
   - 多类别动作的 `found_count` 仍是各 label 合计（count 任务建议只勾一个类别）。
 - **带框标记视频**（`ai_video.py`，默认开）：窗口期间保留模型真正判过的帧（有检出的帧

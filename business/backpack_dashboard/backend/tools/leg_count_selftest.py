@@ -126,6 +126,67 @@ def main():
     check("同一 batch 的相同 track 编号强制同一目标",
           snap_t["unique_total"] == 1, str(snap_t["unique"]))
 
+    print("== 1b. 跟踪稳健性：同相机 / 速度预测 / 命中确认 / 跨批模型编号 ==")
+    # 同相机隔离：不同相机里的同位置框不是同一个几何坐标，不能互相并轨
+    counter_cam = leg_count.LegCounter(mode="unique", same_cam=True)
+    counter_cam.add_frame(100.0, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter_cam.add_frame(100.5, "cam1", [_box(x1=100, x2=220)], frame=frame)
+    check("不同相机的同位置框分开成 2 个 track（不跨相机误并）",
+          counter_cam.snapshot()["unique_total"] == 2,
+          str(counter_cam.snapshot()["unique"]))
+    counter_cam_legacy = leg_count.LegCounter(mode="unique", same_cam=False)
+    counter_cam_legacy.add_frame(100.0, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter_cam_legacy.add_frame(100.5, "cam1", [_box(x1=100, x2=220)], frame=frame)
+    check("关闭 same_cam 时保持老口径可关联（向后兼容）",
+          counter_cam_legacy.snapshot()["unique_total"] == 1,
+          str(counter_cam_legacy.snapshot()["unique"]))
+
+    # 速度预测：狗在走时目标每帧平移超过普通门限，按速度外推仍归同一 track
+    def moving_counts(velocity):
+        c = leg_count.LegCounter(mode="unique", min_iou=0.5, max_dist=0.05,
+                                 max_gap=8.0, velocity=velocity)
+        c.add_frame(0.0, "cam0", [_box(x1=100, y1=60, x2=300, y2=200)], frame=frame)
+        c.add_frame(0.5, "cam0", [_box(x1=150, y1=60, x2=350, y2=200)], frame=frame)
+        c.add_frame(1.0, "cam0", [_box(x1=250, y1=60, x2=450, y2=200)], frame=frame)
+        return c.snapshot()["unique_total"]
+
+    check("速度预测：行进自运动目标不重复计数（unique=1）",
+          moving_counts(True) == 1, str(moving_counts(True)))
+    check("关掉速度预测同样的序列会断成 2 个 track",
+          moving_counts(False) == 2, str(moving_counts(False)))
+
+    # 命中确认门槛：单帧误检不计入结论
+    counter_hits = leg_count.LegCounter(mode="unique", min_hits=2)
+    counter_hits.add_frame(200.0, "cam0", [_box(x1=100, x2=220)], frame=frame)
+    counter_hits.add_frame(201.0, "cam0", [_box(x1=600, x2=720)], frame=frame)
+    counter_hits.add_frame(202.0, "cam0", [_box(x1=600, x2=720)], frame=frame)
+    snap_hits = counter_hits.snapshot()
+    check("min_hits=2：只算命中 >=2 帧的 track（单帧误检不计）",
+          snap_hits["unique_total"] == 1
+          and snap_hits["unconfirmed_tracks"] == 1
+          and snap_hits["min_hits"] == 2,
+          str(snap_hits)[:220])
+
+    # 跨批沿用同一个模型 track 编号：几何合理时放宽门限（不无条件合并）
+    counter_batch = leg_count.LegCounter(mode="unique", min_iou=0.9,
+                                         max_dist=0.05, velocity=False)
+    counter_batch.add_frame(300.0, "cam0", [_box(x1=100, x2=220, track=7)],
+                            frame=frame, batch=1)
+    counter_batch.add_frame(300.5, "cam0", [_box(x1=180, x2=300, track=7)],
+                            frame=frame, batch=2)
+    check("跨批同 track 编号在 2x 门限内仍归同一目标",
+          counter_batch.snapshot()["unique_total"] == 1,
+          str(counter_batch.snapshot()["unique"]))
+    counter_batch2 = leg_count.LegCounter(mode="unique", min_iou=0.9,
+                                          max_dist=0.05, velocity=False)
+    counter_batch2.add_frame(300.0, "cam0", [_box(x1=100, x2=220, track=7)],
+                             frame=frame, batch=1)
+    counter_batch2.add_frame(300.5, "cam0", [_box(x1=700, x2=820, track=7)],
+                             frame=frame, batch=2)
+    check("跨批同编号但位移过大不强行合并（防编号重置撞号）",
+          counter_batch2.snapshot()["unique_total"] == 2,
+          str(counter_batch2.snapshot()["unique"]))
+
     print("== 2. DetectManager 航段 count：全程累计、不早结算 ==")
     root = tempfile.mkdtemp(prefix="leg_count_selftest_")
     old = {

@@ -1596,7 +1596,8 @@ sdk 通道 / `dog_task` 卡住（`deploy/robodog-body.md` §10：`.234` 重启�
 3~4 张图，不再每帧一次请求；`cloud_ai.detect_frames()` 按模型逐帧返回的 `frames[*].frame`
 序号拆回逐帧结果（兼容单帧格式：归到最新一帧），单帧 `detect()` 保留兼容。**航段数量核对**
 （`scope=leg` + `count`）不再 3 帧早结算：全程累计，`unique`（默认，跳帧 track 去重，含云端
-`track` 编号 + 锚帧）或 `max` 口径，窗口收口才出结论；同时产出「模型判过的帧 + 每帧自己的框」
+`track` 编号 + 锚帧；跟踪按**同相机**关联 + track 速度外推抵消机器狗自运动断轨 +
+`DETECT_LEG_TRACK_MIN_HITS` 可配命中确认帧数，跨批模型编号只在 2× 门限内放宽不无条件合并）或 `max` 口径，窗口收口才出结论；同时产出「模型判过的帧 + 每帧自己的框」
 带框 mp4（落 `RECORD_DIR/<plan>/leg<n>-ai-*`，走「回传录像」传平台）与 `ai_timeline.jsonl`；
 ⚠️ 拼 mp4 的编码器按 `ffmpeg -encoders` 探测（`libx264`→`h264_rkmpp`→`h264_v4l2m2m`→`mpeg4`），
 **板端 ffmpeg 没有 libx264**（只有 `h264_rkmpp`），写死 `-c:v libx264 -preset` 会 exit 8
