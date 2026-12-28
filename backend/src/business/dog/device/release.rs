@@ -67,8 +67,31 @@ pub struct Package {
     pub size: u64,
     pub sha256: String,
     pub updated_at: String,
+    /// 按包名推断出来的升级动作；认不出来就是 `None`（只能下载校验，不能装）。
+    #[serde(rename = "upgradeAction")]
+    pub upgrade_action: Option<&'static str>,
     #[serde(skip)]
     pub mtime: i64,
+}
+
+/// 包名就是升级目标：`client` / `shell-agent` / `backpack`。
+///
+/// 页面只放一个「升级」按钮，后端按包名决定装到哪；认不出来的包名只能下载校验，
+/// 避免把背包包里只有 Python 代码的包当成客户端二进制装上去。
+pub fn infer_upgrade_action(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("backpack") {
+        Some("install-backpack-agent")
+    } else if lower.contains("shell-agent")
+        || lower.contains("shell_agent")
+        || lower.contains("shellagent")
+    {
+        Some("install-agent")
+    } else if lower.contains("client") {
+        Some("install-client")
+    } else {
+        None
+    }
 }
 
 /// sha256 缓存项（按「大小 + mtime」判失效，避免每次列表都重算整个包）。
@@ -143,6 +166,7 @@ impl ReleaseApi {
                 size,
                 sha256: cached.sha256,
                 updated_at: stamp(mtime),
+                upgrade_action: infer_upgrade_action(name),
                 mtime,
             });
         }
@@ -161,6 +185,7 @@ impl ReleaseApi {
             size,
             sha256,
             updated_at: stamp(mtime),
+            upgrade_action: infer_upgrade_action(name),
             mtime,
         })
     }
@@ -424,7 +449,8 @@ pub async fn list_releases_handler(
 #[serde(rename_all = "camelCase")]
 pub struct ReleaseDispatchRequest {
     pub name: String,
-    /// `download`（默认，只拉不装）/ `install-client` / `install-agent` / `custom`
+    /// 省略 = 按包名推断升级动作；显式 `download` 只拉包校验；
+    /// 也接受 `install-client` / `install-agent` / `install-backpack-agent` / `custom`
     #[serde(default)]
     pub action: Option<String>,
     /// `install-client` 要重启的 unit（默认 `robodog-device-client`）
@@ -448,12 +474,34 @@ pub async fn dispatch_release_handler(
     let device = resolve_device(&state, &user, params.id).await?;
 
     let package = state.release.package(req.name.trim()).await?;
-    let action = req
+    let inferred = package.upgrade_action;
+    let action = match req
         .action
         .as_deref()
         .map(str::trim)
         .filter(|action| !action.is_empty())
-        .unwrap_or("download");
+    {
+        // 页面只有「升级」和「下载」两个按钮：不传 action = 升级，目标由包名决定
+        None => inferred.unwrap_or("download"),
+        Some(action) => {
+            if matches!(
+                action,
+                "install-client" | "install-agent" | "install-backpack-agent"
+            ) && inferred != Some(action)
+            {
+                return Err(AppError::BadRequest(format!(
+                    "包名 {} 与升级动作 {action} 不匹配（应包含 {}）",
+                    package.name,
+                    match action {
+                        "install-backpack-agent" => "backpack",
+                        "install-agent" => "shell-agent",
+                        _ => "client",
+                    }
+                )));
+            }
+            action
+        }
+    };
     let default_unit = if action == "install-backpack-agent" {
         DEFAULT_BACKPACK_UNIT
     } else {
@@ -720,6 +768,7 @@ mod tests {
             size: 10,
             sha256: "abc123".to_string(),
             updated_at: String::new(),
+            upgrade_action: infer_upgrade_action("client.tgz"),
             mtime: 0,
         };
         let download = build_command(&pkg, "http://x/release/client.tgz?exp=1&sig=2", "download", DEFAULT_CLIENT_UNIT, None)
@@ -767,6 +816,7 @@ mod tests {
             size: 1,
             sha256: "abc".to_string(),
             updated_at: String::new(),
+            upgrade_action: infer_upgrade_action("backpack-dashboard-backend.tgz"),
             mtime: 0,
         };
         let script = build_command(
@@ -792,6 +842,28 @@ mod tests {
         assert!(script.contains("回滚：tar xzf"));
         // 校验仍然在最前面（build_command 公共头）
         assert!(script.find("sha256sum -c -").unwrap() < backup);
+    }
+
+    #[test]
+    fn package_names_determine_upgrade_action() {
+        assert_eq!(
+            infer_upgrade_action("robodog-device-client-aarch64-20261207"),
+            Some("install-client")
+        );
+        assert_eq!(
+            infer_upgrade_action("client-aarch64-v9.9.9.tgz"),
+            Some("install-client")
+        );
+        assert_eq!(
+            infer_upgrade_action("robodog-shell-agent-aarch64-20261207.tgz"),
+            Some("install-agent")
+        );
+        assert_eq!(
+            infer_upgrade_action("backpack-dashboard-backend.tgz"),
+            Some("install-backpack-agent")
+        );
+        assert_eq!(infer_upgrade_action("README.md"), None);
+        assert_eq!(infer_upgrade_action("notes.tgz"), None);
     }
 
     #[test]

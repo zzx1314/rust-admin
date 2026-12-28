@@ -2442,9 +2442,14 @@ cd ../backend && APP_SERVER__STATIC_DIR=../frontend/dist ./run.sh
 `Range` 断点续传，响应带 `X-Package-SHA256`）。四条不能松：**签名覆盖文件名**
 （拿 A 的链接改路径必须 401）、**白名单文件名**（`-_.` 字母数字，挡 `..`/路径）、
 **校验先于安装**（半个包绝不 install）、**签名短时**（URL 会进 `dog_shell_exec`
-命令审计，不能把长期令牌写进命令）。动作：`download` / `install-client`（默认 unit
-`robodog-device-client`，可用 `unit` 覆盖）/ `install-agent`（`setsid nohup` detach
-自升级）/ `install-backpack-agent` / `custom`（校验后跑 `postInstall`）。
+命令审计，不能把长期令牌写进命令）。**升级目标只由包名决定，页面只有一个「升级」按钮**
+（`install-client` / `install-backpack-agent` / 终端代理各一个按钮的老做法已去掉）：
+包名含 `client` → `install-client`（默认 unit `robodog-device-client`，可用 `unit`
+覆盖）、含 `shell-agent` → `install-agent`（`setsid nohup` detach 自升级）、含
+`backpack` → `install-backpack-agent`；认不出的包名列表里 `upgradeAction=null`，只能
+`download` 校验。`dispatch` 省略 `action` 就按包名推断，显式传的安装动作与包名不匹配
+直接 400（别让两张升级按钮 / 错配动作把背包包装成客户端）；`custom` 仍可校验后跑
+`postInstall`。
 `install-backpack-agent` 专门给 `business/backpack_dashboard`（Python + RKNN，板端
 `/opt/xjpt/backpack_dashboard`，unit `backpack-agent`）：包顶层 `backend/`（含
 `agent.py`）、可选 `frontend/`（纯静态），**`rknn/` 模型 300M 不走这条链路**；安装

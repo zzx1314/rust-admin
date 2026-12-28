@@ -204,6 +204,10 @@ export const dogDeviceShellCancel = (id: string | number, execId: string) =>
 /**
  * 发布包列表（中台托管的安装包，设备从这台中台下载）。
  *
+ * 每项带 `upgradeAction`：后端按包名推断的升级动作（`client` → `install-client`、
+ * `shell-agent` → `install-agent`、`backpack` → `install-backpack-agent`），
+ * 认不出来是 `null`（只能下载校验）。
+ *
  * 为什么不走终端通道传字节：`exec` 是「命令 + 文本输出」，没有上传帧，输出还有
  * 256 KiB 截断。所以流程是「通道跑命令、设备自己用签名 URL 拉包」。
  */
@@ -213,10 +217,11 @@ export const dogDeviceReleases = (id: string | number) =>
 /**
  * 下发一条「下载 + sha256 校验 + 安装」命令（异步，回 execId）。
  *
- * `action`：`download`（默认，只拉不装）/ `install-client`（装到
- * `/opt/robodog/client/` 并重启 unit）/ `install-agent`（自升级，会断开几秒）/
- * `install-backpack-agent`（覆盖 `/opt/xjpt/backpack_dashboard/backend` 并重启
- * `backpack-agent`，先备份、保留运行数据）/ `custom`（校验通过后执行 `postInstall`）。
+ * `action` 省略 = 按包名自动推断升级目标（`client` → `install-client`，装到
+ * `/opt/robodog/client/` 并重启 unit；`shell-agent` → `install-agent`，自升级会断开几秒；
+ * `backpack` → `install-backpack-agent`，覆盖 `/opt/xjpt/backpack_dashboard/backend`
+ * 并重启 `backpack-agent`，先备份、保留运行数据）。显式传 `download` 只拉包校验不装；
+ * `custom` 校验通过后执行 `postInstall`。
  */
 export const dogDeviceReleaseDispatch = (
   id: string | number,

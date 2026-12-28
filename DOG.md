@@ -108,8 +108,8 @@ POST   /api/dogDevice/{id}/shell/exec/{execId}/cancel  取消（现场 SIGKILL �
 GET    /api/dogDevice/shell/ws                     现场 shell 代理拨入（WebSocket，共享服务令牌，不经过 JWT）
 
 # 发布包：中台托管安装包，设备用**一次性签名 URL**自己下载（通道只执行命令，不传字节）
-GET    /api/dogDevice/{id}/releases                可下发的包列表（大小 / sha256 / 更新时间）
-POST   /api/dogDevice/{id}/releases/dispatch       {name, action, unit?, postInstall?} → 经终端通道执行「下载 → sha256 校验 → 安装」，回 execId
+GET    /api/dogDevice/{id}/releases                可下发的包列表（大小 / sha256 / 更新时间 / upgradeAction=按包名推断的升级目标）
+POST   /api/dogDevice/{id}/releases/dispatch       {name, action?, unit?, postInstall?} → 经终端通道执行「下载 → sha256 校验 → 安装」，回 execId（action 省略=按包名推断升级目标）
 GET    /api/dogDevice/release/{name}?exp=&sig=     设备侧下载（签名 + 15 分钟有效，支持 Range 断点续传，不经过 JWT）
 
 # 业务平台专用（共享服务令牌 x-service-token，不走 JWT）

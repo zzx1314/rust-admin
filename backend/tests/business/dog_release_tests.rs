@@ -184,6 +184,8 @@ async fn lists_packages_with_size_and_sha() {
     assert_eq!(packages[0]["name"], PACKAGE);
     assert_eq!(packages[0]["size"], PAYLOAD.len() as u64);
     assert_eq!(packages[0]["sha256"].as_str().unwrap().len(), 64);
+    // 升级目标由包名决定，前端只有一个「升级」按钮
+    assert_eq!(packages[0]["upgradeAction"], "install-client");
 }
 
 #[tokio::test]
@@ -327,6 +329,68 @@ async fn dispatch_sends_download_verify_install_script() {
     assert!(command.contains("systemctl restart robodog-device-client"));
     // 断点续传
     assert!(command.contains("curl -fsS --retry 3 --retry-delay 2 -C -"));
+}
+
+#[tokio::test]
+async fn dispatch_without_action_infers_upgrade_target_from_package_name() {
+    let mut h = harness().await;
+    h.state.release.base_url = None;
+    let base = spawn(h.state.clone()).await;
+    let mut agent = connect_agent(&base).await;
+    wait_online(&h.state).await;
+
+    let data = dispatch_release_handler(
+        AxumState(h.state.clone()),
+        Extension(admin()),
+        AxumPath(IdParam { id: h.device_id }),
+        host_headers(),
+        axum::Json(ReleaseDispatchRequest {
+            name: PACKAGE.to_string(),
+            action: None,
+            unit: None,
+            post_install: None,
+        }),
+    )
+    .await
+    .expect("dispatch")
+    .0
+    .data;
+
+    assert_eq!(data["action"], "install-client");
+    let frame = tokio::time::timeout(Duration::from_secs(5), agent.next())
+        .await
+        .expect("exec frame")
+        .unwrap()
+        .unwrap();
+    let Message::Text(text) = frame else {
+        panic!("expect text frame")
+    };
+    let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+    let command = frame["payload"]["command"].as_str().unwrap();
+    assert!(command.contains("install -m 0755 \"$pkg\" /opt/robodog/client/robodog-device-client"));
+    assert!(command.contains("systemctl restart robodog-device-client"));
+}
+
+#[tokio::test]
+async fn explicit_action_must_match_package_name() {
+    let h = harness().await;
+    let backpack = "backpack-dashboard-backend.tgz";
+    std::fs::write(h.dir.join(backpack), PAYLOAD).unwrap();
+    let error = dispatch_release_handler(
+        AxumState(h.state.clone()),
+        Extension(admin()),
+        AxumPath(IdParam { id: h.device_id }),
+        host_headers(),
+        axum::Json(ReleaseDispatchRequest {
+            name: backpack.to_string(),
+            action: Some("install-client".to_string()),
+            unit: None,
+            post_install: None,
+        }),
+    )
+    .await
+    .expect_err("mismatched action");
+    assert!(matches!(error, AppError::BadRequest(_)), "{error:?}");
 }
 
 #[tokio::test]

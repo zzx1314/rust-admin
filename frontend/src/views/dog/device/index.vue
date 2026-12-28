@@ -47,6 +47,7 @@ const {
   releaseDevice,
   releasePackages,
   releaseDispatching,
+  releaseTargetLabel,
   formatBytes,
   loadReleases,
   runRelease,
@@ -476,7 +477,7 @@ const {
         :closable="false"
         show-icon
         title="设备从中台下载安装包，通道只负责执行「下载 → 校验 → 安装」"
-        description="下载走 15 分钟有效的签名链接（支持断点续传），sha256 校验不通过不会安装；下发后会在「远程终端」里显示实时输出。包放在中台的 releases 目录里（scp 上去即可）。"
+        description="下载走 15 分钟有效的签名链接（支持断点续传），sha256 校验不通过不会安装；升级目标按包名自动识别（client / shell-agent / backpack），认不出只能下载校验。下发后会在「远程终端」里显示实时输出。包放在中台的 releases 目录里（scp 上去即可）。"
       />
       <div v-loading="releaseLoading" class="release-body">
         <el-empty
@@ -499,7 +500,20 @@ const {
               <code>{{ String(row.sha256 || "").slice(0, 12) }}…</code>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="300" fixed="right">
+          <el-table-column label="升级目标" width="110">
+            <template #default="{ row }">
+              <el-tag
+                v-if="row.upgradeAction"
+                size="small"
+                type="info"
+                effect="plain"
+              >
+                {{ releaseTargetLabel(row.upgradeAction) }}
+              </el-tag>
+              <span v-else class="text-muted">未识别</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="操作" width="180" fixed="right">
             <template #default="{ row }">
               <el-button
                 size="small"
@@ -512,22 +526,11 @@ const {
               <el-button
                 size="small"
                 type="primary"
-                :loading="releaseDispatching === `${row.name}:install-client`"
-                :disabled="!!releaseDispatching"
-                @click="runRelease(row.name, 'install-client')"
+                :loading="releaseDispatching === `${row.name}:upgrade`"
+                :disabled="!!releaseDispatching || !row.upgradeAction"
+                @click="runRelease(row.name)"
               >
-                升级客户端
-              </el-button>
-              <el-button
-                size="small"
-                type="warning"
-                :loading="
-                  releaseDispatching === `${row.name}:install-backpack-agent`
-                "
-                :disabled="!!releaseDispatching"
-                @click="runRelease(row.name, 'install-backpack-agent')"
-              >
-                升级背包 Agent
+                升级
               </el-button>
             </template>
           </el-table-column>
@@ -657,8 +660,8 @@ const {
 <style scoped lang="scss">
 /* 发布包列表：弹窗里留出高度，空态时不至于塌成一条 */
 .release-body {
-  margin-top: 12px;
   min-height: 120px;
+  margin-top: 12px;
 }
 
 /* 次要文本：占位色 #a8abb2 只有 2.3:1，改用 --dog-text-muted（白底 5.33:1） */

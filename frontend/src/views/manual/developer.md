@@ -280,11 +280,15 @@ Authorization: Bearer <access_token>
 
 | 接口 | 方法 | 说明 |
 | --- | --- | --- |
-| `/api/dogDevice/{id}/releases` | GET | `{dir, packages:[{name,size,sha256,updatedAt}]}` |
-| `/api/dogDevice/{id}/releases/dispatch` | POST | `{name, action: download/install-client/install-agent/custom, unit?, postInstall?}` → `{execId, command, package, urlExpiresAt}` |
+| `/api/dogDevice/{id}/releases` | GET | `{dir, packages:[{name,size,sha256,updatedAt,upgradeAction}]}` |
+| `/api/dogDevice/{id}/releases/dispatch` | POST | `{name, action?, unit?, postInstall?}` → `{execId, command, package, action, urlExpiresAt}` |
 | `/api/dogDevice/release/{name}?exp=&sig=` | GET | 设备下载（HMAC 签名 + 有效期；支持 `Range`，响应带 `X-Package-SHA256`） |
 
-`action` 语义：`download`（默认，只拉到 `/tmp/release/` 并校验）、`install-client`
+升级目标由**包名**决定（页面只有一个「升级」按钮，`upgradeAction` 由后端按包名推断）：
+含 `client` → `install-client`、含 `shell-agent` → `install-agent`、含 `backpack` →
+`install-backpack-agent`；认不出的包名 `upgradeAction=null`，只能 `download`。下发时
+`action` 省略 = 按包名升级，显式传的安装动作与包名不匹配回 400。
+`action` 语义：`download`（只拉到 `/tmp/release/` 并校验）、`install-client`
 （覆盖 `/opt/robodog/client/robodog-device-client` 并 `systemctl restart <unit>`）、
 `install-agent`（终端代理自升级，`setsid nohup` detach，连接会断开几秒）、
 `install-backpack-agent`（背包 Agent：覆盖 `/opt/xjpt/backpack_dashboard/backend`，

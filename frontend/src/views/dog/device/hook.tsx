@@ -655,14 +655,24 @@ export function useDogDevice() {
     await loadReleases();
   }
 
+  /** 发布包升级目标文案（升级动作由后端按包名推断，页面只有一个「升级」按钮） */
+  function releaseTargetLabel(action?: string) {
+    switch (action) {
+      case "install-client":
+        return "客户端";
+      case "install-agent":
+        return "终端代理";
+      case "install-backpack-agent":
+        return "背包 Agent";
+      default:
+        return "未识别";
+    }
+  }
+
   /** 下发并直接打开「远程终端」看输出（下载 / 校验 / 重启都在那一条里） */
   async function runRelease(
     name: string,
-    action:
-      | "download"
-      | "install-client"
-      | "install-agent"
-      | "install-backpack-agent"
+    action: "download" | "upgrade" = "upgrade"
   ) {
     const device = releaseDevice.value;
     const result = await dispatchRelease(name, action);
@@ -690,21 +700,26 @@ export function useDogDevice() {
   /**
    * 下发发布包动作：成功返回 `{execId, command}`，页面据此打开「远程终端」
    * 接着看下载 / 校验 / 重启的实时输出。
+   *
+   * 「升级」不下发 action，由后端按包名推断升级目标（client / shell-agent / backpack）；
+   * 「下载」显式传 `download`，只拉包校验不安装。
    */
-  async function dispatchRelease(
-    name: string,
-    action:
-      | "download"
-      | "install-client"
-      | "install-agent"
-      | "install-backpack-agent"
-  ) {
+  async function dispatchRelease(name: string, action: "download" | "upgrade") {
     if (!releaseDevice.value) return null;
-    if (action !== "download") {
+    const pkg = releasePackages.value.find(item => item.name === name);
+    const upgradeAction = String(pkg?.upgradeAction ?? "");
+    if (action === "upgrade") {
+      if (!upgradeAction) {
+        message(
+          "无法从包名识别升级目标（包名需包含 client / shell-agent / backpack）",
+          { type: "error" }
+        );
+        return null;
+      }
       const hint =
-        action === "install-client"
+        upgradeAction === "install-client"
           ? "会覆盖 /opt/robodog/client/robodog-device-client 并重启客户端（sha256 校验通过才装）。确认下发？"
-          : action === "install-backpack-agent"
+          : upgradeAction === "install-backpack-agent"
             ? "会覆盖 /opt/xjpt/backpack_dashboard/backend 并重启 backpack-agent（先备份，保留 cell_keys/运行数据；校验通过才装）。确认下发？"
             : "会覆盖 /opt/robodog/shell-agent 并重启终端代理，当前连接会断开几秒后自动重连。确认下发？";
       try {
@@ -719,17 +734,20 @@ export function useDogDevice() {
     }
     releaseDispatching.value = `${name}:${action}`;
     try {
-      const res = await dogDeviceReleaseDispatch(releaseDevice.value.id, {
-        name,
-        action
-      });
+      const res = await dogDeviceReleaseDispatch(
+        releaseDevice.value.id,
+        action === "download" ? { name, action: "download" } : { name }
+      );
       if (res.code !== SUCCESS) {
         message(res.msg || "下发失败", { type: "error" });
         return null;
       }
       releaseVisible.value = false;
       const data = res.data ?? {};
-      message(`已下发：${name}（${action}）`, { type: "success" });
+      const doneAction = String(
+        data.action ?? (action === "download" ? "download" : upgradeAction)
+      );
+      message(`已下发：${name}（${doneAction}）`, { type: "success" });
       return {
         execId: String(data.execId ?? ""),
         command: String(data.command ?? "")
@@ -859,6 +877,7 @@ export function useDogDevice() {
     releaseDevice,
     releasePackages,
     releaseDispatching,
+    releaseTargetLabel,
     formatBytes,
     mediaSyncVisible,
     mediaSyncLoading,
