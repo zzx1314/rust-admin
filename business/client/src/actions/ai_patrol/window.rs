@@ -457,7 +457,12 @@ impl AiPatrol {
         for (view, hits, leftover) in outcomes {
             total += hits;
             cloud_failed |= leftover.cloud_failed;
+            let count_reported = leftover.count_reported;
             self.flush_leftover(out_tx, &view, leftover, since).await;
+            // 数量结论（含 `evidence_video` 路径）只在板端 `_plan_flush` 落盘：停识别 /
+            // 换计划之后 SSE 往往已经断开，这里按 job 结果补发（与证据图扫盘同一思路）。
+            self.flush_count_result(out_tx, &view, since, count_reported, replaced)
+                .await;
         }
         info!(
             "航点 AI 识别结束：{} {} {} 个模型 {}，上报 {total} 类目标",
@@ -678,103 +683,9 @@ impl AiPatrol {
                                         .await;
                                     }
                                 }
-                                // 板端已判定「数量与检查目标数量不一致」：转发成 ai_alert
-                                if let Some(mut alert) = count_alert(&event, start)
-                                    && !alerted.swap(true, Ordering::Relaxed)
-                                {
-                                    let expect =
-                                        alert.get("expectCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    let found =
-                                        alert.get("foundCount").and_then(|v| v.as_i64()).unwrap_or(0);
-                                    // 证据图只存在于板端磁盘，平台拿不到（Agent 没有取文件接口），
-                                    // 只有本客户端能读。企业微信图片消息要的是字节不是路径，
-                                    // 所以读出来随告警一起上报，由平台校验后发 msgtype=image。
-                                    if let Some(image) = evidence_image_base64(&alert).await {
-                                        alert["evidenceImage"] = json!(image);
-                                    }
-                                    warn!(
-                                        "航点 AI 识别：数量核对不一致（检查 {expect} / 检出 {found}），上报告警"
-                                    );
-                                    send(out_tx, "ai_alert", alert).await;
-                                    // 带框标记视频（mp4）是板端收口后后台渲染的，晚几秒才出现：
-                                    // 单独轮询读出补一条 `ai_video`，平台当普通文件发群里
-                                    // （企业微信群机器人没有 video 消息类型）。
-                                    if let Some(path) = event
-                                        .get("evidence_video")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|path| !path.is_empty())
-                                        .map(str::to_string)
-                                    {
-                                        let out = out_tx.clone();
-                                        let video_start = start.clone();
-                                        tokio::spawn(async move {
-                                            if let Some(video) =
-                                                evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT)
-                                                    .await
-                                            {
-                                                send_ai_video(
-                                                    &out,
-                                                    &video_start,
-                                                    "alert",
-                                                    &path,
-                                                    video,
-                                                )
-                                                .await;
-                                            }
-                                        });
-                                    }
-                                }
-                                // 板端已判定「数量与检查目标数量一致」：动作勾了
-                                // `notifyWhenCountOk` 时转发成 `ai_count`。平台只发一条
-                                // 企业微信回执，**不落告警、不建工单**（正常结论不该派单），
-                                // 所以不能走 `ai_alert` 那条路。
-                                if let Some(mut counted) = count_matched(&event, start)
-                                    && !alerted.swap(true, Ordering::Relaxed)
-                                {
-                                    let expect = counted
-                                        .get("expectCount")
-                                        .and_then(|v| v.as_i64())
-                                        .unwrap_or(0);
-                                    let found = counted
-                                        .get("foundCount")
-                                        .and_then(|v| v.as_i64())
-                                        .unwrap_or(0);
-                                    // 证据图同告警：「一致」的回执带一张图才看得清是哪几个
-                                    if let Some(image) = evidence_image_base64(&counted).await {
-                                        counted["evidenceImage"] = json!(image);
-                                    }
-                                    info!(
-                                        "航点 AI 识别：数量核对一致（检查 {expect} / 检出 {found}），上报通知"
-                                    );
-                                    send(out_tx, "ai_count", counted).await;
-                                    // 数量一致的回执同样带带框标记视频（普通文件补发）
-                                    if let Some(path) = event
-                                        .get("evidence_video")
-                                        .and_then(Value::as_str)
-                                        .map(str::trim)
-                                        .filter(|path| !path.is_empty())
-                                        .map(str::to_string)
-                                    {
-                                        let out = out_tx.clone();
-                                        let video_start = start.clone();
-                                        tokio::spawn(async move {
-                                            if let Some(video) =
-                                                evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT)
-                                                    .await
-                                            {
-                                                send_ai_video(
-                                                    &out,
-                                                    &video_start,
-                                                    "ok",
-                                                    &path,
-                                                    video,
-                                                )
-                                                .await;
-                                            }
-                                        });
-                                    }
-                                }
+                                // 板端已判定数量结论（不一致 → ai_alert / 一致 → ai_count，
+                                // 都带证据图；带框标记视频另行轮询补报 `ai_video`）：
+                                report_count_event(out_tx, start, &event, &alerted).await;
                                 // 板端 `plan_hit` 里的证据图路径能反推出存证根目录：记下来，
                                 // 下一轮（甚至本轮后续航点）扫目录时就不用猜 `detect_jobs` 在哪
                                 if let Some(root) = jobs_root_from_evidence(&event) {
@@ -976,6 +887,7 @@ impl AiPatrol {
                 frame_labels,
                 used_paths,
                 cloud_failed: !reported_errors.is_empty(),
+                count_reported: alerted.load(Ordering::Relaxed),
             },
         )
     }
@@ -1050,6 +962,108 @@ impl AiPatrol {
         }
         if !replaced && let Err(error) = self.post_json("/api/detect/stop", &json!({})).await {
             warn!("航点 AI 识别：停识别失败: {error}");
+        }
+    }
+
+    /// 窗口收口后补取板端落盘的数量结论（`plan_hit` / `plan_miss`）。
+    ///
+    /// 航段数量核对**不早结算**：`plan_hit` 要等窗口收口 `_plan_flush`（停识别 / 换计划）
+    /// 才发；设备客户端这时已经退出 SSE 读取循环，停识别触发的 `plan_hit` 永远收不到
+    /// （航段 / 航点窗口都一样）。结果同时写在 `detect_jobs/<plan>/pt<n>/result.json`
+    /// （多模型 `result.<模型>.json`），这里按 `plan_id + point_index + task + mtime`
+    /// 找到本窗口那份，补发数量告警 / 一致回执 + 证据图 + 标记视频（`ai_video`）。
+    ///
+    /// 失败安全：Agent 不支持 / 读不到 / 格式不对一律静默返回，不影响收尾与巡检。
+    async fn flush_count_result(
+        &self,
+        out_tx: &mpsc::Sender<WsMessage>,
+        start: &AiStart,
+        since: SystemTime,
+        already_reported: bool,
+        replaced: bool,
+    ) {
+        if already_reported
+            || start.check_type != "count"
+            || start.plan_id.trim().is_empty()
+            || start.point_index < 0
+        {
+            return;
+        }
+        let since_secs = since
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        // 被新窗口顶替时旧窗口没有停识别：板端 `_plan_flush` 要等新窗口 `config`
+        // （航点先等本体停稳 ~3s）或 preheat 的 stop 兜底才会跑，所以多等一会儿。
+        let (attempts, delay_ms) = if replaced {
+            (24u32, 300u64)
+        } else {
+            (3u32, 200u64)
+        };
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            let Ok(jobs) = self.fetch_json("/api/detect/jobs").await else {
+                return;
+            };
+            let Some(items) = jobs.get("jobs").and_then(Value::as_array) else {
+                continue;
+            };
+            let plan = start.plan_id.trim();
+            let task = start.task.trim();
+            let picked = items
+                .iter()
+                .filter(|job| {
+                    let kind = job.get("type").and_then(Value::as_str).unwrap_or_default();
+                    if kind != "plan_hit" && kind != "plan_miss" {
+                        return false;
+                    }
+                    if job.get("plan_id").and_then(Value::as_str).map(str::trim) != Some(plan) {
+                        return false;
+                    }
+                    if job.get("point_index").and_then(Value::as_i64) != Some(start.point_index) {
+                        return false;
+                    }
+                    if job.get("task").and_then(Value::as_str).map(str::trim) != Some(task) {
+                        return false;
+                    }
+                    job.get("_mtime")
+                        .and_then(Value::as_f64)
+                        .is_some_and(|mtime| mtime + 1.0 >= since_secs)
+                })
+                .max_by(|a, b| {
+                    let am = a.get("_mtime").and_then(Value::as_f64).unwrap_or(0.0);
+                    let bm = b.get("_mtime").and_then(Value::as_f64).unwrap_or(0.0);
+                    am.total_cmp(&bm)
+                });
+            let Some(job) = picked else {
+                continue;
+            };
+            let mut event = job.clone();
+            if event.get("type").and_then(Value::as_str) == Some("plan_miss") {
+                // `count_alert` 只认 `plan_hit`（`plan_miss` 是同一份「0 ≠ N」结论）
+                event["type"] = json!("plan_hit");
+            }
+            let reported = AtomicBool::new(false);
+            report_count_event(out_tx, start, &event, &reported).await;
+            if !reported.load(Ordering::Relaxed) {
+                // 云端失败 / 没勾「一致也通知」等：结论不该上报，视频也不单独冒出来
+                return;
+            }
+            let file = job
+                .get("_file")
+                .and_then(|v| v.as_str())
+                .unwrap_or("result.json");
+            debug!(
+                "航点 AI 识别：从板端结果补取数量结论（{} {} {}，plan={}，file={}）",
+                start.scope.label(),
+                start.point_index,
+                start.task,
+                plan,
+                file
+            );
+            return;
         }
     }
 
@@ -1221,6 +1235,89 @@ impl AiPatrol {
         }
         None
     }
+}
+
+/// 数量结论上报：`plan_hit`（或收尾从 `result.json` 补回来的同一份结论）→
+/// `ai_alert`（不一致）/ `ai_count`（一致且动作勾了「一致也通知」）+ 证据图；
+/// 板端带框标记视频（mp4）晚几秒才渲染完，单独轮询读出补报 `ai_video`。
+async fn report_count_event(
+    out_tx: &mpsc::Sender<WsMessage>,
+    start: &AiStart,
+    event: &Value,
+    alerted: &AtomicBool,
+) {
+    // 板端已判定「数量与检查目标数量不一致」：转发成 ai_alert
+    if let Some(mut alert) = count_alert(event, start)
+        && !alerted.swap(true, Ordering::Relaxed)
+    {
+        let expect = alert
+            .get("expectCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let found = alert
+            .get("foundCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        // 证据图只存在于板端磁盘，平台拿不到（Agent 没有取文件接口），
+        // 只有本客户端能读。企业微信图片消息要的是字节不是路径，
+        // 所以读出来随告警一起上报，由平台校验后发 msgtype=image。
+        if let Some(image) = evidence_image_base64(&alert).await {
+            alert["evidenceImage"] = json!(image);
+        }
+        warn!("航点 AI 识别：数量核对不一致（检查 {expect} / 检出 {found}），上报告警");
+        send(out_tx, "ai_alert", alert).await;
+        spawn_ai_video_report(out_tx, event, start, "alert");
+    }
+    // 板端已判定「数量与检查目标数量一致」：动作勾了
+    // `notifyWhenCountOk` 时转发成 `ai_count`。平台只发一条
+    // 企业微信回执，**不落告警、不建工单**（正常结论不该派单），
+    // 所以不能走 `ai_alert` 那条路。
+    if let Some(mut counted) = count_matched(event, start)
+        && !alerted.swap(true, Ordering::Relaxed)
+    {
+        let expect = counted
+            .get("expectCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        let found = counted
+            .get("foundCount")
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        // 证据图同告警：「一致」的回执带一张图才看得清是哪几个
+        if let Some(image) = evidence_image_base64(&counted).await {
+            counted["evidenceImage"] = json!(image);
+        }
+        info!("航点 AI 识别：数量核对一致（检查 {expect} / 检出 {found}），上报通知");
+        send(out_tx, "ai_count", counted).await;
+        // 数量一致的回执同样带带框标记视频（普通文件补发）
+        spawn_ai_video_report(out_tx, event, start, "ok");
+    }
+}
+
+/// `evidence_video`（板端收口后后台渲染的带框 mp4）晚几秒才出现：轮询读到、校验 MP4
+/// 且 ≤20MB 后补一条 `ai_video`（平台当普通文件发群里；群机器人没有 video 消息类型）。
+fn spawn_ai_video_report(
+    out_tx: &mpsc::Sender<WsMessage>,
+    event: &Value,
+    start: &AiStart,
+    kind: &'static str,
+) {
+    let Some(path) = event
+        .get("evidence_video")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string)
+    else {
+        return;
+    };
+    let out = out_tx.clone();
+    let video_start = start.clone();
+    tokio::spawn(async move {
+        if let Some(video) = evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT).await {
+            send_ai_video(&out, &video_start, kind, &path, video).await;
+        }
+    });
 }
 
 /// 板端 `plan_hit` 事件 → `ai_alert` 载荷。

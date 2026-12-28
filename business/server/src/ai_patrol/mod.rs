@@ -283,7 +283,9 @@ pub(crate) struct ClosedWindow {
     window_id: String,
     device_code: String,
     closed_at: Instant,
-    hits: Vec<Hit>,
+    /// 整份窗口状态（含每个动作的 `cfg` / `alerted`）：关窗 / 被顶替后客户端才补上来的
+    /// 数量结论（`ai_alert` / `ai_count`，板端 `_plan_flush` 落盘晚）也要能归到它身上。
+    window: Window,
 }
 
 /// 航点 AI 到底谁去调 Agent。
@@ -852,14 +854,15 @@ impl AiPatrol {
     ///
     /// 迟到的证据图（`ai_evidence`）要靠它找到「本窗口哪条告警还没图」。
     async fn remember(&self, window: Window) {
-        let hits = window.hits_flat().await;
+        let window_id = window.window_id.clone();
+        let device_code = window.device_code.clone();
         let mut recent = self.recent.lock().await;
         recent.retain(|item| item.closed_at.elapsed() < RECENT_WINDOW_TTL);
         recent.push(ClosedWindow {
-            window_id: window.window_id,
-            device_code: window.device_code,
+            window_id,
+            device_code,
             closed_at: Instant::now(),
-            hits,
+            window,
         });
         let overflow = recent.len().saturating_sub(RECENT_WINDOW_KEEP);
         if overflow > 0 {
@@ -900,15 +903,62 @@ impl AiPatrol {
                 return None;
             }
         }
-        let mut recent = self.recent.lock().await;
-        let window = recent.iter_mut().rev().find(|item| {
+        let recent = self.recent.lock().await;
+        let closed = recent.iter().rev().find(|item| {
             item.device_code == device_code
                 && (window_id.is_empty() || item.window_id == window_id)
                 && item.closed_at.elapsed() < RECENT_WINDOW_TTL
         })?;
-        let hit = claim_hit(&mut window.hits, label)?;
-        hit.image = true;
-        hit.alert_code.clone()
+        for action in &closed.window.actions {
+            let mut hits = action.hits.lock().await;
+            if let Some(hit) = claim_hit(&mut hits, label) {
+                hit.image = true;
+                return hit.alert_code.clone();
+            }
+        }
+        None
+    }
+
+    /// 数量结论（`ai_alert` / `ai_count`）归属的窗口与动作：**先看还开着的，再看
+    /// 刚关掉 / 被顶替的 `recent`**。
+    ///
+    /// 板端航段数量核对的结论只在窗口收口 `_plan_flush` 落盘：客户端停识别 / 换窗口
+    /// 之后才把 `ai_alert` / `ai_count` 补上来，这时平台可能已经把窗口摘掉（收尾宽限
+    /// 到期）或被下一个航点的新窗口顶替（`active` 已经是别人）。只看 `active`
+    /// 会把真正的数量结论丢掉（航段数量任务 0 命中除外，那条走 `settle_no_hit`）。
+    pub(crate) async fn resolve_count_action(
+        &self,
+        device_code: &str,
+        window_id: &str,
+        action_index: Option<i64>,
+    ) -> Option<(WindowConfig, Arc<AtomicBool>, Option<i64>, String)> {
+        let from_window = |window: &Window| {
+            window.action(action_index).map(|action| {
+                (
+                    action.cfg.clone(),
+                    action.alerted.clone(),
+                    action.cfg.expect_count,
+                    action.cfg.check_type.clone(),
+                )
+            })
+        };
+        {
+            let guard = self.active.lock().await;
+            if let Some(window) = guard.as_ref()
+                && window.device_code == device_code
+                && (window.window_id.is_empty() || window.window_id == window_id)
+                && let Some(found) = from_window(window)
+            {
+                return Some(found);
+            }
+        }
+        let recent = self.recent.lock().await;
+        let closed = recent.iter().rev().find(|item| {
+            item.device_code == device_code
+                && (window_id.is_empty() || item.window_id == window_id)
+                && item.closed_at.elapsed() < RECENT_WINDOW_TTL
+        })?;
+        from_window(&closed.window)
     }
 }
 

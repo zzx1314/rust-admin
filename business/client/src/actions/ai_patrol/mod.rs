@@ -53,8 +53,9 @@ const EVIDENCE_PENDING_WAIT: Duration = Duration::from_secs(8);
 /// 标记视频体积上限（原文件字节）：企业微信普通文件消息（`msgtype=file`）硬上限 20MB。
 const EVIDENCE_VIDEO_MAX_BYTES: u64 = 20 * 1024 * 1024;
 /// 等板端后台线程把带框标记视频拼完的上限：`ai_video.py` 收口后在后台线程
-/// 逐帧画框 + ffmpeg 拼 mp4（几秒；帧多时十几秒）。
-const EVIDENCE_VIDEO_WAIT: Duration = Duration::from_secs(30);
+/// 逐帧画框 + ffmpeg 拼 mp4（几秒；本地模型 3fps 判过的帧可到 120 张，板端并行画框
+/// 后也要十几秒，留 45s 免得本地模型视频还没写完就被判超时）。
+const EVIDENCE_VIDEO_WAIT: Duration = Duration::from_secs(45);
 /// 板端存证根目录（`detect_jobs`）的默认位置：Agent 把命中帧写在
 /// `<jobs_dir>/<planId>/pt<航点下标>/` 下。
 ///
@@ -925,6 +926,10 @@ pub(crate) struct Leftover {
     /// 本窗口是否收到过云端模型调用失败（`cloud_error`）。收尾 `ai_end` 带上它，
     /// 平台就不会把「云端全失败」当成「没找到 = 数量 0 ≠ N」。
     cloud_failed: bool,
+    /// 本窗口的数量结论（`ai_alert` / `ai_count`）是否已经随 SSE 上报过。
+    /// 板端 `_plan_flush` 在窗口收尾（停识别 / 换计划）时才发 `plan_hit`，SSE 往往已经
+    /// 断开；收尾按板端 `result.json` 补发结论时靠它避免重复告警（同一窗口只发一条）。
+    count_reported: bool,
 }
 
 /// 某一类的某张证据图是不是已经随告警 / 补图发过（键 = 类别 + 路径）。

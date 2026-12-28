@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import concurrent.futures
 import shutil
 import subprocess
 import tempfile
@@ -255,9 +256,12 @@ class LegVideoJob:
             return None
         cam = _CAM_SAFE.sub("_", self.camera or "ai")[:24] or "ai"
         try:
-            # 1) 逐帧画框（已在本线程，后台线程调用时不影响识别调度）
-            annotated = []
-            for idx, meta in enumerate(frames):
+            # 1) 逐帧画框（已在本线程，后台线程调用时不影响识别调度）。
+            # 板端一帧一次 ffmpeg（解码 + RGBA overlay + 编码）：本地模型 3fps 判过的
+            # 帧能到 120 张，串行要几十秒（客户端等 30~45s，视频常常还没写完就超时）。
+            # 帧之间互不依赖，按小线程池并行画（RK3576 多核），保持原顺序交给 concat。
+            def _draw(item):
+                idx, meta = item
                 out_path = os.path.join(workdir, "a%06d.jpg" % idx)
                 try:
                     evidence.save_frame(meta["path"], meta["boxes"],
@@ -268,8 +272,16 @@ class LegVideoJob:
                     try:
                         shutil.copyfile(meta["path"], out_path)
                     except OSError:
-                        continue
-                annotated.append((out_path, meta))
+                        return None
+                return (out_path, meta)
+
+            workers = max(1, min(4, len(frames)))
+            if workers == 1:
+                drawn = [_draw((0, frames[0]))]
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    drawn = list(pool.map(_draw, enumerate(frames)))
+            annotated = [item for item in drawn if item is not None]
             if not annotated:
                 _log("没有可用帧，跳过标记视频（plan=%s）" % self.plan_id)
                 return None

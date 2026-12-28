@@ -2353,6 +2353,22 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 再发 `msgtype=file`。开关 `settings.wecom_alert_video`（默认开）；失败只记日志，不影响告警
 卡片/图片，也不删板端视频（仍可「回传录像」传平台任务录像）。回归 `tests/alert_video.rs`、
 `client ai_patrol::tests::evidence_video_polls_for_rendered_mp4_and_validates`。
+⚠️ **航段数量结论（本地 / 云端模型一样）要等窗口收口才落盘，必须在收尾补取**：
+`scope=leg` + `count` 不早结算，`plan_hit`/`plan_miss` 只在板端 `_plan_flush`（停识别 /
+换计划）时发出并写 `detect_jobs/<plan>/pt<n>/result(.模型).json`；这时设备客户端已经
+退出 SSE 读取循环（`ai_stop` 收窗 / 被新航点顶替），光靠事件流永远收不到结论（有命中
+的航段数量告警、一致回执和 `evidence_video` 标记视频全丢，只剩 0 命中走平台
+`settle_no_hit`）。现在客户端 `window.rs::flush_count_result` 在 `close_session` 停识别
+之后调板端 `GET /api/detect/jobs`（`detect.py::list_jobs` 连带列 `result.<模型>.json`，
+历史 `result_<时间戳>.json` 不列），按 `plan_id + point_index + task + mtime` 认回本窗口
+结论并走与 `plan_hit` 相同的 `report_count_event`（`ai_alert` / `ai_count` + 证据图 +
+轮询 `evidence_video` 补 `ai_video`）；服务端 `AiPatrol::recent`（`ClosedWindow` 保留整份
+窗口）让被下一个航点顶替 / 已关窗的旧窗口也能认领迟到的 `ai_alert` / `ai_count`
+（`resolve_count_action`）。另外板端 `ai_video.py` 逐帧画框改小线程池并行（本地模型
+3fps 能攒 120 帧，串行画框 + 拼 mp4 会超过客户端等待），客户端等视频上限 45s。
+回归 `client ai_patrol::agent_flow::leg::stop_time_plan_result_reports_count_alert_and_marked_video`、
+`server ai_client_mode::late_leg_count_alert_after_replacement_is_still_recorded`、
+`python3 .../leg_count_selftest.py`。
 
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`

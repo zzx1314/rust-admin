@@ -978,35 +978,15 @@ impl AiPatrol {
         device_code: &str,
         payload: &AiAlertPayload,
     ) {
-        let (cfg, alerted, expect, check_type) = {
-            let guard = self.active.lock().await;
-            let Some(window) = guard.as_ref() else {
-                debug!("航点 AI 识别：没有活动窗口，丢弃数量告警");
-                return;
-            };
-            if window.device_code != device_code
-                || (!window.window_id.is_empty() && window.window_id != payload.window_id)
-            {
-                debug!(
-                    "航点 AI 识别：窗口 {} 已失效，丢弃数量告警",
-                    payload.window_id
-                );
-                return;
-            }
-            let Some(action) = window.action(payload.action_index) else {
-                debug!(
-                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃数量告警",
-                    payload.window_id,
-                    payload.action_index.unwrap_or(0)
-                );
-                return;
-            };
-            (
-                action.cfg.clone(),
-                action.alerted.clone(),
-                action.cfg.expect_count,
-                action.cfg.check_type.clone(),
-            )
+        let Some((cfg, alerted, expect, check_type)) = self
+            .resolve_count_action(device_code, &payload.window_id, payload.action_index)
+            .await
+        else {
+            debug!(
+                "航点 AI 识别：窗口 {} 已失效（不在活动窗口 / recent 里），丢弃数量告警",
+                payload.window_id
+            );
+            return;
         };
         if check_type != "count" {
             // 存在性任务不判数量：脏数据/旧客户端误报一律丢弃
@@ -1058,36 +1038,15 @@ impl AiPatrol {
         device_code: &str,
         payload: &AiCountPayload,
     ) {
-        let (cfg, alerted, expect) = {
-            let guard = self.active.lock().await;
-            let Some(window) = guard.as_ref() else {
-                // 板端 `plan_hit` 可能在窗口收尾（`ai_stop`）之后才落盘：那时没有活动窗口，
-                // 没有告警要补图，也没有任务上下文，只能丢（下面留一行 debug 可查）
-                debug!("航点 AI 识别：没有活动窗口，丢弃数量一致通知");
-                return;
-            };
-            if window.device_code != device_code
-                || (!window.window_id.is_empty() && window.window_id != payload.window_id)
-            {
-                debug!(
-                    "航点 AI 识别：窗口 {} 已失效，丢弃数量一致通知",
-                    payload.window_id
-                );
-                return;
-            }
-            let Some(action) = window.action(payload.action_index) else {
-                debug!(
-                    "航点 AI 识别：窗口 {} 的动作 {} 不存在，丢弃数量一致通知",
-                    payload.window_id,
-                    payload.action_index.unwrap_or(0)
-                );
-                return;
-            };
-            (
-                action.cfg.clone(),
-                action.alerted.clone(),
-                action.cfg.expect_count,
-            )
+        let Some((cfg, alerted, expect, _check_type)) = self
+            .resolve_count_action(device_code, &payload.window_id, payload.action_index)
+            .await
+        else {
+            debug!(
+                "航点 AI 识别：窗口 {} 已失效（不在活动窗口 / recent 里），丢弃数量一致通知",
+                payload.window_id
+            );
+            return;
         };
         if cfg.check_type != "count" {
             // 存在性任务没有「数量一致」这种结论：脏数据 / 旧客户端误报一律丢弃

@@ -4228,3 +4228,94 @@ async fn ai_end_models_skips_settling_actions_that_never_ran() {
     );
     state.ai_patrol.stop("用例结束").await;
 }
+
+/// 航段窗口被下一个航点顶替后，客户端收尾才补上来的数量结论（板端 `_plan_flush`
+/// 落盘晚）也要能落库：`active` 已经是新航点窗口，老窗口只能从 `recent` 里按
+/// `windowId` 认回来（不然有命中的航段数量核对结论 / 标记视频永远丢）。
+#[tokio::test]
+async fn late_leg_count_alert_after_replacement_is_still_recorded() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_leg_ai_route(&state).await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point_leg(&task_code).to_string()))
+        .await
+        .expect("发送航段 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    let old_window = start["payload"]["windowId"]
+        .as_str()
+        .expect("ai_start 要带 windowId")
+        .to_string();
+
+    // 航段有命中：收尾时不会走 `settle_no_hit` 的 0 命中告警
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_detect",
+            "ts": "2026-11-27 10:00:20",
+            "payload": {
+                "windowId": old_window,
+                "task": "firextinguisher",
+                "label": "extinguisher",
+                "conf": 0.9
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_detect 失败");
+
+    // 下一个航点也有 AI 动作：新窗口顶替旧（航段）窗口
+    let mut point = ai_point(&task_code, false);
+    point["payload"]["pointIndex"] = json!(1);
+    point["payload"]["pointName"] = json!("新航点 2");
+    point["payload"]["scope"] = json!("point");
+    ws.send(Message::Text(point.to_string()))
+        .await
+        .expect("发送航点 ai_point 失败");
+    let next = next_msg_type(&mut ws, "ai_start").await;
+    assert_ne!(
+        next["payload"]["windowId"].as_str().unwrap_or_default(),
+        old_window,
+        "新窗口要有新的 windowId"
+    );
+
+    // 旧窗口的板端结论这时才补上来
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_alert",
+            "ts": "2026-11-27 10:00:30",
+            "payload": {
+                "windowId": old_window,
+                "taskCode": task_code,
+                "planId": task_code,
+                "pointIndex": 0,
+                "actionIndex": 0,
+                "expectCount": 2,
+                "foundCount": 1,
+                "foundCam": "dogcam",
+                "evidence": ""
+            }
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送迟到的数量告警失败");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let contents = alert_contents(&state).await;
+        if contents
+            .iter()
+            .any(|text| text.contains("检查 2 个，实际检出 1 个"))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "被顶替的航段窗口晚到的数量结论也要落库: {contents:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    state.ai_patrol.stop("用例结束").await;
+}

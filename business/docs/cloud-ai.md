@@ -178,6 +178,12 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   平台任务录像；同时客户端轮询该 mp4（≤20MB）补报 `ai_video`，平台按**普通文件**
   （`msgtype=file`，群机器人没有 video 类型）补发到企业微信群（开关 `wecom_alert_video`）；`plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
   `ai_timeline_<ts>.jsonl`）与 `leg_count` 明细（`unique/max/per_frame/tracks`）。
+  **本地 RKNN 与云端大模型同一套**（都走 `leg_count` + `ai_video.py`；本地模型 3fps 判过
+  的帧多，逐帧画框按线程池并行，客户端等视频上限 45s）。⚠️ 数量结论（`plan_hit` /
+  `plan_miss`）只在窗口收口 `_plan_flush` 落盘，设备客户端此时已退出 SSE 读取循环，
+  所以收尾（`close_session` 停识别之后）按板端 `GET /api/detect/jobs` 的 `result.json`
+  补发 `ai_alert` / `ai_count` + 证据图 + `ai_video`；多模型的 `result.<模型>.json`
+  也由客户端按 `task` 认领，服务端 `recent` 允许被顶替的旧窗口收迟到结论。
   **不做实时烧框**：云端结果 1~5s 才回，实烧会把框画到已经走远的画面上；现在每帧只画
   它自己的框，视频与判定帧一一对应。
 - **输出截断 / JSON 解析失败算云端失败**：`finish_reason=length` 或返回不是合法 JSON 时返回 `cloud_error`

@@ -3464,27 +3464,35 @@ class DetectManager:
 
     @staticmethod
     def list_jobs():
-        """列出已落盘的任务/计划结果（所有 result.json），按修改时间倒序。
+        """列出已落盘的任务/计划结果，按修改时间倒序。
 
         目录可能有一层（`<job_id>/`）或两层（`<plan_id>/pt<下标>/`），
         所以递归走一遍而不是只列一级目录。
+
+        多模型同时识别时每个模型各写一份 `result.<模型>.json`（主模型另写一份
+        `result.json`）：这里都要列出来，客户端在窗口收口（板端 `_plan_flush`）后
+        按 `task` 找**自己那个模型**的数量结论（否则只有主模型的结论看得到，其他
+        模型的告警 / 标记视频永远补不上）。历史副本 `result_<时间戳>.json` 不列。
         """
         root = config.DETECT_JOBS_DIR
         out = []
         if not os.path.isdir(root):
             return {"count": 0, "jobs": out}
         for dirpath, _dirnames, filenames in os.walk(root):
-            if "result.json" not in filenames:
-                continue
-            rp = os.path.join(dirpath, "result.json")
-            try:
-                with open(rp, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                data["_mtime"] = os.path.getmtime(rp)
-                data["_dir"] = dirpath
-                out.append(data)
-            except Exception:
-                continue
+            for name in sorted(filenames):
+                if not (name == "result.json"
+                        or (name.startswith("result.") and name.endswith(".json"))):
+                    continue
+                rp = os.path.join(dirpath, name)
+                try:
+                    with open(rp, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    data["_mtime"] = os.path.getmtime(rp)
+                    data["_dir"] = dirpath
+                    data["_file"] = name
+                    out.append(data)
+                except Exception:
+                    continue
         out.sort(key=lambda x: x.get("_mtime", 0), reverse=True)
         return {"count": len(out), "jobs": out}
 

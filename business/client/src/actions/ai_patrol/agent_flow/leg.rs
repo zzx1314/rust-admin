@@ -428,3 +428,149 @@ async fn old_board_leg_runs_only_the_first_model_and_reports_models_ran() {
         "ai_end 要如实回报实际只跑了 1 个模型: {end}"
     );
 }
+
+/// 航段数量核对（本地 / 云端模型一样）：窗口收口（`ai_stop` → 停识别）时板端
+/// `_plan_flush` 才写 `plan_hit`，这时 SSE 读取循环已经退出 —— 收尾按 `/api/detect/jobs`
+/// 的 `result.json` 补发数量告警 + 证据图 + 带框标记视频（`ai_video`）。
+/// 漏了这条缝，航段数量核对永远只能在「0 命中」时靠平台 `settle_no_hit` 告警，
+/// 有命中 / 一致回执的结论和板端生成的 mp4 都传不上来。
+#[tokio::test]
+async fn stop_time_plan_result_reports_count_alert_and_marked_video() {
+    use axum::Router;
+    use axum::routing::{get, post};
+    use tokio::net::TcpListener;
+
+    let dir = std::env::temp_dir().join(format!("ai-leg-video-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video_path = dir.join("leg0-ai-dogcam-000.mp4");
+    let mut mp4 = vec![0u8, 0, 0, 0];
+    mp4.extend_from_slice(b"ftypisom");
+    mp4.resize(4096, 7u8);
+    std::fs::write(&video_path, &mp4).unwrap();
+    let mtime = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let job = json!({
+        "type": "plan_hit",
+        "plan_id": "TK-1",
+        "point_index": 0,
+        "task": "firextinguisher",
+        "found": true,
+        "found_count": 2,
+        "counts": {"extinguisher": 2},
+        "expect_count": 3,
+        "count_ok": false,
+        "count_alert": true,
+        "found_cam": "dogcam",
+        "found_cam_title": "机器狗前置",
+        "evidence": "",
+        "evidence_video": video_path.to_string_lossy(),
+        "judge_reason": "画面里有 2 个灭火器",
+        "_mtime": mtime,
+        "_file": "result.json"
+    });
+    let jobs = json!({"count": 1, "jobs": [job]});
+    let app = Router::new()
+        .route("/api/detect/tasks", get(|| async { TASKS }))
+        .route("/api/detect/status", get(|| async { STATUS }))
+        .route(
+            "/api/detect/start",
+            post(|| async { axum::Json(json!({"ok": true})) }),
+        )
+        .route(
+            "/api/detect/stop",
+            post(|| async {
+                // 板端停识别时才 `_plan_flush` 写 result.json
+                axum::Json(json!({"ok": true}))
+            }),
+        )
+        .route(
+            "/api/detect/jobs",
+            get(move || async move { axum::Json(jobs.clone()) }),
+        )
+        .route(
+            "/api/events",
+            get(|| async {
+                let stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定假 Agent 失败");
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let ai = Arc::new(AiPatrol::new(format!("http://127.0.0.1:{port}"), true));
+    let (tx, mut rx) = mpsc::channel(64);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-leg-1",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "pointName": "航段 1→2",
+        "planId": "TK-1",
+        "checkType": "count",
+        "expectCount": 3,
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 30,
+        "wasRunning": false,
+    }))
+    .expect("构造航段开窗指令失败");
+    ai.start(&tx, start).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ai.stop_from_platform("到达无 AI 动作的航点", Some("leg"), Some("AIW-leg-1"))
+        .await;
+    let mut messages = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(msg)) => {
+                let done = msg.msg_type == "ai_video";
+                messages.push((msg.msg_type, msg.payload));
+                if done {
+                    break;
+                }
+            }
+            _ => {
+                if messages.iter().any(|(kind, _)| kind == "ai_end")
+                    && messages.iter().any(|(kind, _)| kind == "ai_video")
+                {
+                    break;
+                }
+            }
+        }
+    }
+    let alert = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_alert")
+        .map(|(_, payload)| payload.clone())
+        .unwrap_or_else(|| panic!("收尾要补发数量告警: {messages:?}"));
+    assert_eq!(alert["foundCount"], 2, "{alert}");
+    assert_eq!(alert["expectCount"], 3, "{alert}");
+    assert_eq!(alert["reason"], "画面里有 2 个灭火器", "{alert}");
+    assert_eq!(alert["foundCam"], "dogcam", "{alert}");
+    let video = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_video")
+        .map(|(_, payload)| payload.clone())
+        .unwrap_or_else(|| panic!("收尾要补报带框标记视频: {messages:?}"));
+    assert_eq!(video["kind"], "alert", "{video}");
+    assert_eq!(video["scope"], "leg", "{video}");
+    assert_eq!(
+        video["evidenceVideo"].as_str().map(str::len),
+        Some(mp4.len().div_ceil(3) * 4),
+        "{video}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

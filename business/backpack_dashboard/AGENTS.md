@@ -247,7 +247,10 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   `-r 5` + 真实抓帧时长），落 `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4`
   + 同名 `.json` 边车（`scope=leg`、`kind=ai_mark`、`foundCount/countOk/countMode`，
   `pointName` 带「AI标记」）。**不实时烧框**（云端结果延迟 1~5s，会框位错帧），
-  而是每帧画它自己的框。⚠️ **板端 ffmpeg 没有 libx264**（Rockchip 定制版只有
+  而是每帧画它自己的框（逐帧画框按最多 4 线程并行，避免本地模型 3fps 攒到 120 帧时
+  串行画框超过客户端等待）。本地 RKNN 与云端模型都走这一套；结论只在 `_plan_flush`
+  落盘，`list_jobs` 连 `result.<模型>.json` 一起列，供客户端收尾按 `GET /api/detect/jobs`
+  补发数量告警 / 一致回执 + 标记视频。⚠️ **板端 ffmpeg 没有 libx264**（Rockchip 定制版只有
   `h264_rkmpp` / `h264_v4l2m2m`）：写死 `-c:v libx264 -preset ...` 会 exit 8
   （`Unrecognized option 'preset'`），视频永远出不来、告警只剩证据图
   （2026-12-25 现场）；只有 libx264 才加 `-preset/-crf`。视频走现有
