@@ -81,6 +81,25 @@ const slotForm = reactive({
   active: true
 });
 const isEditingSlot = computed(() => slotForm.id !== null);
+/** 时间下拉：每 30 分钟一档（00:00 ~ 23:30），已有值不在档位里时补进去，避免编辑老数据被悄悄改时间 */
+const SLOT_TIME_OPTIONS = Array.from({ length: 48 }, (_, i) => {
+  const hour = String(Math.floor(i / 2)).padStart(2, "0");
+  const minute = i % 2 ? "30" : "00";
+  return `${hour}:${minute}`;
+});
+function slotTimeOptions(current: string) {
+  if (!current || SLOT_TIME_OPTIONS.includes(current)) return SLOT_TIME_OPTIONS;
+  return [...SLOT_TIME_OPTIONS, current].sort();
+}
+/** 行顺序下拉：1 ~ 10，已有更大顺序时补进去 */
+function slotOrderOptions(current: number) {
+  const max = Math.max(10, Math.ceil(current));
+  const options = Array.from({ length: max }, (_, i) => i + 1);
+  if (Number.isFinite(current) && current >= 0 && !options.includes(current)) {
+    options.unshift(current);
+  }
+  return options;
+}
 
 const staffVisible = ref(false);
 const ruleVisible = ref(false);
@@ -1524,15 +1543,27 @@ onMounted(async () => {
           </div>
           <div class="field">
             <label>开始时间 <em>*</em></label>
-            <input v-model="slotForm.startTime" class="input" type="time" />
+            <select v-model="slotForm.startTime" class="select">
+              <option v-for="time in slotTimeOptions(slotForm.startTime)" :key="time" :value="time">
+                {{ time }}
+              </option>
+            </select>
           </div>
           <div class="field">
             <label>结束时间 <em>*</em></label>
-            <input v-model="slotForm.endTime" class="input" type="time" />
+            <select v-model="slotForm.endTime" class="select">
+              <option v-for="time in slotTimeOptions(slotForm.endTime)" :key="time" :value="time">
+                {{ time }}
+              </option>
+            </select>
           </div>
           <div class="field">
             <label>行顺序</label>
-            <input v-model.number="slotForm.sortOrder" class="input" type="number" min="0" />
+            <select v-model.number="slotForm.sortOrder" class="select">
+              <option v-for="order in slotOrderOptions(slotForm.sortOrder)" :key="order" :value="order">
+                {{ order }}
+              </option>
+            </select>
           </div>
           <div class="field">
             <label>状态</label>
