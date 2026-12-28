@@ -559,8 +559,13 @@ pub async fn bind_device(
         Some(&park_name),
     )
     .await;
-    gateway::dispatch_pending_for_device(&state.db, &state.device_connections, &device.device_id)
-        .await;
+    gateway::dispatch_pending_for_device(
+        &state.config,
+        &state.db,
+        &state.device_connections,
+        &device.device_id,
+    )
+    .await;
     sync_device_to_zentai(&state, &device, &claims).await;
     Ok(ApiResponse::ok(device))
 }
@@ -676,7 +681,7 @@ pub async fn refresh_devices(
             alive += 1;
             continue;
         }
-        sqlx::query(
+        let changed = sqlx::query(
             "UPDATE devices SET status = '离线', body_online = 0,
                 teleop_holder = NULL, teleop_at = NULL, teleop_force = 0,
                 updated_at = ?1 WHERE id = ?2",
@@ -684,7 +689,12 @@ pub async fn refresh_devices(
         .bind(&timestamp)
         .bind(id)
         .execute(&state.db)
-        .await?;
+        .await
+        .map(|result| result.rows_affected() > 0)
+        .unwrap_or(false);
+        if changed {
+            zentai::try_sync_device_by_code(&state.config, &state.db, &code).await;
+        }
     }
 
     Ok(ApiResponse::ok(alive))
@@ -1027,6 +1037,7 @@ pub(crate) async fn push_command(
             .bind(id)
             .execute(&state.db)
             .await?;
+        zentai::try_sync_device_by_code(&state.config, &state.db, &device.device_id).await;
     }
     let description = match operator {
         Some(operator) => format!("当前设备状态：{}；操作人：{operator}", device.status),

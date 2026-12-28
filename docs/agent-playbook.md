@@ -10,7 +10,8 @@
 
 | 主题 | grep 关键词 |
 |---|---|
-| 反向控制信道 / 中台与业务 | `反向控制信道` |
+| 中台与业务 | `反向控制信道` |
+| 中台设备台账状态同步 | `中台设备管理的「状态」` |
 | 背包实时视频 / WebRTC / mediamtx | `媒体只有一条路` |
 | 多背包设备号 / relay 房间 | `多背包按设备编号切换` |
 | 视频画质自适应 / 省流档 | `中继画质是` |
@@ -136,6 +137,13 @@ OAuth2 token endpoint: `/api/token` with Bearer token in Authorization header.
 Device onboarding, gateways and task/route management are owned by the
 `business/` service (see `business/README.md`). The root backend exposes only
 the resource domains listed in `DOG.md`.
+
+**中台设备管理的「状态」要与业务平台一致**：业务平台调 `try_sync_device_by_code`
+（`business/server/src/device/zentai.rs`）推中台 `dog_device`。只在注册 / 心跳字段变化
+推是不够的——断连、「刷新状态」、心跳看门狗、任务下发（`执行任务`）、任务进度终态 /
+暂停 / 卡单恢复（`在线待命`）、指令切状态 / `mark_offline_if_online` 都要在改完
+`devices.status` 后补推一次，否则中台停在旧状态。回归：
+`server tests/device_status_sync.rs`（4 条）。
 
 ## Secrets
 

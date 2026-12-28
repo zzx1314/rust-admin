@@ -212,7 +212,7 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: Option<Strin
         };
         if still_owner {
             // 标记设备离线，同时清掉接管态：断连即释放，避免留下「幽灵接管」
-            sqlx::query(
+            let offline = sqlx::query(
                 "UPDATE devices SET status = '离线', body_online = 0,
                     teleop_holder = NULL, teleop_at = NULL, teleop_force = 0,
                     updated_at = ?1 WHERE device_id = ?2",
@@ -221,8 +221,12 @@ async fn handle_socket(socket: WebSocket, state: AppState, peer_ip: Option<Strin
             .bind(did)
             .execute(&db)
             .await
-            .ok();
+            .map(|result| result.rows_affected() > 0)
+            .unwrap_or(false);
             info!("device {} disconnected, marked offline", did);
+            if offline {
+                crate::device::zentai::try_sync_device_by_code(&state.config, &db, did).await;
+            }
             // 离线就不该再显示「它打算怎么走」：路径 / 位姿缓存一并清掉
             state.caches.body_path.clear(did);
             // 板端 Agent 隧道也是「这条连接借出去的能力」：不销账的话 `status` 会一直
@@ -592,7 +596,7 @@ async fn on_register(ctx: &ConnectionCtx<'_>, device_id: &mut Option<String>, pa
             .await;
 
             // 检查是否有待执行任务并立即下发
-            if let Err(error) = dispatch_pending_tasks(db, tx, &did).await {
+            if let Err(error) = dispatch_pending_tasks(&state.config, db, tx, &did).await {
                 warn!("dispatch pending tasks for {did}: {error}");
             }
         }
@@ -672,7 +676,7 @@ async fn on_heartbeat(ctx: &ConnectionCtx<'_>, device_id: Option<&str>, payload:
     // 本体就绪后才补发待执行任务：注册时通常还没连上本体，
     // 早发只会得到一条「未连接机器人本体」并留下假执行中。
     if payload.body_online == Some(true)
-        && let Err(error) = dispatch_pending_tasks(db, tx, device).await
+        && let Err(error) = dispatch_pending_tasks(&state.config, db, tx, device).await
     {
         warn!("dispatch pending tasks for {device}: {error}");
     }

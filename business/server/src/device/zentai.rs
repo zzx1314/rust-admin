@@ -12,6 +12,7 @@
 use crate::core::config::Config;
 use crate::core::error::AppError;
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -636,6 +637,63 @@ pub async fn try_upsert_device(config: &Config, device: &DeviceUpsert) {
         Ok(()) => info!("设备 {} 已同步到中台", device.device_id),
         Err(error) => warn!("设备 {} 同步到中台失败: {error}", device.device_id),
     }
+}
+
+/// 业务库里参与台账同步的设备字段（`devices` + 园区摘要）。
+#[derive(Debug, sqlx::FromRow)]
+struct DeviceSyncRow {
+    device_id: String,
+    model: Option<String>,
+    status: String,
+    firmware: Option<String>,
+    device_ip: Option<String>,
+    park_code: Option<String>,
+    park_name: Option<String>,
+}
+
+/// 按设备编号把业务库当前台账推给中台（状态 / 上下线 / 任务起止后调用）。
+///
+/// 只在「设备注册」和「心跳里台账字段变化」时推是不够的：断连与心跳看门狗把设备
+/// 置「离线」、任务下发/进度把设备置「执行任务」、任务结束/暂停/卡单恢复「在线待命」、
+/// 指令切换「充电中」都不经过那两条路径，中台设备管理就会一直停在旧状态。
+///
+/// 台账字段缺失（`None`）时中台按「不改」处理，不会覆盖中台手工维护的设备名/备注；
+/// `userIds` 传空数组，也不会动中台已分配的用户。
+pub async fn try_sync_device_by_code(config: &Config, db: &SqlitePool, device_code: &str) {
+    if !config.zentai_ready() {
+        return;
+    }
+    let row = sqlx::query_as::<_, DeviceSyncRow>(
+        "SELECT d.device_id, d.model, d.status, d.firmware, d.device_ip,
+                p.park_code, p.park_name
+           FROM devices d
+           LEFT JOIN parks p ON p.id = d.park_id
+          WHERE d.device_id = ?1",
+    )
+    .bind(device_code.trim())
+    .fetch_optional(db)
+    .await;
+    let row = match row {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(error) => {
+            warn!("读取设备 {device_code} 台账失败，跳过同步中台: {error}");
+            return;
+        }
+    };
+    let payload = DeviceUpsert {
+        device_id: row.device_id,
+        device_name: None,
+        model: row.model,
+        status: Some(row.status),
+        firmware: row.firmware,
+        device_ip: row.device_ip,
+        park_code: row.park_code,
+        park_name: row.park_name,
+        remarks: None,
+        user_ids: Vec::new(),
+    };
+    try_upsert_device(config, &payload).await;
 }
 
 /// 删除中台设备台账（内部接口按编号直接删；兼容模式先查 id 再删）。

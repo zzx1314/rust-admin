@@ -238,7 +238,11 @@ pub async fn sweep_stale_devices(state: &AppState) -> Result<u64, AppError> {
         .bind(id)
         .execute(&state.db)
         .await?;
+        let changed = result.rows_affected() > 0;
         affected += result.rows_affected();
+        if changed {
+            crate::device::zentai::try_sync_device_by_code(&state.config, &state.db, code).await;
+        }
 
         // 一条告警一次：alert_code 带上时间戳，重试时冲突就忽略
         let alert_code = format!("AL-HB-{}-{id}", timestamp.replace(['-', ' ', ':'], ""));
@@ -457,13 +461,16 @@ pub(crate) async fn fetch_device_by_code(
 
 /// 设备绑定园区后，若设备在线则立即补发待执行任务。
 pub async fn dispatch_pending_for_device(
+    config: &crate::core::config::Config,
     db: &SqlitePool,
     connections: &DeviceConnections,
     device_code: &str,
 ) -> bool {
     let tx = connections.read().await.get(device_code).cloned();
     match tx {
-        Some(tx) => dispatch_pending_tasks(db, &tx, device_code).await.is_ok(),
+        Some(tx) => dispatch_pending_tasks(config, db, &tx, device_code)
+            .await
+            .is_ok(),
         None => false,
     }
 }

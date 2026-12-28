@@ -1105,6 +1105,7 @@ pub(crate) async fn push_task_dispatch(
     .bind(device_pk)
     .execute(&state.db)
     .await?;
+    crate::device::zentai::try_sync_device_by_code(&state.config, &state.db, &device_code).await;
 
     // 记下「今天这个窗口已经跑过」：周期任务否则会在窗口内反复下发（跑完回到待执行
     // 又被扫描器当成到点）。手动开始也走这里，所以手动跑一次同样不会被自动重跑。

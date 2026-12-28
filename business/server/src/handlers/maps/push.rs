@@ -162,7 +162,7 @@ pub async fn apply_push_map(
         if !wait_request_id.is_empty() {
             gateway::cancel_command_result(&state.command_results, &wait_request_id).await;
         }
-        let healed = gateway::mark_offline_if_online(&state.db, device_code).await;
+        let healed = gateway::mark_offline_if_online(&state.config, &state.db, device_code).await;
         return Err(AppError::BadRequest(format!(
             "设备 {device_code} 未连接（台账状态 {}，连接池无该设备连接），地图未下发{}；请确认设备客户端已启动且能连上业务平台",
             device.status,

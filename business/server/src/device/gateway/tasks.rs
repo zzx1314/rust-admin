@@ -196,7 +196,7 @@ pub async fn sweep_stuck_tasks(state: &AppState) -> Result<u64, AppError> {
         .await;
 
         // 设备端任务占用一并释放，避免设备页一直显示「执行任务 / 旧任务名」
-        sqlx::query(
+        let released = sqlx::query(
             "UPDATE devices SET current_task_name = '—',
                 status = CASE WHEN status = '执行任务' THEN '在线待命' ELSE status END,
                 updated_at = ?1
@@ -207,7 +207,12 @@ pub async fn sweep_stuck_tasks(state: &AppState) -> Result<u64, AppError> {
         .bind(task_name)
         .execute(&state.db)
         .await
-        .ok();
+        .map(|result| result.rows_affected() > 0)
+        .unwrap_or(false);
+        if released {
+            crate::device::zentai::try_sync_device_by_code(&state.config, &state.db, device_code)
+                .await;
+        }
     }
 
     Ok(affected)
@@ -621,7 +626,7 @@ pub(crate) async fn handle_task_progress(
         }
 
         // 任务完成时，更新设备当前任务
-        if status == "已完成" || status == "异常" || status == "已暂停" {
+        let device_status_changed = if status == "已完成" || status == "异常" || status == "已暂停" {
             sqlx::query(
                 "UPDATE devices SET current_task_name = '—', status = '在线待命', updated_at = ?1
                  WHERE device_id = ?2 AND current_task_name = (SELECT task_name FROM tasks WHERE task_code = ?3)",
@@ -631,7 +636,8 @@ pub(crate) async fn handle_task_progress(
             .bind(&payload.task_code)
             .execute(db)
             .await
-            .ok();
+            .map(|result| result.rows_affected() > 0)
+            .unwrap_or(false)
         } else if status == "执行中" {
             sqlx::query(
                 "UPDATE devices SET status = '执行任务', updated_at = ?1 WHERE device_id = ?2",
@@ -640,7 +646,13 @@ pub(crate) async fn handle_task_progress(
             .bind(device_id)
             .execute(db)
             .await
-            .ok();
+            .map(|result| result.rows_affected() > 0)
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        if device_status_changed {
+            crate::device::zentai::try_sync_device_by_code(&state.config, db, device_id).await;
         }
 
         // 异常自愈：定位类失败按计划级预算重新派单，其余按航点「异常策略」
@@ -1314,6 +1326,7 @@ fn is_localization_failure(payload: &TaskProgressPayload) -> bool {
 ///   会顶掉前一条，但平台侧两条都显示执行中；
 /// - 一次只补发一条（优先级高、创建早的先跑），其余等这条上报终态后再补。
 pub(crate) async fn dispatch_pending_tasks(
+    config: &crate::core::config::Config,
     db: &SqlitePool,
     tx: &broadcast::Sender<PendingCommand>,
     device_id: &str,
@@ -1479,7 +1492,7 @@ pub(crate) async fn dispatch_pending_tasks(
     }
 
     // 更新设备状态
-    sqlx::query(
+    let status_updated = sqlx::query(
         "UPDATE devices SET status = '执行任务', current_task_name = ?1, updated_at = ?2 WHERE device_id = ?3",
     )
     .bind(&task.task_name)
@@ -1487,7 +1500,11 @@ pub(crate) async fn dispatch_pending_tasks(
     .bind(device_id)
     .execute(db)
     .await
-    .ok();
+    .map(|result| result.rows_affected() > 0)
+    .unwrap_or(false);
+    if status_updated {
+        crate::device::zentai::try_sync_device_by_code(config, db, device_id).await;
+    }
 
     // 与 `push_task_dispatch` 一致：记下今天这个窗口跑过了，避免跑完回位后被当成
     // 「到点该跑」反复下发。

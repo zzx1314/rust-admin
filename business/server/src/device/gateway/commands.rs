@@ -271,7 +271,11 @@ pub async fn send_task_control_to_device(
 /// 运维在中台看到在线却收到「设备未连接」，所以下发失败时顺手把状态纠正过来。
 ///
 /// 返回是否真的改了状态（没改说明本来就是离线 / 待绑定 / 故障）。
-pub async fn mark_offline_if_online(db: &SqlitePool, device_code: &str) -> bool {
+pub async fn mark_offline_if_online(
+    config: &crate::core::config::Config,
+    db: &SqlitePool,
+    device_code: &str,
+) -> bool {
     match sqlx::query(
         "UPDATE devices SET status = '离线', body_online = 0,
             teleop_holder = NULL, teleop_at = NULL, teleop_force = 0, updated_at = ?1
@@ -282,7 +286,13 @@ pub async fn mark_offline_if_online(db: &SqlitePool, device_code: &str) -> bool 
     .execute(db)
     .await
     {
-        Ok(result) => result.rows_affected() > 0,
+        Ok(result) => {
+            let changed = result.rows_affected() > 0;
+            if changed {
+                crate::device::zentai::try_sync_device_by_code(config, db, device_code).await;
+            }
+            changed
+        }
         Err(error) => {
             warn!("mark device {device_code} offline failed: {error}");
             false
