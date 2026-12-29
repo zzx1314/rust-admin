@@ -391,6 +391,15 @@ pub fn build_router(state: AppState) -> Router {
             "/recordings/{id}/file",
             get(crate::media::recordings::download_recording),
         )
+        // 企业微信「AI 标记视频」观看页 + 轮询状态（凭 ?vt= 观看令牌，见 recordings.rs）
+        .route(
+            "/recordings/watch",
+            get(crate::media::recordings::watch_page),
+        )
+        .route(
+            "/recordings/watch/status",
+            get(crate::media::recordings::watch_status),
+        )
         // 中台内部接口：由共享服务令牌鉴权，不使用业务 JWT
         .route(
             "/zentai/devices/{device_id}/sync-maps",

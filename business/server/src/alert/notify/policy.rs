@@ -522,6 +522,134 @@ pub async fn alert_evidence(ctx: &NotifyCtx, alert_code: &str, image: NoticeImag
     });
 }
 
+/// 异步 AI 标记视频的观看链接信息（企业微信只发一条带链接的 markdown，不发大文件）。
+#[derive(Clone, Debug)]
+pub struct VideoLinkInfo {
+    pub url: String,
+    pub task_code: String,
+    pub point_name: String,
+    pub file_size: i64,
+    pub duration_sec: f64,
+}
+
+fn video_link_fields(info: &VideoLinkInfo) -> Vec<(&'static str, String)> {
+    let mut fields = Vec::new();
+    if !info.task_code.trim().is_empty() {
+        fields.push(("任务", info.task_code.trim().to_string()));
+    }
+    if !info.point_name.trim().is_empty() {
+        fields.push(("位置", info.point_name.trim().to_string()));
+    }
+    if info.file_size > 0 {
+        fields.push((
+            "大小",
+            format!("{:.1}MB", info.file_size as f64 / 1024.0 / 1024.0),
+        ));
+    }
+    if info.duration_sec > 0.0 {
+        fields.push(("时长", format!("{:.0}s", info.duration_sec)));
+    }
+    fields
+}
+
+fn video_link_body(info: &VideoLinkInfo) -> String {
+    format!(
+        "[▶ 点击打开视频页面（回传完成后自动播放）]({})\n\n视频正在从背包异步回传；页面会显示回传进度与预计可看时间，传完自动切到播放器。",
+        info.url
+    )
+}
+
+/// 数量告警的**异步视频观看链接**：先发一条轻量 markdown（带 7 天有效的观看链接），
+/// 视频由客户端异步回传到平台任务录像，观看页在回传中显示状态/预计时间、完成后自动播放。
+///
+/// 门禁与 [`alert_video`] 一致（通道开关 + `wecom_alert_video` + 只在执行计划期间）。
+pub async fn alert_video_link(ctx: &NotifyCtx, alert_code: &str, info: VideoLinkInfo) {
+    if !ctx.notifier.is_enabled() {
+        return;
+    }
+    if !channel_enabled(ctx, Channel::Alert).await {
+        return;
+    }
+    if !video_push_enabled(ctx).await {
+        debug!(alert = %alert_code, "wecom: 已关闭告警视频推送，不发观看链接");
+        return;
+    }
+    if !crate::alert::alert_flow::should_dispatch(&ctx.db, alert_code).await {
+        debug!(alert = %alert_code, "wecom: 告警不在任务执行期间，不发观看链接");
+        return;
+    }
+    let row: Option<(String,)> = sqlx::query_as("SELECT level FROM alerts WHERE alert_code = ?1")
+        .bind(alert_code)
+        .fetch_optional(&ctx.db)
+        .await
+        .ok()
+        .flatten();
+    let Some((level,)) = row else {
+        debug!(alert = %alert_code, "wecom: 回查不到告警级别，跳过观看链接");
+        return;
+    };
+    ctx.notifier.enqueue(Notice {
+        level: Level::parse(&level),
+        ref_type: Channel::Alert.ref_type(),
+        ref_id: None,
+        dedupe_key: format!("alert-video:{alert_code}"),
+        dedupe_window: None,
+        title: "AI 标记视频已生成".to_string(),
+        fields: video_link_fields(&info),
+        body: Some(video_link_body(&info)),
+        action: None,
+        link: None,
+        mention_all: false,
+        mentions: Vec::new(),
+        image: None,
+        image_only: false,
+        file: None,
+        file_only: false,
+        cleanup: None,
+        bypass_min_level: false,
+    });
+}
+
+/// 数量一致回执的**异步视频观看链接**（不落告警；级别 Info、绕开 min_level）。
+pub async fn count_video_link(
+    ctx: &NotifyCtx,
+    device_code: &str,
+    task_code: &str,
+    window_id: &str,
+    info: VideoLinkInfo,
+) {
+    if !ctx.notifier.is_enabled() {
+        return;
+    }
+    if !channel_enabled(ctx, Channel::Alert).await {
+        return;
+    }
+    if !video_push_enabled(ctx).await {
+        debug!("wecom: 已关闭告警视频推送，不发数量一致回执观看链接");
+        return;
+    }
+    ctx.notifier.enqueue(Notice {
+        level: Level::Info,
+        ref_type: "count",
+        ref_id: None,
+        dedupe_key: format!("count-video:{device_code}:{task_code}:{window_id}"),
+        dedupe_window: Some(AI_HIT_DEDUPE_WINDOW),
+        title: "AI 标记视频已生成（数量核对一致）".to_string(),
+        fields: video_link_fields(&info),
+        body: Some(video_link_body(&info)),
+        action: None,
+        link: None,
+        mention_all: false,
+        mentions: Vec::new(),
+        image: None,
+        image_only: false,
+        file: None,
+        file_only: false,
+        cleanup: None,
+        bypass_min_level: true,
+    });
+}
+
 /// 给**已经推过的**数量告警补一条带框标记视频（普通文件消息，卡片不重发）。
 ///
 /// 视频是板端窗口收口后后台渲染的（`ai_video.py`），比告警卡片晚几秒到几十秒；

@@ -501,3 +501,77 @@ async fn orphan_recording_survives_plan_deletion() {
         .unwrap();
     assert_eq!(count, 0);
 }
+
+/// AI 标记视频异步回传（scope=ai_mark + meta.uploadId）：回传落库后把观看任务标 ready，
+/// 公开的 `watch/status` 返回可播放的 Range 地址（不再走企业微信普通文件）。
+#[tokio::test]
+async fn ai_mark_video_ingest_completes_watch_job() {
+    let (state, _temp) = test_state().await;
+    let (task_id, task_code) = insert_task(&state, "DOG-AI-VID").await;
+    let app = build_router(state.clone());
+    let token = login(&app).await;
+
+    let upload_id = "ai-video-test-1";
+    robodog_ops_server::media::recordings::start_video_job(
+        &state.db,
+        &robodog_ops_server::media::recordings::VideoJobInput {
+            upload_id,
+            task_code: &task_code,
+            plan_id: Some(&task_code),
+            point_index: 0,
+            action_index: 0,
+            scope: "leg",
+            kind: "alert",
+            device_code: "DOG-AI-VID",
+            point_name: Some("航段 1→2 · AI标记"),
+            expected_bytes: 4096,
+            duration_sec: 12.5,
+        },
+    )
+    .await
+    .unwrap();
+
+    let mut m = meta_with_camera(&task_code, "DOG-AI-VID", "ai_mark", 0, 12.5, Some("ai"));
+    m["uploadId"] = serde_json::json!(upload_id);
+    m["pointName"] = serde_json::json!("航段 1→2 · AI标记");
+    let body = json_body(ingest(&app, &token, "ai_mark.mp4", &fake_mp4(5), &m).await).await;
+    let recording = &body["data"]["recording"];
+    let recording_id = recording["id"].as_i64().expect("缺少录像 id");
+    assert_eq!(recording["scope"], "ai_mark");
+
+    // 任务录像列表能看到这段 AI 标记视频
+    let request = Request::get(format!("/api/tasks/{task_id}/recordings"))
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let listed = json_body(app.clone().oneshot(request).await.unwrap()).await;
+    assert!(
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == recording_id && item["scope"] == "ai_mark"),
+        "{listed}"
+    );
+
+    // 观看令牌（公开接口）
+    let vt = robodog_ops_server::media::recordings::sign_watch_token(
+        &state.config.jwt_secret,
+        upload_id,
+        3600,
+    )
+    .unwrap();
+    let request = Request::get(format!("/api/recordings/watch/status?vt={vt}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let status = json_body(response).await;
+    assert_eq!(status["data"]["status"], "ready", "{status}");
+    assert_eq!(status["data"]["recordingId"], recording_id);
+    let file_url = status["data"]["fileUrl"].as_str().unwrap_or_default();
+    assert!(
+        file_url.contains(&format!("/api/recordings/{recording_id}/file?pt=")),
+        "{status}"
+    );
+}

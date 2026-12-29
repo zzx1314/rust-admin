@@ -1171,6 +1171,149 @@ impl AiPatrol {
         device_code: &str,
         payload: &AiVideoPayload,
     ) {
+        // 新流程（长视频）：先报 `state=uploading`（只带元数据）→ 平台建异步回传任务
+        // 并回一条观看链接；客户端再异步 POST `/api/recordings/ingest`（meta.uploadId），
+        // 落库时把任务标 ready，观看页自动切播放器。不再把大 mp4 塞进企业微信群。
+        let phase = payload
+            .state
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let upload_id = payload
+            .upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or_default()
+            .to_string();
+        if !upload_id.is_empty() {
+            if phase == "uploading" || phase == "pending" {
+                let task = if payload.task_code.trim().is_empty() {
+                    payload.plan_id.trim()
+                } else {
+                    payload.task_code.trim()
+                };
+                let job = crate::media::recordings::VideoJobInput {
+                    upload_id: &upload_id,
+                    task_code: task,
+                    plan_id: Some(payload.plan_id.trim()).filter(|v| !v.is_empty()),
+                    point_index: payload.point_index.unwrap_or(-1),
+                    action_index: payload.action_index.unwrap_or(0).max(0),
+                    scope: if payload.scope.trim().is_empty() {
+                        "leg"
+                    } else {
+                        payload.scope.trim()
+                    },
+                    kind: if payload.kind.trim().is_empty() {
+                        "alert"
+                    } else {
+                        payload.kind.trim()
+                    },
+                    device_code,
+                    point_name: payload.point_name.as_deref().map(str::trim),
+                    expected_bytes: payload.video_size.unwrap_or(0).max(0),
+                    duration_sec: payload.duration_sec.unwrap_or(0.0).max(0.0),
+                };
+                if let Err(error) = crate::media::recordings::start_video_job(&state.db, &job).await
+                {
+                    warn!("AI 识别：登记标记视频回传任务失败: {error}");
+                    return;
+                }
+                let Some(base) = state.config.public_url.as_deref() else {
+                    warn!("AI 识别：未配置 public_url，无法生成标记视频观看链接");
+                    return;
+                };
+                let token = match crate::media::recordings::sign_watch_token(
+                    &state.config.jwt_secret,
+                    &upload_id,
+                    crate::media::recordings::WATCH_TOKEN_TTL_SECS,
+                ) {
+                    Ok(token) => token,
+                    Err(error) => {
+                        warn!("AI 识别：生成观看令牌失败: {error}");
+                        return;
+                    }
+                };
+                let url = format!(
+                    "{}/api/recordings/watch?vt={}",
+                    base.trim_end_matches('/'),
+                    token
+                );
+                let info = crate::alert::notify::VideoLinkInfo {
+                    url,
+                    task_code: task.to_string(),
+                    point_name: payload.point_name.clone().unwrap_or_default(),
+                    file_size: payload.video_size.unwrap_or(0).max(0),
+                    duration_sec: payload.duration_sec.unwrap_or(0.0).max(0.0),
+                };
+                let kind = payload.kind.trim().to_ascii_lowercase();
+                if kind == "alert" {
+                    let key = ai_video_dedup_key(device_code, payload);
+                    let row: Option<(String,)> = sqlx::query_as(
+                        "SELECT alert_code FROM alerts WHERE dedup_key = ?1 ORDER BY id DESC LIMIT 1",
+                    )
+                    .bind(&key)
+                    .fetch_optional(&state.db)
+                    .await
+                    .ok()
+                    .flatten();
+                    match row {
+                        Some((alert_code,)) => {
+                            info!(
+                                "AI 识别：数量告警标记视频开始回传，已发观看链接（任务 {}，任务 id {upload_id}）",
+                                payload.task_code
+                            );
+                            crate::alert::notify::alert_video_link(
+                                &state.notify(),
+                                &alert_code,
+                                info,
+                            )
+                            .await;
+                        }
+                        None => {
+                            debug!("AI 识别：找不到对应的数量告警（去重键 {key}），跳过观看链接")
+                        }
+                    }
+                } else if kind == "ok" {
+                    crate::alert::notify::count_video_link(
+                        &state.notify(),
+                        device_code,
+                        &payload.task_code,
+                        &payload.window_id,
+                        info,
+                    )
+                    .await;
+                }
+                return;
+            }
+            if phase == "failed" {
+                let error = payload.evidence.trim();
+                let error = if error.is_empty() {
+                    "板端标记视频上传失败"
+                } else {
+                    error
+                };
+                if let Err(e) =
+                    crate::media::recordings::fail_video_job(&state.db, &upload_id, error).await
+                {
+                    warn!("AI 识别：标记回传任务失败状态落库失败: {e}");
+                }
+                return;
+            }
+            if phase == "ready" {
+                if let Some(recording_id) = payload.recording_id {
+                    let _ = crate::media::recordings::finish_video_job(
+                        &state.db,
+                        &upload_id,
+                        recording_id,
+                        payload.video_size.unwrap_or(0).max(0),
+                        payload.duration_sec.unwrap_or(0.0).max(0.0),
+                    )
+                    .await;
+                }
+                return;
+            }
+        }
         let file = payload.evidence_video.as_deref().and_then(|raw| {
             let name = ai_video_file_name(payload);
             match crate::alert::notify::video_file(raw, &name) {

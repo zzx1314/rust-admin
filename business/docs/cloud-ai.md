@@ -181,7 +181,12 @@ curl -s 127.0.0.1:8000/api/detect/tasks | python3 -m json.tool | grep -A6 '"clou
   `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4` + 边车（`kind=ai_mark`、`scope=leg`、
   `pointName` 带「AI标记」、`foundCount/countOk/countMode`），由现有「回传录像」上传到
   平台任务录像；同时客户端轮询该 mp4（≤20MB）补报 `ai_video`，平台按**普通文件**
-  （`msgtype=file`，群机器人没有 video 类型）补发到企业微信群（开关 `wecom_alert_video`）；`plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
+  （`msgtype=file`，群机器人没有 video 类型）补发到企业微信群（开关 `wecom_alert_video`）；**长视频走观看链接（2026-12-28 起）**：客户端先报
+  `ai_video.state=uploading`（uploadId/大小/时长）→ 平台 `ai_video_jobs` + 7 天有效观看链接
+  `${public_url}/api/recordings/watch?vt=`（页面显示回传中/预计剩余，每 2s 轮询）→ 客户端异步
+  `POST /api/recordings/ingest`（`scope=ai_mark`、`meta.uploadId`）→ 落库标 ready → 观看页自动切
+  `<video>`（Range，播放令牌 12h）；不再受企业微信 20MB 文件限制（老客户端 base64 文件消息保留兼容）；
+  `plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`（
   `ai_timeline_<ts>.jsonl`）与 `leg_count` 明细（`unique/max/per_frame/tracks`）。
   **本地 RKNN 与云端大模型同一套**（都走 `leg_count` + `ai_video.py`；本地模型 3fps 判过
   的帧多，逐帧画框按线程池并行，客户端等视频上限 45s）。⚠️ 数量结论（`plan_hit` /

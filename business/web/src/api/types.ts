@@ -581,7 +581,8 @@ export interface RoutePointAction {
  * 板端 Agent 落 mp4 → 设备客户端回传 → 任务详情「任务录像」播放 / 下载。
  * `scope = "point"` 是航点录像（`pointIndex` = 航点下标）；
  * `"leg"` 是航段录像（`pointIndex` = **起点航点下标**，`pointName` 形如「航段 3→4」）；
- * `"task"` 是 2026-11-26 之前的老「全程录像」（整条任务一条流，只在老数据里出现）。
+ * `"task"` 是 2026-11-26 之前的老「全程录像」（整条任务一条流，只在老数据里出现）；
+ * `"ai_mark"` 是 AI 数量核对的**带框标记视频**（异步回传，企业微信只发观看链接）。
  */
 export interface TaskRecording {
   id: number;
@@ -593,9 +594,10 @@ export interface TaskRecording {
   pointName: string | null;
   /**
    * `point` = 航点录像；`leg` = 航段录像（段级：起步 → 下一个航点）；
-   * `task` = 老「全程录像」（整条任务一条流，仅老数据）
+   * `task` = 老「全程录像」（整条任务一条流，仅老数据）；
+   * `ai_mark` = AI 数量核对带框标记视频（异步回传）
    */
-  scope: "point" | "leg" | "task";
+  scope: "point" | "leg" | "task" | "ai_mark";
   /**
    * 录像源相机（`dogcam` / `cam0`~`cam3` / `dog-ipcam`）。
    *

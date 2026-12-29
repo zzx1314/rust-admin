@@ -537,9 +537,29 @@ pub struct AiVideoPayload {
     /// 板端 mp4 路径（仅作运维线索）
     #[serde(default)]
     pub evidence: String,
-    /// mp4 字节的 base64（客户端从板端 RECORD_DIR 读出）
+    /// mp4 字节的 base64（老客户端 / 小视频直接发文件用）
     #[serde(default)]
     pub evidence_video: Option<String>,
+    /// 新流程：先报 `uploading`（只带元数据）让平台回一条观看链接，再异步上传到
+    /// `/api/recordings/ingest`（meta.uploadId 一致）→ 链接页从「回传中」自动切播放器。
+    /// `state`: `uploading` / `ready` / `failed`（老客户端不带 = 走 `evidenceVideo` 老路）
+    #[serde(default)]
+    pub state: Option<String>,
+    /// 异步回传任务 id（`ai_video_jobs.upload_id`）
+    #[serde(default)]
+    pub upload_id: Option<String>,
+    /// 板端 mp4 字节数（观看页显示大小 / 估 ETA）
+    #[serde(default)]
+    pub video_size: Option<i64>,
+    /// 视频时长（秒，边车 `durationSec`）
+    #[serde(default)]
+    pub duration_sec: Option<f64>,
+    /// 视频挂的位置名（「航段 1→2」），观看链接消息里展示
+    #[serde(default)]
+    pub point_name: Option<String>,
+    /// 回传完成后服务端记录 id（一般由 ingest 直接写库，这里冗余兜底）
+    #[serde(default)]
+    pub recording_id: Option<i64>,
 }
 
 /// 客户端 → 服务端：补发本窗口的命中帧（卡片已经发过，只补一张图）

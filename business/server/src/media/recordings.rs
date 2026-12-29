@@ -41,11 +41,11 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use sqlx::FromRow;
+use sqlx::{FromRow, SqlitePool};
 use std::path::{Component, Path as FsPath, PathBuf};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio_util::io::ReaderStream;
@@ -59,6 +59,12 @@ pub const RECORDING_MAX_BYTES: usize = 300 * 1024 * 1024;
 
 /// 播放令牌有效期（秒）。够长到看完一段切片，短到链接被翻出来时已经失效。
 pub const PLAY_TOKEN_TTL_SECS: i64 = 600;
+/// 企业微信里的观看链接有效期（秒）：7 天。群里翻旧消息还能看（只对这一段视频有效）。
+pub const WATCH_TOKEN_TTL_SECS: i64 = 7 * 24 * 3600;
+/// 观看页自己拉流用的播放令牌有效期（秒）：12 小时（长视频 + 拖进度条够用）。
+pub const WATCH_PLAY_TOKEN_TTL_SECS: i64 = 12 * 3600;
+/// 异步回传任务超过这么久还没 ready 就在观看页显示失败/超时（秒）。
+pub const AI_VIDEO_JOB_TIMEOUT_SECS: i64 = 30 * 60;
 
 /// 录像查询 / 播放的返回体（不暴露 `file_path` / `sha256`）。
 #[derive(Debug, Clone, FromRow, serde::Serialize)]
@@ -151,6 +157,9 @@ struct IngestMeta {
     /// 与客户端对不上，于是入库永远 0（任务详情「时长」一直显示 `—`）。
     #[serde(default, rename = "durationSec", alias = "durationS")]
     duration_s: Option<f64>,
+    /// AI 标记视频异步回传任务 id（`ai_video_jobs.upload_id`）：回传成功后把任务标 ready
+    #[serde(default, rename = "uploadId", alias = "upload_id")]
+    upload_id: Option<String>,
 }
 
 const RECORDING_SELECT: &str = "SELECT id, task_id, task_code, device_code, plan_id, point_index, \
@@ -359,6 +368,21 @@ async fn save_recording(
             .await?
     {
         let _ = tokio::fs::remove_file(&file.path).await;
+        if let Some(upload_id) = meta
+            .upload_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            let _ = finish_video_job(
+                &state.db,
+                upload_id,
+                existing.id,
+                existing.file_size,
+                existing.duration_sec,
+            )
+            .await;
+        }
         return Ok((existing, false));
     }
 
@@ -367,6 +391,8 @@ async fn save_recording(
     let scope = match meta.scope.as_deref().map(str::trim) {
         Some("task") => "task",
         Some("leg") => "leg",
+        // AI 标记视频（异步回传）：任务录像列表里也单列显示，不跟巡检录像混淆
+        Some("ai_mark") | Some("aiMark") | Some("ai") => "ai_mark",
         _ => "point",
     };
     // 相机名只保留字母数字与 `-` `_`（`dog-ipcam` 本来就带连字符）；空就是默认源
@@ -438,6 +464,13 @@ async fn save_recording(
 
     let label = match scope {
         "task" => "全程录像".to_string(),
+        "ai_mark" => meta
+            .point_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "AI 标记视频".to_string()),
         // 航段：客户端会把 `pointName` 填成「航段 3→4」/「返航段」
         scope => meta
             .point_name
@@ -483,6 +516,21 @@ async fn save_recording(
             .bind(&file.sha256)
             .fetch_one(&state.db)
             .await?;
+    if let Some(upload_id) = meta
+        .upload_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        let _ = finish_video_job(
+            &state.db,
+            upload_id,
+            recording.id,
+            recording.file_size,
+            recording.duration_sec,
+        )
+        .await;
+    }
     Ok((recording, true))
 }
 
@@ -664,6 +712,403 @@ pub async fn download_recording(
         "录像播放"
     );
     Ok(response)
+}
+
+/// 异步 AI 标记视频回传任务的新建 / 更新入参（`ai_video_jobs`）。
+pub struct VideoJobInput<'a> {
+    pub upload_id: &'a str,
+    pub task_code: &'a str,
+    pub plan_id: Option<&'a str>,
+    pub point_index: i64,
+    pub action_index: i64,
+    pub scope: &'a str,
+    pub kind: &'a str,
+    pub device_code: &'a str,
+    pub point_name: Option<&'a str>,
+    pub expected_bytes: i64,
+    pub duration_sec: f64,
+}
+
+/// 建 / 重置一条回传任务（客户端开始上传时调；同一 upload_id 重试覆盖成 uploading）。
+pub async fn start_video_job(db: &SqlitePool, job: &VideoJobInput<'_>) -> Result<(), sqlx::Error> {
+    let now = now();
+    sqlx::query(
+        "INSERT INTO ai_video_jobs (upload_id, task_code, plan_id, point_index, action_index,
+            scope, kind, device_code, point_name, expected_bytes, duration_sec, recording_id,
+            status, error, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, 'uploading', NULL, ?12, ?12)
+         ON CONFLICT(upload_id) DO UPDATE SET
+            task_code = excluded.task_code, plan_id = excluded.plan_id,
+            point_index = excluded.point_index, action_index = excluded.action_index,
+            scope = excluded.scope, kind = excluded.kind, device_code = excluded.device_code,
+            point_name = excluded.point_name, expected_bytes = excluded.expected_bytes,
+            duration_sec = excluded.duration_sec, status = 'uploading', error = NULL,
+            updated_at = excluded.updated_at",
+    )
+    .bind(job.upload_id)
+    .bind(job.task_code)
+    .bind(job.plan_id)
+    .bind(job.point_index)
+    .bind(job.action_index)
+    .bind(job.scope)
+    .bind(job.kind)
+    .bind(job.device_code)
+    .bind(job.point_name)
+    .bind(job.expected_bytes)
+    .bind(job.duration_sec)
+    .bind(&now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// 回传成功（`ingest_recording` 落库后）：把任务标 ready 并记下任务录像 id。
+pub async fn finish_video_job(
+    db: &SqlitePool,
+    upload_id: &str,
+    recording_id: i64,
+    file_size: i64,
+    duration_sec: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE ai_video_jobs SET status = 'ready', recording_id = ?2, error = NULL,
+            expected_bytes = CASE WHEN ?3 > 0 THEN ?3 ELSE expected_bytes END,
+            duration_sec = CASE WHEN ?4 > 0 THEN ?4 ELSE duration_sec END,
+            updated_at = ?5
+         WHERE upload_id = ?1",
+    )
+    .bind(upload_id)
+    .bind(recording_id)
+    .bind(file_size)
+    .bind(duration_sec)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// 回传失败：任务标 failed（观看页显示原因，可重新回传录像）。
+pub async fn fail_video_job(
+    db: &SqlitePool,
+    upload_id: &str,
+    error: &str,
+) -> Result<(), sqlx::Error> {
+    let error: String = error.chars().take(300).collect();
+    sqlx::query(
+        "UPDATE ai_video_jobs SET status = 'failed', error = ?2, updated_at = ?3
+         WHERE upload_id = ?1 AND recording_id IS NULL",
+    )
+    .bind(upload_id)
+    .bind(error)
+    .bind(now())
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// 观看链接令牌载荷：只认异步回传任务 id（`upload_id`）+ 过期时间。
+#[derive(Debug, Serialize, Deserialize)]
+struct WatchClaims {
+    uid: String,
+    exp: usize,
+}
+
+/// 给一组 `ai_video_jobs.upload_id` 签一个观看令牌（企业微信链接用，默认 7 天）。
+pub fn sign_watch_token(secret: &str, upload_id: &str, ttl_secs: i64) -> Result<String, AppError> {
+    let expires_at = (chrono::Utc::now() + chrono::Duration::seconds(ttl_secs)).timestamp();
+    encode(
+        &Header::default(),
+        &WatchClaims {
+            uid: upload_id.to_string(),
+            exp: expires_at.max(0) as usize,
+        },
+        &EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .map_err(|error| AppError::Internal(format!("生成视频观看凭证失败: {error}")))
+}
+
+fn verify_watch_token(secret: &str, token: &str) -> Result<String, AppError> {
+    let invalid = || AppError::Unauthorized("视频观看链接无效或已过期".to_string());
+    if token.trim().is_empty() {
+        return Err(invalid());
+    }
+    let data = decode::<WatchClaims>(
+        token.trim(),
+        &DecodingKey::from_secret(secret.as_bytes()),
+        &Validation::default(),
+    )
+    .map_err(|_| invalid())?;
+    if data.claims.uid.trim().is_empty() {
+        return Err(invalid());
+    }
+    Ok(data.claims.uid)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WatchQuery {
+    /// `?vt=<观看令牌>`
+    #[serde(default)]
+    vt: Option<String>,
+}
+
+#[derive(Debug, FromRow)]
+struct VideoJobRow {
+    upload_id: String,
+    task_code: String,
+    point_index: i64,
+    scope: String,
+    kind: String,
+    point_name: Option<String>,
+    expected_bytes: i64,
+    duration_sec: f64,
+    recording_id: Option<i64>,
+    status: String,
+    error: Option<String>,
+    created_at: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VideoWatchStatus {
+    /// uploading / ready / failed
+    pub status: String,
+    pub upload_id: String,
+    pub task_code: String,
+    pub point_index: i64,
+    pub scope: String,
+    pub kind: String,
+    pub point_name: String,
+    pub expected_bytes: i64,
+    pub duration_sec: f64,
+    /// 已等待秒数（uploading 时给页面上报 ETA 用）
+    pub elapsed_sec: i64,
+    /// 预计剩余秒数（按 ~200KB/s 的保守 4G 速度粗估；ready 时为 0）
+    pub eta_sec: i64,
+    pub recording_id: Option<i64>,
+    /// 可播放地址（同源相对路径，带短时 `pt` 播放令牌；ready 才有）
+    pub file_url: Option<String>,
+    pub error: Option<String>,
+}
+
+fn parse_ts_secs(text: &str) -> Option<i64> {
+    use chrono::TimeZone as _;
+    chrono::NaiveDateTime::parse_from_str(text.trim(), "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|naive| chrono::Local.from_local_datetime(&naive).single())
+        .map(|dt| dt.timestamp())
+}
+
+async fn job_watch_status(state: &AppState, upload_id: &str) -> Result<VideoWatchStatus, AppError> {
+    let job = sqlx::query_as::<_, VideoJobRow>(
+        "SELECT upload_id, task_code, point_index, scope, kind, point_name,
+                expected_bytes, duration_sec, recording_id, status, error, created_at
+           FROM ai_video_jobs WHERE upload_id = ?1",
+    )
+    .bind(upload_id)
+    .fetch_optional(&state.db)
+    .await?
+    .ok_or_else(|| AppError::NotFound("视频回传任务不存在".to_string()))?;
+    let created =
+        parse_ts_secs(&job.created_at).unwrap_or_else(|| chrono::Local::now().timestamp());
+    let elapsed = (chrono::Local::now().timestamp() - created).max(0);
+    let mut status = job.status.clone();
+    let mut error = job.error.clone();
+    if status == "uploading" && elapsed > AI_VIDEO_JOB_TIMEOUT_SECS {
+        status = "failed".to_string();
+        error = Some(
+            "回传超时（板端离线或上传中断），请在平台任务详情里点「回传录像」重试".to_string(),
+        );
+    }
+    let mut file_url = None;
+    let mut recording_id = job.recording_id;
+    if status == "ready" {
+        if let Some(id) = recording_id {
+            let exists =
+                sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM task_recordings WHERE id = ?1")
+                    .bind(id)
+                    .fetch_one(&state.db)
+                    .await
+                    .unwrap_or(0);
+            if exists > 0 {
+                let expires_at = (chrono::Utc::now()
+                    + chrono::Duration::seconds(WATCH_PLAY_TOKEN_TTL_SECS))
+                .timestamp();
+                let token = encode(
+                    &Header::default(),
+                    &PlayClaims {
+                        rid: id,
+                        exp: expires_at.max(0) as usize,
+                    },
+                    &EncodingKey::from_secret(state.config.jwt_secret.as_bytes()),
+                )
+                .map_err(|e| AppError::Internal(format!("生成播放凭证失败: {e}")))?;
+                file_url = Some(format!("/api/recordings/{id}/file?pt={token}"));
+            } else {
+                status = "failed".to_string();
+                error = Some("回传的录像文件已被清理".to_string());
+                recording_id = None;
+            }
+        } else {
+            status = "failed".to_string();
+            error = Some("回传任务缺少录像记录".to_string());
+        }
+    }
+    // 粗估 ETA：按 ~200KB/s 的 4G 上行，只做提示用（真实速度随现场网络波动）
+    let eta_sec = if status == "uploading" {
+        let total_secs = (job.expected_bytes.max(0) as f64 / 200_000.0).ceil() as i64;
+        (total_secs - elapsed).max(1)
+    } else {
+        0
+    };
+    Ok(VideoWatchStatus {
+        status,
+        upload_id: job.upload_id,
+        task_code: job.task_code,
+        point_index: job.point_index,
+        scope: job.scope,
+        kind: job.kind,
+        point_name: job.point_name.unwrap_or_default(),
+        expected_bytes: job.expected_bytes,
+        duration_sec: job.duration_sec,
+        elapsed_sec: elapsed,
+        eta_sec,
+        recording_id,
+        file_url,
+        error,
+    })
+}
+
+/// `GET /api/recordings/watch/status?vt=` — 观看页轮询的 JSON 状态。
+pub async fn watch_status(
+    State(state): State<AppState>,
+    Query(query): Query<WatchQuery>,
+) -> Result<Json<ApiResponse<VideoWatchStatus>>, AppError> {
+    let upload_id = verify_watch_token(
+        &state.config.jwt_secret,
+        query.vt.as_deref().unwrap_or_default(),
+    )?;
+    let status = job_watch_status(&state, &upload_id).await?;
+    Ok(ApiResponse::ok(status))
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// `GET /api/recordings/watch?vt=` — 企业微信链接里的视频观看页（纯 HTML，无外链依赖）。
+///
+/// 视频还没回传完时显示「回传中 + 进度/预计剩余」，每 2 秒轮询 `watch/status`，
+/// ready 后自动换成 `<video>` 播放器（Range 流式播放，可拖进度条）。
+pub async fn watch_page(
+    State(state): State<AppState>,
+    Query(query): Query<WatchQuery>,
+) -> Result<Response, AppError> {
+    let vt = query.vt.unwrap_or_default();
+    let upload_id = verify_watch_token(&state.config.jwt_secret, &vt)?;
+    let status = job_watch_status(&state, &upload_id).await?;
+    let title = if status.point_name.trim().is_empty() {
+        format!("AI 标记视频 · {}", status.task_code)
+    } else {
+        format!("AI 标记视频 · {} · {}", status.task_code, status.point_name)
+    };
+    let vt_json = serde_json::to_string(&vt).unwrap_or_else(|_| "\"\"".to_string());
+    let title_html = html_escape(&title);
+    let html = format!(
+        r#"<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title_html}</title>
+<style>
+  body {{ margin: 0; background: #111827; color: #e5e7eb; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; }}
+  main {{ max-width: 960px; margin: 0 auto; padding: 16px; }}
+  h1 {{ font-size: 18px; font-weight: 600; margin: 0 0 12px; }}
+  .stage {{ background: #000; border-radius: 10px; overflow: hidden; min-height: 200px; display: flex; align-items: center; justify-content: center; }}
+  video {{ width: 100%; max-height: 78vh; background: #000; display: none; }}
+  .status {{ padding: 20px; text-align: center; line-height: 1.8; }}
+  .bar {{ height: 8px; background: #374151; border-radius: 4px; overflow: hidden; margin: 12px auto 6px; max-width: 420px; }}
+  .bar > i {{ display: block; height: 100%; width: 35%; background: #38bdf8; border-radius: 4px; animation: slide 1.4s ease-in-out infinite; }}
+  @keyframes slide {{ 0% {{ margin-left: -35%; }} 100% {{ margin-left: 100%; }} }}
+  .muted {{ color: #9ca3af; font-size: 13px; }}
+  .err {{ color: #fca5a5; }}
+  a.btn {{ display: inline-block; margin-top: 10px; padding: 8px 14px; border-radius: 8px; background: #2563eb; color: #fff; text-decoration: none; }}
+</style>
+</head>
+<body>
+<main>
+  <h1>{title_html}</h1>
+  <div class="stage">
+    <div id="loading" class="status">
+      <div id="statusText">正在检查视频状态…</div>
+      <div class="bar"><i></i></div>
+      <div id="etaText" class="muted"></div>
+    </div>
+    <video id="player" controls playsinline preload="metadata"></video>
+  </div>
+  <div id="hint" class="muted" style="margin-top:10px"></div>
+</main>
+<script>
+(function() {{
+  var vt = {vt_json};
+  var player = document.getElementById('player');
+  var loading = document.getElementById('loading');
+  var statusText = document.getElementById('statusText');
+  var etaText = document.getElementById('etaText');
+  var hint = document.getElementById('hint');
+  var timer = null;
+  function fmtBytes(n) {{
+    if (!n || n < 0) return '—';
+    if (n >= 1048576) return (n / 1048576).toFixed(1) + ' MB';
+    return Math.max(1, Math.round(n / 1024)) + ' KB';
+  }}
+  function apply(s) {{
+    if (s.status === 'ready' && s.fileUrl) {{
+      loading.style.display = 'none';
+      player.style.display = 'block';
+      if (!player.getAttribute('src')) {{
+        player.src = s.fileUrl;
+        player.play().catch(function() {{}});
+      }}
+      hint.textContent = '视频已就绪，可拖动进度条回看（' + fmtBytes(s.expectedBytes) + (s.durationSec ? ' · ' + Math.round(s.durationSec) + 's' : '') + '）';
+      if (timer) {{ clearInterval(timer); timer = null; }}
+      return;
+    }}
+    if (s.status === 'failed') {{
+      statusText.textContent = '视频回传失败';
+      statusText.className = 'err';
+      etaText.textContent = s.error || '请稍后在平台任务详情里重新回传录像';
+      if (timer) {{ clearInterval(timer); timer = null; }}
+      return;
+    }}
+    statusText.textContent = '视频正在从背包回传（' + fmtBytes(s.expectedBytes) + (s.durationSec ? ' · 约 ' + Math.round(s.durationSec) + 's' : '') + '）';
+    etaText.textContent = '已等待 ' + s.elapsedSec + ' 秒 · 预计还需约 ' + Math.max(1, s.etaSec) + ' 秒，完成后自动播放';
+  }}
+  function poll() {{
+    fetch('/api/recordings/watch/status?vt=' + encodeURIComponent(vt), {{ cache: 'no-store' }})
+      .then(function(r) {{ return r.json(); }})
+      .then(function(j) {{
+        if (j && j.data) apply(j.data);
+        else if (j) apply(j);
+        else throw new Error('bad response');
+      }})
+      .catch(function() {{
+        etaText.textContent = '网络抖动，重试中…';
+      }});
+  }}
+  poll();
+  timer = setInterval(poll, 2000);
+}})();
+</script>
+</body>
+</html>"#,
+        title_html = title_html,
+        vt_json = vt_json,
+    );
+    Ok(Html(html).into_response())
 }
 
 /// 查一段录像的落盘信息（播放 / 下载 / 删除 / 列表兜底共用）。

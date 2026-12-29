@@ -685,7 +685,14 @@ impl AiPatrol {
                                 }
                                 // 板端已判定数量结论（不一致 → ai_alert / 一致 → ai_count，
                                 // 都带证据图；带框标记视频另行轮询补报 `ai_video`）：
-                                report_count_event(out_tx, start, &event, &alerted).await;
+                                report_count_event(
+                                    out_tx,
+                                    start,
+                                    &event,
+                                    &alerted,
+                                    self.platform.clone(),
+                                )
+                                .await;
                                 // 板端 `plan_hit` 里的证据图路径能反推出存证根目录：记下来，
                                 // 下一轮（甚至本轮后续航点）扫目录时就不用猜 `detect_jobs` 在哪
                                 if let Some(root) = jobs_root_from_evidence(&event) {
@@ -1046,7 +1053,7 @@ impl AiPatrol {
                 event["type"] = json!("plan_hit");
             }
             let reported = AtomicBool::new(false);
-            report_count_event(out_tx, start, &event, &reported).await;
+            report_count_event(out_tx, start, &event, &reported, self.platform.clone()).await;
             if !reported.load(Ordering::Relaxed) {
                 // 云端失败 / 没勾「一致也通知」等：结论不该上报，视频也不单独冒出来
                 return;
@@ -1245,6 +1252,7 @@ async fn report_count_event(
     start: &AiStart,
     event: &Value,
     alerted: &AtomicBool,
+    platform: Option<Arc<Config>>,
 ) {
     // 板端已判定「数量与检查目标数量不一致」：转发成 ai_alert
     if let Some(mut alert) = count_alert(event, start)
@@ -1266,7 +1274,7 @@ async fn report_count_event(
         }
         warn!("航点 AI 识别：数量核对不一致（检查 {expect} / 检出 {found}），上报告警");
         send(out_tx, "ai_alert", alert).await;
-        spawn_ai_video_report(out_tx, event, start, "alert");
+        spawn_ai_video_report(out_tx, event, start, "alert", platform.clone());
     }
     // 板端已判定「数量与检查目标数量一致」：动作勾了
     // `notifyWhenCountOk` 时转发成 `ai_count`。平台只发一条
@@ -1290,17 +1298,21 @@ async fn report_count_event(
         info!("航点 AI 识别：数量核对一致（检查 {expect} / 检出 {found}），上报通知");
         send(out_tx, "ai_count", counted).await;
         // 数量一致的回执同样带带框标记视频（普通文件补发）
-        spawn_ai_video_report(out_tx, event, start, "ok");
+        spawn_ai_video_report(out_tx, event, start, "ok", platform.clone());
     }
 }
 
-/// `evidence_video`（板端收口后后台渲染的带框 mp4）晚几秒才出现：轮询读到、校验 MP4
-/// 且 ≤20MB 后补一条 `ai_video`（平台当普通文件发群里；群机器人没有 video 消息类型）。
+/// 板端渲染好的带框标记视频（`evidence_video`）晚几秒到几十秒才出现：
+/// - 有平台配置（现场客户端）：先报 `state=uploading` 让平台发一条「观看链接」
+///   （页面里显示回传中/预计剩余，传完自动播放），再异步上传到平台任务录像
+///   （`scope=ai_mark`）。长视频不再受企业微信 20MB 限制；
+/// - 上传失败且 ≤20MB 时回退老通路发文件；测试 / 无平台配置也走老 base64 通路。
 fn spawn_ai_video_report(
     out_tx: &mpsc::Sender<WsMessage>,
     event: &Value,
     start: &AiStart,
     kind: &'static str,
+    platform: Option<Arc<Config>>,
 ) {
     let Some(path) = event
         .get("evidence_video")
@@ -1314,10 +1326,70 @@ fn spawn_ai_video_report(
     let out = out_tx.clone();
     let video_start = start.clone();
     tokio::spawn(async move {
-        if let Some(video) = evidence_video_base64(&path, EVIDENCE_VIDEO_WAIT).await {
+        let Some(size) = wait_video_file(&path, EVIDENCE_VIDEO_WAIT).await else {
+            return;
+        };
+        if let Some(config) = platform {
+            let duration = sidecar_duration(&path);
+            let upload_id = format!(
+                "ai-video-{}-{}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0),
+                video_start.point_index.max(0),
+                video_start.action_index.max(0)
+            );
+            send_ai_video_pending(&out, &video_start, kind, &path, &upload_id, size, duration)
+                .await;
+            match upload_ai_video(&config, &path, &video_start, &upload_id).await {
+                Ok((recording_id, file_size)) => {
+                    info!(
+                        "航点 AI 识别：标记视频已异步回传平台任务录像（recordingId={recording_id}，{} 字节，{path}）",
+                        file_size
+                    );
+                    send_ai_video_state(
+                        &out,
+                        &video_start,
+                        kind,
+                        "ready",
+                        &path,
+                        &upload_id,
+                        Some(recording_id),
+                    )
+                    .await;
+                    return;
+                }
+                Err(error) => {
+                    warn!("航点 AI 识别：标记视频异步回传失败（{error}），尝试回退文件消息");
+                    send_ai_video_state(
+                        &out,
+                        &video_start,
+                        kind,
+                        "failed",
+                        &error,
+                        &upload_id,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        }
+        if let Some(video) = evidence_video_base64(&path, Duration::from_millis(1)).await {
             send_ai_video(&out, &video_start, kind, &path, video).await;
         }
     });
+}
+
+/// 读边车里的 `durationSec`（没有就 0）。
+fn sidecar_duration(path: &str) -> f64 {
+    std::fs::read_to_string(format!("{path}.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .and_then(|value| value.get("durationSec").and_then(Value::as_f64))
+        .unwrap_or(0.0)
+        .max(0.0)
 }
 
 /// 板端 `plan_hit` 事件 → `ai_alert` 载荷。

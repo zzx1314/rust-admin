@@ -101,7 +101,8 @@ impl Runtime {
                 config.ai_enabled,
                 config.ai_jobs_dir.clone(),
             )
-            .with_keep_evidence(config.ai_keep_evidence),
+            .with_keep_evidence(config.ai_keep_evidence)
+            .with_platform(Arc::new(config.clone())),
         );
         if config.ai_enabled {
             info!(

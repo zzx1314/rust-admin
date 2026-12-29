@@ -1455,6 +1455,10 @@ function recordingLabel(item: TaskRecording) {
   const camera = item.camera ? ` · ${cameraName(item.camera)}` : "";
   // `task` 是 2026-11-26 之前的老「全程录像」（整条任务一条流），只在老数据里出现
   if (item.scope === "task") return `全程录像${camera}`;
+  if (item.scope === "ai_mark") {
+    const name = item.pointName?.trim() || `航点${item.pointIndex + 1}`;
+    return `${name} · AI 标记视频${camera}`;
+  }
   if (item.scope === "leg") {
     const name = item.pointName?.trim() || `航段${item.pointIndex + 1}→${item.pointIndex + 2}`;
     return `${name} 录像${camera}`;

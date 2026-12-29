@@ -259,7 +259,10 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
   （`Unrecognized option 'preset'`），视频永远出不来、告警只剩证据图
   （2026-12-25 现场）；只有 libx264 才加 `-preset/-crf`。视频走现有
   `record.py list_files` → 客户端「回传录像」→ 平台任务录像；客户端另会轮询该 mp4
-  补报 `ai_video`，平台当普通文件（`msgtype=file`，群机器人没有 video 类型）推到
+  补报 `ai_video`：新流程先报 `state=uploading`（uploadId/大小/时长）换平台观看链接，
+  再异步上传 `POST /api/recordings/ingest`（`scope=ai_mark`、`meta.uploadId`）→ 任务标
+  ready，观看页 `/api/recordings/watch?vt=` 回传中显示预计剩余、完成后自动播（老客户端
+  仍可 base64 当普通文件推 `msgtype=file`，≤20MB；平台按普通文件推到
   企业微信群（开关 `wecom_alert_video`）；
   `plan_hit/result.json` 带 `evidence_video` / `evidence_timeline`
   （`ai_timeline_<ts>.jsonl` 每帧一行）+ `leg_count` 明细

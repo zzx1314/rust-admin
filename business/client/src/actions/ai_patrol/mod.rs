@@ -26,6 +26,7 @@
 
 use super::route_actions::RouteActions;
 use crate::net::wire::{WsMessage, send};
+use robodog_device_client::core::config::Config;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -1005,6 +1006,8 @@ pub struct AiPatrol {
     /// 板端 Agent 基地址（默认 `http://127.0.0.1:8000`）
     agent: String,
     enabled: bool,
+    /// 平台配置（异步把标记视频上传到任务录像 / 换观看链接用；测试里可为空走老 base64 路）
+    platform: Option<Arc<Config>>,
     probe: reqwest::Client,
     action: reqwest::Client,
     stream: reqwest::Client,
@@ -1086,6 +1089,7 @@ impl AiPatrol {
         Self {
             agent,
             enabled,
+            platform: None,
             probe: reqwest::Client::builder()
                 .timeout(PROBE_TIMEOUT)
                 .build()
@@ -1124,6 +1128,13 @@ impl AiPatrol {
     /// 构造后链式调用：`AiPatrol::with_jobs_dir(…).with_keep_evidence(cfg)`。
     pub fn with_keep_evidence(mut self, keep: bool) -> Self {
         self.keep_evidence = keep;
+        self
+    }
+
+    /// 带上平台配置：AI 标记视频会先报 `uploading` 换观看链接，再异步上传到平台任务录像
+    /// （不再把大 mp4 塞进企业微信文件消息）。
+    pub fn with_platform(mut self, config: Arc<Config>) -> Self {
+        self.platform = Some(config);
         self
     }
 
@@ -1856,6 +1867,41 @@ async fn evidence_image_from_path(path: &str) -> Option<String> {
         bytes.len()
     );
     Some(BASE64.encode(&bytes))
+}
+
+/// 等板端后台把带框标记视频渲染完（文件出现 + MP4 头校验），返回字节数。
+///
+/// 不设 20MB 上限：长视频走观看链接 + 异步上传（`upload_ai_video`），不再受企业微信
+/// 普通文件 20MB 限制；只有回退老 base64 通路时才由 `evidence_video_base64` 限制体积。
+pub(crate) async fn wait_video_file(path: &str, wait: Duration) -> Option<u64> {
+    let path = path.trim();
+    if path.is_empty() {
+        return None;
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        match tokio::fs::metadata(path).await {
+            Ok(meta) if meta.len() > 1024 => {
+                let len = meta.len();
+                match tokio::fs::read(path).await {
+                    Ok(bytes) if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" => {
+                        return Some(len);
+                    }
+                    _ => {
+                        debug!("航点 AI 识别：标记视频不是有效 MP4（{path}）");
+                        return None;
+                    }
+                }
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    debug!("航点 AI 识别：等待标记视频超时（{path}）");
+                    return None;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+        }
+    }
 }
 
 /// 读板端数量核对的带框标记视频（mp4）→ base64。

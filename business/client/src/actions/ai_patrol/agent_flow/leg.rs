@@ -574,3 +574,184 @@ async fn stop_time_plan_result_reports_count_alert_and_marked_video() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// 新流程（长视频）：客户端先报 `ai_video`（state=uploading + uploadId + 大小/时长）让平台
+/// 发观看链接，再异步 multipart 上传 mp4 到 `/api/recordings/ingest`（meta.uploadId 一致），
+/// 成功后报 `state=ready`（带 recordingId）；不再把 mp4 base64 塞进 WS。
+#[tokio::test]
+async fn marked_video_is_uploaded_async_and_reports_watch_link_messages() {
+    use axum::Router;
+    use axum::routing::{get, post};
+    use robodog_device_client::core::config::{CliArgs, Config, EnvConfig, FileConfig};
+    use tokio::net::TcpListener;
+
+    let dir = std::env::temp_dir().join(format!("ai-leg-upload-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let video_path = dir.join("leg0-ai-dogcam-000.mp4");
+    let mut mp4 = vec![0u8, 0, 0, 0x18];
+    mp4.extend_from_slice(b"ftypmp42");
+    mp4.resize(4096, 3u8);
+    std::fs::write(&video_path, &mp4).unwrap();
+    std::fs::write(
+        format!("{}.json", video_path.display()),
+        json!({"camera":"dogcam","durationSec":12.5,"pointName":"航段 1→2 · AI标记",
+               "startedAt":"2026-12-28 19:00:00","endedAt":"2026-12-28 19:00:13"})
+        .to_string(),
+    )
+    .unwrap();
+    let mtime = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let jobs = json!({"count": 1, "jobs": [{
+        "type": "plan_hit", "plan_id": "TK-1", "point_index": 0,
+        "task": "firextinguisher", "found": true, "found_count": 2,
+        "counts": {"extinguisher": 2}, "expect_count": 3,
+        "count_ok": false, "count_alert": true,
+        "found_cam": "dogcam", "found_cam_title": "机器狗前置",
+        "evidence": "", "evidence_video": video_path.to_string_lossy(),
+        "_mtime": mtime, "_file": "result.json"
+    }]});
+    let board = Router::new()
+        .route("/api/detect/tasks", get(|| async { TASKS }))
+        .route("/api/detect/status", get(|| async { STATUS }))
+        .route(
+            "/api/detect/start",
+            post(|| async { axum::Json(json!({"ok": true})) }),
+        )
+        .route(
+            "/api/detect/stop",
+            post(|| async { axum::Json(json!({"ok": true})) }),
+        )
+        .route(
+            "/api/detect/jobs",
+            get(move || async move { axum::Json(jobs.clone()) }),
+        )
+        .route(
+            "/api/events",
+            get(|| async {
+                let stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(stream),
+                )
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let board_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, board).await;
+    });
+
+    // 假平台：登录 + recordings/ingest（记录上传 body 供断言）
+    let uploaded_body: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured = uploaded_body.clone();
+    let platform = Router::new()
+        .route(
+            "/api/auth/login",
+            post(|| async { axum::Json(json!({"code": 10200, "data": {"token": "tok"}})) }),
+        )
+        .route(
+            "/api/recordings/ingest",
+            post(move |body: axum::body::Bytes| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.extend_from_slice(&body);
+                    axum::Json(json!({
+                        "code": 10200,
+                        "data": {"created": true, "recording": {"id": 77, "fileSize": 4096}}
+                    }))
+                }
+            }),
+        );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let platform_port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, platform).await;
+    });
+
+    let mut config = Config::resolve(
+        &FileConfig::default(),
+        &EnvConfig::default(),
+        &CliArgs {
+            device_id: Some("TEST-DEVICE".to_string()),
+            ..CliArgs::default()
+        },
+        None,
+    )
+    .expect("测试配置");
+    config.api_base = Some(format!("http://127.0.0.1:{platform_port}"));
+
+    let ai = Arc::new(
+        AiPatrol::with_jobs_dir(format!("http://127.0.0.1:{board_port}"), true, None)
+            .with_platform(Arc::new(config)),
+    );
+    let (tx, mut rx) = mpsc::channel(64);
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-leg-upload",
+        "action": "start",
+        "scope": "leg",
+        "task": "firextinguisher",
+        "taskCode": "TK-1",
+        "pointIndex": 0,
+        "pointName": "航段 1→2",
+        "planId": "TK-1",
+        "checkType": "count",
+        "expectCount": 3,
+        "labels": ["extinguisher"],
+        "conf": 0.35,
+        "fps": 3,
+        "secs": 30,
+        "wasRunning": false,
+    }))
+    .expect("构造航段开窗指令失败");
+    ai.start(&tx, start).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    ai.stop_from_platform("到达无 AI 动作的航点", Some("leg"), Some("AIW-leg-upload"))
+        .await;
+
+    let mut videos = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await
+            && msg.msg_type == "ai_video"
+        {
+            videos.push(msg.payload);
+            if videos.iter().any(|v| v["state"] == "ready") {
+                break;
+            }
+        }
+    }
+    let pending = videos
+        .iter()
+        .find(|v| v["state"] == "uploading")
+        .unwrap_or_else(|| panic!("应先报 uploading 元数据换观看链接: {videos:?}"));
+    let upload_id = pending["uploadId"]
+        .as_str()
+        .expect("要带 uploadId")
+        .to_string();
+    assert_eq!(pending["videoSize"], 4096);
+    assert_eq!(pending["durationSec"], 12.5);
+    assert_eq!(pending["pointName"], "航段 1→2");
+    assert!(
+        pending.get("evidenceVideo").is_none(),
+        "新流程不再塞 base64"
+    );
+    let ready = videos
+        .iter()
+        .find(|v| v["state"] == "ready")
+        .unwrap_or_else(|| panic!("上传成功后要报 ready + recordingId: {videos:?}"));
+    assert_eq!(ready["recordingId"], 77, "{ready}");
+    assert_eq!(ready["uploadId"].as_str(), Some(upload_id.as_str()));
+    let body = String::from_utf8_lossy(&uploaded_body.lock().await).to_string();
+    assert!(
+        body.contains("\"uploadId\":\"") && body.contains(&upload_id),
+        "ingest 的 meta.uploadId 要和 pending 一致: {body:.300}"
+    );
+    assert!(
+        body.contains("\"scope\":\"ai_mark\""),
+        "标记视频按 ai_mark 入库: {body:.300}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

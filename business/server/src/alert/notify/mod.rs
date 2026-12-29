@@ -53,7 +53,8 @@ pub use model::{
 };
 pub use policy::{
     CountMatched, ExistNormal, alert_created, alert_created_with_image, alert_evidence,
-    alert_video, count_matched, count_video, exist_normal, send_test, task_abnormal,
+    alert_video, alert_video_link, count_matched, count_video, count_video_link, exist_normal,
+    send_test, task_abnormal,
 };
 pub use webhook::{WebhookSource, key_tail, mask_webhook, stored_webhook, validate_webhook};
 
@@ -64,6 +65,7 @@ pub use webhook::{WebhookSource, key_tail, mask_webhook, stored_webhook, validat
 #[allow(clippy::wildcard_imports)]
 pub(crate) use deliver::*;
 pub(crate) use model::{Channel, without_evidence_path};
+pub use policy::VideoLinkInfo;
 pub(crate) use policy::alerts_link;
 pub(crate) use throttle::{Dedupe, RateGate};
 pub(crate) use webhook::WebhookTarget;

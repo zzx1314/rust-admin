@@ -2344,7 +2344,16 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 `client ai_patrol::agent_flow::evidence_landing_seconds_late_still_rides_with_the_alert`、
 `client ai_patrol::agent_flow::card_sent_without_image_is_followed_by_ai_evidence`。
 
-⚠️ **数量核对的带框标记视频也进群，但只能当「普通文件」发**（企业微信群机器人**没有
+⚠️ **数量核对的带框标记视频改走「观看链接 + 异步回传」（2026-12-28 起，长视频不再受 20MB 限制）**：
+客户端先发 `ai_video`（`state=uploading` + `uploadId` + `videoSize/durationSec/pointName`）→ 平台
+`ai_video_jobs` 登记任务并回一条 markdown 观看链接（`${public_url}/api/recordings/watch?vt=<7天令牌>`）→
+客户端异步 multipart 上传到 `/api/recordings/ingest`（`scope=ai_mark`、`meta.uploadId` 一致）→
+`task_recordings` 落库时把任务标 `ready`；观看页（公开路由 `GET /api/recordings/watch`）每 2s 轮询
+`/api/recordings/watch/status?vt=`，回传中显示大小 / 已等待 / 预计剩余，ready 后自动切 `<video>`（Range 流式播放，
+播放令牌 12h），失败/超时（30min）显示原因。任务详情「任务录像」里也会出现 `scope=ai_mark` 一行
+（`AI 标记视频`）；手动「回传录像」再传同一文件按 sha256 去重返回已有行。老客户端仍可发
+`evidenceVideo` base64（≤20MB）走原普通文件消息（兼容 + 小视频回退）。
+⚠️ **旧的「带框标记视频也进群，但只能当普通文件发」路径（老客户端兼容 / 失败回退）**（企业微信群机器人**没有
 `video` 消息类型**，官方只有 text/markdown/markdown_v2/image/news/file/voice/template_card）：
 板端 `ai_video.py` 收口后后台渲染 `RECORD_DIR/<plan>/leg<n>-ai-*.mp4`（`plan_hit` 带
 `evidence_video` 路径，文件晚几秒才出现）→ 客户端轮询等到、校验 MP4 且 ≤20MB、base64 后补报

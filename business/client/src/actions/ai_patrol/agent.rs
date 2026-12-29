@@ -1,6 +1,7 @@
 //! 板端 Agent 的 HTTP 调用：拉 JSON、下发识别指令、回传检出与证据图。
 
 use super::*;
+use robodog_device_client::core::config::Config;
 
 impl AiPatrol {
     pub(crate) async fn fetch_json(&self, path: &str) -> Result<Value, String> {
@@ -106,8 +107,23 @@ impl AiPatrol {
     }
 }
 
-/// 上报数量核对的带框标记视频（`ai_video`）：平台按普通文件（`msgtype=file`）
-/// 补发到企业微信群（群机器人没有 `video` 消息类型）。
+/// `ai_video` 公共载荷：窗口 / 动作 / 任务 / 位置 / 类型 / 板端视频路径。
+fn ai_video_payload(start: &AiStart, kind: &str, evidence: &str) -> Value {
+    json!({
+        "windowId": start.window_id,
+        "taskCode": start.task_code,
+        "task": start.task,
+        "actionIndex": start.action_index,
+        "planId": start.plan_id,
+        "pointIndex": start.point_index,
+        "pointName": start.point_name,
+        "scope": start.scope.as_str(),
+        "kind": kind,
+        "evidence": evidence,
+    })
+}
+
+/// 老通路：直接上报 mp4 base64（平台当企业微信普通文件发，≤20MB）。
 pub(crate) async fn send_ai_video(
     out_tx: &mpsc::Sender<WsMessage>,
     start: &AiStart,
@@ -115,28 +131,154 @@ pub(crate) async fn send_ai_video(
     evidence: &str,
     video: String,
 ) {
-    let payload = json!({
-        "windowId": start.window_id,
-        "taskCode": start.task_code,
-        "task": start.task,
-        "actionIndex": start.action_index,
-        "planId": start.plan_id,
-        "pointIndex": start.point_index,
-        "scope": start.scope.as_str(),
-        "kind": kind,
-        "evidence": evidence,
-        "evidenceVideo": video,
-    });
+    let mut payload = ai_video_payload(start, kind, evidence);
+    payload["evidenceVideo"] = json!(video);
     let bytes = payload
         .get("evidenceVideo")
         .and_then(Value::as_str)
         .map(str::len)
         .unwrap_or(0);
     info!(
-        "航点 AI 识别：标记视频已上报（kind={kind}，{} 字节 base64，{evidence}）",
+        "航点 AI 识别：标记视频已上报（老通路文件消息，kind={kind}，{} 字节 base64，{evidence}）",
         bytes
     );
     send(out_tx, "ai_video", payload).await;
+}
+
+/// 新通路第一步：`state=uploading`（只带元数据）→ 平台回一条观看链接（回传中/预计时间），
+/// 调用方随即将视频异步上传到 `/api/recordings/ingest`（meta.uploadId 一致）。
+pub(crate) async fn send_ai_video_pending(
+    out_tx: &mpsc::Sender<WsMessage>,
+    start: &AiStart,
+    kind: &str,
+    evidence: &str,
+    upload_id: &str,
+    video_size: u64,
+    duration_sec: f64,
+) {
+    let mut payload = ai_video_payload(start, kind, evidence);
+    payload["state"] = json!("uploading");
+    payload["uploadId"] = json!(upload_id);
+    payload["videoSize"] = json!(video_size as i64);
+    payload["durationSec"] = json!(duration_sec);
+    info!(
+        "航点 AI 识别：标记视频开始异步回传（kind={kind}，{:.1}MB，uploadId={upload_id}，{evidence}）",
+        video_size as f64 / 1024.0 / 1024.0
+    );
+    send(out_tx, "ai_video", payload).await;
+}
+
+/// 新通路收尾状态：`state=ready`（带平台任务录像 id）或 `state=failed`（error 放 `evidence`）；
+/// 一般 ingest 已经把任务标 ready，这里补一条让状态更及时 / 失败能在观看页显示。
+pub(crate) async fn send_ai_video_state(
+    out_tx: &mpsc::Sender<WsMessage>,
+    start: &AiStart,
+    kind: &str,
+    state: &str,
+    evidence: &str,
+    upload_id: &str,
+    recording_id: Option<i64>,
+) {
+    let mut payload = ai_video_payload(start, kind, evidence);
+    payload["state"] = json!(state);
+    payload["uploadId"] = json!(upload_id);
+    if let Some(id) = recording_id {
+        payload["recordingId"] = json!(id);
+    }
+    send(out_tx, "ai_video", payload).await;
+}
+
+/// 把板端渲染好的标记视频异步上传到平台任务录像（`POST /api/recordings/ingest`，
+/// scope=ai_mark，meta.uploadId 对应观看页的异步任务）。返回（录像 id, 字节数）。
+pub(crate) async fn upload_ai_video(
+    config: &Config,
+    path: &str,
+    start: &AiStart,
+    upload_id: &str,
+) -> Result<(i64, i64), String> {
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|error| format!("读取板端标记视频失败（{path}）: {error}"))?;
+    let uploaded_len = bytes.len() as i64;
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return Err("标记视频不是有效 MP4".to_string());
+    }
+    // 边车（`<mp4>.json`，ai_video.py 写）带相机 / 起止时间 / 时长 / 位置名；没有就用兜底
+    let sidecar: Value = tokio::fs::read_to_string(format!("{path}.json"))
+        .await
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let duration = sidecar
+        .get("durationSec")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0)
+        .max(0.0);
+    let point_name = sidecar
+        .get("pointName")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| start.point_name.clone());
+    let camera = sidecar
+        .get("camera")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cam| !cam.is_empty())
+        .unwrap_or("ai");
+    let meta = json!({
+        "taskCode": start.task_code,
+        "deviceCode": config.device_id,
+        "planId": start.plan_id,
+        "pointIndex": start.point_index,
+        "pointName": point_name,
+        "scope": "ai_mark",
+        "camera": camera,
+        "startedAt": sidecar.get("startedAt").and_then(Value::as_str).unwrap_or_default(),
+        "endedAt": sidecar.get("endedAt").and_then(Value::as_str).unwrap_or_default(),
+        "durationSec": duration,
+        "uploadId": upload_id,
+    });
+    let api_base = config.resolve_api_base();
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(1800))
+        .build()
+        .map_err(|error| format!("构造上传客户端失败: {error}"))?;
+    let token = crate::media::media_sync::login(&client, &api_base, config).await?;
+    let part = reqwest::multipart::Part::bytes(bytes)
+        .file_name("ai_mark.mp4".to_string())
+        .mime_str("video/mp4")
+        .map_err(|error| format!("构造上传体失败: {error}"))?;
+    let form = reqwest::multipart::Form::new()
+        .part("file", part)
+        .text("meta", meta.to_string());
+    let url = format!("{}/api/recordings/ingest", api_base.trim_end_matches('/'));
+    let resp = client
+        .post(&url)
+        .bearer_auth(&token)
+        .multipart(form)
+        .send()
+        .await
+        .map_err(|error| format!("上传标记视频失败: {error}"))?;
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("上传标记视频 HTTP {status}: {text}"));
+    }
+    let value: Value =
+        serde_json::from_str(&text).map_err(|error| format!("上传响应不是 JSON: {error}"))?;
+    let recording = value.get("data").and_then(|d| d.get("recording"));
+    let recording_id = recording
+        .and_then(|r| r.get("id"))
+        .and_then(Value::as_i64)
+        .ok_or_else(|| format!("上传响应缺少录像 id: {text}"))?;
+    let size = recording
+        .and_then(|r| r.get("fileSize"))
+        .and_then(Value::as_i64)
+        .unwrap_or(uploaded_len);
+    Ok((recording_id, size))
 }
 
 /// 上报一条检出（`ai_detect`）。/// 上报一条检出（`ai_detect`）。
