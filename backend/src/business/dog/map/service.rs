@@ -438,10 +438,12 @@ impl DogMapService {
 
         // 业务平台以服务账号回传设备地图时，用 ownerUserId 把地图归属到设备所有人；
         // 普通用户不能改归属，始终记在自己名下。
-        let owner_scope = info
-            .owner_user_id
-            .filter(|owner| *owner > 0 && scope.is_admin())
-            .map(|owner| DataScope::new(owner, false));
+        let owner_id = info.owner_user_id.filter(|owner| *owner > 0 && scope.is_admin());
+        let owner_scope = owner_id.map(|owner| DataScope::new(owner, false));
+        // 只用于「新建」时的归属人。覆盖既有记录时不能用它过滤旧行：
+        // `/dogInternal/maps/exists` 判定地图活着时不看 user_id，这里若按新归属人过滤，
+        // 设备换绑 / 历史 `user_id=0` 的图会被当成不存在，上传直接 404（2026-12-07
+        // `2026_11_27_09_54_17` 那张图同步失败就是这么来的）。
         let write_scope = owner_scope.as_ref().unwrap_or(scope);
 
         // 以地图包内容为准解析坐标系与哈希；前端手填值只用于校验，不覆盖包内数据。
@@ -466,7 +468,9 @@ impl DogMapService {
         let mut info = info;
         let mut replace_id = info.id;
         if let Some(id) = info.id {
-            let existing = self.get_owned_by_id(id, write_scope).await?;
+            // 按调用者自己的范围找图：管理员（内部服务上传）不做归属过滤，
+            // 普通用户仍只认自己的地图。
+            let existing = self.get_owned_by_id(id, scope).await?;
             if !matches!(
                 existing.map_status.as_str(),
                 MAP_STATUS_DRAFT | MAP_STATUS_PARTIAL
@@ -542,8 +546,11 @@ impl DogMapService {
                 };
                 // 走 repo 而不是 `update()`：`update()` 会拦住「已发布/部分标定不可改包」，
                 // 而刷新语义正是只替换栅格内容（状态门禁已在上面分流：只有草稿 / 部分标定会走到这里）。
+                // `owner_id` 只在管理员带 ownerUserId 时存在：顺带把设备当前的归属人写回
+                // 中台地图，`user_id=0` 的历史孤儿图下一次同步就能自愈（否则中台地图管理里
+                // 普通用户改 / 发版仍会 404）。
                 self.repo
-                    .update(id, &req, write_scope)
+                    .update_with_owner(id, &req, scope, owner_id)
                     .await
                     .map_err(AppError::DatabaseError)?
                     .ok_or_else(|| AppError::NotFound(format!("Map with id {id} not found")))

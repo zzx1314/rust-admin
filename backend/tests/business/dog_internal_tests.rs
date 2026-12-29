@@ -592,6 +592,85 @@ async fn map_exists_ignores_soft_deleted_maps() {
     );
 }
 
+/// 带 `id` 覆盖既有地图时，不能被 `ownerUserId` 的归属过滤挡成 404。
+///
+/// 现场 2026-12-07：`2026_11_27_09_54_17` 第一次回传时设备还没分配用户，
+/// 地图落成 `user_id=0`；后来设备分配了用户，再点「同步地图」带 `id` +
+/// `ownerUserId` 覆盖，中台按新归属人过滤旧行 → `Map with id … not found` 400。
+/// `exists` 判定那张图还活着（不看 user_id），于是同步永远失败。
+/// 现在覆盖时按调用者（管理员）范围找图，并把归属人改成设备当前归属人。
+#[tokio::test]
+async fn map_upload_with_id_replaces_map_even_when_owner_differs() {
+    let state = test_state(Some(TOKEN)).await;
+    let owner = state
+        .dog_device_service
+        .assignable_users()
+        .await
+        .expect("可分配用户")
+        .first()
+        .expect("种子数据应有中台用户")
+        .id;
+    let base = spawn_zentai(state).await;
+
+    let upload = |info: Value| {
+        let base = base.clone();
+        async move {
+            let form = reqwest::multipart::Form::new()
+                .part(
+                    "file",
+                    reqwest::multipart::Part::bytes(sample_package())
+                        .file_name("map.zip")
+                        .mime_str("application/zip")
+                        .expect("mime"),
+                )
+                .text("mapInfo", info.to_string());
+            reqwest::Client::new()
+                .post(format!("{base}/api/dogInternal/maps/upload"))
+                .header("x-service-token", TOKEN)
+                .multipart(form)
+                .send()
+                .await
+                .expect("upload request")
+        }
+    };
+
+    // 第一次回传：设备还没有归属用户 → 地图 user_id = 0
+    let first = upload(json!({
+        "mapName": "2026_11_27_09_54_17",
+        "mapType": "2D栅格",
+        "deviceCode": "RD-201",
+        "mapStatus": "部分标定",
+    }))
+    .await;
+    assert_eq!(first.status(), 200);
+    let first_body = json(first).await;
+    let map_id = first_body["data"]["id"].as_i64().expect("地图 id");
+    assert_eq!(first_body["data"]["userId"], json!(0));
+
+    // 第二次「同步地图」：带同一个 id 覆盖，并带上设备当前的归属用户
+    let second = upload(json!({
+        "id": map_id,
+        "mapName": "2026_11_27_09_54_17",
+        "mapType": "2D栅格",
+        "deviceCode": "RD-201",
+        "ownerUserId": owner,
+        "mapStatus": "部分标定",
+    }))
+    .await;
+    assert_eq!(second.status(), 200, "覆盖既有地图不能因归属人不同 404");
+    let second_body = json(second).await;
+    assert_eq!(
+        second_body["data"]["id"].as_i64(),
+        Some(map_id),
+        "原地覆盖，不新增副本"
+    );
+    assert_eq!(
+        second_body["data"]["userId"],
+        json!(owner),
+        "覆盖后归属人跟着变成设备当前归属用户"
+    );
+}
+
 /// 一个最小可解析的地图包：`model.pgm` + `model.yaml`。
 fn sample_package() -> Vec<u8> {
     // 2x2 灰度 PGM

@@ -778,6 +778,13 @@ AudioWorklet 做 48k⇄16k 与抖动缓冲。**不需要填 IP、公网可用；
 - **跳过原因要回执给中台**：`SyncReport.notes`（「内容未变化」不收，只收归档 / 派生 /
   无中台链接）拼进 `command_result.message`（「…无需更新 5，失败 0；跳过说明：…」），
   中台审计和设备页才解释得清「同步成功、图却没更新」。
+- **带 `id` 覆盖不能按 `ownerUserId` 过滤旧行**（2026-12-07 起）：中台
+  `/dogInternal/maps/exists` 判活不看 `user_id`，`save_upload` 覆盖却拿新归属人过滤 →
+  `user_id=0`（首次回传时设备还没分配用户）或设备换绑的历史图被当成不存在，
+  报 400 `Map with id … not found` 且永远补不回来。现在覆盖时按调用者范围找图
+  （管理员不做归属过滤，普通用户仍只认自己的），并把 `user_id` 改成设备当前归属人
+  （孤儿图下次同步自愈）。回归：
+  `dog_internal_tests::map_upload_with_id_replaces_map_even_when_owner_differs`。
 回归：`api_smoke::ingest_refresh_reuploads_map_deleted_in_zentai` /
 `ingest_refresh_skips_archived_business_row_instead_of_failing` /
 `ingest_refresh_leaves_derived_map_versions_untouched`、

@@ -199,6 +199,19 @@ impl SeaOrmDogMapRepository {
         req: &UpdateMapRequest,
         scope: &DataScope,
     ) -> Result<Option<Map>, sea_orm::DbErr> {
+        self.update_with_owner(id, req, scope, None).await
+    }
+
+    /// 同 [`Self::update`]，并可选地把归属人改成 `new_owner`。
+    ///
+    /// 只有内部服务上传（管理员范围 + `ownerUserId`）会传；公共接口不允许转移归属。
+    pub async fn update_with_owner(
+        &self,
+        id: i64,
+        req: &UpdateMapRequest,
+        scope: &DataScope,
+        new_owner: Option<i64>,
+    ) -> Result<Option<Map>, sea_orm::DbErr> {
         let entity = self.find_by_id(id, scope).await?;
         let entity = match entity {
             Some(e) => e,
@@ -206,6 +219,9 @@ impl SeaOrmDogMapRepository {
         };
 
         let mut active_model: MapActiveModel = entity.into();
+        if let Some(owner) = new_owner {
+            active_model.user_id = ActiveValue::set(owner);
+        }
         if let Some(map_name) = &req.map_name {
             active_model.map_name = ActiveValue::set(map_name.clone());
         }
