@@ -47,7 +47,18 @@ impl AiPatrol {
         // 板端能不能同时跑多个模型（`/api/detect/status` 的 `multi_model`）。
         // 老/单模型板端只能一次跑一个：同一个窗口里按切片依次跑（降级），
         // 停留时长不变，只是每个模型分到的时间少一些。
-        let parallel = multi && self.ensure_parallel().await;
+        //
+        // 同一个节点上两个「AI 识别」动作选了**同一个场景（模型包）**时也不能并行：
+        // 板端 `_norm_models` / `_plan_set` 按场景名去重（一个场景一份计划、一条事件流），
+        // 同时下发会把第二个动作吃掉，两条 consume 又都按 `task` 匹配到同一批事件，
+        // 结果同一帧被上报成两条告警（2026-12-29 广汇二期 P2：hybrid 汽车 + cloud 未规范停车
+        // 都配 fire-lane → AL-3029 / AL-3030 同图同文、两张工单）。改成按切片依次跑，
+        // 每片只带一个模型，板端 `config` 会按片切换场景参数（引擎 / 相机 / 类别）。
+        let duplicate_scene = {
+            let mut seen: HashSet<&str> = HashSet::new();
+            views.iter().any(|view| !seen.insert(view.task.as_str()))
+        };
+        let parallel = multi && !duplicate_scene && self.ensure_parallel().await;
         if parallel {
             // 并行时几个模型的整帧存证写进同一个 `pt<n>/`（文件名带 `<模型>__` 前缀）：
             // 视图上打标， `consume` / `finish` 扫目录时只认自己那个模型的文件，
@@ -56,7 +67,18 @@ impl AiPatrol {
                 view.models_parallel = true;
             }
         }
-        if multi && !parallel && start.scope != AiScope::Leg {
+        if multi && duplicate_scene && start.scope != AiScope::Leg {
+            warn!(
+                "航点 AI 识别：{} 个动作共用同一场景（{}），不能并行；改按切片依次识别（每个约 {}s）",
+                views.len(),
+                views
+                    .iter()
+                    .map(|view| view.task.as_str())
+                    .collect::<Vec<_>>()
+                    .join("/"),
+                (start.secs / views.len() as u64).max(1)
+            );
+        } else if multi && !parallel && start.scope != AiScope::Leg {
             warn!(
                 "航点 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
                  本次 {} 个模型按切片依次跑（每个约 {}s）；升级板端 backpack-agent 可同时识别",
@@ -80,7 +102,19 @@ impl AiPatrol {
             } else {
                 &views
             };
-            if multi && !parallel {
+            if multi && duplicate_scene {
+                warn!(
+                    "航段 AI 识别：{} 个动作共用同一场景（{}），无法并行（板端按场景名建计划/事件流），\
+                     本航段只跑第 1 个（{}）",
+                    views.len(),
+                    views
+                        .iter()
+                        .map(|view| view.task.as_str())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    ran_views[0].task
+                );
+            } else if multi && !parallel {
                 warn!(
                     "航段 AI 识别：板端不支持同时识别（`/api/detect/status` 没有 multi_model），\
                      本航段 {} 个模型只跑第 1 个（{}）；升级板端 backpack-agent 可同时识别",

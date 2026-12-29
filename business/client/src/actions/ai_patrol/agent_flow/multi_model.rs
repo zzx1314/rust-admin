@@ -461,3 +461,89 @@ async fn stopping_the_window_wakes_every_model_at_once() {
         .expect("应该收到 ai_end");
     assert_eq!(end["expired"], false, "被提前打断不算看满");
 }
+
+/// 同一个航点两个动作**共用同一个场景（模型包）**时不能并行下发。
+///
+/// 2026-12-29 广汇二期 P2「垃圾溢出」现场：一个 hybrid「消防通道占用·汽车」(cam0) +
+/// 一个 cloud「消防通道占用·未规范停车」(cam1) 都选了 `fire-lane`。板端
+/// `_norm_models` / `_plan_set` 按场景名去重，一次只会起一份 fire-lane 计划；客户端
+/// 两条 consume 又都按 `task=fire-lane` 收到同一批事件，于是同一条 Car 检出被上报两次
+/// （AL-3029 / AL-3030 同图同文、两张工单）。这类窗口必须走切片降级：一次只给板端
+/// 一个模型，两个动作各用自己的引擎 / 相机 / 类别依次识别。
+#[tokio::test]
+async fn actions_sharing_one_scene_run_one_after_another() {
+    let calls: Calls = Arc::new(Mutex::new(Vec::new()));
+    let agent =
+        spawn_agent_with_status(calls.clone(), String::new(), None, None, MULTI_STATUS).await;
+    let mut patrol = AiPatrol::new(agent, true);
+    patrol.set_settle_grace(Duration::ZERO);
+    let ai = Arc::new(patrol);
+    let (tx, mut rx) = mpsc::channel(16);
+
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-1-1-12",
+        "action": "start",
+        "task": "fire-lane",
+        "engine": "hybrid",
+        "labels": ["Car"],
+        "cams": ["cam0"],
+        "taskCode": "TK-1",
+        "pointIndex": 1,
+        "planId": "TK-1",
+        "checkType": "exist",
+        "conf": 0.25,
+        "fps": 3,
+        "secs": 2,
+        "wasRunning": false,
+        "models": [
+            {"task": "fire-lane", "engine": "hybrid", "labels": ["Car"],
+             "cams": ["cam0"], "checkType": "exist", "conf": 0.25, "actionIndex": 0},
+            {"task": "fire-lane", "engine": "cloud", "labels": ["未规范停车"],
+             "cams": ["cam1"], "checkType": "exist", "conf": 0.25, "actionIndex": 1}
+        ],
+    }))
+    .expect("构造共用场景的开窗指令失败");
+
+    ai.start(&tx, start).await;
+    let messages = drain_until_end(&mut rx, Duration::from_secs(6)).await;
+    let end = messages
+        .iter()
+        .find(|(kind, _)| kind == "ai_end")
+        .map(|(_, payload)| payload)
+        .expect("应收到 ai_end");
+    assert_eq!(end["models"], 2, "两个动作都要实际跑过: {end}");
+
+    let bodies = calls.lock().await.clone();
+    for (kind, body) in &bodies {
+        if kind != "start" && kind != "config" {
+            continue;
+        }
+        assert_eq!(
+            body["models"].as_array().map(|items| items.len()),
+            Some(1),
+            "{kind} 一次只能带一个模型（共用场景时并行会被板端按场景名去重）: {body}"
+        );
+    }
+    let sent: Vec<&Value> = bodies
+        .iter()
+        .filter(|(kind, _)| kind == "config")
+        .filter_map(|(_, body)| body["models"].as_array())
+        .flat_map(|items| items.iter())
+        .collect();
+    assert!(
+        sent.iter().any(|model| model["task"] == "fire-lane"
+            && model["engine"] == "hybrid"
+            && model["cams"] == json!(["cam0"])
+            && model["labels"] == json!(["Car"])
+            && model["actionIndex"] == 0),
+        "第一个动作（hybrid / cam0 / Car）要下发: {sent:?}"
+    );
+    assert!(
+        sent.iter().any(|model| model["task"] == "fire-lane"
+            && model["engine"] == "cloud"
+            && model["cams"] == json!(["cam1"])
+            && model["labels"] == json!(["未规范停车"])
+            && model["actionIndex"] == 1),
+        "第二个动作（cloud / cam1 / 未规范停车）要下发: {sent:?}"
+    );
+}

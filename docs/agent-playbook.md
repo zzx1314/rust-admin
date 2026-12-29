@@ -291,6 +291,14 @@ mediamtx 被反压且实测码率明显低于目标档位就就地换 `640x360@1
 `server tests/ai_client_mode.rs::several_ai_actions_at_one_point_share_one_window`、
 `python3 business/backpack_dashboard/backend/tools/{plan_count,detect_lifecycle}_selftest.py`。
 
+⚠️ **同一节点两个动作共用同一个场景（`scene`）时不能并行**：板端 `_norm_models` /
+`_plan_set` 按场景名去重，同时下发会把第二个动作吃掉，客户端两条 consume 又都按
+`task` 收到同一批事件，同一帧被报成两条告警（2026-12-29 广汇二期 P2：hybrid 汽车 +
+cloud 未规范停车都选 `fire-lane` → AL-3029 / AL-3030 同图同文、两张工单）。
+客户端 `run_window` 遇到重复 `task` 强制走切片降级（一次只给板端一个模型，按引擎 /
+相机 / 类别依次切）；航段没有切片时长，只跑第 1 个并写时间线。回归
+`client ai_patrol::agent_flow::actions_sharing_one_scene_run_one_after_another`。
+
 **模型包被删 / 改名后不许「悄悄换一个模型跑」**（2026-12 起）：路线动作存的是 `scene`（模型包 id），
 板端把 `rknn/models/<task>/` 删了以后，`resolve_scene` 以前会退回 `param` 关键词匹配（一个都不像就退回
 列表第一个），于是「配的是 `model_1207_*`、告警正文写的也是它、实际跑的是另一个模型」，数量核对与
