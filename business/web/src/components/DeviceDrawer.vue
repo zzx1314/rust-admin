@@ -100,6 +100,7 @@ const takeoverBlocked = computed(
     holding.value && (!!healthIssue.value || !!controlIssue.value || !gaitReady.value)
 );
 
+
 /** 重连本体链路：只在空闲时允许（任务/建图/接管中重连会丢运行态，服务端也会拒） */
 const canReconnect = computed(
   () =>
@@ -133,32 +134,68 @@ const statusText = computed(() => {
   return "在线待命，等待任务下发";
 });
 
-/** 本体动作按钮：码值 + 文案 + 是否危险
+/** 本体动作按钮：按驾驶舱「动作矩阵」分组（姿态 / 运动与安全 / 灯光 / 模式 / 避障）
  *
  * 只列协议 1302 里真实存在的动作（码值在设备客户端按文档映射）。
  * 「位姿复位」在 1302 枚举里没有对应值，已下线。
  */
-const actions = [
-  { code: "stand_up", label: "站立", icon: "trend-up", danger: false },
-  { code: "lie_down", label: "卧倒", icon: "trend-down", danger: true },
-  // 1302 cmd=13：锁定（驻车）。**实测（2026-12-23 .236 / Hermes 固件）**：
-  // 0.1s 后 1315 `motion_status=locked`，`estop.software` 不变（与急停 `cmd=0` 是两回事，
-  // 急停才会变 `unknown` + `estop.software=true`）；解锁发 `站立`（cmd=10）→ 1s 后 `walk`。
-  // 锁定后摇杆会被禁用（`canGait`），所以加二次确认
-  { code: "lock", label: "锁定", icon: "shield", danger: true },
-  // 1302 cmd=19：步态行走（`motion_status=gait`）。实测「站立」就能解锁，本按钮仅作备用
-  { code: "gait_walk", label: "步态行走", icon: "activity", danger: false },
-  // 1302 cmd=1：现场 X30-Pro 没有物理急停按钮，`estop.software=true` 时只能靠它解锁
-  { code: "clear_emergency_stop", label: "解除急停", icon: "shield", danger: false },
-  { code: "light_on", label: "开灯", icon: "scan", danger: false },
-  { code: "light_off", label: "关灯", icon: "shield", danger: false },
-  // 1302 模式切换：摇杆走不动时先确认本体在「通用模式」（运动模式）
-  { code: "generic_mode", label: "通用模式", icon: "activity", danger: false },
-  { code: "navigation_mode", label: "导航模式", icon: "route", danger: false },
-  // 1302 cmd=110/111：感知降级（相机无图/检测延迟）时规划器会报「终点附近有障碍物，等待中」
-  { code: "avoid_off", label: "避障关闭", icon: "warn", danger: true },
-  { code: "avoid_on", label: "避障开启", icon: "check", danger: false }
-] as const;
+type RobotAction = { code: string; label: string; icon: string; danger: boolean };
+const actionGroups: { key: string; label: string; en: string; actions: RobotAction[] }[] = [
+  {
+    key: "posture",
+    label: "姿态",
+    en: "POSTURE",
+    actions: [
+      { code: "stand_up", label: "站立", icon: "trend-up", danger: false },
+      { code: "lie_down", label: "卧倒", icon: "trend-down", danger: true },
+      // 1302 cmd=13：锁定（驻车）。**实测（2026-12-23 .236 / Hermes 固件）**：
+      // 0.1s 后 1315 `motion_status=locked`，`estop.software` 不变（与急停 `cmd=0` 是两回事，
+      // 急停才会变 `unknown` + `estop.software=true`）；解锁发 `站立`（cmd=10）→ 1s 后 `walk`。
+      // 锁定后摇杆会被禁用（`canGait`），所以加二次确认
+      { code: "lock", label: "锁定", icon: "shield", danger: true }
+    ]
+  },
+  {
+    key: "safety",
+    label: "运动与安全",
+    en: "LOCOMOTION & SAFETY",
+    actions: [
+      // 1302 cmd=19：步态行走（`motion_status=gait`）。实测「站立」就能解锁，本按钮仅作备用
+      { code: "gait_walk", label: "步态行走", icon: "activity", danger: false },
+      // 1302 cmd=1：现场 X30-Pro 没有物理急停按钮，`estop.software=true` 时只能靠它解锁
+      { code: "clear_emergency_stop", label: "解除急停", icon: "shield", danger: false }
+    ]
+  },
+  {
+    key: "light",
+    label: "灯光",
+    en: "LIGHT",
+    actions: [
+      { code: "light_on", label: "开灯", icon: "scan", danger: false },
+      { code: "light_off", label: "关灯", icon: "shield", danger: false }
+    ]
+  },
+  {
+    key: "mode",
+    label: "模式",
+    en: "MODE",
+    actions: [
+      // 1302 模式切换：摇杆走不动时先确认本体在「通用模式」（运动模式）
+      { code: "generic_mode", label: "通用模式", icon: "activity", danger: false },
+      { code: "navigation_mode", label: "导航模式", icon: "route", danger: false }
+    ]
+  },
+  {
+    key: "avoid",
+    label: "避障",
+    en: "AVOIDANCE",
+    actions: [
+      // 1302 cmd=110/111：感知降级（相机无图/检测延迟）时规划器会报「终点附近有障碍物，等待中」
+      { code: "avoid_off", label: "避障关闭", icon: "warn", danger: true },
+      { code: "avoid_on", label: "避障开启", icon: "check", danger: false }
+    ]
+  }
+];
 
 const speedPresets = [
   { value: 0.2, label: "慢" },
@@ -643,155 +680,263 @@ async function emergencyStop() {
         </div>
       </template>
 
-      <!-- ── 手动遥控：左实时画面 / 右遥控，一屏操作 ── -->
+      <!-- ── 手动遥控：驾驶舱布局（左视口 / 急停，右仲裁 / 摇杆 / 动作） ── -->
       <template v-else>
-        <div class="teleop-layout">
-          <div class="teleop-visual">
-            <FrontCameraVideo :title="`${device.deviceId} · 前置摄像头`" :device="device.deviceId" />
-            <div class="visual-strip">
-              <span class="chip"><AppIcon name="battery" />{{ device.battery }}%</span>
-              <span class="chip"><AppIcon name="activity" />{{ device.robotMode || "—" }}</span>
-              <span class="chip"><AppIcon name="pin" />{{ device.position }}</span>
-              <span class="chip" :class="{ warn: !holding }">
-                <AppIcon name="shield" />{{ holding ? "已接管" : "未接管" }}
-              </span>
+        <div class="cockpit-layout">
+          <div class="cockpit-visual">
+            <section class="visual-panel">
+              <div class="panel-head">
+                <div class="card-title"><AppIcon name="video" />实时视口</div>
+                <span class="panel-sub">平台中继</span>
+              </div>
+              <div class="visual-cam">
+                <FrontCameraVideo :title="`${device.deviceId} · 前置摄像头`" :device="device.deviceId" />
+              </div>
+              <div class="telemetry-strip">
+                <div class="tele-cell" :class="{ 'is-warn': device.battery < 20 }">
+                  <div class="tele-ico"><AppIcon name="battery" /></div>
+                  <div class="tele-body">
+                    <div class="tele-lbl">BATTERY / 电量</div>
+                    <div class="tele-val">{{ device.battery }}%</div>
+                    <div class="tele-bar">
+                      <i :style="{ width: `${Math.max(0, Math.min(100, device.battery))}%` }" />
+                    </div>
+                  </div>
+                </div>
+                <div class="tele-cell">
+                  <div class="tele-ico"><AppIcon name="activity" /></div>
+                  <div class="tele-body">
+                    <div class="tele-lbl">CONTROL SOURCE / 控制源</div>
+                    <div class="tele-val" :class="`tone-${ctrlMeta.tone}`" :title="ctrlMeta.label">
+                      {{ ctrlMeta.label }}
+                    </div>
+                  </div>
+                </div>
+                <div class="tele-cell">
+                  <div class="tele-ico"><AppIcon name="pin" /></div>
+                  <div class="tele-body">
+                    <div class="tele-lbl">POSITION / 实时位置</div>
+                    <div class="tele-val mono-val" :title="device.position || '—'">
+                      {{ device.position || "—" }}
+                    </div>
+                  </div>
+                </div>
+                <div class="tele-cell" :class="{ 'is-danger': device.estopSoftware }">
+                  <div class="tele-ico"><AppIcon name="shield" /></div>
+                  <div class="tele-body">
+                    <div class="tele-lbl">E-STOP / 急停状态</div>
+                    <div class="tele-val">{{ device.estopSoftware ? "已触发" : "待命" }}</div>
+                  </div>
+                </div>
+              </div>
+            </section>
+
+            <div v-if="device.estopSoftware" class="estop-alert">
+              <AppIcon name="warn" />
+              EMERGENCY STOP ACTIVE · 急停已触发，运动指令已锁止 · 恢复后需手动点击「解除急停」或「站立」
             </div>
+
             <!-- 急停放在左侧常驻栏（桌面端 sticky）：不随右侧动作区滚动，任何状态都能一眼看到 -->
-            <button class="stop-btn" :disabled="!online" @click="emergencyStop">
-              <AppIcon name="warn" />急停
-              <small>任何状态下可用</small>
-            </button>
+            <section class="safety-panel" :class="{ locked: device.estopSoftware }">
+              <div class="safety-copy">
+                <div class="safety-title">安全联锁 <span class="en">E-STOP</span></div>
+                <p class="safety-desc">
+                  点击物理急停锁止全部运动输出；急停期间不释放接管权，恢复后需手动点击
+                  「解除急停」或「站立」重新使能。
+                </p>
+                <span class="safety-state">
+                  <i />{{ device.estopSoftware ? "LOCKED · 急停已触发" : "READY · 待命（未触发）" }}
+                </span>
+              </div>
+              <button class="estop-btn" :disabled="!online" aria-label="急停" @click="emergencyStop">
+                <span class="estop-core">
+                  <AppIcon name="warn" :size="14" />
+                  <b>急停</b>
+                  <small>任何状态可用</small>
+                </span>
+              </button>
+            </section>
+
             <p v-if="lastAck" class="ack-line">
               <AppIcon name="check-circle" />{{ lastAck }}
             </p>
+
             <ul class="teleop-notes">
-              <li>摇杆推住即连续下发，松手立即停车，无需手动停止。</li>
-              <li>网络中断时设备侧 1 秒看门狗会自动停车。</li>
-              <li>电池低于 15% 时本体可能拒绝大速度指令。</li>
-              <li>急停不释放接管，恢复后需手动点「站立」。</li>
+              <li>摇杆推住即连续下发指令，松手立即停车，无需手动停止。</li>
+              <li>电量低于 15% 时，本体可能拒绝极速运动指令。</li>
+              <li>网络中断超 1 秒，设备侧看门狗会自动停车。</li>
+              <li>急停不释放接管，恢复后需手动点「站立」或「解除急停」。</li>
             </ul>
           </div>
 
-          <div class="teleop-controls">
-            <div class="take-bar" :class="{ on: holding }">
-              <div class="take-info">
-                <b>{{ holding ? "已接管控制权" : "未接管" }}</b>
-                <span v-if="holding" class="muted">
-                  遥控与动作指令已解锁，闲置 2 分钟自动释放
-                </span>
-                <span v-else class="muted">
-                  必须先接管才能遥控，避免多人同时操作
-                </span>
+          <div class="cockpit-controls">
+            <section class="ctrl-panel">
+              <div class="panel-head">
+                <div class="card-title"><AppIcon name="shield" />控制仲裁</div>
+                <span class="panel-sub">唯一控制权</span>
               </div>
-              <button
-                v-if="!holding"
-                class="btn primary sm"
-                :disabled="!takeoverAllowed || busy"
-                @click="takeOver"
-              >
-                <AppIcon name="shield" />{{ ctrlByOther ? "强制接管" : "接管" }}
-              </button>
-              <button v-else class="btn sm" :disabled="busy" @click="release">
-                <AppIcon name="undo" />释放
-              </button>
-            </div>
 
-            <div class="takeover-diag" :class="{ bad: takeoverBlocked }">
-              <div class="diag-row">
-                <span>控制源</span>
-                <b><span class="badge" :class="ctrlMeta.tone"><i />{{ ctrlMeta.label }}</span></b>
-                <span>运动状态</span>
-                <b>{{ motionStatusLabel(device.motionStatus) }}</b>
-                <span>机器模式</span>
-                <b>{{ device.robotMode || "—" }}</b>
+              <div class="authority-top">
+                <div class="authority-state">
+                  <span class="state-led" :class="{ on: holding }" />
+                  <div>
+                    <b>{{ holding ? "已接管控制权" : "未接管" }}</b>
+                    <small v-if="holding">遥控与动作指令已解锁，闲置 2 分钟自动释放</small>
+                    <small v-else>必须先接管才能遥控，避免多人同时操作</small>
+                  </div>
+                </div>
+                <button
+                  v-if="!holding"
+                  class="btn primary sm takeover-btn"
+                  :disabled="!takeoverAllowed || busy"
+                  @click="takeOver"
+                >
+                  <AppIcon name="shield" />{{ ctrlByOther ? "强制接管" : "接管控制" }}
+                </button>
+                <button v-else class="btn sm takeover-btn" :disabled="busy" @click="release">
+                  <AppIcon name="undo" />释放接管
+                </button>
               </div>
-              <p v-if="healthIssue" class="diag-tip">
-                <AppIcon name="warn" />
-                本体健康检查未通过：{{ healthIssue }}。遥控/任务已暂停，请先处理本体状态。
-              </p>
-              <p v-else-if="forceHeld && ctrlByOther" class="diag-tip">
-                <AppIcon name="warn" />
-                已强制接管，但本体仍报控制权不在平台：平台已跳过这条门禁，摇杆照常下发。
-                若摇杆无效，说明外部控制（遥控器 / 第三方 App）仍在，请断开后重新点「接管」
-                （或先「释放」）。
-              </p>
-              <p v-else-if="ctrlByOther && !ctrlPreempt" class="diag-tip">
-                <AppIcon name="info" />
-                本体刚结束任务（返回起点 / 收尾中），控制源还报 3：服务端会等本体自己把导航
-                能力交回来（宽限 60s），这段时间不按「控制权被抢占」告警。
-              </p>
-              <p v-else-if="ctrlByOther" class="diag-tip">
-                <AppIcon name="warn" />
-                本体控制权不在平台（ctrl_source=3）：可能是物理遥控器 / 第三方 App，
-                也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。
-                请关遥控器电源；残留任务会在下一次下发时按本体内上报的任务号自动清理
-                （清不掉说明那条任务不响应取消，需在官方 App 里取消或联系厂商）。
-                确认遥控器已断电而状态还没刷新时，可直接点「强制接管」。
-              </p>
-              <p v-else-if="holding && !gaitReady" class="diag-tip">
-                <AppIcon name="warn" />
-                本体当前是「{{ motionStatusLabel(device.motionStatus) }}」，摇杆不会动。请先点
-                「站立」，等运动状态变成「行走」再遥控。
-              </p>
-              <p v-else-if="holding && (!ctrlByOther || forceHeld) && gaitReady" class="diag-tip ok">
-                <AppIcon name="check-circle" />
-                已完全接管：控制权在平台、本体可迈步，摇杆按 50Hz 持续下发。
-              </p>
-            </div>
 
-            <div class="link-tools">
-              <button class="btn sm" :disabled="!canReconnect || busy" @click="reconnectBody">
+              <div class="meta-row">
+                <div class="meta-item">
+                  <div class="meta-k">控制源 / SOURCE</div>
+                  <div class="meta-v" :class="`tone-${ctrlMeta.tone}`" :title="ctrlMeta.label">
+                    {{ ctrlMeta.label }}
+                  </div>
+                </div>
+                <div class="meta-item">
+                  <div class="meta-k">运动状态 / MOTION</div>
+                  <div class="meta-v">{{ motionStatusLabel(device.motionStatus) }}</div>
+                </div>
+                <div class="meta-item">
+                  <div class="meta-k">机器模式 / MODE</div>
+                  <div class="meta-v">{{ device.robotMode || "—" }}</div>
+                </div>
+              </div>
+
+              <div class="takeover-diag" :class="{ bad: takeoverBlocked }">
+                <p v-if="healthIssue" class="diag-tip">
+                  <AppIcon name="warn" />
+                  本体健康检查未通过：{{ healthIssue }}。遥控/任务已暂停，请先处理本体状态。
+                </p>
+                <p v-else-if="forceHeld && ctrlByOther" class="diag-tip">
+                  <AppIcon name="warn" />
+                  已强制接管，但本体仍报控制权不在平台：平台已跳过这条门禁，摇杆照常下发。
+                  若摇杆无效，说明外部控制（遥控器 / 第三方 App）仍在，请断开后重新点「接管」
+                  （或先「释放」）。
+                </p>
+                <p v-else-if="ctrlByOther && !ctrlPreempt" class="diag-tip">
+                  <AppIcon name="info" />
+                  本体刚结束任务（返回起点 / 收尾中），控制源还报 3：服务端会等本体自己把导航
+                  能力交回来（宽限 60s），这段时间不按「控制权被抢占」告警。
+                </p>
+                <p v-else-if="ctrlByOther" class="diag-tip">
+                  <AppIcon name="warn" />
+                  本体控制权不在平台（ctrl_source=3）：可能是物理遥控器 / 第三方 App，
+                  也可能是本体内残留任务占着导航能力（本体常回 13897 capability busy）。
+                  请关遥控器电源；残留任务会在下一次下发时按本体内上报的任务号自动清理
+                  （清不掉说明那条任务不响应取消，需在官方 App 里取消或联系厂商）。
+                  确认遥控器已断电而状态还没刷新时，可直接点「强制接管」。
+                </p>
+                <p v-else-if="holding && !gaitReady" class="diag-tip">
+                  <AppIcon name="warn" />
+                  本体当前是「{{ motionStatusLabel(device.motionStatus) }}」，摇杆不会动。请先点
+                  「站立」，等运动状态变成「行走」再遥控。
+                </p>
+                <p v-else-if="holding && (!ctrlByOther || forceHeld) && gaitReady" class="diag-tip ok">
+                  <AppIcon name="check-circle" />
+                  已完全接管：控制权在平台、本体可迈步，摇杆按 50Hz 持续下发。
+                </p>
+              </div>
+
+              <button class="link-btn" :disabled="!canReconnect || busy" @click="reconnectBody">
                 <AppIcon name="refresh" />重连本体链路
               </button>
-            </div>
+            </section>
 
-            <div class="teleop-panel" :class="{ locked: !canControl }">
-              <p v-if="device?.motionStatus === 'locked'" class="diag-tip">
+            <section class="ctrl-panel">
+              <div class="panel-head">
+                <div class="card-title"><AppIcon name="compass" />运动摇杆</div>
+                <span class="panel-sub">按住拖动</span>
+              </div>
+
+              <p v-if="device?.motionStatus === 'locked'" class="diag-tip locked-tip">
                 <AppIcon name="warn" />
                 本体当前为「锁定」姿态（1302 cmd=13 已生效，不是急停）：摇杆与任务类指令已按
                 设计禁用。点下方「站立」即可解锁，运动状态回到「行走」后即可遥控。
               </p>
-              <TeleopJoystick
-                :disabled="!canControl || takeoverBlocked"
-                :speed="speed"
-                @control="sendAxes"
-              />
 
-              <div class="speed-box">
-                <span class="speed-label">速度档位</span>
-                <div class="speed-presets">
-                  <button
-                    v-for="preset in speedPresets"
-                    :key="preset.value"
-                    class="speed-btn"
-                    :class="{ on: speed === preset.value }"
-                    @click="speed = preset.value"
-                  >
-                    {{ preset.label }}
-                  </button>
+              <div class="teleop-panel" :class="{ locked: !canControl }">
+                <TeleopJoystick
+                  :disabled="!canControl || takeoverBlocked"
+                  :speed="speed"
+                  @control="sendAxes"
+                />
+
+                <div class="speed-box">
+                  <span class="speed-label">速度档位</span>
+                  <div class="speed-presets">
+                    <button
+                      v-for="preset in speedPresets"
+                      :key="preset.value"
+                      class="speed-btn"
+                      :class="{ on: speed === preset.value }"
+                      @click="speed = preset.value"
+                    >
+                      {{ preset.label }}
+                    </button>
+                  </div>
+                  <small class="muted">{{ Math.round(speed * 100) }}% 上限</small>
                 </div>
-                <small class="muted">{{ Math.round(speed * 100) }}% 上限</small>
               </div>
-            </div>
+            </section>
 
-            <div class="action-grid">
-              <button
-                v-for="action in actions"
-                :key="action.code"
-                class="action-btn"
-                :class="{ hint: device?.motionStatus === 'locked' && action.code === 'stand_up' }"
-                :disabled="actionDisabled(action.code)"
-                @click="sendAction(action.code, action.label, action.danger)"
-              >
-                <AppIcon :name="action.icon" />{{ action.label }}
-              </button>
-            </div>
+            <section class="ctrl-panel">
+              <div class="panel-head">
+                <div class="card-title"><AppIcon name="grid" />动作与模式</div>
+                <span class="panel-sub">本体指令</span>
+              </div>
+
+              <div class="action-groups">
+                <div v-for="group in actionGroups" :key="group.key" class="action-group">
+                  <div class="action-group-lbl">
+                    {{ group.label }} <em>/ {{ group.en }}</em>
+                  </div>
+                  <div class="action-grid" :class="{ 'cols-2': group.actions.length <= 2 }">
+                    <button
+                      v-for="action in group.actions"
+                      :key="action.code"
+                      class="action-btn"
+                      :class="{
+                        hint: device?.motionStatus === 'locked' && action.code === 'stand_up',
+                        danger: action.danger
+                      }"
+                      :disabled="actionDisabled(action.code)"
+                      @click="sendAction(action.code, action.label, action.danger)"
+                    >
+                      <AppIcon :name="action.icon" />{{ action.label }}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
           </div>
         </div>
       </template>
     </div>
 
     <div class="drawer-foot">
+      <div v-if="tab === 'teleop'" class="cmd-status">
+        <span>链路 <b :class="online ? 'ok' : 'bad'">{{ online ? "ONLINE" : "OFFLINE" }}</b></span>
+        <span>授权 <b :class="holding ? 'ok' : 'warn'">{{ holding ? "GRANTED" : "WAITING" }}</b></span>
+        <span>
+          安全
+          <b :class="device.estopSoftware ? 'bad' : 'ok'">
+            {{ device.estopSoftware ? "ESTOP" : "NORMAL" }}
+          </b>
+        </span>
+      </div>
       <button
         class="btn primary"
         :disabled="!online || !!healthIssue"
@@ -813,240 +958,543 @@ async function emergencyStop() {
 </template>
 
 <style scoped>
-/* 遥控页要看画面，440px 太窄：接管后把抽屉拉宽做双栏 */
+/* 遥控页要看画面，440px 太窄：接管后把抽屉拉宽做双栏（驾驶舱布局） */
 .drawer.drawer-wide {
-  width: min(780px, 100%);
+  width: min(800px, 100%);
 }
 
-.teleop-layout {
+.cockpit-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.12fr) minmax(0, 1fr);
-  gap: 16px;
+  grid-template-columns: minmax(0, 1.05fr) minmax(0, 1fr);
+  gap: 14px;
   align-items: start;
 }
 
-.teleop-visual {
+.cockpit-visual {
+  position: sticky;
+  top: 0;
   display: flex;
   flex-direction: column;
   gap: 10px;
-  position: sticky;
-  top: 0;
+  min-width: 0;
 }
 
-.visual-strip {
+.cockpit-controls {
   display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
 }
 
-.chip {
-  display: inline-flex;
+/* ---------- 面板通用头 ---------- */
+.panel-head {
+  display: flex;
   align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--line);
-  background: var(--panel, #f8fafc);
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--text);
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 10px;
+  border-bottom: 1px solid var(--line-2);
+}
+
+.panel-head .card-title {
+  min-width: 0;
+  font-size: 13px;
+  gap: 7px;
+}
+
+.panel-head .card-title :deep(.ic) {
+  width: 15px;
+  height: 15px;
+}
+
+.panel-sub {
+  flex: none;
+  font-size: 10px;
+  color: var(--muted);
   white-space: nowrap;
 }
 
-.chip.warn {
-  border-color: #f59e0b;
-  background: #fffbeb;
-  color: #b45309;
+/* ---------- 左列：实时视口 + 遥测 ---------- */
+.visual-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  overflow: hidden;
 }
 
-.teleop-controls {
-  display: flex;
-  flex-direction: column;
+.visual-panel .panel-head {
+  padding: 10px 12px 8px;
+  margin-bottom: 0;
 }
 
-@media (max-width: 860px) {
-  .teleop-layout {
-    grid-template-columns: 1fr;
-  }
-
-  .teleop-visual {
-    position: static;
-  }
+.visual-cam {
+  padding: 10px;
 }
 
-@media (max-width: 640px) {
-  .take-bar {
-    flex-wrap: wrap;
-  }
-
-  .take-bar .btn {
-    flex: 1 1 100%;
-    justify-content: center;
-  }
-
-  .teleop-panel {
-    gap: 8px;
-    padding: 12px 4px;
-  }
-
-  .action-grid {
-    gap: 6px 4px;
-  }
-
-  .action-btn {
-    height: 40px;
-  }
-
-  .speed-btn {
-    width: 40px;
-    height: 32px;
-  }
-
-  .stop-btn {
-    height: 50px;
-  }
+.telemetry-strip {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--line);
+  border-top: 1px solid var(--line);
 }
 
-.drawer-title {
-  font-size: 15px;
-  font-weight: 700;
+.tele-cell {
   display: flex;
   align-items: center;
   gap: 9px;
+  min-width: 0;
+  padding: 9px 11px;
+  background: linear-gradient(180deg, #fbfdff, #f7fafd);
 }
 
-.drawer-section-head {
-  margin-top: 16px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.tele-ico {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid #cfe9f8;
+  background: var(--brand-soft);
+  color: var(--brand);
 }
 
-.dot {
-  width: 5px;
-  height: 5px;
-  border-radius: 50%;
-  background: #f59e0b;
-  display: inline-block;
-  margin-right: 4px;
+.tele-ico :deep(.ic) {
+  width: 14px;
+  height: 14px;
 }
 
-.drawer-tabs {
-  display: flex;
-  gap: 4px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--line);
+.tele-body {
+  min-width: 0;
+  flex: 1;
 }
 
-.drawer-tab {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 9px 12px;
-  font-size: 12px;
+.tele-lbl {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 8.5px;
   font-weight: 600;
+  letter-spacing: 0.04em;
   color: var(--muted);
-  background: none;
-  border: none;
-  border-bottom: 2px solid transparent;
-  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.drawer-tab.on {
-  color: #2563eb;
-  border-bottom-color: #2563eb;
-}
-
-.take-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: var(--panel, #f8fafc);
-  margin-bottom: 10px;
-}
-
-.take-bar.on {
-  border-color: #f59e0b;
-  background: #fffbeb;
-}
-
-.take-info {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  font-size: 12px;
-}
-
-.take-info b {
+.tele-val {
+  margin-top: 2px;
   font-size: 13px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 
-/* 完全接管诊断条：控制源 / 运动状态 / 机器模式一眼可见 */
-.takeover-diag {
-  padding: 10px 12px;
-  border-radius: 9px;
-  border: 1px solid var(--line);
-  background: #f8fafc;
-  margin-bottom: 10px;
+.tele-val.mono-val {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
   font-size: 11.5px;
 }
 
-.takeover-diag.bad {
-  border-color: #fde3b0;
-  background: #fffaf0;
+.tele-bar {
+  height: 3px;
+  margin-top: 4px;
+  border-radius: 99px;
+  background: #e2edf7;
+  overflow: hidden;
 }
 
-/* 运维入口：重连本体链路（只重建客户端到本体的连接） */
-.link-tools {
+.tele-bar i {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: linear-gradient(90deg, #10b981, #06b6d4);
+  transition: width 0.3s ease;
+}
+
+.tele-cell.is-warn .tele-val,
+.tele-cell.is-danger .tele-val {
+  color: #dc2626;
+}
+
+.tele-cell.is-warn .tele-bar i {
+  background: linear-gradient(90deg, #f59e0b, #ef4444);
+}
+
+.tele-cell.is-danger .tele-ico {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+}
+
+.tone-info {
+  color: #0369a1;
+}
+
+.tone-ok {
+  color: #059669;
+}
+
+.tone-warn {
+  color: #b45309;
+}
+
+.tone-danger {
+  color: #dc2626;
+}
+
+.tone-neutral {
+  color: var(--text-2);
+}
+
+/* ---------- 急停警示条 / 安全联锁 ---------- */
+.estop-alert {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid #fca5a5;
+  background: repeating-linear-gradient(45deg, #fef2f2 0 10px, #fee2e2 10px 20px);
+  color: #b91c1c;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1.5;
+  animation: estop-pulse 1.8s ease-in-out infinite;
+}
+
+.estop-alert :deep(.ic) {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+@keyframes estop-pulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0.12);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.05);
+  }
+}
+
+.safety-panel {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid #fde2e2;
+  background: linear-gradient(135deg, #fffafa, #fff);
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+}
+
+.safety-panel.locked {
+  border-color: #fca5a5;
+  background: #fff5f5;
+  box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.08);
+}
+
+.safety-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.safety-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.safety-title .en {
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+}
+
+.safety-desc {
+  margin: 4px 0 0;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--text-2);
+}
+
+.safety-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid #b8f0dd;
+  background: #e9fbf3;
+  color: #059669;
+  font-size: 10px;
+  font-weight: 700;
+}
+
+.safety-state i {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.safety-panel.locked .safety-state {
+  border-color: #fecaca;
+  background: #fef2f2;
+  color: #dc2626;
+}
+
+.estop-btn {
+  flex: none;
+  width: 74px;
+  height: 74px;
+  padding: 6px;
+  border: none;
+  border-radius: 50%;
+  background-color: #f59e0b;
+  background-image: repeating-conic-gradient(#f59e0b 0 15deg, #1f2937 15deg 30deg);
+  box-shadow: 0 4px 14px rgba(220, 38, 38, 0.22);
+  cursor: pointer;
+  transition:
+    transform 0.12s,
+    box-shadow 0.2s;
+}
+
+.estop-btn:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 6px 18px rgba(220, 38, 38, 0.32);
+}
+
+.estop-btn:active:not(:disabled) {
+  transform: translateY(2px) scale(0.97);
+}
+
+.estop-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.estop-core {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 1px;
+  border-radius: 50%;
+  border: 2px solid #7f1d1d;
+  background: radial-gradient(circle at 35% 30%, #ff7b84, #e11d2f 55%, #8c0f1e);
+  color: #fff;
+  box-shadow:
+    inset 0 2px 5px rgba(255, 255, 255, 0.35),
+    inset 0 -4px 8px rgba(0, 0, 0, 0.3);
+}
+
+.estop-core :deep(.ic) {
+  width: 14px;
+  height: 14px;
+  margin-bottom: -1px;
+}
+
+.estop-core b {
+  font-size: 13px;
+  font-weight: 800;
+  line-height: 1.1;
+  letter-spacing: 0.06em;
+}
+
+.estop-core small {
+  font-size: 8px;
+  line-height: 1.2;
+  opacity: 0.82;
+  white-space: nowrap;
+}
+
+.ack-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  padding: 7px 9px;
+  border-radius: 8px;
+  border: 1px solid #bbf7d0;
+  background: #ecfdf5;
+  color: #059669;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.ack-line :deep(.ic) {
+  width: 13px;
+  height: 13px;
+}
+
+.teleop-notes {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 5px;
+  counter-reset: note;
+}
+
+.teleop-notes li {
+  position: relative;
+  padding-left: 25px;
+  font-size: 10.5px;
+  line-height: 1.55;
+  color: var(--text-2);
+  counter-increment: note;
+}
+
+.teleop-notes li::before {
+  content: counter(note, decimal-leading-zero);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  padding: 0 4px;
+  border-radius: 4px;
+  border: 1px solid #cfe9f8;
+  background: var(--brand-soft);
+  color: #0369a1;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 1.5;
+}
+
+/* ---------- 右列：控制面板 ---------- */
+.ctrl-panel {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 11px 12px;
+  box-shadow: var(--shadow);
+  min-width: 0;
+}
+
+.authority-top {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 8px 12px;
   margin-bottom: 10px;
-  border-radius: 9px;
-  border: 1px dashed var(--line);
-  font-size: 11.5px;
-  line-height: 1.5;
 }
 
-.link-tools .muted {
-  flex: 1;
-}
-
-.diag-row {
+.authority-state {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
-  gap: 6px 10px;
+  gap: 9px;
+  min-width: 0;
+}
+
+.state-led {
+  width: 9px;
+  height: 9px;
+  flex: none;
+  border-radius: 50%;
+  background: #f59e0b;
+  box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.14);
+}
+
+.state-led.on {
+  background: #10b981;
+  box-shadow: 0 0 0 3px rgba(16, 185, 129, 0.16);
+}
+
+.authority-state b {
+  display: block;
+  font-size: 13px;
+  line-height: 1.25;
+}
+
+.authority-state small {
+  display: block;
+  margin-top: 2px;
+  font-size: 10.5px;
+  line-height: 1.4;
   color: var(--muted);
 }
 
-.diag-row b {
-  color: var(--text);
-  font-weight: 600;
+.takeover-btn {
+  flex: none;
+  justify-content: center;
+  min-width: 88px;
 }
 
-.diag-row span:not(:first-child) {
-  margin-left: 6px;
+.meta-row {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 9px;
+}
+
+.meta-item {
+  min-width: 0;
+  padding: 7px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #f8fafc;
+}
+
+.meta-k {
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 8.5px;
+  letter-spacing: 0.03em;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.meta-v {
+  margin-top: 3px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: var(--text);
+}
+
+.takeover-diag {
+  margin: 0;
+  font-size: 11px;
 }
 
 .diag-tip {
   display: flex;
   align-items: flex-start;
-  gap: 7px;
-  margin: 8px 0 0;
-  line-height: 1.6;
+  gap: 6px;
+  margin: 0 0 8px;
+  line-height: 1.55;
   color: #92400e;
 }
 
-.diag-tip .ic {
-  width: 14px;
-  height: 14px;
+.diag-tip :deep(.ic) {
+  width: 13px;
+  height: 13px;
   flex: none;
   margin-top: 2px;
   color: #d97706;
@@ -1056,8 +1504,45 @@ async function emergencyStop() {
   color: #0f766e;
 }
 
-.diag-tip.ok .ic {
+.diag-tip.ok :deep(.ic) {
   color: #0d9488;
+}
+
+.diag-tip.locked-tip {
+  margin-bottom: 8px;
+}
+
+.link-btn {
+  width: 100%;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 8px;
+  border: 1px dashed #cbd5e1;
+  background: #fff;
+  color: var(--text-2);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 0.18s;
+}
+
+.link-btn :deep(.ic) {
+  width: 13px;
+  height: 13px;
+}
+
+.link-btn:hover:not(:disabled) {
+  border-color: var(--brand);
+  color: #0369a1;
+  background: var(--brand-soft);
+}
+
+.link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .teleop-panel {
@@ -1108,12 +1593,46 @@ async function emergencyStop() {
   background: #eff6ff;
 }
 
+/* ---------- 动作矩阵 ---------- */
+.action-groups {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.action-group-lbl {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 0 5px;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--muted);
+}
+
+.action-group-lbl em {
+  font-style: normal;
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 8.5px;
+  color: #b6c2d2;
+}
+
+.action-group-lbl::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line-2);
+}
+
 .action-grid {
   display: grid;
-  /* 3 列：11 个动作从 6 行压到 4 行，整屏不用滚动就能看全 */
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 8px 6px;
-  margin-top: 10px;
+  gap: 6px;
+}
+
+.action-grid.cols-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .action-btn {
@@ -1121,76 +1640,219 @@ async function emergencyStop() {
   align-items: center;
   justify-content: center;
   gap: 4px;
-  height: 34px;
+  height: 33px;
   padding: 0 4px;
   border-radius: 8px;
   border: 1px solid var(--line);
-  background: var(--card);
-  color: var(--text);
+  background: #fff;
+  color: var(--text-2);
   font-size: 11.5px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
+  transition: 0.16s;
+}
+
+.action-btn :deep(.ic) {
+  width: 14px;
+  height: 14px;
 }
 
 .action-btn:hover:not(:disabled) {
-  border-color: #2563eb;
-  color: #2563eb;
+  border-color: #7dd3fc;
+  color: #0369a1;
+  background: #f0f9ff;
+}
+
+.action-btn.danger {
+  color: #b91c1c;
+}
+
+.action-btn.danger:hover:not(:disabled) {
+  border-color: #fca5a5;
+  background: #fef2f2;
+  color: #b91c1c;
 }
 
 /* 锁定态时把「站立」标出来：它是解锁入口（实测 10 站立 → 1s 后 walk） */
 .action-btn.hint {
   border-color: #f59e0b;
   color: #b45309;
-  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.25);
+  background: #fffbeb;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.16);
 }
 
 .action-btn:disabled {
-  opacity: 0.4;
+  opacity: 0.42;
   cursor: not-allowed;
 }
 
-.stop-btn {
+/* ---------- 底部指令栏 ---------- */
+.cmd-status {
   width: 100%;
-  height: 46px;
-  border-radius: 9px;
-  border: 1px solid #dc2626;
-  background: #fef2f2;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding-bottom: 7px;
+  margin-bottom: 1px;
+  border-bottom: 1px dashed var(--line-2);
+  font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.cmd-status span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cmd-status b {
+  color: var(--text-2);
+  font-weight: 700;
+}
+
+.cmd-status b.ok {
+  color: #059669;
+}
+
+.cmd-status b.warn {
+  color: #d97706;
+}
+
+.cmd-status b.bad {
   color: #dc2626;
-  font-size: 14px;
+}
+
+/* ---------- 抽屉其它区域 ---------- */
+.drawer-title {
+  font-size: 15px;
   font-weight: 700;
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
+  gap: 9px;
+}
+
+.drawer-section-head {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #f59e0b;
+  display: inline-block;
+  margin-right: 4px;
+}
+
+.drawer-tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.drawer-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 9px 12px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+  background: none;
+  border: none;
+  border-bottom: 2px solid transparent;
   cursor: pointer;
 }
 
-.stop-btn small {
-  font-size: 10px;
-  font-weight: 400;
-  opacity: 0.75;
+.drawer-tab.on {
+  color: #2563eb;
+  border-bottom-color: #2563eb;
 }
 
-.stop-btn:disabled {
-  opacity: 0.4;
-  cursor: not-allowed;
+/* ---------- 响应式 ---------- */
+@media (max-width: 860px) {
+  .cockpit-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .cockpit-visual {
+    position: static;
+  }
 }
 
-.ack-line {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  color: #10b981;
-  margin: 8px 0 0;
+@media (max-width: 640px) {
+  .authority-top {
+    flex-wrap: wrap;
+  }
+
+  .takeover-btn {
+    flex: 1 1 100%;
+  }
+
+  .safety-panel {
+    padding: 10px 12px;
+  }
+
+  .estop-btn {
+    width: 64px;
+    height: 64px;
+  }
+
+  .action-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .action-grid.cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .action-btn {
+    height: 38px;
+  }
+
+  .cmd-status {
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+
+  .teleop-panel {
+    gap: 8px;
+    padding: 12px 4px;
+    flex-wrap: wrap;
+    justify-content: center;
+  }
+
+  .speed-btn {
+    width: 40px;
+    height: 32px;
+  }
 }
 
-.teleop-notes {
-  margin: 0;
-  padding-left: 16px;
-  font-size: 11px;
-  line-height: 1.9;
-  color: var(--muted);
+@media (max-width: 420px) {
+  .panel-sub {
+    display: none;
+  }
+
+  .meta-row {
+    grid-template-columns: 1fr;
+  }
+
+  .meta-v {
+    -webkit-line-clamp: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .estop-alert {
+    animation: none;
+  }
 }
 </style>
