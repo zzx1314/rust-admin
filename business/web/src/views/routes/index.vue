@@ -2884,6 +2884,39 @@ function resetBatchPatchGroups() {
   });
 }
 
+/** 批量目标里第一条已配好的 AI 动作：用来回填批量表单，避免「只改相机 / 类别」时
+ * 用默认的 `checkType: exist` 把原有的检测类型 / 检查数量 / 告警条件静默覆盖
+ * （2026-12-29 现场：航段动作配过计数，批量修改后被存成 exist）。 */
+function firstAiActionOfTargets(targets: BatchTarget[]): RoutePointAction | null {
+  for (const target of targets) {
+    const action = target.actions.find(item => isAiActionKind(item.type));
+    if (action) return action;
+  }
+  return null;
+}
+
+/** 按当前批量目标回填批量表单（找不到已有动作时回默认值） */
+function prefillBatchFormFromTargets() {
+  Object.assign(batchAiForm, aiActionFormFromExisting(firstAiActionOfTargets(batchTargets())));
+  if (batchAiForm.aiEngine !== "local") {
+    batchAiForm.aiLabelNotes =
+      fillLabelNoteDefaults(batchAiForm.labels, batchAiForm.aiLabelNotes) ??
+      batchAiForm.aiLabelNotes;
+  }
+}
+
+/** 批量弹窗里切换「航点动作 / 航段任务」：目标表换了，表单要按新目标重新回填，
+ * 否则拿航点动作的配置（通常是 exist）去改航段动作会把航段的计数覆盖掉。 */
+function onBatchKindChange(event: Event) {
+  const next = (event.target as HTMLSelectElement | null)?.value === "leg" ? "leg" : "point";
+  if (next === batchKind.value) return;
+  batchKind.value = next;
+  if (batchMatchMode.value === "scene") {
+    batchMatchScene.value = batchExistingScenes.value[0] ?? "";
+  }
+  if (batchDialog.value) prefillBatchFormFromTargets();
+}
+
 function openBatchDialog(prefill?: RoutePointAction | null) {
   if (!draft.value) return;
   if (!batchSelected.value.length) {
@@ -2892,8 +2925,9 @@ function openBatchDialog(prefill?: RoutePointAction | null) {
   }
   const pending = batchPrefill.value;
   batchPrefill.value = null;
-  const picked = prefill ?? pending?.action ?? null;
+  // 先定「作用对象」再取目标：航段目标按起点航点下标映射到 legs[i]
   batchKind.value = pending?.kind ?? "point";
+  const picked = prefill ?? pending?.action ?? firstAiActionOfTargets(batchTargets());
   // 打开弹窗时顺手刷新一次共享标签记忆（别让别的操作员刚写的说明看不到）
   void ensureAiLabelMemory(true);
   Object.assign(batchAiForm, aiActionFormFromExisting(picked));
@@ -5620,7 +5654,7 @@ onBeforeUnmount(() => {
         <span>已选 {{ batchSelected.length }} 个航点</span>
         <label>
           作用对象
-          <select v-model="batchKind" class="select" style="width: 190px">
+          <select :value="batchKind" class="select" style="width: 190px" @change="onBatchKindChange">
             <option value="point">航点动作（到点执行）</option>
             <option value="leg">航段任务（起步到下一个航点）</option>
           </select>
