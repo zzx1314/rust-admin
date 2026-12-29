@@ -929,11 +929,22 @@ pub(crate) async fn settle_no_hit(
         return;
     }
     if config.check_type == "count" {
-        if let Some(expect) = config.expect_count
-            && !alerted.swap(true, Ordering::Relaxed)
-        {
-            // 未命中/数量为 0：没有结论帧，也就没有「哪一路拍的」
-            record_count_alert(state, config, 0, expect, "", "", None, "", "").await;
+        if let Some(expect) = config.expect_count {
+            if !alerted.swap(true, Ordering::Relaxed) {
+                // 未命中/数量为 0：没有结论帧，也就没有「哪一路拍的」
+                record_count_alert(state, config, 0, expect, "", "", None, "", "").await;
+            }
+        } else if !notified.swap(true, Ordering::Relaxed) {
+            // 配了数量核对却没填「检查目标数量」：以前这里静默什么都不做，现场只看到
+            // 任务全绿、以为计数不生效。写一条任务时间线把原因说清（不落告警）。
+            let content = format!(
+                "AI 识别未生效：{}配置为「检测数量是否正确」但没填检查目标数量，                 本窗口不判定数量、不落告警；请到路线编辑里补上检查目标数量",
+                place_label(config),
+            );
+            info!("任务 {} {content}", config.task_code);
+            if let Err(error) = insert_task_event(&state.db, config, &now(), &content).await {
+                warn!("AI 识别：写数量任务配置缺失事件失败: {error}");
+            }
         }
     } else if config.check_type == "exist" {
         if config.alert_on == ALERT_ON_MISSING {

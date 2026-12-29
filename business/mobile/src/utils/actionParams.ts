@@ -472,6 +472,21 @@ export function validateActionForm(form: ActionForm, ctx: ActionValidateContext)
   if (countTask && !expectCount) {
     return "「检测数量是否正确」必须填写检查目标数量";
   }
+  // 同一航段共用同一个场景（模型包）时板端按场景名去重、航段又没有切片时长，只会跑第 1 个
+  if (ai && ctx.kind === "leg") {
+    const scene = form.scene.trim();
+    const duplicate =
+      scene &&
+      ctx.existingActions.some(
+        (item, index) =>
+          index !== ctx.editIndex &&
+          isAiActionType(item.type) &&
+          String(item.scene ?? "").trim() === scene
+      );
+    if (duplicate) {
+      return "同一航段已有使用该模型包的「AI 识别」动作：航段没有可切片的停留时长，共用场景只会跑第 1 个；请合并识别类别或改选其它模型包";
+    }
+  }
   if (ai && ctx.catalogLoaded) {
     const scene = form.scene.trim();
     if (scene && !taskOfScene(ctx.tasks, scene)) {

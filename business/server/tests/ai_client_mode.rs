@@ -4319,3 +4319,54 @@ async fn late_leg_count_alert_after_replacement_is_still_recorded() {
     }
     state.ai_patrol.stop("用例结束").await;
 }
+
+/// 数量任务却没填「检查目标数量」：不能静默什么都不做（现场只会觉得「计数不生效」），
+/// 要在任务时间线写清原因，且不落告警 / 工单。
+#[tokio::test]
+async fn count_task_without_expect_count_writes_timeline_instead_of_alert() {
+    let (state, _temp) = test_state("client").await;
+    let task_code = seed_ai_route(
+        &state,
+        Some("firextinguisher"),
+        &["extinguisher"],
+        Some("count"),
+        None,
+    )
+    .await;
+    let port = spawn_server(state.clone()).await;
+    let (mut ws, _device) = register_device(port).await;
+
+    ws.send(Message::Text(ai_point(&task_code, false).to_string()))
+        .await
+        .expect("发送 ai_point 失败");
+    let start = next_msg_type(&mut ws, "ai_start").await;
+    assert_eq!(start["payload"]["checkType"], "count", "{start}");
+    assert_eq!(start["payload"]["expectCount"], Value::Null, "{start}");
+    let window_id = start["payload"]["windowId"].as_str().unwrap().to_string();
+
+    ws.send(Message::Text(
+        json!({
+            "msgType": "ai_end",
+            "ts": "2026-12-29 16:05:18",
+            "payload": {"windowId": window_id, "reason": "窗口到期", "hits": 0, "expired": true}
+        })
+        .to_string(),
+    ))
+    .await
+    .expect("发送 ai_end 失败");
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    assert!(
+        alert_contents(&state).await.is_empty(),
+        "没填检查数量不能凭空判数量不一致: {:?}",
+        alert_contents(&state).await
+    );
+    let events = event_descriptions(&state).await;
+    assert!(
+        events
+            .iter()
+            .any(|text| text.contains("没填检查目标数量")),
+        "任务时间线要写清数量任务缺 expectCount: {events:?}"
+    );
+    state.ai_patrol.stop("用例结束").await;
+}

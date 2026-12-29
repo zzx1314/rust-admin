@@ -3741,6 +3741,26 @@ function saveAction() {
     ElMessage.error("「检测数量是否正确」必须填写检查目标数量");
     return;
   }
+  // 同一航段两个「AI 识别」动作共用同一个场景（模型包）时，板端 `_plan_set` 按场景名
+  // 去重，而航段没有可均分的停留时长做切片，只会跑第 1 个 —— 第 2 个的计数 / 告警永远
+  // 不会执行（现场会以为「航段上配置计数不生效」）。这里直接拦住，让合并类别或换场景。
+  if (isAiAction.value && actionKind.value === "leg") {
+    const scene = actionForm.scene.trim();
+    if (scene) {
+      const duplicate = target.some(
+        (item, index) =>
+          index !== actionEditIndex.value &&
+          isAiActionKind(item.type) &&
+          (item.scene ?? "").trim() === scene
+      );
+      if (duplicate) {
+        ElMessage.error(
+          "同一航段已有使用该模型包的「AI 识别」动作：航段没有可切片的停留时长，共用场景只会跑第 1 个；请合并识别类别或改选其它模型包"
+        );
+        return;
+      }
+    }
+  }
   // AI 识别：选的模型包必须还在板端模型目录里 —— 板端删了 / 改名了还照存，任务跑起来
   // 要么这个点什么都不识别、要么（老平台）悄悄换一个模型跑，现场根本看不出来。
   // 目录读不到时（`tasks` 为空）不拦：不知道 ≠ 不存在。

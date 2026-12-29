@@ -684,10 +684,23 @@ impl AiPatrol {
                                 .join("/")
                         })
                         .unwrap_or_default();
-                    if labels.is_empty() {
-                        task.to_string()
+                    let check_type = model["checkType"].as_str().unwrap_or("exist");
+                    let expect = model["expectCount"]
+                        .as_i64()
+                        .map(|count| format!("x{count}"))
+                        .unwrap_or_default();
+                    let notify = model["notifyWhenOk"].as_bool().unwrap_or(false);
+                    let mode = if check_type == "count" {
+                        format!("count{expect}{}", if notify { "+notify" } else { "" })
+                    } else if notify {
+                        "exist+notify".to_string()
                     } else {
-                        format!("{task}({labels})")
+                        format!("exist/{}", model["alertOn"].as_str().unwrap_or("present"))
+                    };
+                    if labels.is_empty() {
+                        format!("{task}[{mode}]")
+                    } else {
+                        format!("{task}({labels})[{mode}]")
                     }
                 })
                 .collect::<Vec<_>>()
