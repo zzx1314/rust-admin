@@ -122,6 +122,7 @@ const {
           @page-current-change="handleCurrentChange"
         >
           <!-- 操作列：只留「修改 / 删除」+ 一个「更多」菜单（与用户管理一致） -->
+          <!-- 「更多」按语义分组：用户与任务 / 同步指令 / 同步状态 / 设备运维 -->
           <template #operation="{ row }">
             <DogTableActions
               :row="row"
@@ -148,18 +149,44 @@ const {
                   />
                   <template #dropdown>
                     <el-dropdown-menu>
+                      <el-dropdown-item disabled class="menu-group">
+                        用户与任务
+                      </el-dropdown-item>
                       <el-dropdown-item command="assign"
                         >分配用户</el-dropdown-item
                       >
                       <el-dropdown-item command="dispatch"
                         >下发任务</el-dropdown-item
                       >
+                      <el-dropdown-item divided disabled class="menu-group">
+                        同步指令
+                      </el-dropdown-item>
                       <el-dropdown-item command="sync"
                         >同步地图</el-dropdown-item
                       >
+                      <el-dropdown-item
+                        v-for="command in DEVICE_COMMANDS"
+                        :key="command"
+                        :command="`cmd:${command}`"
+                        :disabled="sendingId === current.id"
+                      >
+                        {{ command }}
+                      </el-dropdown-item>
+                      <el-dropdown-item divided disabled class="menu-group">
+                        同步状态
+                      </el-dropdown-item>
                       <el-dropdown-item command="mapSync"
                         >地图同步状态</el-dropdown-item
                       >
+                      <el-dropdown-item command="media"
+                        >媒体同步状态</el-dropdown-item
+                      >
+                      <el-dropdown-item command="records"
+                        >录像回传状态</el-dropdown-item
+                      >
+                      <el-dropdown-item divided disabled class="menu-group">
+                        设备运维
+                      </el-dropdown-item>
                       <el-dropdown-item command="runtime"
                         >运行态</el-dropdown-item
                       >
@@ -169,23 +196,6 @@ const {
                       <el-dropdown-item command="release"
                         >发布包</el-dropdown-item
                       >
-                      <el-dropdown-item command="media"
-                        >媒体同步状态</el-dropdown-item
-                      >
-                      <el-dropdown-item command="records"
-                        >录像回传状态</el-dropdown-item
-                      >
-                      <el-dropdown-item divided disabled class="menu-group">
-                        下发指令
-                      </el-dropdown-item>
-                      <el-dropdown-item
-                        v-for="command in DEVICE_COMMANDS"
-                        :key="command"
-                        :command="`cmd:${command}`"
-                        :disabled="sendingId === current.id"
-                      >
-                        {{ command }}
-                      </el-dropdown-item>
                     </el-dropdown-menu>
                   </template>
                 </el-dropdown>
@@ -685,5 +695,6 @@ const {
 .menu-group {
   font-size: var(--dog-font-xs);
   color: var(--dog-text-muted);
+  cursor: default;
 }
 </style>
