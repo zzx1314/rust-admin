@@ -656,6 +656,11 @@ async function emergencyStop() {
                 <AppIcon name="shield" />{{ holding ? "已接管" : "未接管" }}
               </span>
             </div>
+            <!-- 急停放在左侧常驻栏（桌面端 sticky）：不随右侧动作区滚动，任何状态都能一眼看到 -->
+            <button class="stop-btn" :disabled="!online" @click="emergencyStop">
+              <AppIcon name="warn" />急停
+              <small>任何状态下可用</small>
+            </button>
             <p v-if="lastAck" class="ack-line">
               <AppIcon name="check-circle" />{{ lastAck }}
             </p>
@@ -781,11 +786,6 @@ async function emergencyStop() {
                 <AppIcon :name="action.icon" />{{ action.label }}
               </button>
             </div>
-
-            <button class="stop-btn" :disabled="!online" @click="emergencyStop">
-              <AppIcon name="warn" />急停
-              <small>任何状态下可用</small>
-            </button>
           </div>
         </div>
       </template>
@@ -890,11 +890,11 @@ async function emergencyStop() {
   }
 
   .action-grid {
-    gap: 6px;
+    gap: 6px 4px;
   }
 
   .action-btn {
-    height: 42px;
+    height: 40px;
   }
 
   .speed-btn {
@@ -966,7 +966,7 @@ async function emergencyStop() {
   border-radius: 9px;
   border: 1px solid var(--line);
   background: var(--panel, #f8fafc);
-  margin-bottom: 14px;
+  margin-bottom: 10px;
 }
 
 .take-bar.on {
@@ -991,7 +991,7 @@ async function emergencyStop() {
   border-radius: 9px;
   border: 1px solid var(--line);
   background: #f8fafc;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
   font-size: 11.5px;
 }
 
@@ -1007,7 +1007,7 @@ async function emergencyStop() {
   justify-content: space-between;
   gap: 10px;
   padding: 8px 12px;
-  margin-bottom: 12px;
+  margin-bottom: 10px;
   border-radius: 9px;
   border: 1px dashed var(--line);
   font-size: 11.5px;
@@ -1065,7 +1065,7 @@ async function emergencyStop() {
   align-items: center;
   justify-content: space-around;
   gap: 12px;
-  padding: 14px 6px;
+  padding: 12px 6px;
   border-radius: 10px;
   border: 1px dashed var(--line);
 }
@@ -1110,23 +1110,26 @@ async function emergencyStop() {
 
 .action-grid {
   display: grid;
-  grid-template-columns: repeat(2, 1fr);
-  gap: 8px;
-  margin-top: 14px;
+  /* 3 列：11 个动作从 6 行压到 4 行，整屏不用滚动就能看全 */
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px 6px;
+  margin-top: 10px;
 }
 
 .action-btn {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 6px;
-  height: 38px;
+  gap: 4px;
+  height: 34px;
+  padding: 0 4px;
   border-radius: 8px;
   border: 1px solid var(--line);
   background: var(--card);
   color: var(--text);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1149,7 +1152,6 @@ async function emergencyStop() {
 
 .stop-btn {
   width: 100%;
-  margin-top: 10px;
   height: 46px;
   border-radius: 9px;
   border: 1px solid #dc2626;
