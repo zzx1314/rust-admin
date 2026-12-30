@@ -239,13 +239,18 @@ gitignore）；`DASHSCOPE_API_URL` / `DASHSCOPE_MODEL` / `DASHSCOPE_MODELS` /
     机器狗行进时按 track 速度外推预测位置再关联（`DETECT_LEG_TRACK_VELOCITY`，外推最多
     `PREDICT_MAX_GAP_SECS`=3s，避免自运动断轨重复计数）；`DETECT_LEG_TRACK_MIN_HITS` >1
     只算命中 ≥N 帧的 track（默认 1 保持老行为，本地 3fps 可设 2 压单帧误检）；
+    新目标按**画面左→右 / 上→下**分配下一个编号（不按模型返回顺序），返回 `boxes`
+    按 `track` 升序（绘制顺序稳定）；编号只增不复用、目标出画/移动不重排；
     云端多图一次请求给的 `(batch, track)` 同编号强制归同一 track（下一批带上一批最后
     1 帧作锚帧 `DASHSCOPE_TRACK_ANCHORS`），跨批沿用同编号只在 2× 门限内放宽、不无条件合并；
   - `max`：不跨帧合并，`found_count` = 全程同一帧最多同时看到几个。
   - 多类别动作仍是总目标数（`found_count` = 各 label 合计），建议 count 任务只勾一个类别。
 - **带框标记视频**（`ai_video.py`，`DETECT_LEG_VIDEO_ENABLED=1` 默认开）：窗口期间
   把模型**真正判过的帧**（有检出的帧都留，空帧按 `DETECT_LEG_VIDEO_FPS` 降密；超
-  `DETECT_LEG_VIDEO_MAX_FRAMES` 时空帧均匀降采样）写到临时目录，收口后台线程逐帧
+  `DETECT_LEG_VIDEO_MAX_FRAMES` 时空帧均匀降采样）写到临时目录；**识别开窗即
+  pre-roll**（抓帧线程提前到 spawn 前、第一轮不睡节拍，`add_frame(pre_roll=True)` 先收
+  原始帧，首包模型结果按同一时间戳原地合并，`judged=True` 后停止预录，避免视频开头
+  缺 1~2s）；收口后台线程逐帧
   用 `evidence.save_frame` 画框（标签带 `#track`）并拼成 mp4（`scale=640:360`、
   编码器按 `ffmpeg -encoders` 探测顺序取 `libx264`→`h264_rkmpp`→`h264_v4l2m2m`→`mpeg4`，
   `-r 5` + 真实抓帧时长），落 `RECORD_DIR/<plan>/leg<n>-ai-<cam>-<ts>-000.mp4`

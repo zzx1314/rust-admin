@@ -2431,6 +2431,18 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 （`plan_count_selftest.py` / `cloud_ai_selftest.py`）。回归
 `python3 .../leg_count_selftest.py`（含结论条文案 + 底边不透明 + 每帧带条 + 累计 1→2）。
 
+⚠️ **标记视频开头不能等首包模型结果 / 编号不能重排**（2026-12-30 现场）：
+- 开头：窗口一开始就 `_start_grabbers()`（提前到 spawn 模型之前）+ `_sched_loop` 第一轮不睡
+  `1/fps`；`_video_pre_roll` 在第一次模型判定（`job.judged`）之前把抓到的原始帧
+  `add_frame(..., pre_roll=True)` 进视频（不受空帧降密影响），模型结果回来按**同一时间戳
+  原地合并**框/计数（不重复占帧）；预录帧结论条 `累计 0` 起步，之后正常 1→2→…；
+  测试桩 `_start_grabbers` 要能接受 `(cams, fps)`（`cloud_ai_selftest` / `detect_lifecycle_selftest`）。
+- 编号/排序：`LegCounter.add_frame` 新目标按**画面从左到右 / 从上到下**分配下一个
+  `#track`（不再按模型返回顺序）；返回的 `boxes` / `tracks` / 视频逐帧框统一按
+  `track` 升序（绘制 z-order 固定）；编号**只增不复用**，老目标出画/移动不重排剩余编号
+  （`#2` 不会变 `#1`）。回归 `leg_count_selftest.py`（新目标左→右编号 / 颠倒模型顺序
+  仍对齐 / 出画后编号保持 / pre-roll 合并）。
+
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`
 （画框 JPG + `result.json` + `labels/` 里按类别那几张，计划目录空了连它一起删）——
