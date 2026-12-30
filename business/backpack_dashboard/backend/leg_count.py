@@ -246,72 +246,100 @@ class LegCounter:
             used_tracks.add(t_idx)
 
         counts = {}
-        annotated = []
-        new_tracks = []
-        frame_track_ids = []
-        for i, (box, rect) in enumerate(entries):
+        for box, _rect in entries:
             label = box.get("label")
             counts[label] = counts.get(label, 0) + 1
+
+        annotated = []
+        new_tracks = []
+
+        # 1) 已匹配上的框：更新老 track（编号不变；速度外推抵消机器狗自运动）
+        for i, (box, rect) in enumerate(entries):
             t_idx = assigned_box.get(i)
             if t_idx is None:
-                track = {
-                    "id": self._next_id,
-                    "label": label,
-                    "rect": rect,
-                    "first_ts": ts,
-                    "last_ts": ts,
-                    "hits": 0,
-                    "cam": cam,
-                    "score": float(box.get("score") or 0.0),
-                    "last_batch": batch,
-                    "last_track": box.get("track"),
-                    "vx": 0.0,
-                    "vy": 0.0,
-                }
-                self._next_id += 1
-                self.tracks.append(track)
-                t_idx = len(self.tracks) - 1
-                new_tracks.append(track["id"])
-            else:
-                track = self.tracks[t_idx]
-                prev_rect = track.get("rect")
-                raw_ts = track.get("last_ts")
-                prev_ts = float(raw_ts) if raw_ts is not None else ts
-                new_rect = rect if rect is not None else prev_rect
-                dt = ts - prev_ts
-                if (new_rect is not None and prev_rect is not None
-                        and dt > 1e-3 and dt <= self.max_gap):
-                    old_cx, old_cy = _center(prev_rect)
-                    new_cx, new_cy = _center(new_rect)
-                    ivx = (new_cx - old_cx) / dt
-                    ivy = (new_cy - old_cy) / dt
-                    speed = (ivx * ivx + ivy * ivy) ** 0.5
-                    if speed > self.max_speed:
-                        scale = self.max_speed / speed
-                        ivx *= scale
-                        ivy *= scale
-                    if (dt > self.predict_max_gap
-                            or int(track.get("hits") or 0) <= 1):
-                        # 第一次出现位移 / 间隔太久：速度直接取当前位移（不要从 0 混一半）
-                        track["vx"], track["vy"] = ivx, ivy
-                    else:
-                        vx = float(track.get("vx") or 0.0)
-                        vy = float(track.get("vy") or 0.0)
-                        track["vx"] = vx * 0.5 + ivx * 0.5
-                        track["vy"] = vy * 0.5 + ivy * 0.5
-                track["rect"] = new_rect
-                track["last_ts"] = ts
-                track["last_batch"] = batch
-                track["last_track"] = box.get("track")
-                if cam:
-                    track["cam"] = cam
-                track["score"] = max(float(track.get("score") or 0.0),
-                                     float(box.get("score") or 0.0))
+                continue
+            track = self.tracks[t_idx]
+            prev_rect = track.get("rect")
+            raw_ts = track.get("last_ts")
+            prev_ts = float(raw_ts) if raw_ts is not None else ts
+            new_rect = rect if rect is not None else prev_rect
+            dt = ts - prev_ts
+            if (new_rect is not None and prev_rect is not None
+                    and dt > 1e-3 and dt <= self.max_gap):
+                old_cx, old_cy = _center(prev_rect)
+                new_cx, new_cy = _center(new_rect)
+                ivx = (new_cx - old_cx) / dt
+                ivy = (new_cy - old_cy) / dt
+                speed = (ivx * ivx + ivy * ivy) ** 0.5
+                if speed > self.max_speed:
+                    scale = self.max_speed / speed
+                    ivx *= scale
+                    ivy *= scale
+                if (dt > self.predict_max_gap
+                        or int(track.get("hits") or 0) <= 1):
+                    # 第一次出现位移 / 间隔太久：速度直接取当前位移（不要从 0 混一半）
+                    track["vx"], track["vy"] = ivx, ivy
+                else:
+                    vx = float(track.get("vx") or 0.0)
+                    vy = float(track.get("vy") or 0.0)
+                    track["vx"] = vx * 0.5 + ivx * 0.5
+                    track["vy"] = vy * 0.5 + ivy * 0.5
+            track["rect"] = new_rect
+            track["last_ts"] = ts
+            track["last_batch"] = batch
+            track["last_track"] = box.get("track")
+            if cam:
+                track["cam"] = cam
+            track["score"] = max(float(track.get("score") or 0.0),
+                                 float(box.get("score") or 0.0))
             track["hits"] = int(track.get("hits") or 0) + 1
-            frame_track_ids.append(track["id"])
             item = dict(box)
             item["track"] = track["id"]
             annotated.append(item)
+
+        # 2) 未匹配的新目标：按画面从左到右 / 从上到下分配新编号（同帧顺序稳定，
+        #    不再按模型返回顺序；编号只增不复用、老目标出画也不重排 —— 2026-12-30）。
+        unmatched = [i for i in range(len(entries)) if i not in assigned_box]
+
+        def _spatial_key(idx):
+            box = entries[idx][0]
+            try:
+                return (float(box.get("x1")), float(box.get("y1")), idx)
+            except (TypeError, ValueError):
+                return (float("inf"), float("inf"), idx)
+
+        for i in sorted(unmatched, key=_spatial_key):
+            box, rect = entries[i]
+            label = box.get("label")
+            track = {
+                "id": self._next_id,
+                "label": label,
+                "rect": rect,
+                "first_ts": ts,
+                "last_ts": ts,
+                "hits": 1,
+                "cam": cam,
+                "score": float(box.get("score") or 0.0),
+                "last_batch": batch,
+                "last_track": box.get("track"),
+                "vx": 0.0,
+                "vy": 0.0,
+            }
+            self._next_id += 1
+            self.tracks.append(track)
+            new_tracks.append(track["id"])
+            item = dict(box)
+            item["track"] = track["id"]
+            annotated.append(item)
+
+        # 3) 输出统一按 track 编号升序：画面/视频/时间线里 `#1 #2 #3…` 顺序稳定，
+        #    绘制 z-order 也固定（老编号不因目标移动或出画而改变/重排）。
+        annotated.sort(key=lambda item: (
+            int(item.get("track") or 0),
+            float(item.get("x1") or 0.0),
+            float(item.get("y1") or 0.0),
+        ))
+        frame_track_ids = [int(item.get("track") or 0) for item in annotated]
 
         total = len(annotated)
         self.frame_count += 1

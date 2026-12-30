@@ -116,6 +116,30 @@ def main():
           snap_m["mode"] == "max" and snap_m["found"] == 2
           and snap_m["max_total"] == 2, str(snap_m["found"]))
 
+    # 画框/编号排序（2026-12-30）：新目标按画面左→右分配编号；输出按 track 升序；
+    # 老目标出画后剩余编号不重排（编号只增不复用）。
+    order_counter = leg_count.LegCounter(mode="unique")
+    res_a = order_counter.add_frame(
+        450.0, "cam0",
+        [_box(x1=600, y1=100, x2=700, y2=200),
+         _box(x1=100, y1=120, x2=200, y2=220)], frame=frame)
+    ids_a = [(b["track"], b["x1"]) for b in res_a["boxes"]]
+    check("新目标按画面从左到右分配编号且输出按编号升序",
+          ids_a == [(1, 100), (2, 600)], str(ids_a))
+    res_b = order_counter.add_frame(
+        450.5, "cam0",
+        [_box(x1=604, y1=100, x2=704, y2=200),
+         _box(x1=104, y1=120, x2=204, y2=220)], frame=frame)
+    ids_b = [(b["track"], b["x1"]) for b in res_b["boxes"]]
+    check("跨帧编号不变（模型返回顺序颠倒也不重排）",
+          ids_b == [(1, 104), (2, 604)], str(ids_b))
+    res_c = order_counter.add_frame(
+        451.0, "cam0", [_box(x1=610, y1=100, x2=710, y2=200)],
+        frame=frame)
+    ids_c = [(b["track"], b["x1"]) for b in res_c["boxes"]]
+    check("目标出画后剩余目标编号保持（#2 不重排成 #1）",
+          ids_c == [(2, 610)], str(ids_c))
+
     # 模型自己的 (batch, track) 编号：位移较大也强制归同一 track
     counter_t = leg_count.LegCounter(mode="unique", min_iou=0.9, max_dist=0.01)
     counter_t.add_frame(500.0, "cam0", [_box(x1=100, x2=220, track=7)],
