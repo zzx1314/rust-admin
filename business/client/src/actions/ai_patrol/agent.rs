@@ -241,7 +241,11 @@ pub(crate) async fn upload_ai_video(
         "uploadId": upload_id,
     });
     let api_base = config.resolve_api_base();
-    let client = reqwest::Client::builder()
+    // 回传走平台 API：平台只开 https 入口时要带 `server.tls_ca` 钉的信任根，
+    // ⛔ 不能裸写 `reqwest::Client::builder()`——自签证书不被默认根信任，只会报
+    // 「登录业务服务失败: error sending request for url (https://…/api/auth/login)」
+    // （2026-12-30 现场：AI 标记视频异步回传全挂在登录这一步）。
+    let client = robodog_device_client::core::tls::http_builder()
         .connect_timeout(Duration::from_secs(10))
         .timeout(Duration::from_secs(1800))
         .build()
