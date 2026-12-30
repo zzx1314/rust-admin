@@ -251,6 +251,31 @@ def main():
     check("数量结论条画到底部（底边不透明、上部仍透明）",
           bar_alpha == 255 and top_alpha == 0,
           "bar=%s top=%s" % (bar_alpha, top_alpha))
+    # pre-roll：识别开始（首包模型结果回来前）就先录原始帧，模型结果按同一时间戳
+    # 原地合并；否则视频开头会缺一截（2026-12-30 现场反馈）
+    pre_job = ai_video.LegVideoJob(plan_id="PREROLL", point_index=0,
+                                   root=config.RECORD_DIR)
+    pre_ok1 = pre_job.add_frame(900.0, "cam0", b"pre1", [], pre_roll=True)
+    pre_ok2 = pre_job.add_frame(900.2, "cam0", b"pre2", [], pre_roll=True)
+    pre_ok3 = pre_job.add_frame(900.4, "cam0", b"pre3", [], pre_roll=True)
+    merged = pre_job.add_frame(900.4, "cam0", b"pre3",
+                               [_box(x1=40, y1=60, x2=140, y2=180)],
+                               frame={"w": 320, "h": 240},
+                               counts={"trash_bin": 1}, cumulative=1,
+                               judged=True)
+    check("pre-roll：首包结果前连续录原始帧（不受空帧降密影响）",
+          pre_ok1 and pre_ok2 and pre_ok3 and len(pre_job.frames) == 3,
+          str(len(pre_job.frames)))
+    check("pre-roll：模型结果按同一时间戳原地合并（不重复占帧）",
+          merged and len(pre_job.frames) == 3
+          and len(pre_job.frames[-1]["boxes"]) == 1
+          and pre_job.frames[-1]["cumulative"] == 1
+          and pre_job.frames[-1]["w"] == 320 and pre_job.judged,
+          str(pre_job.frames[-1])[:220])
+    late_pre = pre_job.add_frame(900.6, "cam0", b"pre4", [], pre_roll=True)
+    check("pre-roll：第一次判定到达后停止预录",
+          late_pre is False and len(pre_job.frames) == 3,
+          str(len(pre_job.frames)))
     evidence.save_frame = spy_save_frame
     manager.cfg.update({"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
                         "cams": ["cam0"], "fps": 3})
@@ -264,6 +289,13 @@ def main():
         check("航段数量计划初始化了整段计数器",
               plan.get("leg_count") is not None
               and plan["leg_count"].get("counter") is not None)
+        # 开窗先预录一帧（模型还没判定）：视频开头不再缺一截
+        manager._video_pre_roll([("cam0", jpg, 999.0)])
+        pre_video = plan["leg_count"].get("video")
+        check("开窗即预录原始帧（模型判定前）",
+              pre_video is not None and pre_video.frame_count() == 1
+              and not pre_video.judged,
+              str(pre_video.frame_count() if pre_video else None))
 
         def feed(ts, boxes, resp=None, cam="cam0"):
             counts = {}
@@ -316,11 +348,15 @@ def main():
                       and os.path.getsize(video) > 1024,
                       str(video))
                 check("标记视频每帧都带数量结论条（检出 2 / 应检 2 · 一致）",
-                      len(seen_banners) >= 4
+                      len(seen_banners) >= 5
                       and all("检出 2" in str(b[0]) and "应检 2" in str(b[0])
                               and "一致" in str(b[0]) and "唯一目标" in str(b[0])
                               for b in seen_banners),
                       str(seen_banners[:1]))
+                check("预录帧结论条从累计 0 起（首帧含 累计 0）",
+                      bool(seen_banners)
+                      and "累计 0" in str(seen_banners[0][0]),
+                      str(seen_banners[:2]))
                 check("标记视频逐帧累计唯一目标数（1 → 2，末帧与最终结论一致）",
                       any("累计 1" in str(b[0]) for b in seen_banners)
                       and any("累计 2" in str(b[0]) for b in seen_banners),

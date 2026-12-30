@@ -420,7 +420,7 @@ def main():
     old_save_frame = evidence.save_frame
 
     detect._find_task = lambda task: dict(fake_info, task=task)
-    detect.DetectManager._start_grabbers = lambda self: None
+    detect.DetectManager._start_grabbers = lambda self, *a, **kw: None
     detect.DetectManager._stop_grabbers = lambda self: None
     detect.osd.start = lambda cam: True
     detect.osd.stop = lambda: None

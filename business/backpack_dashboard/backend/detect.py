@@ -1497,7 +1497,7 @@ class DetectManager:
             # 原先取 2×目标帧率（最高 24fps × 4 路 = 96 次/秒 MJPEG 编码）
             # 会和 C++ 的 letterbox / 后处理抢 CPU，把 infer_ms 一起拖高。
             # 实测四路分时推理上限约 2~4fps/路，12fps 抓帧已把滞后压到 ~80ms。
-            grab_fps = max(8, min(12, int(self.cfg["fps"])))
+            grab_fps = max(8, min(12, int(slot.get("fps") or self.cfg["fps"])))
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
                 # RTSP 低延迟：不做输入缓冲，不等待长时间流探测
@@ -1562,13 +1562,15 @@ class DetectManager:
             if my_stop.wait(1.0):
                 break
 
-    def _start_grabbers(self):
+    def _start_grabbers(self, cams=None, fps=None):
         os.makedirs(FRAME_DIR, exist_ok=True)
+        cams = list(cams or self.cfg["cams"])
+        fps = max(1, min(config.DETECT_FPS_MAX, int(fps or self.cfg["fps"])))
         with self._lock:
             self._grabbers = {
                 cam: {"proc": None, "thread": None, "frame": None, "ts": 0,
-                      "error": "", "stop": threading.Event()}
-                for cam in self.cfg["cams"]
+                      "error": "", "stop": threading.Event(), "fps": fps}
+                for cam in cams
             }
             for cam, slot in self._grabbers.items():
                 t = threading.Thread(target=self._grab_loop, args=(cam,),
@@ -1626,6 +1628,7 @@ class DetectManager:
         # 推理本身已经占用了这一轮的时间，节拍里必须把它减掉；
         # 若再按「推理耗时」额外 sleep 一次，等于把耗时算了两遍。
         last_cost = 0.0
+        first_tick = True
         while not self._stop_evt.is_set():
             # 任务模式：先检查是否超过识别时长（超时即结束并通知未命中）
             with self._lock:
@@ -1644,7 +1647,9 @@ class DetectManager:
             # 推理慢于目标节拍时 interval=0，直接连跑，不会积压请求。
             # 现在一轮要过**全部**相机（每 tick 一遍），所以目标间隔是 1/fps，
             # 而不是以前的 1/(fps*路数)（以前每 tick 只轮询一路）。
-            interval = max(0.0, 1.0 / fps - last_cost)
+            # 第一轮不睡：抓帧线程先起、能拿到第一帧就立刻判，避免开头白等一个节拍
+            interval = 0.0 if first_tick else max(0.0, 1.0 / fps - last_cost)
+            first_tick = False
             if interval and self._stop_evt.wait(interval):
                 break
             if self._stop_evt.is_set():
@@ -1670,6 +1675,13 @@ class DetectManager:
             if not snapshots:
                 self._stop_evt.wait(0.1)   # 没帧时别空转烧 CPU
                 continue
+
+            # 标记视频 pre-roll：首包模型结果还没回来（本地首帧 / 云端 1~5s）之前，
+            # 先把抓到的原始帧收进视频，否则视频开头会缺一截（2026-12-30 现场）。
+            try:
+                self._video_pre_roll(snapshots)
+            except Exception as e:
+                print("[detect] 标记视频预录失败（不影响识别）: %s" % e, flush=True)
 
             t0 = time.monotonic()
             for cam, jpg, ts in snapshots:
@@ -2083,6 +2095,34 @@ class DetectManager:
         """兼容旧调用名：云端失败现在所有计划都记（见 `_plan_note_cloud_error`）。"""
         self._plan_note_cloud_error(plan, error)
 
+    def _video_pre_roll(self, snapshots):
+        """识别刚开窗、第一次模型判定还没返回时先把原始帧录进标记视频。
+
+        每个模型一份计划（各自 `cams`）；`LegVideoJob.add_frame(..., pre_roll=True)`
+        在模型结果回来后会按同一时间戳原地合并框 / 计数，不重复占帧。第一次判定
+        一到（`job.judged=True`）就停，之后仍按模型判过的帧抽帧（空帧照旧降密）。
+        """
+        with self._lock:
+            plans = list(self.plans.values())
+        if not plans:
+            return
+        for plan in plans:
+            lc = plan.get("leg_count")
+            if not lc:
+                continue
+            job = lc.get("video")
+            if job is None or getattr(job, "judged", False):
+                continue
+            plan_cams = plan.get("cams") or []
+            for cam, jpg, ts in snapshots:
+                if plan_cams and cam not in plan_cams:
+                    continue
+                try:
+                    job.add_frame(ts, cam, jpg, [], pre_roll=True)
+                except Exception as e:
+                    print("[detect] 标记视频预录收帧失败（不影响识别）: %s" % e,
+                          flush=True)
+
     def _leg_count_record(self, plan, cam, jpg, boxes, counts, frame, ts, resp=None):
         """把一帧模型判定结果喂给航段计数器 + 时间线 JSONL + 标记视频（失败不影响识别）。"""
         lc = plan.get("leg_count")
@@ -2138,7 +2178,8 @@ class DetectManager:
             try:
                 job.add_frame(ts, cam, jpg, result.get("boxes") or [],
                               frame=frame, counts=result.get("counts"),
-                              cumulative=result.get("unique_total"))
+                              cumulative=result.get("unique_total"),
+                              judged=True)
             except Exception as e:
                 print("[detect] 航段标记视频收帧失败（不影响识别）: %s" % e, flush=True)
 
@@ -3380,10 +3421,35 @@ class DetectManager:
             return {"ok": False, "error": self.error}
 
         os.makedirs(FRAME_DIR, exist_ok=True)
+        # 抓帧线程先起（在模型 spawn / 等 READY 之前）：标记视频要从「开始识别」
+        # 的第一帧就能录到，不能等模型加载完才连 RTSP（2026-12-30 现场反馈开头缺一截）。
+        early_model_cams = []
+        for spec in specs:
+            for cam in spec.get("cams") or []:
+                if cam not in early_model_cams:
+                    early_model_cams.append(cam)
+        if cams:
+            early_window_cams = self._norm_cams(cams)
+        elif early_model_cams:
+            early_window_cams = list(early_model_cams)
+        else:
+            early_window_cams = self._norm_cams(self.cfg["cams"])
+        for cam in early_model_cams:
+            if cam not in early_window_cams:
+                early_window_cams.append(cam)
+        try:
+            self._start_grabbers(early_window_cams,
+                                 max(1, min(config.DETECT_FPS_MAX,
+                                            int(fps or self.cfg["fps"]))))
+        except Exception as e:
+            self._fail("抓帧启动失败: %s" % e)
+            self.state = "stopped"
+            return {"ok": False, "error": self.error}
         if need_local:
             try:
                 self._log_fh = open(SERVE_LOG, "ab", buffering=0)
             except Exception as e:
+                self._stop_grabbers()
                 self._fail("打开推理日志失败: %s" % e)
                 self.state = "stopped"
                 return {"ok": False, "error": self.error}
@@ -3418,6 +3484,10 @@ class DetectManager:
                 # 起了一半：把刚起的也收掉（`_close_slot` 只 QUIT，不碰抓帧/画框）
                 pass
             self._cleanup_procs()
+            try:
+                self._stop_grabbers()
+            except Exception:
+                pass
             self._fail(str(e))
             self.state = "stopped"
             return {"ok": False, "error": self.error}
@@ -3507,7 +3577,7 @@ class DetectManager:
                        leg_box_ratio_enabled=leg_box_ratio_enabled,
                        leg_max_box_ratio=leg_max_box_ratio)
 
-        self._start_grabbers()
+        # 抓帧线程已在 spawn 之前起好（见上）
         # 版本 2：板端本地画框。失败只记日志，不中断识别 —— 前端看到
         # status.osd.running=false 会自动回退到浏览器 SVG 叠加。
         try:

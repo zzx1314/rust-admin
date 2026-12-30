@@ -63,7 +63,7 @@ def _install_stubs(root):
 
     calls = []
 
-    def start_grabbers(self):
+    def start_grabbers(self, *args, **kwargs):
         calls.append("grab_start")
 
     def stop_grabbers(self):

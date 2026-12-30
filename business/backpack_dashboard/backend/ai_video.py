@@ -158,6 +158,9 @@ class LegVideoJob:
         self.started_wall = time.time()
         self.output_path = None
         self.sidecar_path = None
+        # 是否已经收到过模型判定（含空帧结论）；之前由调度线程先录原始帧（pre-roll），
+        # 让视频从「开始识别」的第一帧起就有画面，而不是等第一次推理返回（2026-12-30）。
+        self.judged = False
 
     # ---------- 收集 ----------
     def _workdir(self):
@@ -185,22 +188,75 @@ class LegVideoJob:
         self._drop_frames({i for i in range(len(self.frames)) if i % 2 == 1})
         self.interval = max(self.interval * 2.0, 0.2)
 
+    @staticmethod
+    def _clean_boxes(boxes):
+        clean_boxes = []
+        for box in (boxes or [])[:50]:
+            if not isinstance(box, dict):
+                continue
+            item = {
+                "label": box.get("label"),
+                "zh": box.get("zh"),
+                "color": box.get("color"),
+                "conf": box.get("conf", box.get("score")),
+                "x1": box.get("x1"), "y1": box.get("y1"),
+                "x2": box.get("x2"), "y2": box.get("y2"),
+            }
+            text = str(box.get("text") or box.get("zh") or box.get("label") or "?")
+            track = box.get("track")
+            if track is not None:
+                text = "#%s %s" % (track, text)
+            item["text"] = text[:32]
+            clean_boxes.append(item)
+        return clean_boxes
+
     def add_frame(self, ts, cam, jpg, boxes, frame=None, counts=None,
-                  cumulative=None):
-        """收到一帧模型结果：按 fps 门限与帧数上限抽帧落盘（不改动调用方数据）。"""
+                  cumulative=None, judged=False, pre_roll=False):
+        """收到一帧模型结果（或 pre-roll 原始帧）：按 fps 门限与帧数上限抽帧落盘。
+
+        - `judged=True`：这是模型判过的结果（含空帧），之后不再 pre-roll；
+        - `pre_roll=True`：识别刚开窗、第一次模型结果还没回来时先录原始帧（单独
+          进程/云端首包要 1~5s，否则视频开头会缺一截）；结果回来时按同一时间戳
+          原地合并框 / 计数（不重复占帧）。
+        """
         if self.closed or not jpg or not isinstance(jpg, (bytes, bytearray)):
             return False
         try:
             ts = float(ts)
         except (TypeError, ValueError):
             ts = time.time()
+        cam = str(cam or "")
+        clean_boxes = self._clean_boxes(boxes) if boxes else []
         with self._lock:
             if self.closed:
                 return False
+            if pre_roll and self.judged:
+                return False
+            if judged:
+                self.judged = True
+            # 同帧合并：pre-roll 先落的帧（或云端迟到的帧）与模型结果按时间戳对齐，
+            # 原地补上框 / counts / cumulative / 尺寸。
+            for item in reversed(self.frames):
+                if item["ts"] < ts - 0.05:
+                    break
+                if abs(item["ts"] - ts) <= 0.05 and item.get("cam", "") == cam:
+                    if boxes:
+                        item["boxes"] = clean_boxes
+                    if counts is not None:
+                        item["counts"] = dict(counts or {})
+                    if cumulative is not None:
+                        item["cumulative"] = cumulative
+                    if frame:
+                        try:
+                            item["w"] = int(frame.get("w") or item["w"])
+                            item["h"] = int(frame.get("h") or item["h"])
+                        except (TypeError, ValueError):
+                            pass
+                    return True
             if self.frames and ts <= self.frames[-1]["ts"] + 0.001:
                 # 时间倒退 / 重复帧：不重复收
                 return False
-            if self.frames and self.interval > 0 and not boxes:
+            if (not pre_roll) and self.frames and self.interval > 0 and not boxes:
                 # 空帧按抽帧间隔降密；**有检出的帧都保留**（数量结论的证据不能丢）
                 if ts - self.frames[-1]["ts"] < self.interval * 0.9:
                     return False
@@ -211,32 +267,15 @@ class LegVideoJob:
                 h = int(frame.get("h") or config.CAPTURE_HEIGHT)
             except (TypeError, ValueError):
                 w, h = config.CAPTURE_WIDTH, config.CAPTURE_HEIGHT
-            clean_boxes = []
-            for box in (boxes or [])[:50]:
-                if not isinstance(box, dict):
-                    continue
-                item = {
-                    "label": box.get("label"),
-                    "zh": box.get("zh"),
-                    "color": box.get("color"),
-                    "conf": box.get("conf", box.get("score")),
-                    "x1": box.get("x1"), "y1": box.get("y1"),
-                    "x2": box.get("x2"), "y2": box.get("y2"),
-                }
-                text = str(box.get("text") or box.get("zh") or box.get("label") or "?")
-                track = box.get("track")
-                if track is not None:
-                    text = "#%s %s" % (track, text)
-                item["text"] = text[:32]
-                clean_boxes.append(item)
             self._seq += 1
             path = os.path.join(self._workdir(), "f%06d.jpg" % self._seq)
             with open(path, "wb") as handle:
                 handle.write(bytes(jpg))
             self.frames.append({
-                "ts": ts, "cam": cam or "", "path": path, "boxes": clean_boxes,
+                "ts": ts, "cam": cam, "path": path, "boxes": clean_boxes,
                 "w": w, "h": h, "counts": dict(counts or {}),
                 "cumulative": cumulative,
+                "pre_roll": bool(pre_roll),
             })
             if not self.camera and cam:
                 self.camera = str(cam)
@@ -307,10 +346,23 @@ class LegVideoJob:
             # 板端一帧一次 ffmpeg（解码 + RGBA overlay + 编码）：本地模型 3fps 判过的
             # 帧能到 120 张，串行要几十秒（客户端等 30~45s，视频常常还没写完就超时）。
             # 帧之间互不依赖，按小线程池并行画（RK3576 多核），保持原顺序交给 concat。
+            # 每帧的数量结论条：pre-roll 帧还没有计数（云端/首包未回）→ 累计按 0 起算，
+            # 之后有判定的帧用各自的实时累计值。
+            mode = ""
+            if isinstance(extra, dict):
+                mode = str(extra.get("countMode") or "").strip().lower()
+            frame_banners = []
+            running_cum = 0 if mode == "unique" else None
+            for meta in frames:
+                if meta.get("cumulative") is not None:
+                    running_cum = meta.get("cumulative")
+                frame_banners.append(
+                    _count_banner(extra, running_cum if mode == "unique" else None))
+
             def _draw(item):
                 idx, meta = item
                 out_path = os.path.join(workdir, "a%06d.jpg" % idx)
-                banner = _count_banner(extra, meta.get("cumulative"))
+                banner = frame_banners[idx] if idx < len(frame_banners) else None
                 try:
                     evidence.save_frame(meta["path"], meta["boxes"],
                                         meta["w"], meta["h"], out_path,
