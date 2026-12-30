@@ -328,11 +328,18 @@ class LegCounter:
             self.max_ts = ts
             self.max_cam = cam
             self.max_track_ids = list(frame_track_ids)
+        # 到目前为止已确认的唯一目标数（`min_hits` 门槛同 `snapshot` 口径）：
+        # 给标记视频的「累计 N」结论条用，逐帧实时累加（2026-12-30 现场反馈：
+        # 框旁只有本帧数量 / track 编号，看不出累计，也看不到最终 6）。
+        unique_so_far = sum(
+            1 for track in self.tracks
+            if int(track.get("hits") or 0) >= self.min_hits)
         return {
             "boxes": annotated,
             "counts": counts,
             "total": total,
             "new_tracks": new_tracks,
+            "unique_total": unique_so_far,
             "frame_index": self.frame_count - 1,
         }
 

@@ -2419,13 +2419,17 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 逐帧标签是 `#<track> 灭火器 3处 0.81`——`3处` 是**该帧同类框数**、`#track` 是
 `leg_count` 的临时跟踪 id（断轨/新目标会冒出新编号），最终「检出 6 / 应检 10」
 只写在告警文案与边车 `foundCount/expectCount/countOk` 里，视频里完全看不到；
-现场误以为"数量标记一直在变、没有统计 6"。现在 `ai_video.py::_count_banner(extra)`
-把结论拼成固定文字（`数量核对：检出 N / 应检 M · 一致|不一致（唯一目标）· 判 X 帧`，
-一致绿 / 不一致红 / 待确认灰），`evidence.save_frame(..., banner=...)` 在底部画
-放大字号的通栏条（720p 原图 scale=2，缩到 640 仍可读）。`evidence.save_frame`
+现场误以为"数量标记一直在变、没有统计 6"。现在 `ai_video.py::_count_banner(extra, cumulative)`
+把结论拼成固定文字（`数量核对：检出 N/应检 M · 一致|不一致（唯一目标）· 累计 K · 判 X 帧`，
+一致绿 / 不一致红 / 待确认灰）——`累计 K` 是**逐帧实时累加**的已确认唯一目标数
+（`LegCounter.add_frame` 返回 `unique_total`（hit ≥ `min_hits` 口径，与最终 `foundCount`
+一致），`detect._leg_count_record` 传 `cumulative=` 给 `LegVideoJob.add_frame`；`max`
+口径不显示累计），所以播放时能看到 1→2→…→6 的累加过程，末帧等于最终检出数。
+`evidence.save_frame(..., banner=...)` 在底部画放大字号的通栏条（720p 原图 scale=2，
+缩到 640 仍可读）。`evidence.save_frame`
 新增 `banner` 形参（默认 None），改签名要同步测试桩
 （`plan_count_selftest.py` / `cloud_ai_selftest.py`）。回归
-`python3 .../leg_count_selftest.py`（含结论条文案 + 底边不透明 + 每帧带条）。
+`python3 .../leg_count_selftest.py`（含结论条文案 + 底边不透明 + 每帧带条 + 累计 1→2）。
 
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`

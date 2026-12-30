@@ -231,19 +231,19 @@ def main():
     direct_banner = ai_video._count_banner({
         "foundCount": 6, "expectCount": 10, "countOk": False,
         "countMode": "unique", "framesJudged": 52,
-    })
-    check("数量结论条文案：检出/应检/不一致/唯一目标/帧数",
+    }, cumulative=3)
+    check("数量结论条文案：检出/应检/不一致/唯一目标/累计/帧数",
           bool(direct_banner)
           and "检出 6" in direct_banner[0] and "应检 10" in direct_banner[0]
           and "不一致" in direct_banner[0] and "唯一目标" in direct_banner[0]
-          and "判 52 帧" in direct_banner[0],
+          and "累计 3" in direct_banner[0] and "判 52 帧" in direct_banner[0],
           str(direct_banner))
     direct_ok = ai_video._count_banner({
         "foundCount": 2, "expectCount": 2, "countOk": True, "countMode": "max",
     })
-    check("数量结论条文案：一致 + 单帧最大 + 绿色",
+    check("数量结论条文案：一致 + 单帧最大 + 绿色（max 口径不显示累计）",
           bool(direct_ok) and "一致" in direct_ok[0] and "单帧最大" in direct_ok[0]
-          and direct_ok[1] == "#1E8E3E",
+          and "累计" not in direct_ok[0] and direct_ok[1] == "#1E8E3E",
           str(direct_ok))
     overlay = evidence._make_overlay(320, 240, [], banner=direct_banner)
     bar_alpha = overlay[(239 * 320 + 0) * 4 + 3]
@@ -306,11 +306,6 @@ def main():
                   and len(open(timeline, encoding="utf-8").read().strip().splitlines()) == 5,
                   str(timeline))
             video = hit.get("evidence_video")
-            check("标记视频每帧都带数量结论条（检出 2 / 应检 2 · 一致）",
-                  any("检出 2" in str(b[0]) and "应检 2" in str(b[0])
-                      and "一致" in str(b[0]) and "唯一目标" in str(b[0])
-                      for b in seen_banners),
-                  str(seen_banners[:1]))
             if HAS_FFMPEG:
                 deadline = time.time() + 20
                 while time.time() < deadline and not (video and os.path.isfile(video)):
@@ -320,6 +315,16 @@ def main():
                       and os.path.isfile(video + ".json")
                       and os.path.getsize(video) > 1024,
                       str(video))
+                check("标记视频每帧都带数量结论条（检出 2 / 应检 2 · 一致）",
+                      len(seen_banners) >= 4
+                      and all("检出 2" in str(b[0]) and "应检 2" in str(b[0])
+                              and "一致" in str(b[0]) and "唯一目标" in str(b[0])
+                              for b in seen_banners),
+                      str(seen_banners[:1]))
+                check("标记视频逐帧累计唯一目标数（1 → 2，末帧与最终结论一致）",
+                      any("累计 1" in str(b[0]) for b in seen_banners)
+                      and any("累计 2" in str(b[0]) for b in seen_banners),
+                      str(seen_banners[:4]))
                 if video and os.path.isfile(video + ".json"):
                     meta = json.load(open(video + ".json", encoding="utf-8"))
                     check("标记视频边车：scope=leg + kind=ai_mark + 数量结论",

@@ -2137,7 +2137,8 @@ class DetectManager:
         if job is not None and jpg:
             try:
                 job.add_frame(ts, cam, jpg, result.get("boxes") or [],
-                              frame=frame, counts=result.get("counts"))
+                              frame=frame, counts=result.get("counts"),
+                              cumulative=result.get("unique_total"))
             except Exception as e:
                 print("[detect] 航段标记视频收帧失败（不影响识别）: %s" % e, flush=True)
 

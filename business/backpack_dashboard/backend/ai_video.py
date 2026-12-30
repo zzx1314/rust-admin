@@ -83,12 +83,14 @@ def _safe_plan(plan_id):
     return evidence._safe_job_id(plan_id)
 
 
-def _count_banner(extra):
-    """把数量核对结论拼成视频底部固定条（(text, color)）。
+def _count_banner(extra, cumulative=None):
+    """把数量核对结论拼成视频底部条（(text, color)）。
 
-    2026-12-30 现场：标记视频只画了逐帧框（`#track 灭火器 3处 0.xx`，
+    2026-12-30 现场：标记视频只画了逐帧框（`#track 灭火器 3处 0.20`，
     「3处」是这一帧的同类框数、`#track` 是临时跟踪 id），数字一直在变，
-    最终「检出 6 / 应检 10」只在告警文案和边车里，视频里完全看不到。
+    最终「检出 6 / 应检 10」只在告警文案和边车里，视频里完全看不到；
+    也没有「累计」概念。现在固定显示最终结论 + 当前帧的实时累计唯一目标数
+    （`cumulative` 由 `LegCounter.add_frame` 的 `unique_total` 逐帧给）。
     """
     if not isinstance(extra, dict):
         return None
@@ -105,12 +107,17 @@ def _count_banner(extra):
         text = "数量核对：检出 %d" % found
     else:
         verdict = "一致" if ok is True else ("不一致" if ok is False else "待确认")
-        text = "数量核对：检出 %d / 应检 %s · %s" % (found, expect, verdict)
+        text = "数量核对：检出 %d/应检 %s · %s" % (found, expect, verdict)
     mode = str(extra.get("countMode") or "").strip().lower()
     if mode == "unique":
         text += "（唯一目标）"
     elif mode == "max":
         text += "（单帧最大）"
+    if mode == "unique" and cumulative is not None:
+        try:
+            text += " · 累计 %d" % int(cumulative)
+        except (TypeError, ValueError):
+            pass
     try:
         frames = int(extra.get("framesJudged") or 0)
     except (TypeError, ValueError):
@@ -178,7 +185,8 @@ class LegVideoJob:
         self._drop_frames({i for i in range(len(self.frames)) if i % 2 == 1})
         self.interval = max(self.interval * 2.0, 0.2)
 
-    def add_frame(self, ts, cam, jpg, boxes, frame=None, counts=None):
+    def add_frame(self, ts, cam, jpg, boxes, frame=None, counts=None,
+                  cumulative=None):
         """收到一帧模型结果：按 fps 门限与帧数上限抽帧落盘（不改动调用方数据）。"""
         if self.closed or not jpg or not isinstance(jpg, (bytes, bytearray)):
             return False
@@ -228,6 +236,7 @@ class LegVideoJob:
             self.frames.append({
                 "ts": ts, "cam": cam or "", "path": path, "boxes": clean_boxes,
                 "w": w, "h": h, "counts": dict(counts or {}),
+                "cumulative": cumulative,
             })
             if not self.camera and cam:
                 self.camera = str(cam)
@@ -293,7 +302,6 @@ class LegVideoJob:
             self._cleanup_dir(workdir)
             return None
         cam = _CAM_SAFE.sub("_", self.camera or "ai")[:24] or "ai"
-        banner = _count_banner(extra)
         try:
             # 1) 逐帧画框（已在本线程，后台线程调用时不影响识别调度）。
             # 板端一帧一次 ffmpeg（解码 + RGBA overlay + 编码）：本地模型 3fps 判过的
@@ -302,6 +310,7 @@ class LegVideoJob:
             def _draw(item):
                 idx, meta = item
                 out_path = os.path.join(workdir, "a%06d.jpg" % idx)
+                banner = _count_banner(extra, meta.get("cumulative"))
                 try:
                     evidence.save_frame(meta["path"], meta["boxes"],
                                         meta["w"], meta["h"], out_path,
