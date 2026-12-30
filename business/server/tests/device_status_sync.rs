@@ -67,7 +67,10 @@ fn pushed_statuses(records: &Arc<Mutex<Vec<Value>>>) -> Vec<String> {
 
 async fn wait_for_status(records: &Arc<Mutex<Vec<Value>>>, expected: &str) {
     for _ in 0..40 {
-        if pushed_statuses(records).iter().any(|status| status == expected) {
+        if pushed_statuses(records)
+            .iter()
+            .any(|status| status == expected)
+        {
             return;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

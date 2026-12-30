@@ -51,10 +51,10 @@ export const AI_CAMERA_MAX = AI_CAMERAS.length;
 
 /** 航段 AI 识别近距离判定方位（动作字段 `aiLegNearZone`，默认 `bottom`） */
 export const LEG_NEAR_ZONES = [
-  { value: "bottom", label: "下方 1/3" },
-  { value: "top", label: "上方 1/3" },
-  { value: "left", label: "左方 1/3" },
-  { value: "right", label: "右方 1/3" }
+  { value: "bottom", label: "下方" },
+  { value: "top", label: "上方" },
+  { value: "left", label: "左方" },
+  { value: "right", label: "右方" }
 ] as const;
 
 export function normalizeLegNearZone(
@@ -64,6 +64,30 @@ export function normalizeLegNearZone(
   return LEG_NEAR_ZONES.some(item => item.value === text)
     ? (text as "bottom" | "top" | "left" | "right")
     : "bottom";
+}
+
+/** 航段 AI 识别近距离范围默认值（所选方位占画面该轴的 1/3） */
+export const DEFAULT_LEG_NEAR_FRACTION = 1 / 3;
+export const LEG_NEAR_FRACTION_MIN = 0.05;
+export const LEG_NEAR_FRACTION_MAX = 0.95;
+
+/** 航段近距离范围归一化：非有限 / 缺省回落 1/3，其余钳制到 5%~95% */
+export function normalizeLegNearFraction(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_NEAR_FRACTION;
+  return Math.min(LEG_NEAR_FRACTION_MAX, Math.max(LEG_NEAR_FRACTION_MIN, number));
+}
+
+/** 表单用百分比展示（33 表示 1/3），存储仍用小数 */
+export function legNearPercentOf(value?: number | string | null): number {
+  return Math.round(normalizeLegNearFraction(value) * 100);
+}
+
+/** 百分比 → 存储小数（33 → 0.33；空 / 非法回落默认 1/3） */
+export function legNearFractionFromPercent(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_NEAR_FRACTION;
+  return normalizeLegNearFraction(number / 100);
 }
 
 export const DEFAULT_CLOUD_MODELS = ["qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"];
@@ -205,6 +229,7 @@ export interface ActionForm {
   aiCameras: string[];
   aiLegAlertInterval: number;
   aiLegNearZone: "bottom" | "top" | "left" | "right";
+  aiLegNearFraction: number;
   lightFill: boolean;
   lightLed: boolean;
   recordSeconds: number;
@@ -269,6 +294,7 @@ export function defaultActionForm(type: string, kind: ActionKind): ActionForm {
     aiCameras: [],
     aiLegAlertInterval: 10,
     aiLegNearZone: "bottom",
+    aiLegNearFraction: DEFAULT_LEG_NEAR_FRACTION,
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -313,6 +339,7 @@ export function actionToForm(action: RoutePointAction, kind: ActionKind): Action
       Math.min(3600, Math.round(Number(action.aiLegAlertInterval ?? 10)))
     ),
     aiLegNearZone: normalizeLegNearZone(action.aiLegNearZone),
+    aiLegNearFraction: normalizeLegNearFraction(action.aiLegNearFraction),
     lightFill: action.lightFill === true,
     lightLed: action.lightLed === true,
     recordSeconds: Number(action.recordSeconds) || 15,
@@ -554,6 +581,7 @@ export function buildActionFromForm(
       Math.min(3600, Math.round(Number(form.aiLegAlertInterval) || 0))
     );
     action.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
+    action.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
   }
   if (countTask) action.expectCount = expectCount;
   if (ai && !countTask) action.alertOn = form.alertOn;

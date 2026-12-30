@@ -623,6 +623,19 @@ def _leg_near_zone(value):
     return "bottom"
 
 
+def _leg_near_fraction(value):
+    """航段近距离范围：所选方位占画面该轴的比例（默认 1/3，钳制 5%~95%）。"""
+    default = float(getattr(config, "DETECT_LEG_NEAR_FRACTION", 1.0 / 3.0))
+    raw = default if value is None else value
+    try:
+        fraction = float(raw)
+    except (TypeError, ValueError):
+        return max(0.05, min(0.95, default))
+    if fraction != fraction or fraction in (float("inf"), float("-inf")):
+        fraction = default
+    return max(0.05, min(0.95, fraction))
+
+
 def _norm_box(record, box):
     frame = record.get("frame") or {}
     try:
@@ -646,21 +659,22 @@ def _rect_area(rect):
     return max(0.0, rect[2] - rect[0]) * max(0.0, rect[3] - rect[1])
 
 
-# 航段「近距离」判定：画框近侧边进入所选方位的 1/3 才算近（默认下方 1/3）。
-LEG_NEAR_BOTTOM_FRACTION = 2.0 / 3.0
-LEG_NEAR_EDGE_FRACTION = 1.0 / 3.0
+# 航段「近距离」判定：画框近侧边进入所选方位、占画面该轴 fraction 才算近
+# （默认下方 1/3，fraction 可自定义 5%~95%）。
+DEFAULT_LEG_NEAR_FRACTION = 1.0 / 3.0
 
 
-def _rect_in_near_zone(rect, zone="bottom"):
+def _rect_in_near_zone(rect, zone="bottom", fraction=DEFAULT_LEG_NEAR_FRACTION):
     if not rect:
         return False
+    fraction = _leg_near_fraction(fraction)
     if zone == "top":
-        return rect[1] <= LEG_NEAR_EDGE_FRACTION + 1e-9
+        return rect[1] <= fraction + 1e-9
     if zone == "left":
-        return rect[0] <= LEG_NEAR_EDGE_FRACTION + 1e-9
+        return rect[0] <= fraction + 1e-9
     if zone == "right":
-        return rect[2] + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION
-    return rect[3] + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION
+        return rect[2] + 1e-9 >= 1.0 - fraction
+    return rect[3] + 1e-9 >= 1.0 - fraction
 
 
 def _leg_evidence_allowed(plan, label, record, own):
@@ -673,12 +687,13 @@ def _leg_evidence_allowed(plan, label, record, own):
     """
     interval = _leg_interval(plan.get("leg_alert_interval"))
     zone = _leg_near_zone(plan.get("leg_near_zone"))
+    fraction = _leg_near_fraction(plan.get("leg_near_fraction"))
     # 同类多个框取近距框里最大的那个（最近的）
     best_rect = None
     best_ratio = -1.0
     for box in own:
         rect = _norm_box(record, box)
-        if rect is not None and not _rect_in_near_zone(rect, zone):
+        if rect is not None and not _rect_in_near_zone(rect, zone, fraction):
             continue
         rank = _rect_area(rect) if rect else -1.0
         if rank > best_ratio:
@@ -1785,7 +1800,7 @@ class DetectManager:
                  check_type=None, media_dir=None, save_frames=None,
                  capture_enabled=None, models=None, scope=None,
                  leg_alert_interval=None, leg_min_box_ratio=None,
-                 leg_near_zone=None):
+                 leg_near_zone=None, leg_near_fraction=None):
         """登记航点计划（运行中也能调，不必重启识别）。
 
         `check_type` 两类任务：
@@ -1806,7 +1821,8 @@ class DetectManager:
                               capture_enabled=capture_enabled, models=models,
                               scope=scope, leg_alert_interval=leg_alert_interval,
                               leg_min_box_ratio=leg_min_box_ratio,
-                              leg_near_zone=leg_near_zone)
+                              leg_near_zone=leg_near_zone,
+                              leg_near_fraction=leg_near_fraction)
         if not plan:
             return {"ok": True, "plan": None}
         plans = list(self.plans.values())
@@ -1840,7 +1856,7 @@ class DetectManager:
                   check_type=None, media_dir=None, save_frames=None,
                   capture_enabled=None, models=None, scope=None,
                   leg_alert_interval=None, leg_min_box_ratio=None,
-                  leg_near_zone=None):
+                  leg_near_zone=None, leg_near_fraction=None):
         pid = "" if plan_id is None else str(plan_id).strip()
         if not pid:
             self._plan_flush("计划结束")
@@ -1857,6 +1873,7 @@ class DetectManager:
         leg_interval = _leg_interval(leg_alert_interval)
         leg_ratio = _leg_min_ratio(leg_min_box_ratio)
         leg_zone = _leg_near_zone(leg_near_zone)
+        leg_fraction = _leg_near_fraction(leg_near_fraction)
         # 一个模型一份计划；不传 `models` 就按当前在跑的模型列表（单模型时就是它自己）。
         # 每个模型自己的 `check_type` / `expect_count` 优先，缺了才用整点的参数兜底。
         specs = [m for m in (models or []) if isinstance(m, dict)] or self._model_specs()
@@ -1883,9 +1900,13 @@ class DetectManager:
             spec_interval = _spec_value(spec, "leg_alert_interval", "legAlertInterval", None)
             spec_ratio = _spec_value(spec, "leg_min_box_ratio", "legMinBoxRatio", None)
             spec_zone = _spec_value(spec, "leg_near_zone", "legNearZone", None)
+            spec_fraction = _spec_value(
+                spec, "leg_near_fraction", "legNearFraction", None)
             item_interval = leg_interval if spec_interval is None else _leg_interval(spec_interval)
             item_ratio = leg_ratio if spec_ratio is None else _leg_min_ratio(spec_ratio)
             item_zone = leg_zone if spec_zone is None else _leg_near_zone(spec_zone)
+            item_fraction = (leg_fraction if spec_fraction is None
+                             else _leg_near_fraction(spec_fraction))
             plans[task] = {
                 "id": pid[:80],
                 "task": task,
@@ -1912,6 +1933,7 @@ class DetectManager:
                 "leg_alert_interval": item_interval,
                 "leg_min_box_ratio": item_ratio,
                 "leg_near_zone": item_zone,
+                "leg_near_fraction": item_fraction,
                 "leg_evidence_state": {},
                 "sampling": None,
                 "done": False,
@@ -3053,7 +3075,8 @@ class DetectManager:
               plan_id=None, point_index=None, expect_count=None, check_type=None,
               media_dir=None, save_frames=None, capture_enabled=None, models=None,
               scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-              engine=None, model=None, label_notes=None, leg_near_zone=None):
+              engine=None, model=None, label_notes=None, leg_near_zone=None,
+              leg_near_fraction=None):
         """开识别（对外入口）：与 [`stop`] 互斥，见 `_lifecycle`。
 
         `models`（新）：`[{task, labels, conf, check_type, expect_count, engine}]`，一个
@@ -3068,7 +3091,8 @@ class DetectManager:
                                leg_alert_interval=leg_alert_interval,
                                leg_min_box_ratio=leg_min_box_ratio, engine=engine,
                                model=model, label_notes=label_notes,
-                               leg_near_zone=leg_near_zone)
+                               leg_near_zone=leg_near_zone,
+                               leg_near_fraction=leg_near_fraction)
 
     def _needs_cleanup(self):
         """开识别前先收一遍上一轮的残留（死进程）？
@@ -3180,6 +3204,14 @@ class DetectManager:
                 "cams": item_cams,
                 "engine": item_engine,
                 "model": item_model,
+                # 航段策略（每模型可不同）：保留给后续 `_plan_set` 用，缺省回落窗口级
+                "leg_min_box_ratio": _spec_value(
+                    item, "leg_min_box_ratio", "legMinBoxRatio", None),
+                "leg_near_zone": _spec_value(item, "leg_near_zone", "legNearZone", None),
+                "leg_near_fraction": _spec_value(
+                    item, "leg_near_fraction", "legNearFraction", None),
+                "leg_alert_interval": _spec_value(
+                    item, "leg_alert_interval", "legAlertInterval", None),
                 "info": info,
             })
             if len(out) >= max(1, int(config.DETECT_MAX_MODELS)):
@@ -3220,7 +3252,8 @@ class DetectManager:
                plan_id=None, point_index=None, expect_count=None, check_type=None,
                media_dir=None, save_frames=None, capture_enabled=None, models=None,
                scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-               engine=None, model=None, label_notes=None, leg_near_zone=None):
+               engine=None, model=None, label_notes=None, leg_near_zone=None,
+               leg_near_fraction=None):
         with self._lock:
             # 真的在跑（状态 + 进程都活着）才是「已在运行」；进程已经没了的会话不能
             # 拿它当理由拒绝，否则现场只能重启 Agent（见 `_needs_cleanup`）。
@@ -3341,7 +3374,11 @@ class DetectManager:
                             "engine": s.get("engine") or "local",
                             "model": (s.get("cloud_model")
                                       if (s.get("engine") or "local") != "local" else None),
-                            "cams": list(s.get("cams") or [])}
+                            "cams": list(s.get("cams") or []),
+                            "leg_min_box_ratio": s.get("leg_min_box_ratio"),
+                            "leg_near_zone": s.get("leg_near_zone"),
+                            "leg_near_fraction": s.get("leg_near_fraction"),
+                            "leg_alert_interval": s.get("leg_alert_interval")}
                            for s in spawned],
             })
             self._task_infos = {s["task"]: s["info"] for s in spawned}
@@ -3366,11 +3403,16 @@ class DetectManager:
                                           if (s.get("engine") or "local") != "local" else None),
                                 "check_type": s.get("check_type"),
                                 "expect_count": s.get("expect_count"),
-                                "cams": list(s.get("cams") or [])}
+                                "cams": list(s.get("cams") or []),
+                                "leg_min_box_ratio": s.get("leg_min_box_ratio"),
+                                "leg_near_zone": s.get("leg_near_zone"),
+                                "leg_near_fraction": s.get("leg_near_fraction"),
+                                "leg_alert_interval": s.get("leg_alert_interval")}
                                for s in spawned],
                        scope=scope, leg_alert_interval=leg_alert_interval,
                        leg_min_box_ratio=leg_min_box_ratio,
-                       leg_near_zone=leg_near_zone)
+                       leg_near_zone=leg_near_zone,
+                       leg_near_fraction=leg_near_fraction)
 
         self._start_grabbers()
         # 版本 2：板端本地画框。失败只记日志，不中断识别 —— 前端看到
@@ -3615,7 +3657,8 @@ class DetectManager:
                   plan_id=None, point_index=None, expect_count=None, check_type=None,
                   media_dir=None, save_frames=None, capture_enabled=None, models=None,
                   scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                  engine=None, model=None, label_notes=None, leg_near_zone=None):
+                  engine=None, model=None, label_notes=None, leg_near_zone=None,
+                  leg_near_fraction=None):
         """运行中热更新（对外入口）：与 [`start`] / [`stop`] 互斥。"""
         with self._lifecycle:
             return self._configure(task, labels, conf, cams, fps, plan_id, point_index,
@@ -3624,13 +3667,15 @@ class DetectManager:
                                    leg_alert_interval=leg_alert_interval,
                                    leg_min_box_ratio=leg_min_box_ratio, engine=engine,
                                    model=model, label_notes=label_notes,
-                                   leg_near_zone=leg_near_zone)
+                                   leg_near_zone=leg_near_zone,
+                                   leg_near_fraction=leg_near_fraction)
 
     def _configure(self, task=None, labels=None, conf=None, cams=None, fps=None,
                    plan_id=None, point_index=None, expect_count=None, check_type=None,
                    media_dir=None, save_frames=None, capture_enabled=None, models=None,
                    scope=None, leg_alert_interval=None, leg_min_box_ratio=None,
-                   engine=None, model=None, label_notes=None, leg_near_zone=None):
+                   engine=None, model=None, label_notes=None, leg_near_zone=None,
+                   leg_near_fraction=None):
         """运行中热更新：类别/阈值零成本；换场景走 SWITCH；改摄像头/帧率重启抓帧。
 
         `models`（新）：一个航点配了几个「AI 识别」模型。集合变了就**重启识别**
@@ -3723,7 +3768,8 @@ class DetectManager:
                                    leg_min_box_ratio=leg_min_box_ratio,
                                    engine=engine, model=model,
                                    label_notes=label_notes,
-                                   leg_near_zone=leg_near_zone)
+                                   leg_near_zone=leg_near_zone,
+                                   leg_near_fraction=leg_near_fraction)
             # 同一批模型：类别 / 阈值是 Python 侧过滤 + C++ 粗筛，零成本热更新
             by_task = {w["task"]: w for w in want}
             with self._lock:
@@ -3764,11 +3810,16 @@ class DetectManager:
                                      "model": w.get("model"),
                                      "check_type": w.get("check_type"),
                                      "expect_count": w.get("expect_count"),
-                                     "cams": list(w.get("cams") or [])}
+                                     "cams": list(w.get("cams") or []),
+                                     "leg_min_box_ratio": w.get("leg_min_box_ratio"),
+                                     "leg_near_zone": w.get("leg_near_zone"),
+                                     "leg_near_fraction": w.get("leg_near_fraction"),
+                                     "leg_alert_interval": w.get("leg_alert_interval")}
                                     for w in want] if want is not None else None),
                            scope=scope, leg_alert_interval=leg_alert_interval,
                            leg_min_box_ratio=leg_min_box_ratio,
-                           leg_near_zone=leg_near_zone)
+                           leg_near_zone=leg_near_zone,
+                           leg_near_fraction=leg_near_fraction)
         with self._lock:
             old = dict(self.cfg)
         switched = False

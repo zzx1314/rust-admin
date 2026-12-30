@@ -3190,6 +3190,7 @@ async fn add_leg_ai_action(state: &AppState, task_code: &str) {
         "checkType": "exist",
         "alertOn": "missing",
         "aiLegNearZone": "left",
+        "aiLegNearFraction": 0.5,
         "aiLegAlertInterval": 30,
     }));
     sqlx::query(
@@ -3655,6 +3656,7 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     data["legs"][0]["actions"][0]["expectCount"] = Value::Null;
     data["legs"][0]["actions"][0]["aiLegMinBoxRatio"] = json!(0.03);
     data["legs"][0]["actions"][0]["aiLegNearZone"] = json!("left");
+    data["legs"][0]["actions"][0]["aiLegNearFraction"] = json!(0.5);
     data["legs"][0]["actions"][0]["aiLegAlertInterval"] = json!(90);
     sqlx::query(
         "UPDATE routes SET route_data = ?1
@@ -3681,6 +3683,10 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     assert_eq!(
         start["payload"]["legNearZone"], "left",
         "航段近距离判定方位要下发: {start}"
+    );
+    assert!(
+        (start["payload"]["legNearFraction"].as_f64().unwrap() - 0.5).abs() < 1e-9,
+        "航段近距离范围要下发: {start}"
     );
     assert_eq!(
         start["payload"]["legAlertInterval"], 90,
@@ -4043,8 +4049,13 @@ async fn several_ai_actions_on_a_leg_share_one_window_when_the_board_supports_it
     assert_eq!(models[1]["alertOn"], "missing");
     // 每个动作自己的航段策略：第 2 个配了左方 + 30s，第 1 个还是默认
     assert_eq!(models[1]["legNearZone"], "left", "{start}");
+    assert_eq!(models[1]["legNearFraction"], 0.5, "{start}");
     assert_eq!(models[1]["legAlertInterval"], 30, "{start}");
     assert_eq!(models[0]["legNearZone"], "bottom", "{start}");
+    assert!(
+        (models[0]["legNearFraction"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9,
+        "没配范围的动作回落 1/3: {start}"
+    );
     assert_eq!(models[0]["legAlertInterval"], 10, "{start}");
     assert_eq!(start["scope"], "leg");
     assert_eq!(start["secs"], 1800, "航段窗口仍是 30 分钟兜底");
@@ -4363,9 +4374,7 @@ async fn count_task_without_expect_count_writes_timeline_instead_of_alert() {
     );
     let events = event_descriptions(&state).await;
     assert!(
-        events
-            .iter()
-            .any(|text| text.contains("没填检查目标数量")),
+        events.iter().any(|text| text.contains("没填检查目标数量")),
         "任务时间线要写清数量任务缺 expectCount: {events:?}"
     );
     state.ai_patrol.stop("用例结束").await;

@@ -132,6 +132,8 @@ pub(crate) struct WindowConfig {
     pub(crate) leg_min_box_ratio: f64,
     /// 航段近距离判定方位（`bottom` 默认 / `top` / `left` / `right`）
     pub(crate) leg_near_zone: String,
+    /// 航段近距离范围（占画面该轴比例，默认 1/3）
+    pub(crate) leg_near_fraction: f64,
     /// 航段同类别采集 / 上报间隔（秒，默认 10）
     pub(crate) leg_alert_interval_secs: u64,
     /// 推理引擎：`local`（板端 RKNN）/ `cloud`（云端视觉大模型）/ `hybrid`（本地先筛 + 云端确认）
@@ -276,6 +278,7 @@ pub(crate) async fn run_window(
         "legMinBoxRatio": config.leg_min_box_ratio,
         "legAlertInterval": config.leg_alert_interval_secs,
         "legNearZone": config.leg_near_zone,
+        "legNearFraction": config.leg_near_fraction,
     });
     if let Some(model) = &config.cloud_model {
         // 云端模型名（路线动作 `aiCloudModel`；空 = 板端默认 `DASHSCOPE_MODEL`）

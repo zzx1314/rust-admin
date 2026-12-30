@@ -95,6 +95,7 @@ async fn ai_models_carry_their_own_cameras() {
             cams: vec!["cam1".to_string()],
             leg_min_box_ratio: None,
             leg_near_zone: None,
+            leg_near_fraction: None,
             leg_alert_interval_secs: None,
         },
         AiModel {
@@ -112,6 +113,7 @@ async fn ai_models_carry_their_own_cameras() {
             cams: vec!["cam2".to_string()],
             leg_min_box_ratio: None,
             leg_near_zone: None,
+            leg_near_fraction: None,
             leg_alert_interval_secs: None,
         },
     ];

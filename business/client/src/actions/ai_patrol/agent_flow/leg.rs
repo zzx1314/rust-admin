@@ -235,6 +235,10 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
     let body = &recorded.iter().find(|(kind, _)| kind == "start").unwrap().1;
     assert_eq!(body["scope"], "leg");
     assert_eq!(body["legNearZone"], "bottom");
+    assert!(
+        (body["legNearFraction"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9,
+        "{body}"
+    );
     assert_eq!(body["legAlertInterval"], 10);
 }
 
@@ -276,7 +280,7 @@ async fn leg_with_several_ai_actions_runs_them_together_on_a_parallel_board() {
         "models": [
             {"task": "firextinguisher", "labels": ["extinguisher"], "conf": 0.35,
              "checkType": "count", "expectCount": 1, "actionIndex": 0,
-             "legNearZone": "bottom", "legAlertInterval": 10},
+             "legNearZone": "bottom", "legNearFraction": 0.5, "legAlertInterval": 10},
             {"task": "fire", "labels": ["flame"], "conf": 0.4,
              "checkType": "exist", "actionIndex": 1,
              "legNearZone": "left", "legAlertInterval": 30}
@@ -286,6 +290,7 @@ async fn leg_with_several_ai_actions_runs_them_together_on_a_parallel_board() {
     assert_eq!(start.model_views().len(), 2, "两个模型各一个视图");
     assert_eq!(start.model_views()[1].leg_near_zone, "left");
     assert_eq!(start.model_views()[1].leg_alert_interval_secs, 30);
+    assert!((start.model_views()[0].leg_near_fraction - 0.5).abs() < 1e-9);
 
     ai.start(&tx, start).await;
     let messages = drain_until_end(&mut rx, Duration::from_secs(8)).await;
@@ -303,6 +308,11 @@ async fn leg_with_several_ai_actions_runs_them_together_on_a_parallel_board() {
     assert_eq!(models[0]["task"], "firextinguisher");
     assert_eq!(models[1]["task"], "fire");
     assert_eq!(models[1]["legNearZone"], "left", "{starts:?}");
+    assert_eq!(models[0]["legNearFraction"], 0.5, "{starts:?}");
+    assert!(
+        (models[1]["legNearFraction"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9,
+        "{starts:?}"
+    );
     assert_eq!(models[1]["legAlertInterval"], 30, "{starts:?}");
     assert_eq!(starts[0]["scope"], "leg");
     assert_eq!(starts[0]["plan_id"], "TK-1", "航段直接带计划开起来");

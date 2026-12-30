@@ -122,7 +122,8 @@ pub async fn apply_sync_maps(
     if !dispatched {
         // 连接池没有这台设备：台账里的「在线待命 / 充电中」只是残留状态，
         // 顺手纠正，免得运维在中台看到在线、点「同步地图」却一直报未连接。
-        let healed = gateway::mark_offline_if_online(&state.config, &state.db, device_id.trim()).await;
+        let healed =
+            gateway::mark_offline_if_online(&state.config, &state.db, device_id.trim()).await;
         return Err(AppError::BadRequest(format!(
             "设备 {} 未连接（未接入业务平台或连接已失效：台账状态 {}，连接池无该设备连接），无法下发同步指令{}；请确认设备客户端已启动且能连上业务平台",
             device_id.trim(),

@@ -86,13 +86,14 @@ const STALE_PLAN_AGE: Duration = Duration::from_secs(3 * 24 * 3600);
 const ACTION_TIMEOUT: Duration = Duration::from_secs(60);
 /// SSE 单条缓冲上限：Agent 事件每条几十字节，超过说明流里没有 `\n\n`，丢弃重来
 const SSE_BUF_LIMIT: usize = 64 * 1024;
-/// 航段 AI 识别「近距离」判定：画框近侧边进入所选方位的 1/3 才算近。
-/// 默认方位是画面下方 1/3（`y2 >= 画面高度 × 2/3`，历史行为）；支持上/下/左/右。
-pub(crate) const LEG_NEAR_BOTTOM_FRACTION: f64 = 2.0 / 3.0;
-/// 画面 1/3 分界线（上方 / 左方近距区域的边界）。
-pub(crate) const LEG_NEAR_EDGE_FRACTION: f64 = 1.0 / 3.0;
-/// 航段近距离判定默认方位：画面下方 1/3。
+/// 航段 AI 识别「近距离」判定：画框近侧边进入所选方位、占画面该轴 `fraction` 才算近。
+/// 默认方位画面下方、默认范围 1/3（`y2 >= 画面高度 × 2/3`，历史行为）；支持上/下/左/右。
 pub(crate) const DEFAULT_LEG_NEAR_ZONE: &str = "bottom";
+/// 航段近距离默认范围：所选方位占画面该轴的 1/3（历史行为）。
+pub(crate) const DEFAULT_LEG_NEAR_FRACTION: f64 = 1.0 / 3.0;
+/// 航段近距离范围允许区间（5% ~ 95%），越界按边界钳制。
+pub(crate) const LEG_NEAR_FRACTION_MIN: f64 = 0.05;
+pub(crate) const LEG_NEAR_FRACTION_MAX: f64 = 0.95;
 /// 历史字段 `aiLegMinBoxRatio` 的缺省值（只保留 API 兼容，已不参与近距离过滤）。
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
 /// 航段 AI 识别采集频率（秒）：同一类别默认每 10 秒采集 / 上报一次。
@@ -477,6 +478,14 @@ pub(crate) fn normalize_leg_near_zone(value: Option<&str>) -> String {
     .to_string()
 }
 
+/// 航段近距离范围归一化：非有限 / 缺省回落 1/3，其余钳制到 5%~95%。
+pub(crate) fn normalize_leg_near_fraction(value: Option<f64>) -> f64 {
+    value
+        .filter(|fraction| fraction.is_finite())
+        .map(|fraction| fraction.clamp(LEG_NEAR_FRACTION_MIN, LEG_NEAR_FRACTION_MAX))
+        .unwrap_or(DEFAULT_LEG_NEAR_FRACTION)
+}
+
 /// 云端模型名：路线动作 `aiCloudModel`（新字段）/ `cloudModel` / `model` 都认。
 /// 空 / 非字符串 → `None`（板端用自己的默认模型）。
 pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
@@ -547,13 +556,14 @@ pub struct AiModel {
     /// 非空时板端只跑这几路 —— 同一航点两个动作「右前识别 / 右后识别」各看各的，
     /// 不再把两个模型都摧到主动作那几路上（2026-12-14 现场 P9）。
     pub cams: Vec<String>,
-    /// 这个动作自己的航段策略（`models[*].legNearZone` / `legAlertInterval` /
-    /// `legMinBoxRatio`，路线动作 `aiLegNearZone` 等）。
+    /// 这个动作自己的航段策略（`models[*].legNearZone` / `legNearFraction` /
+    /// `legAlertInterval` / `legMinBoxRatio`，路线动作 `aiLegNearZone` 等）。
     ///
     /// 航段上一个窗口可以同时跑多个模型，每个动作可以配不同的近距方位 / 采集间隔：
     /// 平台下发了就用它，没发（老平台）保持窗口级那份。
     pub leg_min_box_ratio: Option<f64>,
     pub leg_near_zone: Option<String>,
+    pub leg_near_fraction: Option<f64>,
     pub leg_alert_interval_secs: Option<u64>,
 }
 
@@ -611,8 +621,10 @@ pub struct AiStart {
     pub models: Vec<AiModel>,
     /// 历史字段 `aiLegMinBoxRatio`：保留解析 / 下发兼容，**已不参与近距离过滤**。
     pub leg_min_box_ratio: f64,
-    /// 航段近距离判定方位（`legNearZone`，默认 `bottom` = 画面下方 1/3）。
+    /// 航段近距离判定方位（`legNearZone`，默认 `bottom` = 画面下方）。
     pub leg_near_zone: String,
+    /// 航段近距离范围（`legNearFraction`，默认 1/3，5%~95%）。
+    pub leg_near_fraction: f64,
     /// 航段同类别采集 / 上报的间隔（秒，默认 10）。0 = 不按时间抑制。
     pub leg_alert_interval_secs: u64,
     /// 这个窗口属于节点上的第几个「AI 识别」动作（老平台 / 单模型 = 0）。
@@ -780,6 +792,11 @@ impl AiStart {
                                     .get("legNearZone")
                                     .and_then(Value::as_str)
                                     .map(str::to_string),
+                                leg_near_fraction: item
+                                    .get("legNearFraction")
+                                    .and_then(Value::as_f64)
+                                    .filter(|fraction| fraction.is_finite())
+                                    .map(|fraction| normalize_leg_near_fraction(Some(fraction))),
                                 leg_alert_interval_secs: item
                                     .get("legAlertInterval")
                                     .and_then(Value::as_u64)
@@ -797,6 +814,9 @@ impl AiStart {
                 .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
             leg_near_zone: normalize_leg_near_zone(
                 value.get("legNearZone").and_then(Value::as_str),
+            ),
+            leg_near_fraction: normalize_leg_near_fraction(
+                value.get("legNearFraction").and_then(Value::as_f64),
             ),
             leg_alert_interval_secs: value
                 .get("legAlertInterval")
@@ -843,6 +863,9 @@ impl AiStart {
                 }
                 if let Some(zone) = model.leg_near_zone.as_deref() {
                     view.leg_near_zone = normalize_leg_near_zone(Some(zone));
+                }
+                if let Some(fraction) = model.leg_near_fraction {
+                    view.leg_near_fraction = normalize_leg_near_fraction(Some(fraction));
                 }
                 if let Some(secs) = model.leg_alert_interval_secs {
                     view.leg_alert_interval_secs = secs;
@@ -2264,17 +2287,18 @@ impl NormRect {
         ((self.x2 - self.x1).max(0.0)) * ((self.y2 - self.y1).max(0.0))
     }
 
-    /// 画框是否进入所选方位的 1/3 近距区域。
-    fn in_near_zone(self, zone: &str) -> bool {
+    /// 画框是否进入所选方位的近距区域（该方位占画面 `fraction`）。
+    fn in_near_zone(self, zone: &str, fraction: f64) -> bool {
+        let fraction = normalize_leg_near_fraction(Some(fraction));
         match zone {
-            // 上方：顶边进入画面上方 1/3
-            "top" => self.y1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
-            // 左方：左边进入画面左方 1/3
-            "left" => self.x1 <= LEG_NEAR_EDGE_FRACTION + 1e-9,
-            // 右方：右边进入画面右方 1/3
-            "right" => self.x2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
-            // 下方（默认）：底边进入画面下方 1/3
-            _ => self.y2 + 1e-9 >= LEG_NEAR_BOTTOM_FRACTION,
+            // 上方：顶边进入画面上方 fraction
+            "top" => self.y1 <= fraction + 1e-9,
+            // 左方：左边进入画面左方 fraction
+            "left" => self.x1 <= fraction + 1e-9,
+            // 右方：右边进入画面右方 fraction
+            "right" => self.x2 + 1e-9 >= 1.0 - fraction,
+            // 下方（默认）：底边进入画面下方 fraction
+            _ => self.y2 + 1e-9 >= 1.0 - fraction,
         }
     }
 }
@@ -2319,6 +2343,7 @@ pub(crate) struct HitTracker {
     scope: AiScope,
     interval_secs: f64,
     near_zone: String,
+    near_fraction: f64,
     seen: HashSet<String>,
     leg: HashMap<String, LegLabelState>,
 }
@@ -2329,6 +2354,7 @@ impl HitTracker {
             scope: start.scope,
             interval_secs: start.leg_alert_interval_secs as f64,
             near_zone: normalize_leg_near_zone(Some(&start.leg_near_zone)),
+            near_fraction: normalize_leg_near_fraction(Some(start.leg_near_fraction)),
             seen: HashSet::new(),
             leg: HashMap::new(),
         }
@@ -2397,7 +2423,7 @@ impl HitTracker {
             let ratio = rect.map(NormRect::area);
             // 只报近距离：画框要进入所选方位（默认下方）的 1/3；坐标/尺寸缺失时不知道远近，放行
             if let Some(rect) = rect
-                && !rect.in_near_zone(&self.near_zone)
+                && !rect.in_near_zone(&self.near_zone, self.near_fraction)
             {
                 continue;
             }

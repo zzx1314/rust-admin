@@ -875,6 +875,89 @@ fn leg_hits_respect_near_zone_directions() {
     );
 }
 
+/// 航段近距离范围可自定义（5%~95%），缺省仍是 1/3；每个模型可各配各的。
+#[test]
+fn leg_hits_respect_custom_near_fraction_and_model_override() {
+    let frame = |ts: f64, x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect",
+            "cam": "dogcam",
+            "ts": ts,
+            "frame_w": 1000.0,
+            "frame_h": 1000.0,
+            "boxes": [{
+                "label": "trash_bin", "conf": 0.9,
+                "x1": x1, "y1": y1, "x2": x2, "y2": y2
+            }]
+        })
+    };
+    let value = |fraction: Option<f64>| {
+        let mut value = json!({
+            "windowId": "AIW-NEAR-FRAC",
+            "scope": "leg",
+            "task": "trash",
+            "taskCode": "TK-1",
+            "pointIndex": 1,
+            "planId": "TK-1",
+            "checkType": "exist",
+            "legAlertInterval": 0,
+            "secs": 1800,
+        });
+        if let Some(fraction) = fraction {
+            value["legNearFraction"] = json!(fraction);
+        }
+        AiStart::from_value(&value).expect("构造航段开窗指令失败")
+    };
+
+    // 缺省 1/3：底边 600 不够近（需 >= 2/3）
+    let mut default = HitTracker::new(&value(None));
+    assert!(
+        default
+            .take(&frame(1.0, 100.0, 450.0, 300.0, 600.0), 0.35)
+            .is_empty()
+    );
+    assert_eq!(
+        default
+            .take(&frame(2.0, 100.0, 500.0, 300.0, 700.0), 0.35)
+            .len(),
+        1
+    );
+
+    // 自定义 50%：底边 >= 1/2 即算近距离
+    let mut half = HitTracker::new(&value(Some(0.5)));
+    assert_eq!(
+        half.take(&frame(1.0, 100.0, 450.0, 300.0, 550.0), 0.35)
+            .len(),
+        1
+    );
+    assert!(
+        half.take(&frame(2.0, 100.0, 100.0, 300.0, 450.0), 0.35)
+            .is_empty()
+    );
+
+    // 范围钳制：0 / 1 落到 5% / 95%
+    assert!((normalize_leg_near_fraction(Some(-1.0)) - LEG_NEAR_FRACTION_MIN).abs() < 1e-9);
+    assert!((normalize_leg_near_fraction(Some(9.0)) - LEG_NEAR_FRACTION_MAX).abs() < 1e-9);
+
+    // 多模型：各自的 legNearFraction 生效，没带的继承窗口级
+    let start = AiStart::from_value(&json!({
+        "windowId": "AIW-NEAR-MODELS",
+        "scope": "leg",
+        "task": "trash",
+        "taskCode": "TK-1",
+        "legNearFraction": 0.4,
+        "models": [
+            {"task": "a", "labels": ["trash_bin"], "conf": 0.35, "actionIndex": 0,
+             "legNearFraction": 0.5},
+            {"task": "b", "labels": ["trash_bin"], "conf": 0.35, "actionIndex": 1}
+        ],
+    }))
+    .expect("构造航段多模型开窗指令失败");
+    let views = start.model_views();
+    assert!((views[0].leg_near_fraction - 0.5).abs() < 1e-9);
+    assert!((views[1].leg_near_fraction - 0.4).abs() < 1e-9);
+}
+
 #[test]
 fn leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry() {
     // 老板端事件只有 label/conf（无坐标 / 帧尺寸）：不知道远近，不能误杀；
@@ -909,17 +992,20 @@ fn leg_policy_fields_reach_ai_start_from_the_platform() {
         "task": "trash",
         "legMinBoxRatio": 0.05,
         "legNearZone": "right",
+        "legNearFraction": 0.5,
         "legAlertInterval": 30,
     }))
     .expect("构造开窗指令失败");
     assert!((start.leg_min_box_ratio - 0.05).abs() < 1e-9);
     assert_eq!(start.leg_near_zone, "right");
+    assert!((start.leg_near_fraction - 0.5).abs() < 1e-9);
     assert_eq!(start.leg_alert_interval_secs, 30);
     // 老平台不带这些字段：间隔用默认 10s，近距离默认看画面下方 1/3
     let legacy =
         AiStart::from_value(&json!({"windowId": "AIW-1-0-6"})).expect("构造老平台开窗指令失败");
     assert!((legacy.leg_min_box_ratio - DEFAULT_LEG_MIN_BOX_RATIO).abs() < 1e-9);
     assert_eq!(legacy.leg_near_zone, "bottom");
+    assert!((legacy.leg_near_fraction - DEFAULT_LEG_NEAR_FRACTION).abs() < 1e-9);
     assert_eq!(legacy.leg_alert_interval_secs, 10);
     assert_eq!(
         legacy.leg_alert_interval_secs,

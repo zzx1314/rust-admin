@@ -562,9 +562,9 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
   `ai_point.agentMultiModel` 上报板端能力位（未知 = 只能单模型），平台据此只下发第 1 个
   模型并把跳过的动作写进 `task_events`（「AI 识别未执行：…」）；`ai_end.models` = 实际跑了
   几个模型，没跑的动作**不结算**成「未检出 / 数量不一致」。每个动作自己的航段策略
-  （`aiLegNearZone` / `aiLegAlertInterval`）随 `models[*]` 下发、板端按模型取。
+  （`aiLegNearZone` / `aiLegNearFraction` / `aiLegAlertInterval`）随 `models[*]` 下发、板端按模型取。
 
-#### 5.7.1 航段识别的「1/3 近距方位 + 采集间隔」去重（2026-12 起）
+#### 5.7.1 航段识别的「近距方位/范围 + 采集间隔」去重（2026-12 起）
 
 存在性巡检（如道路垃圾）在航段前半段远远看到就告警一次、整段同类别又只报一次，
 真正走近了反而没有后续消息。现在**只对航段窗口**（`scope=leg`）启用新策略，航点窗口
@@ -573,19 +573,22 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 | 动作字段 | 默认 | 含义 |
 | --- | --- | --- |
 | `aiLegAlertInterval` | `10` | 同类别采集 / 上报的间隔（秒）；`0` = 不按时间抑制 |
-| `aiLegNearZone` | `bottom` | 近距离判定方位：`bottom` / `top` / `left` / `right`（该方位的 1/3 区域） |
+| `aiLegNearZone` | `bottom` | 近距离判定方位：`bottom` / `top` / `left` / `right`（看该方位的近距区域） |
+| `aiLegNearFraction` | `1/3` | 近距离范围：所选方位占画面该轴的比例，允许 `0.05`~`0.95`（缺省/非法回落 `1/3`） |
 | `aiLegMinBoxRatio` | （历史字段） | 已不参与过滤，保留解析兼容 |
 
 规则（客户端 `ai_patrol::HitTracker`、服务端直连 `DirectHitTracker`、板端证据更新
 `detect.py::_leg_evidence_allowed` 同一套口径）：
 
-- 近距离判定：画框进入 `aiLegNearZone` 所选方位的 1/3 才算近，其余区域不报。
-  默认下方：底边进入画面下方 1/3（`y2 >= frame_h × 2/3`，历史行为）；
-  上方：顶边进入画面上方 1/3（`y1 <= frame_h × 1/3`）；
-  左方：左边进入画面左方 1/3（`x1 <= frame_w × 1/3`）；
-  右方：右边进入画面右方 1/3（`x2 >= frame_w × 2/3`）。
+- 近距离判定：画框进入 `aiLegNearZone` 所选方位、占画面该轴 `aiLegNearFraction`
+  （默认 1/3）的区域才算近，其余区域不报。
+  默认下方：底边进入画面下方（`y2 >= frame_h × (1 - fraction)`，缺省即历史行为 `2/3`）；
+  上方：顶边进入画面上方（`y1 <= frame_h × fraction`）；
+  左方：左边进入画面左方（`x1 <= frame_w × fraction`）；
+  右方：右边进入画面右方（`x2 >= frame_w × (1 - fraction)`）。
   画框几何取板端 `detect` 事件的 `x1/y1/x2/y2` 与 `frame_w/frame_h`；
-  老板端事件没坐标时**不按远近误杀**（只做间隔去重）；老路线缺 `aiLegNearZone` 默认按下方 1/3。
+  老板端事件没坐标时**不按远近误杀**（只做间隔去重）；老路线缺 `aiLegNearZone` 默认按下方、
+  缺 `aiLegNearFraction` 默认按 1/3。
   时间用事件 `ts`（抓帧时刻），不用处理墙钟。
 - 同类别按采集间隔（默认 10s）上报 / 落新证据图；间隔内不重复，满间隔再采集。
 - 同类别重复 `ai_detect` 在航段窗口不再被服务端丢弃（航点窗口仍丢弃）。通知侧航段

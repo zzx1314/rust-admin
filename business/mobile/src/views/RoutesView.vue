@@ -58,6 +58,8 @@ import {
   isSpeakActionType,
   isThermalActionType,
   labelsOfScene,
+  legNearFractionFromPercent,
+  legNearPercentOf,
   taskOfScene,
   validateActionForm,
   type ActionForm,
@@ -793,6 +795,13 @@ function toggleAiLabel(name: string, checked: boolean) {
   } else {
     actionForm.labels = actionForm.labels.filter(item => item !== name);
   }
+}
+
+/** 近距范围输入用百分比（5~95），保存时换算成小数比例 */
+function onLegNearPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  actionForm.aiLegNearFraction = legNearFractionFromPercent(target?.value);
+  if (target) target.value = String(legNearPercentOf(actionForm.aiLegNearFraction));
 }
 
 function toggleAiCamera(value: string, checked: boolean) {
@@ -1992,7 +2001,7 @@ onMounted(() => {
                 cursor: help;
                 vertical-align: -2px;
               "
-              title="画框进入所选方位的 1/3 才算近距离目标；默认下方 1/3（历史行为）"
+              title="画框进入所选方位的近距范围才算近距离目标；默认下方、范围 1/3（历史行为）"
             >
               <AppIcon name="info" :size="13" />
             </span>
@@ -2002,6 +2011,32 @@ onMounted(() => {
               {{ zone.label }}
             </option>
           </select>
+        </div>
+        <div v-if="actionKind === 'leg'" class="field">
+          <label>
+            近距范围（%，默认 33 ≈ 1/3）
+            <span
+              style="
+                display: inline-flex;
+                align-items: center;
+                margin-left: 4px;
+                color: var(--muted);
+                cursor: help;
+                vertical-align: -2px;
+              "
+              title="画框进入所选方位、占画面该轴的比例即算近距离；默认 1/3（33%），可自定义 5%~95%"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+          <input
+            type="number"
+            min="5"
+            max="95"
+            step="1"
+            :value="legNearPercentOf(actionForm.aiLegNearFraction)"
+            @change="onLegNearPercentChange"
+          />
         </div>
         <div v-if="actionKind === 'leg'" class="field">
           <label>采集间隔（秒）</label>

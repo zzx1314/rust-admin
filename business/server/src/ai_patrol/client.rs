@@ -94,30 +94,34 @@ fn resolve_action(
         _ => Vec::new(),
     };
     // 航段识别策略：路线动作优先；读不到路线（老平台 / 脏数据）才用客户端上报兜底。
-    let (leg_min_box_ratio, leg_alert_interval_secs, leg_near_zone) = match action {
-        Some(action) => (
-            action.leg_min_box_ratio,
-            action.leg_alert_interval_secs,
-            action.leg_near_zone.clone(),
-        ),
-        None if is_start => (
-            payload
-                .leg_min_box_ratio
-                .filter(|ratio| ratio.is_finite())
-                .map(|ratio| ratio.clamp(0.0, 0.95))
-                .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
-            payload
-                .leg_alert_interval
-                .map(|secs| secs.min(3600))
-                .unwrap_or(DEFAULT_LEG_ALERT_INTERVAL_SECS),
-            normalize_leg_near_zone(payload.leg_near_zone.as_deref()),
-        ),
-        None => (
-            DEFAULT_LEG_MIN_BOX_RATIO,
-            DEFAULT_LEG_ALERT_INTERVAL_SECS,
-            DEFAULT_LEG_NEAR_ZONE.to_string(),
-        ),
-    };
+    let (leg_min_box_ratio, leg_alert_interval_secs, leg_near_zone, leg_near_fraction) =
+        match action {
+            Some(action) => (
+                action.leg_min_box_ratio,
+                action.leg_alert_interval_secs,
+                action.leg_near_zone.clone(),
+                action.leg_near_fraction,
+            ),
+            None if is_start => (
+                payload
+                    .leg_min_box_ratio
+                    .filter(|ratio| ratio.is_finite())
+                    .map(|ratio| ratio.clamp(0.0, 0.95))
+                    .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
+                payload
+                    .leg_alert_interval
+                    .map(|secs| secs.min(3600))
+                    .unwrap_or(DEFAULT_LEG_ALERT_INTERVAL_SECS),
+                normalize_leg_near_zone(payload.leg_near_zone.as_deref()),
+                normalize_leg_near_fraction(payload.leg_near_fraction),
+            ),
+            None => (
+                DEFAULT_LEG_MIN_BOX_RATIO,
+                DEFAULT_LEG_ALERT_INTERVAL_SECS,
+                DEFAULT_LEG_NEAR_ZONE.to_string(),
+                DEFAULT_LEG_NEAR_FRACTION,
+            ),
+        };
 
     // 配了却在板端找不到的模型包：**不换模型跑**（关键词兜底会挑到别的模型，
     // 告警正文却写着配的那个场景），调用方跳过这个动作并写任务时间线。
@@ -193,6 +197,7 @@ fn resolve_action(
         cams: cameras.clone(),
         leg_min_box_ratio,
         leg_near_zone: leg_near_zone.clone(),
+        leg_near_fraction,
         leg_alert_interval_secs,
         engine: engine.clone(),
         cloud_model: cloud_model.clone(),
@@ -230,6 +235,7 @@ fn resolve_action(
             "cams": cameras,
             "legMinBoxRatio": leg_min_box_ratio,
             "legNearZone": leg_near_zone,
+            "legNearFraction": leg_near_fraction,
             "legAlertInterval": leg_alert_interval_secs,
         }),
         model_task,
@@ -615,6 +621,7 @@ impl AiPatrol {
             // 航段 AI 识别策略（只对 scope=leg 生效）：近距方位（默认下方 1/3）+ 采集间隔
             "legMinBoxRatio": primary_cfg.leg_min_box_ratio,
             "legNearZone": primary_cfg.leg_near_zone,
+            "legNearFraction": primary_cfg.leg_near_fraction,
             "legAlertInterval": primary_cfg.leg_alert_interval_secs,
             // 主动作的推理引擎（老客户端 / 老板端只看顶层单模型字段）：
             // local = 板端 RKNN，cloud = 云端视觉大模型；每模型真正生效的是 models[*].engine

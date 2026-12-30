@@ -245,6 +245,8 @@ export interface RoutePointAction {
   aiCamera?: string;
   /** 航段 AI 识别近距离判定方位（bottom / top / left / right，默认 bottom） */
   aiLegNearZone?: "bottom" | "top" | "left" | "right";
+  /** 航段 AI 识别近距离范围（占画面该轴比例，默认 1/3，5%~95%） */
+  aiLegNearFraction?: number;
   aiLegAlertInterval?: number;
   [key: string]: unknown;
 }

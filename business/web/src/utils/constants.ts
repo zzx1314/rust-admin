@@ -208,14 +208,16 @@ export const AI_CAMERA_MAX = AI_CAMERAS.length;
 /**
  * 航段「AI 识别」近距离判定方位（动作字段 `aiLegNearZone`，默认 `bottom`）。
  *
- * 画框进入对应方位的 1/3 才算近距离目标：下方 / 上方看底边 / 顶边跨过 2/3 / 1/3 线，
- * 左方 / 右方看左边 / 右边跨过 1/3 / 2/3 线。与客户端、服务端、板端同一口径。
+ * 画框进入对应方位的近距范围才算近距离目标：下方 / 上方看底边 / 顶边跨过
+ * `1 - fraction` / `fraction` 线，左方 / 右方看左边 / 右边跨过 `fraction` /
+ * `1 - fraction` 线。`fraction` 由 `aiLegNearFraction` 配置（默认 1/3）。
+ * 与客户端、服务端、板端同一口径。
  */
 export const LEG_NEAR_ZONES = [
-  { value: "bottom", label: "下方 1/3" },
-  { value: "top", label: "上方 1/3" },
-  { value: "left", label: "左方 1/3" },
-  { value: "right", label: "右方 1/3" }
+  { value: "bottom", label: "下方" },
+  { value: "top", label: "上方" },
+  { value: "left", label: "左方" },
+  { value: "right", label: "右方" }
 ] as const;
 
 /** 航段近距离判定方位归一化：未知 / 缺省一律回落 `bottom`（历史行为） */
@@ -224,6 +226,31 @@ export function normalizeLegNearZone(value?: string | null): "bottom" | "top" | 
   return LEG_NEAR_ZONES.some(item => item.value === text)
     ? (text as "bottom" | "top" | "left" | "right")
     : "bottom";
+}
+
+/** 航段「AI 识别」近距离范围默认值：所选方位占画面该轴的 1/3（历史行为） */
+export const DEFAULT_LEG_NEAR_FRACTION = 1 / 3;
+/** 航段近距离范围允许区间（5% ~ 95%），越界按边界钳制 */
+export const LEG_NEAR_FRACTION_MIN = 0.05;
+export const LEG_NEAR_FRACTION_MAX = 0.95;
+
+/** 航段近距离范围归一化：非有限 / 缺省回落 1/3，其余钳制到 5%~95% */
+export function normalizeLegNearFraction(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_NEAR_FRACTION;
+  return Math.min(LEG_NEAR_FRACTION_MAX, Math.max(LEG_NEAR_FRACTION_MIN, number));
+}
+
+/** 表单里用百分比展示（33 表示 1/3），存储仍用小数 */
+export function legNearPercentOf(value?: number | string | null): number {
+  return Math.round(normalizeLegNearFraction(value) * 100);
+}
+
+/** 表单百分比 → 存储小数（33 → 0.33；空 / 非法回落默认 1/3） */
+export function legNearFractionFromPercent(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_NEAR_FRACTION;
+  return normalizeLegNearFraction(number / 100);
 }
 
 /** 动作卡片上显示相机名（旧字段 `aiCamera`；空时返回空串，不占一行） */

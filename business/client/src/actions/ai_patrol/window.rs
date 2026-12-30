@@ -411,6 +411,7 @@ impl AiPatrol {
                 if start.scope == AiScope::Leg {
                     item["legMinBoxRatio"] = json!(view.leg_min_box_ratio);
                     item["legNearZone"] = json!(view.leg_near_zone);
+                    item["legNearFraction"] = json!(view.leg_near_fraction);
                     item["legAlertInterval"] = json!(view.leg_alert_interval_secs);
                 }
                 item
@@ -432,6 +433,7 @@ impl AiPatrol {
             "scope": start.scope.as_str(),
             "legMinBoxRatio": start.leg_min_box_ratio,
             "legNearZone": start.leg_near_zone,
+            "legNearFraction": start.leg_near_fraction,
             "legAlertInterval": start.leg_alert_interval_secs,
         });
         if let Some(model) = &primary.cloud_model {

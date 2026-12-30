@@ -5,7 +5,13 @@
  * 避免两处各写一套字段拼装；字段含义见 `api/types.ts::RoutePointAction`。
  */
 import type { AiAlertOn, AiCheckType, AiLegNearZone, RoutePointAction } from "@/api/types";
-import { AI_CAMERA_MAX, AI_CAMERAS, normalizeLegNearZone } from "@/utils/constants";
+import {
+  AI_CAMERA_MAX,
+  AI_CAMERAS,
+  DEFAULT_LEG_NEAR_FRACTION,
+  normalizeLegNearFraction,
+  normalizeLegNearZone
+} from "@/utils/constants";
 
 export interface AiActionFormState {
   /** 背包模型场景（Agent 的 `task`） */
@@ -21,8 +27,10 @@ export interface AiActionFormState {
   notifyWhenOk: boolean;
   aiCameras: string[];
   aiLegAlertInterval: number;
-  /** 航段近距离判定方位（diagram 上方/下方/左方/右方 1/3），缺省 `bottom` */
+  /** 航段近距离判定方位（上方/下方/左方/右方），缺省 `bottom` */
   aiLegNearZone: AiLegNearZone;
+  /** 航段近距离范围（占画面该轴比例，默认 1/3，5%~95%） */
+  aiLegNearFraction: number;
 }
 
 export interface AiPatchGroups {
@@ -56,7 +64,8 @@ export function createAiActionFormState(): AiActionFormState {
     notifyWhenOk: false,
     aiCameras: [],
     aiLegAlertInterval: 10,
-    aiLegNearZone: "bottom"
+    aiLegNearZone: "bottom",
+    aiLegNearFraction: DEFAULT_LEG_NEAR_FRACTION
   };
 }
 
@@ -123,7 +132,8 @@ export function aiActionFormFromExisting(
       0,
       Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 10)))
     ),
-    aiLegNearZone: normalizeLegNearZone(existing.aiLegNearZone)
+    aiLegNearZone: normalizeLegNearZone(existing.aiLegNearZone),
+    aiLegNearFraction: normalizeLegNearFraction(existing.aiLegNearFraction)
   };
 }
 
@@ -192,6 +202,7 @@ export function buildAiActionFields(
       Math.min(3600, Math.round(Number(form.aiLegAlertInterval) || 0))
     );
     fields.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
+    fields.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
   }
   if (countTask) {
     fields.expectCount = expectCount;
@@ -282,6 +293,7 @@ export function mergeAiAction(
   }
   if (kind === "leg" && groups.legNear) {
     out.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
+    out.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
   }
 
   // 归一化「数量任务 / 存在性任务」互斥字段与老别名，保证最终动作自洽。

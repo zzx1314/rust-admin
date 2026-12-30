@@ -626,7 +626,8 @@ pub(crate) async fn handle_task_progress(
         }
 
         // 任务完成时，更新设备当前任务
-        let device_status_changed = if status == "已完成" || status == "异常" || status == "已暂停" {
+        let device_status_changed = if status == "已完成" || status == "异常" || status == "已暂停"
+        {
             sqlx::query(
                 "UPDATE devices SET current_task_name = '—', status = '在线待命', updated_at = ?1
                  WHERE device_id = ?2 AND current_task_name = (SELECT task_name FROM tasks WHERE task_code = ?3)",

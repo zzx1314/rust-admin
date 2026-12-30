@@ -365,6 +365,40 @@ def main():
               set(paths) == {"extinguisher"}
               and os.path.isfile(paths.get("extinguisher", "")), str(paths))
 
+    # ---- 航段近距范围可自定义（默认 1/3，5%~95%）----
+    # 帧尺寸 640x360：默认 1/3 下方边界 = 240；fraction=0.6 边界 = 360*(1-0.6) = 144。
+    manager.set_plan("SELFTEST-LEG-FRAC-DEFAULT", 0, None, "exist",
+                     scope="leg", leg_alert_interval=0)
+    check("航段近距范围：缺省回落 1/3",
+          abs((manager.plan or {}).get("leg_near_fraction", 0) - 1.0 / 3.0) < 1e-9,
+          str((manager.plan or {}).get("leg_near_fraction")))
+    _run_boxes(manager, "dogcam", [big_box(100, 150, 300, 220)], {"extinguisher": 1},
+               ts=1700000120.0)
+    check("航段近距范围 1/3：底边 220 < 240 不落图",
+          not (manager.plan or {}).get("evidence_paths"),
+          str((manager.plan or {}).get("evidence_paths")))
+
+    manager.set_plan("SELFTEST-LEG-FRAC-CUSTOM", 0, None, "exist",
+                     scope="leg", leg_alert_interval=0, leg_near_zone="bottom",
+                     leg_near_fraction=0.6)
+    check("航段近距范围：自定义 0.6 生效",
+          abs((manager.plan or {}).get("leg_near_fraction", 0) - 0.6) < 1e-9,
+          str((manager.plan or {}).get("leg_near_fraction")))
+    _run_boxes(manager, "dogcam", [big_box(100, 20, 300, 100)], {"extinguisher": 1},
+               ts=1700000121.0)
+    check("航段近距范围 0.6：底边 100 < 144 不落图",
+          not (manager.plan or {}).get("evidence_paths"),
+          str((manager.plan or {}).get("evidence_paths")))
+    _run_boxes(manager, "dogcam", [big_box(100, 150, 300, 220)], {"extinguisher": 1},
+               ts=1700000122.0)
+    paths = dict((manager.plan or {}).get("evidence_paths") or {})
+    check("航段近距范围 0.6：底边 220 >= 144 落图",
+          set(paths) == {"extinguisher"} and os.path.isfile(paths.get("extinguisher", "")),
+          str(paths))
+    check("航段近距范围：越界钳制到 5%~95%",
+          abs(detect._leg_near_fraction(-1) - 0.05) < 1e-9
+          and abs(detect._leg_near_fraction(9) - 0.95) < 1e-9)
+
     # ---- 多模型航段：每个动作自己的航段策略（models[*].legNearZone / legAlertInterval）----
     # 同一段两个模型可以各配各的近距方位 / 采集间隔；`models[*]` 没带才用窗口级那份。
     manager.set_plan(
@@ -373,19 +407,21 @@ def main():
         models=[
             {"task": "model_a", "labels": ["extinguisher"], "conf": 0.3,
              "checkType": "exist", "actionIndex": 0,
-             "legNearZone": "left", "legAlertInterval": 0},
+             "legNearZone": "left", "legNearFraction": 0.5, "legAlertInterval": 0},
             {"task": "model_b", "labels": ["trash_bin"], "conf": 0.3,
              "checkType": "exist", "actionIndex": 1},
         ])
     plans = dict(manager.plans or {})
     check("多模型航段：两个模型各一份计划", set(plans) == {"model_a", "model_b"},
           str(sorted(plans)))
-    check("多模型航段：第 1 个模型用自己的近距方位 / 采集间隔",
+    check("多模型航段：第 1 个模型用自己的近距方位 / 范围 / 采集间隔",
           plans.get("model_a", {}).get("leg_near_zone") == "left"
+          and abs(plans.get("model_a", {}).get("leg_near_fraction", 0) - 0.5) < 1e-9
           and plans.get("model_a", {}).get("leg_alert_interval") == 0,
           str(plans.get("model_a")))
     check("多模型航段：没带策略的模型回落到窗口级那份",
           plans.get("model_b", {}).get("leg_near_zone") == "bottom"
+          and abs(plans.get("model_b", {}).get("leg_near_fraction", 0) - 1.0 / 3.0) < 1e-9
           and plans.get("model_b", {}).get("leg_alert_interval") == 10,
           str(plans.get("model_b")))
 

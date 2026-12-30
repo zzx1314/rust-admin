@@ -201,6 +201,7 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -712,6 +713,7 @@ fn dedup_keys_keep_the_actions_apart() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -770,6 +772,7 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
         engine: "local".to_string(),
         cloud_model: None,
@@ -871,6 +874,7 @@ fn direct_leg_tracker_applies_near_zone_directions() {
         cams: Vec::new(),
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: 0,
         engine: "local".to_string(),
         cloud_model: None,
@@ -932,6 +936,16 @@ fn direct_leg_tracker_applies_near_zone_directions() {
     assert!(
         bottom
             .take(&frame(100.0, 100.0, 350.0, 400.0), 0.35)
+            .is_empty()
+    );
+
+    // 自定义范围 50%：下方边界从 2/3 抬到 1/2（y2 >= 500 即报）
+    let mut cfg = base.clone();
+    cfg.leg_near_fraction = 0.5;
+    let mut half = DirectHitTracker::new(&cfg);
+    assert_eq!(half.take(&frame(100.0, 450.0, 350.0, 550.0), 0.35).len(), 1);
+    assert!(
+        half.take(&frame(100.0, 100.0, 350.0, 450.0), 0.35)
             .is_empty()
     );
 }
@@ -1020,6 +1034,14 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
     assert_eq!(parse_leg_near_zone(Some(&json!("上方"))), "top");
     assert_eq!(parse_leg_near_zone(Some(&json!("左方"))), "left");
     assert_eq!(parse_leg_near_zone(Some(&json!("右方"))), "right");
+    // 航段近距离范围：缺省 1/3，5%~95% 钳制，字符串数字也认
+    assert!((parse_leg_near_fraction(None) - DEFAULT_LEG_NEAR_FRACTION).abs() < 1e-9);
+    assert!((parse_leg_near_fraction(Some(&json!("0.5"))) - 0.5).abs() < 1e-9);
+    assert!((parse_leg_near_fraction(Some(&json!(0.0))) - LEG_NEAR_FRACTION_MIN).abs() < 1e-9);
+    assert!((parse_leg_near_fraction(Some(&json!(5.0))) - LEG_NEAR_FRACTION_MAX).abs() < 1e-9);
+    assert!(
+        (parse_leg_near_fraction(Some(&json!("bad"))) - DEFAULT_LEG_NEAR_FRACTION).abs() < 1e-9
+    );
 }
 
 #[test]

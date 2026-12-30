@@ -11,7 +11,13 @@
  */
 import { ElMessage } from "element-plus";
 import AppIcon from "@/components/AppIcon.vue";
-import { AI_CAMERA_MAX, AI_CAMERAS, LEG_NEAR_ZONES } from "@/utils/constants";
+import {
+  AI_CAMERA_MAX,
+  AI_CAMERAS,
+  LEG_NEAR_ZONES,
+  legNearFractionFromPercent,
+  legNearPercentOf
+} from "@/utils/constants";
 import type { AiActionFormState } from "@/utils/aiAction";
 
 const props = defineProps<{
@@ -38,6 +44,13 @@ function toggleAiCamera(value: string, checked: boolean) {
 function onAiCameraChange(value: string, event: Event) {
   const target = event.target as HTMLInputElement | null;
   toggleAiCamera(value, !!target?.checked);
+}
+
+/** 近距范围输入用百分比（5~95），保存时换算成小数比例 */
+function onLegNearPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  props.form.aiLegNearFraction = legNearFractionFromPercent(target?.value);
+  if (target) target.value = String(legNearPercentOf(props.form.aiLegNearFraction));
 }
 </script>
 
@@ -83,7 +96,7 @@ function onAiCameraChange(value: string, event: Event) {
         近距离判定
         <span
           class="rt-info"
-          title="画框进入所选方位的 1/3 才算近距离目标：下方 / 上方看底边 / 顶边，左方 / 右方看左边 / 右边；默认下方 1/3（历史行为）"
+          title="画框进入所选方位的近距范围才算近距离目标：下方 / 上方看底边 / 顶边，左方 / 右方看左边 / 右边；默认下方、范围 1/3（历史行为）"
         >
           <AppIcon name="info" :size="13" />
         </span>
@@ -91,12 +104,34 @@ function onAiCameraChange(value: string, event: Event) {
       <select
         v-model="form.aiLegNearZone"
         class="select"
-        title="近距离判定方位：画框进入该方位的 1/3 才会采集 / 上报"
+        title="近距离判定方位：画框进入该方位的近距范围才会采集 / 上报"
       >
         <option v-for="zone in LEG_NEAR_ZONES" :key="zone.value" :value="zone.value">
           {{ zone.label }}
         </option>
       </select>
+    </div>
+    <div class="field">
+      <label>
+        近距范围
+        <span class="muted">（%，默认 33 ≈ 1/3）</span>
+        <span
+          class="rt-info"
+          title="画框进入所选方位、占画面该轴的比例即算近距离；默认 1/3（33%），可自定义 5%~95%"
+        >
+          <AppIcon name="info" :size="13" />
+        </span>
+      </label>
+      <input
+        class="input mono"
+        type="number"
+        min="5"
+        max="95"
+        step="1"
+        :value="legNearPercentOf(form.aiLegNearFraction)"
+        title="近距离范围：所选方位占画面高度的百分比（上/下方）或宽度的百分比（左/右方），默认 33%"
+        @change="onLegNearPercentChange"
+      />
     </div>
   </template>
   <div class="field">
