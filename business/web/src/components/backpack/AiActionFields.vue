@@ -179,33 +179,32 @@ function onLegMaxBoxPercentChange(event: Event) {
           <AppIcon name="info" :size="13" />
         </span>
       </label>
-      <div
-        v-if="form.aiLegBoxRatioEnabled"
-        style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"
-      >
-        <label class="muted">最小占比 %</label>
-        <input
-          class="input mono"
-          type="number"
-          min="0"
-          max="95"
-          step="1"
-          :value="legBoxRatioPercentOf(form.aiLegMinBoxRatio)"
-          title="目标最小占比：画框面积占整帧面积的百分比（默认 2%），小于它的目标不告警 / 不计数"
-          @change="onLegMinBoxPercentChange"
-        />
-        <label class="muted">最大占比 %</label>
-        <input
-          class="input mono"
-          type="number"
-          min="0"
-          max="100"
-          step="1"
-          :value="legBoxRatioPercentOf(form.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)"
-          title="目标最大占比：画框面积占整帧面积的百分比（默认 100%），大于它的目标不告警 / 不计数"
-          @change="onLegMaxBoxPercentChange"
-        />
-      </div>
+    </div>
+    <div v-if="form.aiLegBoxRatioEnabled" class="field">
+      <label>最小占比 %</label>
+      <input
+        class="input mono"
+        type="number"
+        min="0"
+        max="95"
+        step="1"
+        :value="legBoxRatioPercentOf(form.aiLegMinBoxRatio)"
+        title="目标最小占比：画框面积占整帧面积的百分比（默认 2%），小于它的目标不告警 / 不计数"
+        @change="onLegMinBoxPercentChange"
+      />
+    </div>
+    <div v-if="form.aiLegBoxRatioEnabled" class="field">
+      <label>最大占比 %</label>
+      <input
+        class="input mono"
+        type="number"
+        min="0"
+        max="100"
+        step="1"
+        :value="legBoxRatioPercentOf(form.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)"
+        title="目标最大占比：画框面积占整帧面积的百分比（默认 100%），大于它的目标不告警 / 不计数"
+        @change="onLegMaxBoxPercentChange"
+      />
     </div>
   </template>
   <div class="field">
