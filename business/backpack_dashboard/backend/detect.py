@@ -12,7 +12,8 @@
     rknn/models/<task>/
         model.rknn    必须，target=rk3576、FP16、输入 [1,640,640,3] NHWC
         labels.txt    必须，每行一个类别名，顺序 = 模型输出通道顺序
-        meta.json     可选，纯展示配置（中文名/颜色/忽略类/阈值/告警）
+        meta.json     可选，板端纯展示配置（中文名/颜色/忽略类/告警）；`conf` 也可兜底
+        model.json    可选，模型包自带配置：`conf` = 默认置信度（优先于 meta.json）
 
 关键设计：
 - 检测走「旁路」：不改 stream.py / ffmpeg 主链路 / RTSP / WebRTC，不重新编码视频。
@@ -65,7 +66,7 @@ _CACHE = {"sig": None, "data": None}
 _LOCK = threading.Lock()
 _FILE_LOCK = threading.Lock()
 
-_WATCHED_FILES = ("model.rknn", "labels.txt", "meta.json")
+_WATCHED_FILES = ("model.rknn", "labels.txt", "meta.json", "model.json")
 
 
 # ======================================================================
@@ -100,6 +101,35 @@ def _read_labels(path):
     with open(path, "r", encoding="utf-8") as f:
         raw = [line.rstrip("\r\n") for line in f]
     return [line for line in raw if line.strip() != ""]
+
+
+def _conf_value(value):
+    """置信度阈值归一：只认 (0, 1]，非法 / 缺失返回 None。"""
+    try:
+        val = float(value)
+    except (TypeError, ValueError):
+        return None
+    return val if 0.0 < val <= 1.0 else None
+
+
+def _model_json_conf(task_dir):
+    """读模型包自带 `model.json` 的 `conf`（默认置信度）；读不到返回 None。
+
+    `model.json` 是模型交付契约里的自有配置（与 labels.txt / model.rknn 同一个包），
+    里面的 `conf` 就是该模型的默认置信度。这里只做只读解析，格式不对按缺省处理
+    （不把 `ok` 判成 False：老模型包可能没有 / 写坏 model.json，不能因此起不来）。
+    """
+    path = os.path.join(task_dir, "model.json")
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    return _conf_value(data.get("conf"))
 
 
 def _scan_one(task_dir, task):
@@ -171,6 +201,12 @@ def _scan_one(task_dir, task):
             "ignored": name in ignored,
         })
 
+    # 默认置信度：模型包 `model.json` 的 `conf` 优先（模型自带默认值），
+    # 缺省再回退 `meta.json` 的 `conf`，最后 config.DETECT_CONF。
+    conf = (_model_json_conf(task_dir)
+            or _conf_value(meta.get("conf"))
+            or config.DETECT_CONF)
+
     nc = len(labels)
     return {
         "task": task,
@@ -178,7 +214,7 @@ def _scan_one(task_dir, task):
         "desc": meta.get("desc") or "",
         "nc": nc,
         "labels": out_labels,
-        "conf": meta.get("conf", 0.25),
+        "conf": conf,
         "alarm": meta.get("alarm") or [],
         "target": target,
         "expected_n_elems": (4 + nc) * 8400,  # 首次加载模型时做张量级校验

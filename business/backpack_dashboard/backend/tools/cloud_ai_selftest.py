@@ -597,7 +597,9 @@ def main():
         f.write("cat\n")
     with open(os.path.join(pack, "meta.json"), "w", encoding="utf-8") as f:
         json.dump({"name": "演示", "labels": {"cat": {"zh": "猫"}},
-                   "target": "rk3576"}, f, ensure_ascii=False)
+                   "conf": 0.25, "target": "rk3576"}, f, ensure_ascii=False)
+    with open(os.path.join(pack, "model.json"), "w", encoding="utf-8") as f:
+        json.dump({"name": "demo", "conf": 0.6}, f, ensure_ascii=False)
     with open(os.path.join(pack, "model.rknn"), "wb") as f:
         f.write(b"stub")
     try:
@@ -610,6 +612,14 @@ def main():
               "__cloud__" not in names and names == ["demo"], str(names))
         check("真实模型包仍正常列出", listed["tasks"][0]["ok"] is True,
               str(listed["tasks"][0].get("issues")))
+        check("model.json 的 conf 作为默认置信度（优先于 meta.json）",
+              listed["tasks"][0]["conf"] == 0.6,
+              str(listed["tasks"][0].get("conf")))
+        os.remove(os.path.join(pack, "model.json"))
+        listed = detect.scan_tasks(force=True)
+        check("没有 model.json 时回退 meta.json 的 conf",
+              listed["tasks"][0]["conf"] == 0.25,
+              str(listed["tasks"][0].get("conf")))
     finally:
         detect.MODELS_DIR = old_models_dir
         detect._CACHE.update(old_cache)
