@@ -986,6 +986,70 @@ fn leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry() {
 }
 
 #[test]
+fn leg_hits_apply_box_ratio_filter_only_when_enabled() {
+    let start = |enabled: bool, min: f64, max: f64| {
+        AiStart::from_value(&json!({
+            "windowId": "AIW-RATIO",
+            "scope": "leg",
+            "task": "trash",
+            "taskCode": "TK-1",
+            "legBoxRatioEnabled": enabled,
+            "legMinBoxRatio": min,
+            "legMaxBoxRatio": max,
+            "legAlertInterval": 0,
+        }))
+        .expect("构造航段开窗指令失败")
+    };
+    let frame = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect", "cam": "dogcam", "ts": 1.0,
+            "frame_w": 1000.0, "frame_h": 1000.0,
+            "boxes": [{"label": "trash_bin", "conf": 0.9,
+                        "x1": x1, "y1": y1, "x2": x2, "y2": y2}]
+        })
+    };
+    // 开关关：小框 / 大框都报（老行为不变）
+    let mut off = HitTracker::new(&start(false, 0.02, 0.1));
+    assert_eq!(off.take(&frame(100.0, 700.0, 150.0, 750.0), 0.35).len(), 1);
+    assert_eq!(off.take(&frame(100.0, 600.0, 700.0, 1000.0), 0.35).len(), 1);
+
+    let mut on = HitTracker::new(&start(true, 0.02, 0.1));
+    // 太小（1% < 2%）
+    assert!(on.take(&frame(100.0, 700.0, 200.0, 800.0), 0.35).is_empty());
+    // 范围内（4%）
+    assert_eq!(on.take(&frame(100.0, 700.0, 300.0, 900.0), 0.35).len(), 1);
+    // 太大（24% > 10%）
+    assert!(on.take(&frame(100.0, 600.0, 700.0, 1000.0), 0.35).is_empty());
+    // 无坐标事件放行（未知 ≠ 没有）
+    let legacy_event = json!({
+        "type": "detect", "cam": "dogcam", "ts": 1.0,
+        "boxes": [{"label": "trash_bin", "conf": 0.9}]
+    });
+    assert_eq!(on.take(&legacy_event, 0.35).len(), 1);
+
+    // 多模型：各自的开关 / 范围生效，min > max 自动互换
+    let multi = AiStart::from_value(&json!({
+        "windowId": "AIW-RATIO-MODELS",
+        "scope": "leg",
+        "task": "trash",
+        "taskCode": "TK-1",
+        "legBoxRatioEnabled": false,
+        "models": [
+            {"task": "a", "labels": ["trash_bin"], "conf": 0.35, "actionIndex": 0,
+             "legBoxRatioEnabled": true, "legMinBoxRatio": 0.3, "legMaxBoxRatio": 0.1},
+            {"task": "b", "labels": ["trash_bin"], "conf": 0.35, "actionIndex": 1}
+        ],
+    }))
+    .expect("构造航段多模型开窗指令失败");
+    let views = multi.model_views();
+    assert!(views[0].leg_box_ratio_enabled);
+    assert!((views[0].leg_min_box_ratio - 0.1).abs() < 1e-9);
+    assert!((views[0].leg_max_box_ratio - 0.3).abs() < 1e-9);
+    assert!(!views[1].leg_box_ratio_enabled);
+    assert!((views[1].leg_max_box_ratio - DEFAULT_LEG_MAX_BOX_RATIO).abs() < 1e-9);
+}
+
+#[test]
 fn leg_policy_fields_reach_ai_start_from_the_platform() {
     let start = AiStart::from_value(&json!({
         "windowId": "AIW-1-0-5",
@@ -1000,6 +1064,20 @@ fn leg_policy_fields_reach_ai_start_from_the_platform() {
     assert_eq!(start.leg_near_zone, "right");
     assert!((start.leg_near_fraction - 0.5).abs() < 1e-9);
     assert_eq!(start.leg_alert_interval_secs, 30);
+    // 目标占比过滤：开关 / 上限（缺省关、上限 100%）
+    let ratio = AiStart::from_value(&json!({
+        "windowId": "AIW-1-0-7",
+        "task": "trash",
+        "legBoxRatioEnabled": true,
+        "legMinBoxRatio": 0.05,
+        "legMaxBoxRatio": 0.4,
+    }))
+    .expect("构造开窗指令失败");
+    assert!(ratio.leg_box_ratio_enabled);
+    assert!((ratio.leg_min_box_ratio - 0.05).abs() < 1e-9);
+    assert!((ratio.leg_max_box_ratio - 0.4).abs() < 1e-9);
+    assert!(!start.leg_box_ratio_enabled);
+    assert!((start.leg_max_box_ratio - DEFAULT_LEG_MAX_BOX_RATIO).abs() < 1e-9);
     // 老平台不带这些字段：间隔用默认 10s，近距离默认看画面下方 1/3
     let legacy =
         AiStart::from_value(&json!({"windowId": "AIW-1-0-6"})).expect("构造老平台开窗指令失败");

@@ -58,8 +58,13 @@ import {
   isSpeakActionType,
   isThermalActionType,
   labelsOfScene,
+  DEFAULT_LEG_MAX_BOX_RATIO,
+  DEFAULT_LEG_MIN_BOX_RATIO,
+  legBoxRatioFromPercent,
+  legBoxRatioPercentOf,
   legNearFractionFromPercent,
   legNearPercentOf,
+  normalizeLegBoxRatioRange,
   taskOfScene,
   validateActionForm,
   type ActionForm,
@@ -802,6 +807,35 @@ function onLegNearPercentChange(event: Event) {
   const target = event.target as HTMLInputElement | null;
   actionForm.aiLegNearFraction = legNearFractionFromPercent(target?.value);
   if (target) target.value = String(legNearPercentOf(actionForm.aiLegNearFraction));
+}
+
+/** 目标占比过滤：最小 / 最大百分比输入（min > max 自动互换） */
+function applyLegBoxRatio(min: number, max: number) {
+  const [lo, hi] = normalizeLegBoxRatioRange(min, max);
+  actionForm.aiLegMinBoxRatio = lo;
+  actionForm.aiLegMaxBoxRatio = hi;
+}
+
+function onLegMinBoxPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  applyLegBoxRatio(
+    legBoxRatioFromPercent(target?.value, DEFAULT_LEG_MIN_BOX_RATIO),
+    actionForm.aiLegMaxBoxRatio
+  );
+  if (target) target.value = String(legBoxRatioPercentOf(actionForm.aiLegMinBoxRatio));
+}
+
+function onLegMaxBoxPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  applyLegBoxRatio(
+    actionForm.aiLegMinBoxRatio,
+    legBoxRatioFromPercent(target?.value, DEFAULT_LEG_MAX_BOX_RATIO)
+  );
+  if (target) {
+    target.value = String(
+      legBoxRatioPercentOf(actionForm.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)
+    );
+  }
 }
 
 function toggleAiCamera(value: string, checked: boolean) {
@@ -2039,7 +2073,9 @@ onMounted(() => {
           />
         </div>
         <div v-if="actionKind === 'leg'" class="field">
-          <label>采集间隔（秒）</label>
+          <label>
+            采集间隔（秒）
+          </label>
           <input
             v-model.number="actionForm.aiLegAlertInterval"
             type="number"
@@ -2048,6 +2084,53 @@ onMounted(() => {
             step="1"
           />
         </div>
+        <div v-if="actionKind === 'leg'" class="field">
+          <label class="chk">
+            <input v-model="actionForm.aiLegBoxRatioEnabled" type="checkbox" />
+            目标占比过滤
+            <span
+              style="
+                display: inline-flex;
+                align-items: center;
+                margin-left: 4px;
+                color: var(--muted);
+                cursor: help;
+                vertical-align: -2px;
+              "
+              title="开启后只保留「画框面积 / 整帧面积」在最小~最大占比之间的目标（存在性 / 数量任务都过滤）；关 = 不过滤（默认，老路线行为不变）"
+            >
+              <AppIcon name="info" :size="13" />
+            </span>
+          </label>
+        </div>
+        <template v-if="actionKind === 'leg' && actionForm.aiLegBoxRatioEnabled">
+          <div class="field-row">
+            <div class="field">
+              <label>最小占比（%）</label>
+              <input
+                type="number"
+                min="0"
+                max="95"
+                step="1"
+                :value="legBoxRatioPercentOf(actionForm.aiLegMinBoxRatio)"
+                @change="onLegMinBoxPercentChange"
+              />
+            </div>
+            <div class="field">
+              <label>最大占比（%）</label>
+              <input
+                type="number"
+                min="0"
+                max="100"
+                step="1"
+                :value="
+                  legBoxRatioPercentOf(actionForm.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)
+                "
+                @change="onLegMaxBoxPercentChange"
+              />
+            </div>
+          </div>
+        </template>
         <div class="field-row">
           <div class="field">
             <label>检测类型</label>

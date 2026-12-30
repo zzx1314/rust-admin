@@ -3655,6 +3655,8 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     data["legs"][0]["actions"][0]["checkType"] = json!("exist");
     data["legs"][0]["actions"][0]["expectCount"] = Value::Null;
     data["legs"][0]["actions"][0]["aiLegMinBoxRatio"] = json!(0.03);
+    data["legs"][0]["actions"][0]["aiLegMaxBoxRatio"] = json!(0.4);
+    data["legs"][0]["actions"][0]["aiLegBoxRatioEnabled"] = json!(true);
     data["legs"][0]["actions"][0]["aiLegNearZone"] = json!("left");
     data["legs"][0]["actions"][0]["aiLegNearFraction"] = json!(0.5);
     data["legs"][0]["actions"][0]["aiLegAlertInterval"] = json!(90);
@@ -3679,6 +3681,14 @@ async fn leg_detects_allow_same_label_again_after_the_client_gate() {
     assert!(
         (start["payload"]["legMinBoxRatio"].as_f64().unwrap() - 0.03).abs() < 1e-9,
         "航段近距阈值要下发: {start}"
+    );
+    assert_eq!(
+        start["payload"]["legBoxRatioEnabled"], true,
+        "航段目标占比过滤开关要下发: {start}"
+    );
+    assert!(
+        (start["payload"]["legMaxBoxRatio"].as_f64().unwrap() - 0.4).abs() < 1e-9,
+        "航段目标占比上限要下发: {start}"
     );
     assert_eq!(
         start["payload"]["legNearZone"], "left",

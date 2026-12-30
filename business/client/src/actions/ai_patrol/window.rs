@@ -406,10 +406,12 @@ impl AiPatrol {
                 if !view.label_notes.is_empty() {
                     item["labelNotes"] = json!(view.label_notes);
                 }
-                // 航段窗口：每个动作自己的近距方位 / 采集间隔（同段两个模型可以
-                // 各配各的；板端 `_plan_set` 按模型取，缺了才用窗口级那份）。
+                // 航段窗口：每个动作自己的近距方位 / 采集间隔 / 目标占比过滤（同段两个
+                // 模型可以各配各的；板端 `_plan_set` 按模型取，缺了才用窗口级那份）。
                 if start.scope == AiScope::Leg {
+                    item["legBoxRatioEnabled"] = json!(view.leg_box_ratio_enabled);
                     item["legMinBoxRatio"] = json!(view.leg_min_box_ratio);
+                    item["legMaxBoxRatio"] = json!(view.leg_max_box_ratio);
                     item["legNearZone"] = json!(view.leg_near_zone);
                     item["legNearFraction"] = json!(view.leg_near_fraction);
                     item["legAlertInterval"] = json!(view.leg_alert_interval_secs);
@@ -431,7 +433,9 @@ impl AiPatrol {
             "models": models,
             // 窗口挂在哪：板端只在航段窗口启用「所选方位 1/3 近距 + 采集间隔」证据策略
             "scope": start.scope.as_str(),
+            "legBoxRatioEnabled": start.leg_box_ratio_enabled,
             "legMinBoxRatio": start.leg_min_box_ratio,
+            "legMaxBoxRatio": start.leg_max_box_ratio,
             "legNearZone": start.leg_near_zone,
             "legNearFraction": start.leg_near_fraction,
             "legAlertInterval": start.leg_alert_interval_secs,

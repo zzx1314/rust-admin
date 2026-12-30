@@ -45,8 +45,12 @@ pub(crate) struct AiAction {
     ///
     /// 空 = 没配（历史数据）：不下发 `cams`，板端用它自己那一路。
     pub(crate) ai_cameras: Vec<String>,
-    /// 历史字段（`aiLegMinBoxRatio`）：保留解析兼容，已不参与近距过滤
+    /// 航段目标占比过滤开关（`aiLegBoxRatioEnabled`，默认关；仅航段生效）
+    pub(crate) leg_box_ratio_enabled: bool,
+    /// 航段目标占比过滤下限（`aiLegMinBoxRatio`，默认 2%，仅开关打开时生效）
     pub(crate) leg_min_box_ratio: f64,
+    /// 航段目标占比过滤上限（`aiLegMaxBoxRatio`，默认 100%）
+    pub(crate) leg_max_box_ratio: f64,
     /// 航段近距离判定方位（`aiLegNearZone`，默认 `bottom` = 画面下方）
     pub(crate) leg_near_zone: String,
     /// 航段近距离范围（`aiLegNearFraction`，默认 1/3，5%~95%）
@@ -110,6 +114,11 @@ impl PointRow {
             .and_then(Value::as_bool)
             .or_else(|| action.get("notifyWhenCountOk").and_then(Value::as_bool))
             .unwrap_or(false);
+        // 目标占比范围：钳制后 min > max 自动互换（与客户端 / 板端同口径）
+        let (leg_min_box_ratio, leg_max_box_ratio) = normalize_leg_box_ratio_range(
+            parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
+            parse_leg_max_box_ratio(action.get("aiLegMaxBoxRatio")),
+        );
         Some(AiAction {
             hint: action
                 .get("param")
@@ -130,7 +139,11 @@ impl PointRow {
             notify_when_ok,
             // 多选优先（`aiCameras` 数组），老数据的 `aiCamera` 字符串兜底。
             ai_cameras: parse_cameras(action.get("aiCameras"), action.get("aiCamera")),
-            leg_min_box_ratio: parse_leg_min_box_ratio(action.get("aiLegMinBoxRatio")),
+            leg_box_ratio_enabled: parse_leg_box_ratio_enabled(
+                action.get("aiLegBoxRatioEnabled"),
+            ),
+            leg_min_box_ratio,
+            leg_max_box_ratio,
             leg_near_zone: parse_leg_near_zone(action.get("aiLegNearZone")),
             leg_near_fraction: parse_leg_near_fraction(action.get("aiLegNearFraction")),
             leg_alert_interval_secs: parse_leg_alert_interval(action.get("aiLegAlertInterval")),

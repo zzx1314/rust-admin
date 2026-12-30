@@ -181,6 +181,8 @@ Any config key can be overridden with `APP_<SECTION>__<KEY>`.
   的起停时机与红线见 playbook「航点 AI / 录像 / 拍照 / 测温 / 语音播报 / 航点灯光」各段；
   三段通用红线：**失败绝不影响巡检**、**5009 幂等**、**任务结果（录像/照片）不进中台媒体**。
 - **AI**：多模型同点并发（每动作各自 `scene/engine/model/cams`；`aiCameras` ≤5，空=不下发；老板按切片降级）；
+  航段目标占比过滤（`aiLegBoxRatioEnabled` 默认关 + `aiLegMinBoxRatio`/`aiLegMaxBoxRatio`，占比=框面积/整帧面积，
+  存在性+数量都过滤，板端 `_emit` / 客户端 / 服务端三处同口径）；
   模型包缺失跳过并留 `task_events`（**未知≠不存在**：读不到目录一律放行）；`count` 只告警数量不一致，
   `notifyWhenCountOk` 只推企业微信群不落告警/工单；关窗不等于立刻下结论（`CLOSE_GRACE`=12s）；
   段窗 `scope=leg` 1800s 且换窗当场结算；证据按模型+label 分（整帧多模型带 `<模型>__` 前缀）；

@@ -128,8 +128,12 @@ pub(crate) struct WindowConfig {
     /// 空 = 没配：**不下发 `cams`**，板端用它自己当前那几路（`DETECT_CAMS`，或
     /// 操作员在「实时视频」手动切的）。见 [`resolve_cameras`]。
     pub(crate) cams: Vec<String>,
-    /// 历史字段（`aiLegMinBoxRatio`，保留兼容）：已不参与近距离过滤
+    /// 航段目标占比过滤开关（`aiLegBoxRatioEnabled`，默认关；仅航段生效）
+    pub(crate) leg_box_ratio_enabled: bool,
+    /// 航段目标占比过滤下限（占整帧面积比例，默认 2%）
     pub(crate) leg_min_box_ratio: f64,
+    /// 航段目标占比过滤上限（占整帧面积比例，默认 100%）
+    pub(crate) leg_max_box_ratio: f64,
     /// 航段近距离判定方位（`bottom` 默认 / `top` / `left` / `right`）
     pub(crate) leg_near_zone: String,
     /// 航段近距离范围（占画面该轴比例，默认 1/3）
@@ -275,7 +279,9 @@ pub(crate) async fn run_window(
         "capture_enabled": capture_enabled,
         // 航段识别策略（只对 scope=leg 生效）：近距方位 + 采集间隔（与客户端代调 / 板端同口径）
         "scope": config.scope,
+        "legBoxRatioEnabled": config.leg_box_ratio_enabled,
         "legMinBoxRatio": config.leg_min_box_ratio,
+        "legMaxBoxRatio": config.leg_max_box_ratio,
         "legAlertInterval": config.leg_alert_interval_secs,
         "legNearZone": config.leg_near_zone,
         "legNearFraction": config.leg_near_fraction,

@@ -141,8 +141,10 @@ pub(crate) const DEFAULT_LEG_NEAR_FRACTION: f64 = 1.0 / 3.0;
 /// 航段「近距离」范围允许区间（5% ~ 95%），越界按边界钳制。
 pub(crate) const LEG_NEAR_FRACTION_MIN: f64 = 0.05;
 pub(crate) const LEG_NEAR_FRACTION_MAX: f64 = 0.95;
-/// 历史字段 `aiLegMinBoxRatio` 的缺省值（保留 API 兼容，已不参与近距离过滤）。
+/// 航段目标占比过滤缺省下限（开关打开时的默认最小值，2% 面积）
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
+/// 航段目标占比过滤缺省上限（开关打开时的默认最大值，100% 面积）
+pub(crate) const DEFAULT_LEG_MAX_BOX_RATIO: f64 = 1.0;
 /// 航段同类别采集 / 上报默认间隔（秒）
 pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 10;
 
@@ -194,8 +196,8 @@ pub(crate) fn parse_leg_near_fraction(value: Option<&Value>) -> f64 {
     normalize_leg_near_fraction(raw)
 }
 
-/// 解析航段近距阈值（`aiLegMinBoxRatio`，0~0.95），缺省 / 非法用默认 2%。
-/// 该字段只为兼容老前端 / 老路线数据保留，当前近距离按画面下方 1/3 判定。
+/// 解析航段目标占比下限（`aiLegMinBoxRatio`，0~0.95），缺省 / 非法用默认 2%。
+/// 只在 `aiLegBoxRatioEnabled` 开关打开时参与过滤（关 = 不过滤，老路线行为不变）。
 pub(crate) fn parse_leg_min_box_ratio(value: Option<&Value>) -> f64 {
     let Some(value) = value else {
         return DEFAULT_LEG_MIN_BOX_RATIO;
@@ -213,6 +215,61 @@ pub(crate) fn parse_leg_min_box_ratio(value: Option<&Value>) -> f64 {
     raw.filter(|ratio| ratio.is_finite())
         .map(|ratio| ratio.clamp(0.0, 0.95))
         .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO)
+}
+
+/// 解析航段目标占比上限（`aiLegMaxBoxRatio`，0~1.0），缺省 / 非法用默认 100%。
+pub(crate) fn parse_leg_max_box_ratio(value: Option<&Value>) -> f64 {
+    let Some(value) = value else {
+        return DEFAULT_LEG_MAX_BOX_RATIO;
+    };
+    if value.is_null() {
+        return DEFAULT_LEG_MAX_BOX_RATIO;
+    }
+    let raw = value.as_f64().or_else(|| {
+        value
+            .as_str()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .and_then(|text| text.parse::<f64>().ok())
+    });
+    normalize_leg_max_box_ratio(raw)
+}
+
+/// 航段目标占比上限归一化：非有限 / 缺省回落 100%，其余钳制到 0%~100%。
+pub(crate) fn normalize_leg_max_box_ratio(value: Option<f64>) -> f64 {
+    value
+        .filter(|ratio| ratio.is_finite())
+        .map(|ratio| ratio.clamp(0.0, DEFAULT_LEG_MAX_BOX_RATIO))
+        .unwrap_or(DEFAULT_LEG_MAX_BOX_RATIO)
+}
+
+/// 航段目标占比范围归一化：钳制后若 min > max 自动互换（与客户端 / 板端同口径）。
+pub(crate) fn normalize_leg_box_ratio_range(min: f64, max: f64) -> (f64, f64) {
+    let lo = min.clamp(0.0, 0.95);
+    let hi = normalize_leg_max_box_ratio(Some(max));
+    if lo > hi { (hi, lo) } else { (lo, hi) }
+}
+
+/// 解析动作字段 `aiLegBoxRatioEnabled`（默认关）。
+pub(crate) fn parse_leg_box_ratio_enabled(value: Option<&Value>) -> bool {
+    let Some(value) = value else {
+        return false;
+    };
+    if let Some(flag) = value.as_bool() {
+        return flag;
+    }
+    if let Some(number) = value.as_i64() {
+        return number != 0;
+    }
+    value
+        .as_str()
+        .map(|text| {
+            matches!(
+                text.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// 解析航段采集间隔（`aiLegAlertInterval`，秒，0~3600），缺省 / 非法用默认 10s。
@@ -661,6 +718,10 @@ pub(crate) struct DirectHitTracker {
     interval_secs: f64,
     near_zone: String,
     near_fraction: f64,
+    /// 航段目标占比过滤（`legBoxRatioEnabled`，默认关）
+    box_ratio_enabled: bool,
+    min_box_ratio: f64,
+    max_box_ratio: f64,
     seen: HashSet<String>,
     leg_seen: std::collections::HashMap<String, LegLabelState>,
 }
@@ -672,6 +733,9 @@ impl DirectHitTracker {
             interval_secs: config.leg_alert_interval_secs as f64,
             near_zone: normalize_leg_near_zone(Some(&config.leg_near_zone)),
             near_fraction: normalize_leg_near_fraction(Some(config.leg_near_fraction)),
+            box_ratio_enabled: config.leg_box_ratio_enabled,
+            min_box_ratio: config.leg_min_box_ratio,
+            max_box_ratio: config.leg_max_box_ratio,
             seen: HashSet::new(),
             leg_seen: std::collections::HashMap::new(),
         }
@@ -750,6 +814,14 @@ impl DirectHitTracker {
             // 只报近距离：画框要进入所选方位（默认下方）的 1/3；坐标/尺寸缺失时放行
             if let Some(rect) = rect
                 && !rect.in_near_zone(&self.near_zone, self.near_fraction)
+            {
+                continue;
+            }
+            // 航段目标占比过滤（开关打开才生效）：占比 = 画框面积 / 整帧面积；
+            // 坐标缺失时放行（未知 ≠ 没有）。
+            if self.box_ratio_enabled
+                && let Some(area) = ratio
+                && (area + 1e-9 < self.min_box_ratio || area > self.max_box_ratio + 1e-9)
             {
                 continue;
             }

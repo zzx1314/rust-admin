@@ -199,7 +199,9 @@ fn count_ok_notice_needs_the_waypoint_switch_and_a_real_match() {
         alert_on: ALERT_ON_PRESENT.to_string(),
         notify_when_ok: notify,
         cams: Vec::new(),
+        leg_box_ratio_enabled: false,
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_max_box_ratio: DEFAULT_LEG_MAX_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
@@ -711,7 +713,9 @@ fn dedup_keys_keep_the_actions_apart() {
         alert_on: ALERT_ON_PRESENT.to_string(),
         notify_when_ok: false,
         cams: Vec::new(),
+        leg_box_ratio_enabled: false,
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_max_box_ratio: DEFAULT_LEG_MAX_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
@@ -770,7 +774,9 @@ fn direct_leg_tracker_applies_near_box_and_interval_dedupe() {
         alert_on: ALERT_ON_PRESENT.to_string(),
         notify_when_ok: false,
         cams: Vec::new(),
+        leg_box_ratio_enabled: false,
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_max_box_ratio: DEFAULT_LEG_MAX_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: DEFAULT_LEG_ALERT_INTERVAL_SECS,
@@ -872,7 +878,9 @@ fn direct_leg_tracker_applies_near_zone_directions() {
         alert_on: ALERT_ON_PRESENT.to_string(),
         notify_when_ok: false,
         cams: Vec::new(),
+        leg_box_ratio_enabled: false,
         leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_max_box_ratio: DEFAULT_LEG_MAX_BOX_RATIO,
         leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
         leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
         leg_alert_interval_secs: 0,
@@ -950,9 +958,75 @@ fn direct_leg_tracker_applies_near_zone_directions() {
     );
 }
 
+/// 航段目标占比过滤：开关打开后按「画框面积 / 整帧面积」范围丢框；关 / 无坐标放行。
 #[test]
-fn ai_engine_parses_and_defaults_to_local() {
-    assert_eq!(normalize_engine(Some("cloud")), "cloud");
+fn direct_leg_tracker_applies_box_ratio_filter() {
+    let base = WindowConfig {
+        device_code: "D1".to_string(),
+        device_id: None,
+        park_id: None,
+        task_code: "TK-1".to_string(),
+        task_name: "巡检".to_string(),
+        point_index: 1,
+        point_name: "航段 2→3".to_string(),
+        scope: SCOPE_LEG,
+        hint: String::new(),
+        scene: None,
+        labels: vec![],
+        threshold_text: String::new(),
+        expect_count: None,
+        check_type: "exist".to_string(),
+        alert_on: ALERT_ON_PRESENT.to_string(),
+        notify_when_ok: false,
+        cams: Vec::new(),
+        leg_box_ratio_enabled: false,
+        leg_min_box_ratio: DEFAULT_LEG_MIN_BOX_RATIO,
+        leg_max_box_ratio: DEFAULT_LEG_MAX_BOX_RATIO,
+        leg_near_zone: DEFAULT_LEG_NEAR_ZONE.to_string(),
+        leg_near_fraction: DEFAULT_LEG_NEAR_FRACTION,
+        leg_alert_interval_secs: 0,
+        engine: "local".to_string(),
+        cloud_model: None,
+        label_notes: std::collections::BTreeMap::new(),
+        secs: 1800,
+        dwell: 0,
+        action_index: 0,
+        actions: 1,
+    };
+    let frame = |x1: f64, y1: f64, x2: f64, y2: f64| {
+        json!({
+            "type": "detect", "cam": "cam3", "ts": 1.0,
+            "frame_w": 1000.0, "frame_h": 1000.0,
+            "boxes": [{"zh": "垃圾桶", "conf": 0.9,
+                        "x1": x1, "y1": y1, "x2": x2, "y2": y2}]
+        })
+    };
+    // 开关关：小框 / 大框都放行（老行为不变）
+    let mut off = DirectHitTracker::new(&base);
+    assert_eq!(off.take(&frame(100.0, 700.0, 150.0, 750.0), 0.35).len(), 1);
+    assert_eq!(off.take(&frame(100.0, 600.0, 700.0, 1000.0), 0.35).len(), 1);
+
+    let mut cfg = base.clone();
+    cfg.leg_box_ratio_enabled = true;
+    cfg.leg_min_box_ratio = 0.02;
+    cfg.leg_max_box_ratio = 0.10;
+    let mut on = DirectHitTracker::new(&cfg);
+    // 太小（1% < 2%）不报
+    assert!(on.take(&frame(100.0, 700.0, 200.0, 800.0), 0.35).is_empty());
+    // 范围内（4%）报
+    assert_eq!(on.take(&frame(100.0, 700.0, 300.0, 900.0), 0.35).len(), 1);
+    // 太大（24% > 10%）不报
+    assert!(on.take(&frame(100.0, 600.0, 700.0, 1000.0), 0.35).is_empty());
+    // 无坐标事件放行（未知 ≠ 没有）
+    let legacy_event = json!({
+        "type": "detect", "cam": "dogcam", "ts": 1.0,
+        "boxes": [{"zh": "垃圾桶", "conf": 0.9}]
+    });
+    assert_eq!(on.take(&legacy_event, 0.35).len(), 1);
+}
+
+#[test]
+fn ai_engine_parses_and_defaults_to_local() {    assert_eq!(normalize_engine(Some("cloud")), "cloud");
     assert_eq!(normalize_engine(Some(" 云端大模型 ")), "cloud");
     assert_eq!(normalize_engine(Some("local")), "local");
     assert_eq!(normalize_engine(Some("hybrid")), "hybrid");
@@ -1042,6 +1116,28 @@ fn leg_policy_fields_parse_with_defaults_and_clamps() {
     assert!(
         (parse_leg_near_fraction(Some(&json!("bad"))) - DEFAULT_LEG_NEAR_FRACTION).abs() < 1e-9
     );
+    // 航段目标占比过滤：开关默认关；上限缺省 100%，5%~100% 钳制；min > max 自动互换
+    assert!(!parse_leg_box_ratio_enabled(None));
+    assert!(parse_leg_box_ratio_enabled(Some(&json!(true))));
+    assert!(parse_leg_box_ratio_enabled(Some(&json!("1"))));
+    assert!(!parse_leg_box_ratio_enabled(Some(&json!("off"))));
+    assert!((parse_leg_max_box_ratio(None) - DEFAULT_LEG_MAX_BOX_RATIO).abs() < 1e-9);
+    assert!((parse_leg_max_box_ratio(Some(&json!("0.4"))) - 0.4).abs() < 1e-9);
+    assert_eq!(parse_leg_max_box_ratio(Some(&json!(0.0))), 0.0);
+    assert_eq!(parse_leg_max_box_ratio(Some(&json!(5.0))), 1.0);
+    let (lo, hi) = normalize_leg_box_ratio_range(0.5, 0.1);
+    assert!((lo - 0.1).abs() < 1e-9 && (hi - 0.5).abs() < 1e-9);
+    // 动作字段解析：开关 + 上限，min > max 自动互换
+    let ratio_row = PointRow {
+        name: "P1".to_string(),
+        dwell: 5,
+        actions: vec![json!({"type": "AI 识别", "aiLegBoxRatioEnabled": true,
+                             "aiLegMinBoxRatio": 0.5, "aiLegMaxBoxRatio": 0.2})],
+    };
+    let ratio_action = ratio_row.find_ai_action().unwrap();
+    assert!(ratio_action.leg_box_ratio_enabled);
+    assert!((ratio_action.leg_min_box_ratio - 0.2).abs() < 1e-9);
+    assert!((ratio_action.leg_max_box_ratio - 0.5).abs() < 1e-9);
 }
 
 #[test]

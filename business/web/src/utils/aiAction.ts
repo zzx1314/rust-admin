@@ -8,7 +8,10 @@ import type { AiAlertOn, AiCheckType, AiLegNearZone, RoutePointAction } from "@/
 import {
   AI_CAMERA_MAX,
   AI_CAMERAS,
+  DEFAULT_LEG_MAX_BOX_RATIO,
+  DEFAULT_LEG_MIN_BOX_RATIO,
   DEFAULT_LEG_NEAR_FRACTION,
+  normalizeLegBoxRatioRange,
   normalizeLegNearFraction,
   normalizeLegNearZone
 } from "@/utils/constants";
@@ -31,6 +34,12 @@ export interface AiActionFormState {
   aiLegNearZone: AiLegNearZone;
   /** 航段近距离范围（占画面该轴比例，默认 1/3，5%~95%） */
   aiLegNearFraction: number;
+  /** 航段目标占比过滤开关（默认关；开启后只保留占比在 [min, max] 内的目标） */
+  aiLegBoxRatioEnabled: boolean;
+  /** 航段目标占比过滤下限（占整帧面积比例，默认 2%） */
+  aiLegMinBoxRatio: number;
+  /** 航段目标占比过滤上限（占整帧面积比例，默认 100%） */
+  aiLegMaxBoxRatio: number;
 }
 
 export interface AiPatchGroups {
@@ -42,6 +51,7 @@ export interface AiPatchGroups {
   notify: boolean;
   legInterval: boolean;
   legNear: boolean;
+  legBoxRatio: boolean;
 }
 
 export type AiComposeParam = (
@@ -65,7 +75,10 @@ export function createAiActionFormState(): AiActionFormState {
     aiCameras: [],
     aiLegAlertInterval: 10,
     aiLegNearZone: "bottom",
-    aiLegNearFraction: DEFAULT_LEG_NEAR_FRACTION
+    aiLegNearFraction: DEFAULT_LEG_NEAR_FRACTION,
+    aiLegBoxRatioEnabled: false,
+    aiLegMinBoxRatio: DEFAULT_LEG_MIN_BOX_RATIO,
+    aiLegMaxBoxRatio: DEFAULT_LEG_MAX_BOX_RATIO
   };
 }
 
@@ -104,6 +117,10 @@ export function aiActionFormFromExisting(
 ): AiActionFormState {
   const base = createAiActionFormState();
   if (!existing) return base;
+  const [legMinBoxRatio, legMaxBoxRatio] = normalizeLegBoxRatioRange(
+    existing.aiLegMinBoxRatio,
+    existing.aiLegMaxBoxRatio
+  );
   return {
     ...base,
     scene: existing.scene ?? "",
@@ -133,7 +150,10 @@ export function aiActionFormFromExisting(
       Math.min(3600, Math.round(Number(existing.aiLegAlertInterval ?? 10)))
     ),
     aiLegNearZone: normalizeLegNearZone(existing.aiLegNearZone),
-    aiLegNearFraction: normalizeLegNearFraction(existing.aiLegNearFraction)
+    aiLegNearFraction: normalizeLegNearFraction(existing.aiLegNearFraction),
+    aiLegBoxRatioEnabled: existing.aiLegBoxRatioEnabled === true,
+    aiLegMinBoxRatio: legMinBoxRatio,
+    aiLegMaxBoxRatio: legMaxBoxRatio
   };
 }
 
@@ -203,6 +223,13 @@ export function buildAiActionFields(
     );
     fields.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
     fields.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
+    const [legMinBoxRatio, legMaxBoxRatio] = normalizeLegBoxRatioRange(
+      form.aiLegMinBoxRatio,
+      form.aiLegMaxBoxRatio
+    );
+    fields.aiLegBoxRatioEnabled = form.aiLegBoxRatioEnabled === true;
+    fields.aiLegMinBoxRatio = legMinBoxRatio;
+    fields.aiLegMaxBoxRatio = legMaxBoxRatio;
   }
   if (countTask) {
     fields.expectCount = expectCount;
@@ -294,6 +321,15 @@ export function mergeAiAction(
   if (kind === "leg" && groups.legNear) {
     out.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
     out.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
+  }
+  if (kind === "leg" && groups.legBoxRatio) {
+    const [minRatio, maxRatio] = normalizeLegBoxRatioRange(
+      form.aiLegMinBoxRatio,
+      form.aiLegMaxBoxRatio
+    );
+    out.aiLegBoxRatioEnabled = form.aiLegBoxRatioEnabled === true;
+    out.aiLegMinBoxRatio = minRatio;
+    out.aiLegMaxBoxRatio = maxRatio;
   }
 
   // 归一化「数量任务 / 存在性任务」互斥字段与老别名，保证最终动作自洽。

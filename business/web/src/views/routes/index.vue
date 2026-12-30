@@ -337,6 +337,13 @@ const actionForm = reactive({
   aiLegNearZone: "bottom" as AiLegNearZone,
   aiLegNearFraction: 1 / 3,
   /**
+   * 「AI 识别」（仅航段）：目标占比过滤（画框面积 / 整帧面积，默认 2%~100%）。
+   * 开关默认关；开启后存在性 / 数量任务都按最小~最大占比过滤。
+   */
+  aiLegBoxRatioEnabled: false,
+  aiLegMinBoxRatio: 0.02,
+  aiLegMaxBoxRatio: 1,
+  /**
    * 「AI 识别」（仅航段）：采集 / 上报间隔（秒，默认 10）。
    * 同一类别的近距离目标按这个间隔采集上报。
    */
@@ -2482,7 +2489,8 @@ const batchPatchGroups = reactive<AiPatchGroups>({
   task: true,
   notify: true,
   legInterval: true,
-  legNear: true
+  legNear: true,
+  legBoxRatio: true
 });
 const batchPrefill = ref<{ kind: "point" | "leg"; action: RoutePointAction } | null>(null);
 const skipDialog = ref(false);
@@ -2532,12 +2540,19 @@ const BATCH_PATCH_GROUP_OPTIONS: {
     key: "legNear",
     label: "航段近距离判定",
     hint: "仅航段动作：近距离判定方位（上方 / 下方 / 左方 / 右方）与范围（占画面该轴比例，默认 1/3）"
+  },
+  {
+    key: "legBoxRatio",
+    label: "航段目标占比过滤",
+    hint: "仅航段动作：开关 + 最小 / 最大占比（画框面积占整帧面积百分比，默认 2% ~ 100%）"
   }
 ];
 
 const batchPatchGroupOptions = computed(() =>
   BATCH_PATCH_GROUP_OPTIONS.filter(
-    item => (item.key !== "legInterval" && item.key !== "legNear") || batchKind.value === "leg"
+    item =>
+      (item.key !== "legInterval" && item.key !== "legNear" && item.key !== "legBoxRatio") ||
+      batchKind.value === "leg"
   )
 );
 
@@ -2881,7 +2896,8 @@ function resetBatchPatchGroups() {
     task: true,
     notify: true,
     legInterval: true,
-    legNear: true
+    legNear: true,
+    legBoxRatio: true
   });
 }
 

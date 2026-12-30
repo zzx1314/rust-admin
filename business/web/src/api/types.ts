@@ -456,10 +456,22 @@ export interface RoutePointAction {
    */
   aiCamera?: string;
   /**
-   * 「AI 识别」专用（仅**航段**）：历史近距面积占比字段（保留兼容，已不参与过滤）。
-   * 近距离改由 `aiLegNearZone` + `aiLegNearFraction` 判定。
+   * 「AI 识别」专用（仅**航段**）：目标占比过滤开关（默认 `false`）。
+   *
+   * 开启后只保留「画框面积 / 整帧面积」在 [`aiLegMinBoxRatio`, `aiLegMaxBoxRatio`] 内的目标
+   * （存在性 / 数量任务都过滤）；关 = 不过滤（老路线行为不变）。
+   */
+  aiLegBoxRatioEnabled?: boolean;
+  /**
+   * 「AI 识别」专用（仅**航段**）：目标占比过滤下限（占整帧面积比例，默认 `0.02`，0~0.95）。
+   * 只在 `aiLegBoxRatioEnabled` 打开时生效。
    */
   aiLegMinBoxRatio?: number;
+  /**
+   * 「AI 识别」专用（仅**航段**）：目标占比过滤上限（占整帧面积比例，默认 `1`，5%~100%）。
+   * 只在 `aiLegBoxRatioEnabled` 打开时生效。
+   */
+  aiLegMaxBoxRatio?: number;
   /**
    * 「AI 识别」专用（仅**航段**）：近距离判定方位（默认 `bottom`）。
    *

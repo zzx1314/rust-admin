@@ -247,6 +247,12 @@ export interface RoutePointAction {
   aiLegNearZone?: "bottom" | "top" | "left" | "right";
   /** 航段 AI 识别近距离范围（占画面该轴比例，默认 1/3，5%~95%） */
   aiLegNearFraction?: number;
+  /** 航段 AI 识别目标占比过滤开关（默认关；开启后只保留占比在 [min, max] 内的目标） */
+  aiLegBoxRatioEnabled?: boolean;
+  /** 航段 AI 识别目标占比过滤下限（占整帧面积比例，默认 0.02，0~0.95） */
+  aiLegMinBoxRatio?: number;
+  /** 航段 AI 识别目标占比过滤上限（占整帧面积比例，默认 1，5%~100%） */
+  aiLegMaxBoxRatio?: number;
   aiLegAlertInterval?: number;
   [key: string]: unknown;
 }

@@ -90,6 +90,54 @@ export function legNearFractionFromPercent(value?: number | string | null): numb
   return normalizeLegNearFraction(number / 100);
 }
 
+/**
+ * 航段「AI 识别」目标占比过滤（动作字段 `aiLegBoxRatioEnabled` / `aiLegMinBoxRatio` /
+ * `aiLegMaxBoxRatio`）：占比 = 画框面积 / 整帧面积，默认 2% ~ 100%。
+ * 开关默认关（关 = 不过滤，老路线行为不变）；与服务端 / 客户端 / 板端同一口径。
+ */
+export const DEFAULT_LEG_MIN_BOX_RATIO = 0.02;
+export const DEFAULT_LEG_MAX_BOX_RATIO = 1;
+
+/** 目标占比上限归一化：非有限 / 缺省回落 100%，其余钳制到 0%~100% */
+export function normalizeLegMaxBoxRatio(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_MAX_BOX_RATIO;
+  return Math.min(DEFAULT_LEG_MAX_BOX_RATIO, Math.max(0, number));
+}
+
+/** 目标占比范围归一化：钳制后 min > max 自动互换（与服务端 / 客户端 / 板端同口径） */
+export function normalizeLegBoxRatioRange(
+  min?: number | string | null,
+  max?: number | string | null
+): [number, number] {
+  const minNumber = typeof min === "string" ? Number(min.trim() || NaN) : Number(min);
+  const lo = Number.isFinite(minNumber)
+    ? Math.min(0.95, Math.max(0, minNumber))
+    : DEFAULT_LEG_MIN_BOX_RATIO;
+  const hi = normalizeLegMaxBoxRatio(max);
+  return lo > hi ? [hi, lo] : [lo, hi];
+}
+
+/** 目标占比（小数）→ 表单百分比（0.02 → 2） */
+export function legBoxRatioPercentOf(
+  value?: number | string | null,
+  fallback = DEFAULT_LEG_MIN_BOX_RATIO
+): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return Math.round(fallback * 100);
+  return Math.round(number * 100);
+}
+
+/** 表单百分比 → 目标占比小数（25 → 0.25；空 / 非法回落 fallback） */
+export function legBoxRatioFromPercent(
+  value?: number | string | null,
+  fallback = DEFAULT_LEG_MIN_BOX_RATIO
+): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return number / 100;
+}
+
 export const DEFAULT_CLOUD_MODELS = ["qwen3.8-omni-flash", "deepseek-v4.1-flash-1214"];
 
 export const RECORD_CAMERAS = [
@@ -230,6 +278,10 @@ export interface ActionForm {
   aiLegAlertInterval: number;
   aiLegNearZone: "bottom" | "top" | "left" | "right";
   aiLegNearFraction: number;
+  /** 航段目标占比过滤：开关 + 最小 / 最大占比（占整帧面积比例，默认 2% ~ 100%） */
+  aiLegBoxRatioEnabled: boolean;
+  aiLegMinBoxRatio: number;
+  aiLegMaxBoxRatio: number;
   lightFill: boolean;
   lightLed: boolean;
   recordSeconds: number;
@@ -295,6 +347,9 @@ export function defaultActionForm(type: string, kind: ActionKind): ActionForm {
     aiLegAlertInterval: 10,
     aiLegNearZone: "bottom",
     aiLegNearFraction: DEFAULT_LEG_NEAR_FRACTION,
+    aiLegBoxRatioEnabled: false,
+    aiLegMinBoxRatio: DEFAULT_LEG_MIN_BOX_RATIO,
+    aiLegMaxBoxRatio: DEFAULT_LEG_MAX_BOX_RATIO,
     lightFill: false,
     lightLed: false,
     recordSeconds: 15,
@@ -312,6 +367,10 @@ export function defaultActionForm(type: string, kind: ActionKind): ActionForm {
 /** 把已保存的动作整套回填到表单 */
 export function actionToForm(action: RoutePointAction, kind: ActionKind): ActionForm {
   const base = defaultActionForm(action.type, kind);
+  const legBoxRange = normalizeLegBoxRatioRange(
+    action.aiLegMinBoxRatio,
+    action.aiLegMaxBoxRatio
+  );
   return {
     ...base,
     type: action.type,
@@ -340,6 +399,9 @@ export function actionToForm(action: RoutePointAction, kind: ActionKind): Action
     ),
     aiLegNearZone: normalizeLegNearZone(action.aiLegNearZone),
     aiLegNearFraction: normalizeLegNearFraction(action.aiLegNearFraction),
+    aiLegBoxRatioEnabled: action.aiLegBoxRatioEnabled === true,
+    aiLegMinBoxRatio: legBoxRange[0],
+    aiLegMaxBoxRatio: legBoxRange[1],
     lightFill: action.lightFill === true,
     lightLed: action.lightLed === true,
     recordSeconds: Number(action.recordSeconds) || 15,
@@ -582,6 +644,13 @@ export function buildActionFromForm(
     );
     action.aiLegNearZone = normalizeLegNearZone(form.aiLegNearZone);
     action.aiLegNearFraction = normalizeLegNearFraction(form.aiLegNearFraction);
+    const [legMinBoxRatio, legMaxBoxRatio] = normalizeLegBoxRatioRange(
+      form.aiLegMinBoxRatio,
+      form.aiLegMaxBoxRatio
+    );
+    action.aiLegBoxRatioEnabled = form.aiLegBoxRatioEnabled === true;
+    action.aiLegMinBoxRatio = legMinBoxRatio;
+    action.aiLegMaxBoxRatio = legMaxBoxRatio;
   }
   if (countTask) action.expectCount = expectCount;
   if (ai && !countTask) action.alertOn = form.alertOn;

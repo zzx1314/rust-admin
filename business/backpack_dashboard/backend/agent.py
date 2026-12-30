@@ -577,7 +577,9 @@ async def detect_start(request: Request):
         b.get("engine"), b.get("model"), b.get("labelNotes"),
         # 航段近距离判定方位（bottom/top/left/right，缺省 bottom = 画面下方）
         # 与范围（占画面该轴比例，缺省 1/3，5%~95%）
-        b.get("legNearZone"), b.get("legNearFraction"))
+        b.get("legNearZone"), b.get("legNearFraction"),
+        # 航段目标占比过滤：开关 + 最小 / 最大面积占比（默认关，开启后生效）
+        b.get("legBoxRatioEnabled"), b.get("legMaxBoxRatio"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -598,7 +600,8 @@ async def detect_plan(request: Request):
         b.get("check_type"),
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
-        b.get("legMinBoxRatio"), b.get("legNearZone"), b.get("legNearFraction"))
+        b.get("legMinBoxRatio"), b.get("legNearZone"), b.get("legNearFraction"),
+        b.get("legBoxRatioEnabled"), b.get("legMaxBoxRatio"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 
@@ -663,7 +666,8 @@ async def detect_config(request: Request):
         b.get("media_dir"), b.get("save_frames"), b.get("capture_enabled"),
         b.get("models"), b.get("scope"), b.get("legAlertInterval"),
         b.get("legMinBoxRatio"), b.get("engine"), b.get("model"),
-        b.get("labelNotes"), b.get("legNearZone"), b.get("legNearFraction"))
+        b.get("labelNotes"), b.get("legNearZone"), b.get("legNearFraction"),
+        b.get("legBoxRatioEnabled"), b.get("legMaxBoxRatio"))
     return JSONResponse(r, status_code=200 if r.get("ok") else 400)
 
 

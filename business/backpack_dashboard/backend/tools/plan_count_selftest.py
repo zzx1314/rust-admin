@@ -41,6 +41,7 @@ def _install_stubs(root):
     config.DETECT_PLAN_COUNT_SAMPLE = 3
     config.DETECT_PLAN_SAVE_FRAMES = 3
     detect.FRAME_DIR = config.DETECT_FRAME_DIR
+    detect.EVENTS_FILE = os.path.join(config.DETECT_FRAME_DIR, "events.jsonl")
     os.makedirs(config.DETECT_FRAME_DIR, exist_ok=True)
 
     def fake_save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
@@ -398,6 +399,52 @@ def main():
     check("航段近距范围：越界钳制到 5%~95%",
           abs(detect._leg_near_fraction(-1) - 0.05) < 1e-9
           and abs(detect._leg_near_fraction(9) - 0.95) < 1e-9)
+
+    # ---- 航段目标占比过滤（开关 + 最小 / 最大占比，面积 = 画框 / 整帧）----
+    manager.set_plan("SELFTEST-LEG-RATIO", 0, None, "exist", scope="leg",
+                     leg_alert_interval=0, leg_box_ratio_enabled=True,
+                     leg_min_box_ratio=0.02, leg_max_box_ratio=0.10)
+    ratio_plan = manager.plan or {}
+    check("航段占比过滤：计划记录开关 / 最小 / 最大",
+          ratio_plan.get("leg_box_ratio_enabled") is True
+          and abs(ratio_plan.get("leg_min_box_ratio", 0) - 0.02) < 1e-9
+          and abs(ratio_plan.get("leg_max_box_ratio", 0) - 0.10) < 1e-9,
+          str({k: ratio_plan.get(k) for k in (
+              "leg_box_ratio_enabled", "leg_min_box_ratio", "leg_max_box_ratio")}))
+    # 帧 640x360：约 1% 框、4% 框、24% 框
+    ratio_frame = {"w": 640, "h": 360}
+    small_box = big_box(10, 200, 70, 236)
+    medium_box = big_box(100, 200, 260, 254)
+    large_box = big_box(100, 150, 484, 294)
+    kept = detect._filter_boxes_by_ratio(
+        [small_box, medium_box, large_box], ratio_frame, 0.02, 0.10)
+    check("航段占比过滤：只留 [2%, 10%] 内的框",
+          kept == [medium_box], "kept=%d" % len(kept))
+    check("航段占比过滤：min > max 自动互换",
+          detect._filter_boxes_by_ratio(
+              [small_box, medium_box, large_box], ratio_frame, 0.10, 0.02)
+          == [medium_box])
+    check("航段占比过滤：无坐标不拦（未知≠没有）",
+          detect._filter_boxes_by_ratio([{"label": "x"}], ratio_frame, 0.02, 0.10)
+          == [{"label": "x"}])
+    # `_emit` 出口过滤：存在性 / 数量 / 证据图 / OSD 用的都是过滤后的框
+    ratio_slot = {
+        "task": "firextinguisher",
+        "info": {"labels": [
+            {"name": "extinguisher", "zh": "灭火器", "color": "#E24B4A"}]},
+        "labels": None, "conf": 0.25, "engine": "local",
+    }
+    ratio_resp = {"ok": True, "boxes": [
+        {"label": "extinguisher", "score": 0.9,
+         "x1": 10, "y1": 200, "x2": 70, "y2": 236},
+        {"label": "extinguisher", "score": 0.9,
+         "x1": 100, "y1": 200, "x2": 260, "y2": 254},
+    ], "frame": ratio_frame}
+    emitted, emitted_counts = manager._emit(
+        "dogcam", ratio_slot, ratio_resp, 1700000200.0)
+    check("航段占比过滤：_emit 丢掉过小框，counts 同步减少",
+          len(emitted) == 1 and emitted_counts.get("extinguisher") == 1,
+          "boxes=%d counts=%s" % (len(emitted), emitted_counts))
 
     # ---- 多模型航段：每个动作自己的航段策略（models[*].legNearZone / legAlertInterval）----
     # 同一段两个模型可以各配各的近距方位 / 采集间隔；`models[*]` 没带才用窗口级那份。

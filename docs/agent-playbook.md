@@ -23,6 +23,7 @@
 | 模型包缺失不许换模型 | `模型包被删` |
 | AI 航段窗口 (scope=leg) | `航点 / 航段都能配` |
 | AI 相机选择 aiCameras | `用哪几路识别` |
+| AI 航段目标占比过滤 | `航段目标占比过滤` |
 | AI 关窗宽限 / 晚到结论 | `关窗不等于立刻下结论` |
 | AI 存证图 → 中台媒体 | `航点 AI 存证图` |
 | 同步媒体（清空目录/状态回报） | `同步媒体` |
@@ -326,6 +327,20 @@ cloud 未规范停车都选 `fire-lane` → AL-3029 / AL-3030 同图同文、两
 `replacing_a_leg_window_settles_its_count_conclusion`、
 `client pump::tests::leg_ai_opens_on_departure_not_on_arrival`、`client ai_patrol::tests::ai_legs_read_from_route_data`。
 详见 `business/docs/official-app-parity.md` §5.7。
+
+**航段目标占比过滤（`aiLegBoxRatioEnabled` / `aiLegMinBoxRatio` / `aiLegMaxBoxRatio`，
+仅航段）**：占比 = **画框面积 / 整帧面积**（不是近距那种「轴比例」）。开关默认关
+（关 = 不过滤，老路线行为不变）；打开后只保留占比在 `[min, max]` 内的目标
+（默认 2% ~ 100%），**存在性与数量任务都过滤**（板端 `_emit` 出口统一丢框，
+counts / 证据图 / OSD / 航段计数器全用过滤后的框）。三处同口径：板端
+`detect.py::_filter_boxes_by_ratio`、客户端 `ai_patrol::HitTracker`、服务端
+`DirectHitTracker`；坐标缺失（老事件 / synthetic）不拦（未知 ≠ 没有）。
+`min > max` 钳制后自动互换；多模型航段按 `models[*]` 各自携带（与近距一致）。
+⚠️ 这个字段曾经是「保留兼容、不参与过滤」的死字段，现在开关打开才生效；别把
+`aiLegMinBoxRatio` 改回默认就过滤（默认必须关，否则老路线行为变）。回归
+`client ai_patrol::tests::leg_hits_apply_box_ratio_filter_only_when_enabled` /
+`server ai_patrol::tests::direct_leg_tracker_applies_box_ratio_filter` /
+`plan_count_selftest.py`。
 
 **「用哪几路识别」是航点 / 航段动作的字段（`aiCameras` 多选，2026-12-01 起；
 老字段 `aiCamera` 单选仍兼容）**：可选 `dogcam`（机器狗前置）/ `cam0`~`cam3`

@@ -292,9 +292,15 @@ pub struct AiPointPayload {
     /// 空 = 不指定（同 [`Self::ai_camera`]），不拿板端 `agent_cam` 顶上。
     #[serde(default)]
     pub ai_cameras: Vec<String>,
-    /// 动作 `aiLegMinBoxRatio`：历史字段（保留兼容，已不参与过滤）
+    /// 动作 `aiLegBoxRatioEnabled`：航段目标占比过滤开关（默认关）
+    #[serde(default)]
+    pub leg_box_ratio_enabled: Option<bool>,
+    /// 动作 `aiLegMinBoxRatio`：航段目标占比过滤下限（默认 2%，仅开关打开时生效）
     #[serde(default)]
     pub leg_min_box_ratio: Option<f64>,
+    /// 动作 `aiLegMaxBoxRatio`：航段目标占比过滤上限（默认 100%）
+    #[serde(default)]
+    pub leg_max_box_ratio: Option<f64>,
     /// 动作 `aiLegNearZone`：航段近距离判定方位（bottom/top/left/right，默认 bottom）
     #[serde(default)]
     pub leg_near_zone: Option<String>,

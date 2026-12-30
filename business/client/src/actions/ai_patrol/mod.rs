@@ -94,8 +94,10 @@ pub(crate) const DEFAULT_LEG_NEAR_FRACTION: f64 = 1.0 / 3.0;
 /// 航段近距离范围允许区间（5% ~ 95%），越界按边界钳制。
 pub(crate) const LEG_NEAR_FRACTION_MIN: f64 = 0.05;
 pub(crate) const LEG_NEAR_FRACTION_MAX: f64 = 0.95;
-/// 历史字段 `aiLegMinBoxRatio` 的缺省值（只保留 API 兼容，已不参与近距离过滤）。
+/// 航段目标占比过滤缺省下限（开关打开时的默认最小值，2% 面积）
 pub(crate) const DEFAULT_LEG_MIN_BOX_RATIO: f64 = 0.02;
+/// 航段目标占比过滤缺省上限（开关打开时的默认最大值，100% 面积）
+pub(crate) const DEFAULT_LEG_MAX_BOX_RATIO: f64 = 1.0;
 /// 航段 AI 识别采集频率（秒）：同一类别默认每 10 秒采集 / 上报一次。
 pub(crate) const DEFAULT_LEG_ALERT_INTERVAL_SECS: u64 = 10;
 /// 到点后最多等这么久「真正停稳」（5009 `patrol.waiting`）。
@@ -486,6 +488,25 @@ pub(crate) fn normalize_leg_near_fraction(value: Option<f64>) -> f64 {
         .unwrap_or(DEFAULT_LEG_NEAR_FRACTION)
 }
 
+/// 航段目标占比上限归一化：非有限 / 缺省回落 100%，其余钳制到 0%~100%。
+pub(crate) fn normalize_leg_max_box_ratio(value: Option<f64>) -> f64 {
+    value
+        .filter(|ratio| ratio.is_finite())
+        .map(|ratio| ratio.clamp(0.0, DEFAULT_LEG_MAX_BOX_RATIO))
+        .unwrap_or(DEFAULT_LEG_MAX_BOX_RATIO)
+}
+
+/// 航段目标占比范围归一化：钳制后若 min > max 自动互换（与服务端 / 板端同口径）。
+pub(crate) fn normalize_leg_box_ratio_range(min: f64, max: f64) -> (f64, f64) {
+    let lo = if min.is_finite() {
+        min.clamp(0.0, 0.95)
+    } else {
+        DEFAULT_LEG_MIN_BOX_RATIO
+    };
+    let hi = normalize_leg_max_box_ratio(Some(max));
+    if lo > hi { (hi, lo) } else { (lo, hi) }
+}
+
 /// 云端模型名：路线动作 `aiCloudModel`（新字段）/ `cloudModel` / `model` 都认。
 /// 空 / 非字符串 → `None`（板端用自己的默认模型）。
 pub(crate) fn normalize_cloud_model(action: &Value) -> Option<String> {
@@ -557,11 +578,14 @@ pub struct AiModel {
     /// 不再把两个模型都摧到主动作那几路上（2026-12-14 现场 P9）。
     pub cams: Vec<String>,
     /// 这个动作自己的航段策略（`models[*].legNearZone` / `legNearFraction` /
-    /// `legAlertInterval` / `legMinBoxRatio`，路线动作 `aiLegNearZone` 等）。
+    /// `legAlertInterval` / `legBoxRatioEnabled` / `legMinBoxRatio` / `legMaxBoxRatio`，
+    /// 路线动作 `aiLegNearZone` 等）。
     ///
-    /// 航段上一个窗口可以同时跑多个模型，每个动作可以配不同的近距方位 / 采集间隔：
-    /// 平台下发了就用它，没发（老平台）保持窗口级那份。
+    /// 航段上一个窗口可以同时跑多个模型，每个动作可以配不同的近距方位 / 采集间隔 /
+    /// 目标占比过滤：平台下发了就用它，没发（老平台）保持窗口级那份。
+    pub leg_box_ratio_enabled: Option<bool>,
     pub leg_min_box_ratio: Option<f64>,
+    pub leg_max_box_ratio: Option<f64>,
     pub leg_near_zone: Option<String>,
     pub leg_near_fraction: Option<f64>,
     pub leg_alert_interval_secs: Option<u64>,
@@ -619,8 +643,12 @@ pub struct AiStart {
     pub was_running: bool,
     /// 这个窗口里要**同时**识别的模型（新平台下发；老平台没有 = 用上面的单模型字段）
     pub models: Vec<AiModel>,
-    /// 历史字段 `aiLegMinBoxRatio`：保留解析 / 下发兼容，**已不参与近距离过滤**。
+    /// 航段目标占比过滤开关（`legBoxRatioEnabled`，默认关；仅航段生效）
+    pub leg_box_ratio_enabled: bool,
+    /// 航段目标占比过滤下限（`legMinBoxRatio`，占整帧面积比例，默认 2%）
     pub leg_min_box_ratio: f64,
+    /// 航段目标占比过滤上限（`legMaxBoxRatio`，占整帧面积比例，默认 100%）
+    pub leg_max_box_ratio: f64,
     /// 航段近距离判定方位（`legNearZone`，默认 `bottom` = 画面下方）。
     pub leg_near_zone: String,
     /// 航段近距离范围（`legNearFraction`，默认 1/3，5%~95%）。
@@ -644,6 +672,17 @@ impl AiStart {
         if window_id.trim().is_empty() {
             return None;
         }
+        // 航段目标占比范围：钳制后 min > max 自动互换（与服务端 / 板端同口径）
+        let (leg_min_box_ratio, leg_max_box_ratio) = normalize_leg_box_ratio_range(
+            value
+                .get("legMinBoxRatio")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
+            value
+                .get("legMaxBoxRatio")
+                .and_then(Value::as_f64)
+                .unwrap_or(DEFAULT_LEG_MAX_BOX_RATIO),
+        );
         Some(Self {
             window_id,
             action: value
@@ -783,11 +822,19 @@ impl AiStart {
                                     .and_then(Value::as_bool)
                                     .unwrap_or(false),
                                 cams: parse_ai_cameras(item.get("cams"), item.get("cam")),
+                                leg_box_ratio_enabled: item
+                                    .get("legBoxRatioEnabled")
+                                    .and_then(Value::as_bool),
                                 leg_min_box_ratio: item
                                     .get("legMinBoxRatio")
                                     .and_then(Value::as_f64)
                                     .filter(|ratio| ratio.is_finite())
                                     .map(|ratio| ratio.clamp(0.0, 0.95)),
+                                leg_max_box_ratio: item
+                                    .get("legMaxBoxRatio")
+                                    .and_then(Value::as_f64)
+                                    .filter(|ratio| ratio.is_finite())
+                                    .map(|ratio| normalize_leg_max_box_ratio(Some(ratio))),
                                 leg_near_zone: item
                                     .get("legNearZone")
                                     .and_then(Value::as_str)
@@ -806,12 +853,12 @@ impl AiStart {
                         .collect()
                 })
                 .unwrap_or_default(),
-            leg_min_box_ratio: value
-                .get("legMinBoxRatio")
-                .and_then(Value::as_f64)
-                .filter(|ratio| ratio.is_finite())
-                .map(|ratio| ratio.clamp(0.0, 0.95))
-                .unwrap_or(DEFAULT_LEG_MIN_BOX_RATIO),
+            leg_box_ratio_enabled: value
+                .get("legBoxRatioEnabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            leg_min_box_ratio,
+            leg_max_box_ratio,
             leg_near_zone: normalize_leg_near_zone(
                 value.get("legNearZone").and_then(Value::as_str),
             ),
@@ -856,11 +903,23 @@ impl AiStart {
                 if !model.cams.is_empty() {
                     view.cams = model.cams.clone();
                 }
-                // 每个动作自己的航段策略（近距方位 / 采集间隔）：平台给了就用它，
-                // 老平台没给时保持窗口级那份。
+                // 每个动作自己的航段策略（近距方位 / 采集间隔 / 目标占比过滤）：
+                // 平台给了就用它，老平台没给时保持窗口级那份。
+                if let Some(flag) = model.leg_box_ratio_enabled {
+                    view.leg_box_ratio_enabled = flag;
+                }
                 if let Some(ratio) = model.leg_min_box_ratio {
                     view.leg_min_box_ratio = ratio;
                 }
+                if let Some(ratio) = model.leg_max_box_ratio {
+                    view.leg_max_box_ratio = ratio;
+                }
+                let (min_ratio, max_ratio) = normalize_leg_box_ratio_range(
+                    view.leg_min_box_ratio,
+                    view.leg_max_box_ratio,
+                );
+                view.leg_min_box_ratio = min_ratio;
+                view.leg_max_box_ratio = max_ratio;
                 if let Some(zone) = model.leg_near_zone.as_deref() {
                     view.leg_near_zone = normalize_leg_near_zone(Some(zone));
                 }
@@ -2344,6 +2403,10 @@ pub(crate) struct HitTracker {
     interval_secs: f64,
     near_zone: String,
     near_fraction: f64,
+    /// 航段目标占比过滤（`legBoxRatioEnabled`，默认关）
+    box_ratio_enabled: bool,
+    min_box_ratio: f64,
+    max_box_ratio: f64,
     seen: HashSet<String>,
     leg: HashMap<String, LegLabelState>,
 }
@@ -2355,6 +2418,9 @@ impl HitTracker {
             interval_secs: start.leg_alert_interval_secs as f64,
             near_zone: normalize_leg_near_zone(Some(&start.leg_near_zone)),
             near_fraction: normalize_leg_near_fraction(Some(start.leg_near_fraction)),
+            box_ratio_enabled: start.leg_box_ratio_enabled,
+            min_box_ratio: start.leg_min_box_ratio,
+            max_box_ratio: start.leg_max_box_ratio,
             seen: HashSet::new(),
             leg: HashMap::new(),
         }
@@ -2424,6 +2490,14 @@ impl HitTracker {
             // 只报近距离：画框要进入所选方位（默认下方）的 1/3；坐标/尺寸缺失时不知道远近，放行
             if let Some(rect) = rect
                 && !rect.in_near_zone(&self.near_zone, self.near_fraction)
+            {
+                continue;
+            }
+            // 航段目标占比过滤（开关打开才生效）：占比 = 画框面积 / 整帧面积；
+            // 坐标缺失时放行（未知 ≠ 没有）。
+            if self.box_ratio_enabled
+                && let Some(area) = ratio
+                && (area + 1e-9 < self.min_box_ratio || area > self.max_box_ratio + 1e-9)
             {
                 continue;
             }

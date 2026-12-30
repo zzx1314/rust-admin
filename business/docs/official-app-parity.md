@@ -575,7 +575,9 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 | `aiLegAlertInterval` | `10` | 同类别采集 / 上报的间隔（秒）；`0` = 不按时间抑制 |
 | `aiLegNearZone` | `bottom` | 近距离判定方位：`bottom` / `top` / `left` / `right`（看该方位的近距区域） |
 | `aiLegNearFraction` | `1/3` | 近距离范围：所选方位占画面该轴的比例，允许 `0.05`~`0.95`（缺省/非法回落 `1/3`） |
-| `aiLegMinBoxRatio` | （历史字段） | 已不参与过滤，保留解析兼容 |
+| `aiLegBoxRatioEnabled` | `false` | 目标占比过滤开关（仅航段）；关 = 不过滤，老路线行为不变 |
+| `aiLegMinBoxRatio` | `0.02` | 目标占比过滤下限（画框面积 / 整帧面积，0~0.95），仅开关打开时生效 |
+| `aiLegMaxBoxRatio` | `1` | 目标占比过滤上限（画框面积 / 整帧面积，0~1），仅开关打开时生效 |
 
 规则（客户端 `ai_patrol::HitTracker`、服务端直连 `DirectHitTracker`、板端证据更新
 `detect.py::_leg_evidence_allowed` 同一套口径）：
@@ -593,16 +595,23 @@ AI 就是全程黑画面、零检出（2026-12-01 现场）。`status.cams` 才�
 - 同类别按采集间隔（默认 10s）上报 / 落新证据图；间隔内不重复，满间隔再采集。
 - 同类别重复 `ai_detect` 在航段窗口不再被服务端丢弃（航点窗口仍丢弃）。通知侧航段
   告警的推送去重键带上告警号，避免和上一分钟那条合并。
+- 目标占比过滤（`aiLegBoxRatioEnabled=true` 才生效）：占比 = 画框面积 / 整帧面积，
+  只保留占比在 `[aiLegMinBoxRatio, aiLegMaxBoxRatio]` 内的目标；**存在性与数量任务
+  都过滤**（板端 `_emit` 出口统一丢框，`counts` / 证据图 / OSD / 航段计数都用过滤后的框）。
+  `min > max` 钳制后自动互换；坐标缺失的框不拦（未知 ≠ 没有）；多模型航段按
+  `models[*]` 各自携带。
 - 板端只在航段窗口按同一策略更新 `labels/<类别>_<时间戳>.jpg`（`evidence_paths` 路径随每帧
   `detect.evidence_by_label` 下发），客户端每个类别只认还没发过的证据路径，不会把上一张
   旧图贴到新告警上；`plan_hit` 仍只在整帧结论时发一次。
 
 **回归**：`client ai_patrol::tests::leg_hits_only_report_close_new_targets_after_the_interval` /
 `leg_hits_respect_near_zone_directions` /
+`leg_hits_apply_box_ratio_filter_only_when_enabled` /
 `leg_hits_keep_old_behaviour_when_the_board_has_no_box_geometry`、
 `agent_flow::leg::leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets`、
 `server ai_patrol::tests::direct_leg_tracker_applies_near_box_and_interval_dedupe` /
-`direct_leg_tracker_applies_near_zone_directions`、
+`direct_leg_tracker_applies_near_zone_directions` /
+`direct_leg_tracker_applies_box_ratio_filter`、
 `tests/ai_client_mode.rs::leg_detects_allow_same_label_again_after_the_client_gate`、
 `python3 business/backpack_dashboard/backend/tools/plan_count_selftest.py`（航段近距策略一节）。
 

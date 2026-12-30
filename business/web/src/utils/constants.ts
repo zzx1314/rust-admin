@@ -253,6 +253,54 @@ export function legNearFractionFromPercent(value?: number | string | null): numb
   return normalizeLegNearFraction(number / 100);
 }
 
+/**
+ * 航段「AI 识别」目标占比过滤（动作字段 `aiLegBoxRatioEnabled` / `aiLegMinBoxRatio` /
+ * `aiLegMaxBoxRatio`）：占比 = 画框面积 / 整帧面积，默认 2% ~ 100%。
+ * 开关默认关（关 = 不过滤，老路线行为不变）；与服务端 / 客户端 / 板端同一口径。
+ */
+export const DEFAULT_LEG_MIN_BOX_RATIO = 0.02;
+export const DEFAULT_LEG_MAX_BOX_RATIO = 1;
+
+/** 目标占比上限归一化：非有限 / 缺省回落 100%，其余钳制到 0%~100% */
+export function normalizeLegMaxBoxRatio(value?: number | string | null): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return DEFAULT_LEG_MAX_BOX_RATIO;
+  return Math.min(DEFAULT_LEG_MAX_BOX_RATIO, Math.max(0, number));
+}
+
+/** 目标占比范围归一化：钳制后 min > max 自动互换（与服务端 / 客户端 / 板端同口径） */
+export function normalizeLegBoxRatioRange(
+  min?: number | string | null,
+  max?: number | string | null
+): [number, number] {
+  const minNumber = typeof min === "string" ? Number(min.trim() || NaN) : Number(min);
+  const lo = Number.isFinite(minNumber)
+    ? Math.min(0.95, Math.max(0, minNumber))
+    : DEFAULT_LEG_MIN_BOX_RATIO;
+  const hi = normalizeLegMaxBoxRatio(max);
+  return lo > hi ? [hi, lo] : [lo, hi];
+}
+
+/** 目标占比（小数）→ 表单百分比（0.02 → 2） */
+export function legBoxRatioPercentOf(
+  value?: number | string | null,
+  fallback = DEFAULT_LEG_MIN_BOX_RATIO
+): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return Math.round(fallback * 100);
+  return Math.round(number * 100);
+}
+
+/** 表单百分比 → 目标占比小数（25 → 0.25；空 / 非法回落 fallback） */
+export function legBoxRatioFromPercent(
+  value?: number | string | null,
+  fallback = DEFAULT_LEG_MIN_BOX_RATIO
+): number {
+  const number = typeof value === "string" ? Number(value.trim() || NaN) : Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return number / 100;
+}
+
 /** 动作卡片上显示相机名（旧字段 `aiCamera`；空时返回空串，不占一行） */
 export function aiCameraLabel(value?: string | null) {
   const camera = String(value ?? "").trim();

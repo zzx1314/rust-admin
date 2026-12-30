@@ -14,9 +14,14 @@ import AppIcon from "@/components/AppIcon.vue";
 import {
   AI_CAMERA_MAX,
   AI_CAMERAS,
+  DEFAULT_LEG_MAX_BOX_RATIO,
+  DEFAULT_LEG_MIN_BOX_RATIO,
   LEG_NEAR_ZONES,
+  legBoxRatioFromPercent,
+  legBoxRatioPercentOf,
   legNearFractionFromPercent,
-  legNearPercentOf
+  legNearPercentOf,
+  normalizeLegBoxRatioRange
 } from "@/utils/constants";
 import type { AiActionFormState } from "@/utils/aiAction";
 
@@ -51,6 +56,35 @@ function onLegNearPercentChange(event: Event) {
   const target = event.target as HTMLInputElement | null;
   props.form.aiLegNearFraction = legNearFractionFromPercent(target?.value);
   if (target) target.value = String(legNearPercentOf(props.form.aiLegNearFraction));
+}
+
+/** 目标占比过滤：最小 / 最大百分比输入，保存时换算成小数比例（min > max 自动互换） */
+function applyLegBoxRatio(min: number, max: number) {
+  const [lo, hi] = normalizeLegBoxRatioRange(min, max);
+  props.form.aiLegMinBoxRatio = lo;
+  props.form.aiLegMaxBoxRatio = hi;
+}
+
+function onLegMinBoxPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  applyLegBoxRatio(
+    legBoxRatioFromPercent(target?.value, DEFAULT_LEG_MIN_BOX_RATIO),
+    props.form.aiLegMaxBoxRatio
+  );
+  if (target) target.value = String(legBoxRatioPercentOf(props.form.aiLegMinBoxRatio));
+}
+
+function onLegMaxBoxPercentChange(event: Event) {
+  const target = event.target as HTMLInputElement | null;
+  applyLegBoxRatio(
+    props.form.aiLegMinBoxRatio,
+    legBoxRatioFromPercent(target?.value, DEFAULT_LEG_MAX_BOX_RATIO)
+  );
+  if (target) {
+    target.value = String(
+      legBoxRatioPercentOf(props.form.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)
+    );
+  }
 }
 </script>
 
@@ -132,6 +166,46 @@ function onLegNearPercentChange(event: Event) {
         title="近距离范围：所选方位占画面高度的百分比（上/下方）或宽度的百分比（左/右方），默认 33%"
         @change="onLegNearPercentChange"
       />
+    </div>
+    <div class="field" style="grid-column: 1 / -1">
+      <label class="chk">
+        <input v-model="form.aiLegBoxRatioEnabled" type="checkbox" />
+        目标占比过滤
+        <span
+          class="rt-info"
+          title="开启后只保留「画框面积 / 整帧面积」在最小~最大占比之间的目标（存在性 / 数量任务都过滤）；关 = 不过滤（默认，老路线行为不变）。坐标缺失的框不拦。"
+          aria-label="目标占比过滤说明"
+        >
+          <AppIcon name="info" :size="13" />
+        </span>
+      </label>
+      <div
+        v-if="form.aiLegBoxRatioEnabled"
+        style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap"
+      >
+        <label class="muted">最小占比 %</label>
+        <input
+          class="input mono"
+          type="number"
+          min="0"
+          max="95"
+          step="1"
+          :value="legBoxRatioPercentOf(form.aiLegMinBoxRatio)"
+          title="目标最小占比：画框面积占整帧面积的百分比（默认 2%），小于它的目标不告警 / 不计数"
+          @change="onLegMinBoxPercentChange"
+        />
+        <label class="muted">最大占比 %</label>
+        <input
+          class="input mono"
+          type="number"
+          min="0"
+          max="100"
+          step="1"
+          :value="legBoxRatioPercentOf(form.aiLegMaxBoxRatio, DEFAULT_LEG_MAX_BOX_RATIO)"
+          title="目标最大占比：画框面积占整帧面积的百分比（默认 100%），大于它的目标不告警 / 不计数"
+          @change="onLegMaxBoxPercentChange"
+        />
+      </div>
     </div>
   </template>
   <div class="field">

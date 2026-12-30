@@ -240,6 +240,8 @@ async fn leg_window_dedupes_far_and_repeated_boxes_but_reports_new_close_targets
         "{body}"
     );
     assert_eq!(body["legAlertInterval"], 10);
+    assert_eq!(body["legBoxRatioEnabled"], false);
+    assert!((body["legMaxBoxRatio"].as_f64().unwrap() - 1.0).abs() < 1e-9, "{body}");
 }
 
 /// 航段配多个「AI 识别」动作 + 新板端（`multi_model=true`）：一次 `start` 把整段的

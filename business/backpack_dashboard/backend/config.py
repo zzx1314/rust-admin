@@ -215,8 +215,11 @@ DETECT_PLAN_COUNT_SAMPLE = int(os.getenv("DETECT_PLAN_COUNT_SAMPLE", "3"))
 # 近距范围内的命中落新证据图，同类别按采集间隔（默认 10s）更新；只影响航段窗口
 # （scope=leg）。`DETECT_LEG_NEAR_ZONE` 支持 bottom / top / left / right，缺省 bottom；
 # `DETECT_LEG_NEAR_FRACTION` 是所选方位占画面该轴的比例（默认 1/3，允许 5%~95%）。
-# DETECT_LEG_MIN_BOX_RATIO 为历史字段（保留兼容，已不参与近距过滤）。
+# 航段目标占比过滤（`legBoxRatioEnabled`，默认关）：开启后只保留画框面积占整帧
+# 比例在 [legMinBoxRatio, legMaxBoxRatio] 内的目标（默认 2% ~ 100%）。
 DETECT_LEG_MIN_BOX_RATIO = float(os.getenv("DETECT_LEG_MIN_BOX_RATIO", "0.02"))
+DETECT_LEG_MAX_BOX_RATIO = float(os.getenv("DETECT_LEG_MAX_BOX_RATIO", "1.0"))
+DETECT_LEG_BOX_RATIO_ENABLED = os.getenv("DETECT_LEG_BOX_RATIO_ENABLED", "0") != "0"
 DETECT_LEG_NEAR_ZONE = os.getenv("DETECT_LEG_NEAR_ZONE", "bottom")
 DETECT_LEG_NEAR_FRACTION = float(os.getenv("DETECT_LEG_NEAR_FRACTION", str(1.0 / 3.0)))
 DETECT_LEG_ALERT_INTERVAL = int(os.getenv("DETECT_LEG_ALERT_INTERVAL", "10"))
