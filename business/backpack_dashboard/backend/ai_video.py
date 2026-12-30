@@ -83,6 +83,44 @@ def _safe_plan(plan_id):
     return evidence._safe_job_id(plan_id)
 
 
+def _count_banner(extra):
+    """把数量核对结论拼成视频底部固定条（(text, color)）。
+
+    2026-12-30 现场：标记视频只画了逐帧框（`#track 灭火器 3处 0.xx`，
+    「3处」是这一帧的同类框数、`#track` 是临时跟踪 id），数字一直在变，
+    最终「检出 6 / 应检 10」只在告警文案和边车里，视频里完全看不到。
+    """
+    if not isinstance(extra, dict):
+        return None
+    found = extra.get("foundCount")
+    expect = extra.get("expectCount")
+    ok = extra.get("countOk")
+    if found is None and expect is None:
+        return None
+    try:
+        found = int(found if found is not None else 0)
+    except (TypeError, ValueError):
+        found = 0
+    if expect is None or str(expect).strip() == "":
+        text = "数量核对：检出 %d" % found
+    else:
+        verdict = "一致" if ok is True else ("不一致" if ok is False else "待确认")
+        text = "数量核对：检出 %d / 应检 %s · %s" % (found, expect, verdict)
+    mode = str(extra.get("countMode") or "").strip().lower()
+    if mode == "unique":
+        text += "（唯一目标）"
+    elif mode == "max":
+        text += "（单帧最大）"
+    try:
+        frames = int(extra.get("framesJudged") or 0)
+    except (TypeError, ValueError):
+        frames = 0
+    if frames > 0:
+        text += " · 判 %d 帧" % frames
+    color = "#1E8E3E" if ok is True else ("#C62828" if ok is False else "#455A64")
+    return (text, color)
+
+
 def _fmt(ts):
     try:
         return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
@@ -255,6 +293,7 @@ class LegVideoJob:
             self._cleanup_dir(workdir)
             return None
         cam = _CAM_SAFE.sub("_", self.camera or "ai")[:24] or "ai"
+        banner = _count_banner(extra)
         try:
             # 1) 逐帧画框（已在本线程，后台线程调用时不影响识别调度）。
             # 板端一帧一次 ffmpeg（解码 + RGBA overlay + 编码）：本地模型 3fps 判过的
@@ -265,7 +304,8 @@ class LegVideoJob:
                 out_path = os.path.join(workdir, "a%06d.jpg" % idx)
                 try:
                     evidence.save_frame(meta["path"], meta["boxes"],
-                                        meta["w"], meta["h"], out_path)
+                                        meta["w"], meta["h"], out_path,
+                                        banner=banner)
                 except Exception as e:
                     _log("画框失败（第 %d 帧）: %s" % (idx + 1, e))
                 if not os.path.exists(out_path):

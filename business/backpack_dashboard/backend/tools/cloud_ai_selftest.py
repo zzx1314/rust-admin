@@ -425,7 +425,7 @@ def main():
     detect.osd.start = lambda cam: True
     detect.osd.stop = lambda: None
     detect.shutil.which = lambda name: "/usr/bin/" + name
-    evidence.save_frame = lambda frame, boxes, w, h, out: (
+    evidence.save_frame = lambda frame, boxes, w, h, out, banner=None: (
         open(out, "wb").write(b"\xff\xd8boxed\xff\xd9") or True)
 
     notes_seen = []

@@ -217,6 +217,41 @@ def main():
     manager = detect.DetectManager()
     events = []
     manager.set_publisher(events.append)
+    old_save_frame = evidence.save_frame
+    seen_banners = []
+
+    def spy_save_frame(jpg_path, boxes, frame_w, frame_h, out_path, banner=None):
+        if banner:
+            seen_banners.append(banner)
+        return old_save_frame(jpg_path, boxes, frame_w, frame_h, out_path,
+                              banner=banner)
+
+    # 视频底部数量结论条：逐帧框里的 `#track` / `3处` 是临时值，最终「检出 N / 应检 M」
+    # 必须固定画在画面上（2026-12-30 现场：视频里数字一直变、看不到检出 6）。
+    direct_banner = ai_video._count_banner({
+        "foundCount": 6, "expectCount": 10, "countOk": False,
+        "countMode": "unique", "framesJudged": 52,
+    })
+    check("数量结论条文案：检出/应检/不一致/唯一目标/帧数",
+          bool(direct_banner)
+          and "检出 6" in direct_banner[0] and "应检 10" in direct_banner[0]
+          and "不一致" in direct_banner[0] and "唯一目标" in direct_banner[0]
+          and "判 52 帧" in direct_banner[0],
+          str(direct_banner))
+    direct_ok = ai_video._count_banner({
+        "foundCount": 2, "expectCount": 2, "countOk": True, "countMode": "max",
+    })
+    check("数量结论条文案：一致 + 单帧最大 + 绿色",
+          bool(direct_ok) and "一致" in direct_ok[0] and "单帧最大" in direct_ok[0]
+          and direct_ok[1] == "#1E8E3E",
+          str(direct_ok))
+    overlay = evidence._make_overlay(320, 240, [], banner=direct_banner)
+    bar_alpha = overlay[(239 * 320 + 0) * 4 + 3]
+    top_alpha = overlay[(0 * 320 + 0) * 4 + 3]
+    check("数量结论条画到底部（底边不透明、上部仍透明）",
+          bar_alpha == 255 and top_alpha == 0,
+          "bar=%s top=%s" % (bar_alpha, top_alpha))
+    evidence.save_frame = spy_save_frame
     manager.cfg.update({"task": "trash", "labels": ["trash_bin"], "conf": 0.3,
                         "cams": ["cam0"], "fps": 3})
     try:
@@ -271,6 +306,11 @@ def main():
                   and len(open(timeline, encoding="utf-8").read().strip().splitlines()) == 5,
                   str(timeline))
             video = hit.get("evidence_video")
+            check("标记视频每帧都带数量结论条（检出 2 / 应检 2 · 一致）",
+                  any("检出 2" in str(b[0]) and "应检 2" in str(b[0])
+                      and "一致" in str(b[0]) and "唯一目标" in str(b[0])
+                      for b in seen_banners),
+                  str(seen_banners[:1]))
             if HAS_FFMPEG:
                 deadline = time.time() + 20
                 while time.time() < deadline and not (video and os.path.isfile(video)):
@@ -329,6 +369,7 @@ def main():
         config.DETECT_LEG_VIDEO_FPS = old["fps"]
         config.DETECT_LEG_VIDEO_MAX_FRAMES = old["max_frames"]
         detect.FRAME_DIR = config.DETECT_FRAME_DIR
+        evidence.save_frame = old_save_frame
 
     print()
     if failures:

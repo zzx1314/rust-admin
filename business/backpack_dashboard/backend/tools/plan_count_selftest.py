@@ -44,7 +44,7 @@ def _install_stubs(root):
     detect.EVENTS_FILE = os.path.join(config.DETECT_FRAME_DIR, "events.jsonl")
     os.makedirs(config.DETECT_FRAME_DIR, exist_ok=True)
 
-    def fake_save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
+    def fake_save_frame(jpg_path, boxes, frame_w, frame_h, out_path, banner=None):
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "wb") as f:
             # 画框的桩：内容故意与原始帧不同，便于断言「媒体归档没画框」
@@ -658,7 +658,7 @@ def main():
     # 不看：result.json 照样写 boxes/counts，图上没框，现场对不上。
     ok_save_frame = evidence.save_frame
 
-    def fail_save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
+    def fail_save_frame(jpg_path, boxes, frame_w, frame_h, out_path, banner=None):
         os.makedirs(os.path.dirname(out_path), exist_ok=True)
         with open(out_path, "wb") as f:
             f.write(b"\xff\xd8raw-fallback")

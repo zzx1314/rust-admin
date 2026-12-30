@@ -2383,6 +2383,11 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 播放令牌 12h），失败/超时（30min）显示原因。任务详情「任务录像」里也会出现 `scope=ai_mark` 一行
 （`AI 标记视频`）；手动「回传录像」再传同一文件按 sha256 去重返回已有行。老客户端仍可发
 `evidenceVideo` base64（≤20MB）走原普通文件消息（兼容 + 小视频回退）。
+⚠️ **客户端异步上传必须走 `tls::http_builder()` / `platform_client()`**（2026-12-30 现场）：
+平台只开 https 自签证书（`server.tls_ca` 钉住），`upload_ai_video` 曾裸写 `reqwest::Client::builder()`，
+默认根不认自签证书，登录就报 `登录业务服务失败: error sending request for url (https://…/api/auth/login)`
+（0.2s 内失败），`ai_video_jobs` 落 `failed`、观看页显示失败、回退文件消息又被去重窗口吞掉。
+连不上不是账号问题（`admin` + `ROBODOG_API_PASSWORD` 正常）；别把上传客户端改成裸 builder。
 ⚠️ **旧的「带框标记视频也进群，但只能当普通文件发」路径（老客户端兼容 / 失败回退）**（企业微信群机器人**没有
 `video` 消息类型**，官方只有 text/markdown/markdown_v2/image/news/file/voice/template_card）：
 板端 `ai_video.py` 收口后后台渲染 `RECORD_DIR/<plan>/leg<n>-ai-*.mp4`（`plan_hit` 带
@@ -2409,6 +2414,18 @@ pt1「Trash over flow」卡片发了、图没发就是踩在这里）。服务�
 回归 `client ai_patrol::agent_flow::leg::stop_time_plan_result_reports_count_alert_and_marked_video`、
 `server ai_client_mode::late_leg_count_alert_after_replacement_is_still_recorded`、
 `python3 .../leg_count_selftest.py`。
+
+⚠️ **标记视频底部要烧「数量核对结论条」，光画逐帧框会让人以为计数在乱变**（2026-12-30 现场）：
+逐帧标签是 `#<track> 灭火器 3处 0.81`——`3处` 是**该帧同类框数**、`#track` 是
+`leg_count` 的临时跟踪 id（断轨/新目标会冒出新编号），最终「检出 6 / 应检 10」
+只写在告警文案与边车 `foundCount/expectCount/countOk` 里，视频里完全看不到；
+现场误以为"数量标记一直在变、没有统计 6"。现在 `ai_video.py::_count_banner(extra)`
+把结论拼成固定文字（`数量核对：检出 N / 应检 M · 一致|不一致（唯一目标）· 判 X 帧`，
+一致绿 / 不一致红 / 待确认灰），`evidence.save_frame(..., banner=...)` 在底部画
+放大字号的通栏条（720p 原图 scale=2，缩到 640 仍可读）。`evidence.save_frame`
+新增 `banner` 形参（默认 None），改签名要同步测试桩
+（`plan_count_selftest.py` / `cloud_ai_selftest.py`）。回归
+`python3 .../leg_count_selftest.py`（含结论条文案 + 底边不透明 + 每帧带条）。
 
 **推完即删板端存证**：图片那条企业微信回 `errcode 0` 之后，服务端在同一条设备 WS 上下发
 `ai_cleanup {planId, pointIndex}`，客户端删掉 `detect_jobs/<计划ID>/pt<航点>/`

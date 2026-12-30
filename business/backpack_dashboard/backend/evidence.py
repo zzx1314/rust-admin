@@ -74,6 +74,48 @@ def _text_pixels(text):
     return x, tuple(pts)
 
 
+def _text_pixels_scaled(text, scale=1):
+    """按整数倍放大渲染（给底部数量结论条用：720p 原图缩到 640 仍能看清）。"""
+    width, base = _text_pixels(text)
+    scale = max(1, int(scale))
+    if scale <= 1:
+        return width, base
+    pts = []
+    for x, y in base:
+        x0, y0 = x * scale, y * scale
+        for dy in range(scale):
+            for dx in range(scale):
+                pts.append((x0 + dx, y0 + dy))
+    return width * scale, tuple(pts)
+
+
+def _fit_text(text, max_w, scale=1):
+    """按像素宽度截断文字（末尾补 ...），避免结论条超出画面。"""
+    if max_w <= 0 or not text:
+        return ""
+    unit = max(1, int(scale))
+    kept = []
+    width = 0
+    for ch in text:
+        g = cjk_font.glyph(ch) if cjk_font is not None else None
+        adv, _rows = (16, _BOX_ROWS) if g is None else g
+        next_width = width + (adv + 1) * unit
+        if next_width > max_w:
+            break
+        kept.append(ch)
+        width = next_width
+    if len(kept) < len(text):
+        suffix = "..."
+        suffix_w = len(suffix) * 17 * unit
+        while kept and width + suffix_w > max_w:
+            ch = kept.pop()
+            g = cjk_font.glyph(ch) if cjk_font is not None else None
+            adv, _rows = (16, _BOX_ROWS) if g is None else g
+            width -= (adv + 1) * unit
+        kept.append(suffix)
+    return "".join(kept)
+
+
 def _rgba(color):
     if not (isinstance(color, str) and len(color) == 7 and color[0] == "#"):
         color = "#E24B4A"
@@ -83,8 +125,21 @@ def _rgba(color):
         return (0xE2, 0x4B, 0x4A)
 
 
-def _make_overlay(w, h, boxes):
-    """在 w*h 的 RGBA 画布上画框 + 中文标签，返回 bytes(RGBA)。"""
+def _banner_spec(banner):
+    """把 banner（(text, color) / {text,color} / str）归一成 (text, color)。"""
+    if not banner:
+        return "", "#455A64"
+    if isinstance(banner, dict):
+        return str(banner.get("text") or "").strip(), banner.get("color") or "#455A64"
+    if isinstance(banner, (tuple, list)):
+        text = str(banner[0] or "").strip() if banner else ""
+        color = banner[1] if len(banner) > 1 and banner[1] else "#455A64"
+        return text, color
+    return str(banner).strip(), "#455A64"
+
+
+def _make_overlay(w, h, boxes, banner=None):
+    """在 w*h 的 RGBA 画布上画框 + 中文标签 + 底部结论条，返回 bytes(RGBA)。"""
     buf = bytearray(w * h * 4)   # 全透明
 
     def hline(x1, x2, y, color):
@@ -137,6 +192,28 @@ def _make_overlay(w, h, boxes):
                 off = (yy * w + xx) * 4
                 buf[off:off + 4] = rgb
         px, py = x0 + 3, y0 + 3
+        for dx, dy in pts:
+            xx, yy = px + dx, py + dy
+            if 0 <= xx < w and 0 <= yy < h:
+                off = (yy * w + xx) * 4
+                buf[off:off + 4] = white
+    # 底部固定结论条（数量核对结果）：每一帧都画同一句，避免观众把逐帧
+    # 「3处 / #track」当成最终计数（2026-12-30 现场：视频里看不到「检出 6」）。
+    btext, bcolor = _banner_spec(banner)
+    if btext:
+        scale = max(1, min(4, int(w) // 640 or 1))
+        pad_y = 3 * scale
+        bar_h = min(h, 16 * scale + 2 * pad_y)
+        y0 = max(0, h - bar_h)
+        rgb = bytes(_rgba(bcolor)) + b"\xff"
+        for yy in range(y0, h):
+            for xx in range(w):
+                off = (yy * w + xx) * 4
+                buf[off:off + 4] = rgb
+        text = _fit_text(btext, w - 8 * scale, scale)
+        tw, pts = _text_pixels_scaled(text, scale)
+        px = max(4 * scale, (w - tw) // 2)
+        py = y0 + pad_y
         for dx, dy in pts:
             xx, yy = px + dx, py + dy
             if 0 <= xx < w and 0 <= yy < h:
@@ -225,7 +302,7 @@ def _unlink_quiet(path):
         pass
 
 
-def save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
+def save_frame(jpg_path, boxes, frame_w, frame_h, out_path, banner=None):
     """把画框后的帧写到 out_path。返回是否**真的画上了框**。
 
     `jpg_path` 可以是路径，也可以是原始 JPEG 字节（抓帧线程给的 `jpg`）。
@@ -272,8 +349,8 @@ def save_frame(jpg_path, boxes, frame_w, frame_h, out_path):
 
     drawn = False
     try:
-        overlay = _make_overlay(w, h, boxes)
-        if tmp_out and shutil.which("ffmpeg") and boxes:
+        overlay = _make_overlay(w, h, boxes, banner=banner)
+        if tmp_out and shutil.which("ffmpeg") and (boxes or _banner_spec(banner)[0]):
             cmd = [
                 "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
                 "-i", src_path,
